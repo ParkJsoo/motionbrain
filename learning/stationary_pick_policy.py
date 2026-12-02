@@ -3,6 +3,7 @@
 import cv2
 import numpy as np
 
+from learning.open_side_approach import LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, observe_side_tip
 from learning.relative_response_policy import distal_depth
 from learning.supervised_collection import PROFILES, SCHEMA, number as _number, plan_digest, validate_plan
 
@@ -30,29 +31,54 @@ def _contour(mask, box):
     return largest[:, 0, :] + (left, top)
 
 
-def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation):
-    """동일한 검증 프레임에서 측면 턱의 물체 투영 내부 깊이와 근접 윤곽 간 거리를 읽는다."""
-    evidence = dict(sideDistalDepthPx=None, sideOverlapDepthPx=None,
+def _marked_jaw_projection(side, box, view_id):
+    if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
+            or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
+            or not all(type(i) is int for i in box)):
+        return None
+    x, y, w, h = box
+    if not (x >= 25 and y >= 60 and 0 < w <= 130 and h > 0 and x+130 <= 1920 and y+135 <= 1080):
+        return None
+    depths = distal_depth(side, box)
+    if depths is None:
+        return None
+    try:
+        tip, _ = observe_side_tip(side, view_id=view_id)
+    except ValueError:
+        return None
+    patch = side[y-60:y+135, x-25:x+130].max(axis=2)
+    sx, sy = round(tip[0])-x+25, round(tip[1])-y+60
+    if not (0 <= sx < patch.shape[1] and 0 <= sy < patch.shape[0]):
+        return None
+    # 두 구도의 판독기 모두 턱끝 왼쪽 경계 5열에서 중앙 y를 구한다. 같은 영역의
+    # ±8행 안에 별도 검은 성분도 보이면 물체 인쇄나 배경과 구별할 수 없다.
+    edge = np.s_[max(0, sy-8):sy+9, sx:sx+5]
+    overlaps = []
+    for threshold in (65, 80, 95):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
+        label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+        visible = labels[edge]
+        if not np.any(visible == label) or np.any((visible != 0) & (visible != label)):
+            return None
+        inside = labels[60:60+h, 25:25+w] == label
+        three_adjacent = inside[:, :-2] & inside[:, 1:-1] & inside[:, 2:]
+        covered = np.flatnonzero(three_adjacent.any(axis=1))
+        if len(covered):
+            overlaps.append(int(covered[-1])+1)
+    return dict(sideDistalDepthPx=depths, sideOverlapDepthPx=overlaps if len(overlaps) == 3 else None,
+                sideJawComponentVerified=True)
+
+
+def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *, view_id=LEGACY_SIDE_VIEW):
+    """등록된 측면 구도의 표식 턱과 물체의 투영 겹침, 근접 원본의 윤곽 간 거리를 읽는다.
+
+    4인수 호출은 정지 관측기의 기존 등록 구도를 사용한다. 광각 구도는 view_id를 명시한다.
+    """
+    evidence = dict(sideDistalDepthPx=None, sideOverlapDepthPx=None, sideJawComponentVerified=False,
                     nearGapPx=None, nearContourDistancesPx=None)
-    side = np.asarray(side_rgb)
-    if side.shape == (1080, 1920, 3) and _vector(side_box, 4) and all(type(i) is int for i in side_box):
-        x, y, w, h = side_box
-        if x >= 25 and y >= 60 and 0 < w <= 130 and h > 0 and x+130 <= 1920 and y+135 <= 1080:
-            depths = distal_depth(side, side_box)
-            if depths is not None:
-                patch = side[y-60:y+135, x-25:x+130].max(axis=2)
-                overlaps = []
-                for threshold in (65, 80, 95):
-                    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
-                    label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-                    # 연속 3열 이상에서 검은 영역이 실제 분홍 물체 가로 범위 안으로 들어왔는지 본다.
-                    inside = labels[60:60+h, 25:25+w] == label
-                    three_adjacent = inside[:, :-2] & inside[:, 1:-1] & inside[:, 2:]
-                    covered = np.flatnonzero(three_adjacent.any(axis=1))
-                    if len(covered):
-                        overlaps.append(int(covered[-1])+1)
-                evidence.update(sideDistalDepthPx=depths,
-                                sideOverlapDepthPx=overlaps if len(overlaps) == 3 else None)
+    measured = _marked_jaw_projection(np.asarray(side_rgb), side_box, view_id)
+    if measured is not None:
+        evidence.update(measured)
     if not isinstance(near_jpeg, bytes) or not near_jpeg or not isinstance(near_observation, dict):
         return evidence
     image = cv2.imdecode(np.frombuffer(near_jpeg, np.uint8), cv2.IMREAD_COLOR)
@@ -103,7 +129,8 @@ def _evidence(row):
     near = row.get('nearObject')
     distances = row.get('nearContourDistancesPx')
     gap = row.get('nearGapPx')
-    return (row.get('atTableHeight') is True and row.get('upright') is True
+    return (row.get('registeredBackground', True) is True
+            and row.get('atTableHeight') is True and row.get('upright') is True
             and _vector(box, 4) and all(type(n) is int for n in box)
             and 0 < box[0] < 1920-box[2] and 0 < box[1] < 1080-box[3]
             and 120 <= box[3] <= 210 and .22 <= box[2]/box[3] <= .41
@@ -116,7 +143,8 @@ def _evidence(row):
 def _overlap(row):
     depths, overlap = row.get('sideDistalDepthPx'), row.get('sideOverlapDepthPx')
     height = row['sideObjectBox'][3]
-    return (row['nearObject'].get('verticalOverlap') is True and _vector(depths, 3) and _vector(overlap, 3)
+    return (row.get('sideJawComponentVerified') is True and row['nearObject'].get('verticalOverlap') is True
+            and _vector(depths, 3) and _vector(overlap, 3)
             and 0 < min(depths) <= max(depths) < height-4 and max(depths)-min(depths) <= 4
             and min(overlap) >= .20*height and max(overlap) < height-4 and max(overlap)-min(overlap) <= 4)
 
@@ -250,6 +278,7 @@ def propose_stationary_pick(rows, history=(), *, enabled=False, start_candidates
     """호출자가 OFF·원본 해시·신선도를 검증한 두 관측과 이번 시도의 전체 명령 이력을 전달한다.
 
     각 row의 atTableHeight와 upright는 동일 원본 측면 영상과 탁상 기준에서 검증한다.
+    닫기와 닫기 이후의 들기에는 동일 원본에서 표식 턱의 귀속까지 검증한 겹침이 필요하다.
     이력 항목은 action, beforeRows, report, afterCursor, trailingOutputs를 가진다.
     trailingOutputs는 report의 마지막 출력 이후 OFF 확인 커서까지의 후속 쓰기 목록이다.
     미완료 시도도 이력에 넣는다. 접촉·파지·들림 결과는 별도 관측이 필요하다.
