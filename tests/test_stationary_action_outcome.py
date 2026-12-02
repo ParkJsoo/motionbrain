@@ -8,19 +8,24 @@ from tests.test_stationary_pick_policy import pair
 def rows(t, episode, *, side=6., near=6., cursor=10):
     result = pair(t,cursor,action='wrist/down')
     for i,r in enumerate(result):
-        r.update(frameIds=[f'{episode}-{t}:{i+1}',f'cam-{episode}:{t*10+i}'],
+        r.update(controllerBootId=f'boot-{episode}',
+                 frameIds=[f'{episode}-{t}:{i+1}',f'cam-{episode}:{t*10+i}'],
                  sideSignedOverlapPx=side, nearSignedVerticalOverlapPx=[near,near],
                  nearHorizontalMarginsPx=[20.,22.],fixedPolicyReason='predicted_close_coordinate_gain',
                  fixedApproachCandidates=['wrist/down','wrist/up','elbow/up'])
     return result
 
 
-def example(group,idx,*,side=6.,near=6.,final=22.,action='wrist/down'):
+def example(group,idx,*,side=6.,near=6.,final=22.,action='wrist/down',cursor=None):
     t=idx*10
+    if cursor is None:
+        cursor = idx*10
     return dict(id=f'{group}-{idx}',episode=group,command=outcome.approach_command(action),
                 activeMotor=3 if action.startswith('elbow/') else 2,
-                requestedPwm={'elbow/up':-94,'wrist/down':-119,'wrist/up':119}[action],outputRange=[11,14],quietTail=1,
-                beforeRows=rows(t,group,side=side,near=near),afterRows=rows(t+2,group,side=final,near=near,cursor=15))
+                requestedPwm={'elbow/up':-94,'wrist/down':-119,'wrist/up':119}[action],
+                outputRange=[cursor+1,cursor+4],quietTail=1,
+                beforeRows=rows(t,group,side=side,near=near,cursor=cursor),
+                afterRows=rows(t+2,group,side=final,near=near,cursor=cursor+5))
 
 
 def data():
@@ -67,6 +72,32 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(len(outcome.fit_outcome_model([record])['examples']),1)
         for k,v in [('activeMotor',1),('requestedPwm',-95),('outputRange',[7,8]),('quietTail',2)]:
             self.assertEqual(outcome.fit_outcome_model([dict(record,**{k:v})])['examples'],[])
+
+    def test_one_controller_output_interval_cannot_supply_two_samples(self):
+        first = example('a', 1)
+        for group in ('a','b'):
+            for cursor in (10, 12, 14):
+                with self.subTest(group=group,cursor=cursor):
+                    other = example(group, 2, cursor=cursor)
+                    for row in [*other['beforeRows'], *other['afterRows']]:
+                        row['controllerBootId'] = first['beforeRows'][0]['controllerBootId']
+                    for fit in (outcome.fit_outcome_model, outcome.evaluate_grouped):
+                        with self.assertRaisesRegex(ValueError, 'overlapping_controller_output_ranges'):
+                            fit([other, first])
+        adjacent = example('a', 2, cursor=15)
+        rebooted = example('b', 1)
+        self.assertEqual(len(outcome.fit_outcome_model([first, rebooted, adjacent])['examples']), 3)
+
+    def test_after_observation_requires_a_new_external_capture_session(self):
+        for indices in ((1,2), (0,1), (3,4)):
+            with self.subTest(indices=indices):
+                record = example('a', 1)
+                session = record['beforeRows'][0]['frameIds'][0].rsplit(':', 1)[0]
+                for row, index in zip(record['afterRows'], indices, strict=True):
+                    row['frameIds'][0] = f'{session}:{index}'
+                model = outcome.fit_outcome_model([record])
+                self.assertEqual(model['excluded'], {record['id']: 'transition_order_or_boot'})
+                self.assertEqual(model['examples'], [])
 
     def test_measured_target_loss_is_adverse_missing_sensor_is_censored(self):
         scored=example('e',4)

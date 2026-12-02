@@ -131,7 +131,9 @@ def _compact(record):
         return None, 'invalid_stationary_pairs'
     first, last = before[-1], after[0]
     if (first['controllerBootId'] != last['controllerBootId'] or first['controllerCursor'] >= last['controllerCursor']
-            or first['decidedAt'] >= last['decidedAt'] or first['frameIds'][1].rpartition(':')[0] != last['frameIds'][1].rpartition(':')[0]
+            or first['decidedAt'] >= last['decidedAt']
+            or first['frameIds'][0].rpartition(':')[0] == last['frameIds'][0].rpartition(':')[0]
+            or first['frameIds'][1].rpartition(':')[0] != last['frameIds'][1].rpartition(':')[0]
             or int(first['frameIds'][1].rpartition(':')[2]) >= int(last['frameIds'][1].rpartition(':')[2])):
         return None, 'transition_order_or_boot'
     motor = 2 if action.startswith('wrist/') else 3
@@ -154,6 +156,7 @@ def _compact(record):
 def _training_examples(transitions):
     """검증된 실제 단일 출력당 한 표본. 동일 에피소드·프레임의 그룹 분할을 검사한다."""
     examples, excluded, seen, owners = [], {}, set(), {}
+    output_intervals = []
     for record in transitions:
         if (not isinstance(record, dict) or not all(isinstance(record.get(k), str) and record[k] for k in ('id','episode'))
                 or record['id'] in seen):
@@ -167,7 +170,14 @@ def _training_examples(transitions):
             for frame in row['frameIds']:
                 if owners.setdefault(frame, record['episode']) != record['episode']:
                     raise ValueError('frame_shared_across_episodes')
+        # 동작 이후 정지 출력까지 포함한 관측 구간은 같은 부트에서 다른 동작에 재사용할 수 없다.
+        output_intervals.append((record['beforeRows'][0]['controllerBootId'],
+                                 record['outputRange'][0], record['afterRows'][0]['controllerCursor']))
         examples.append(example)
+    output_intervals.sort()
+    for previous, current in zip(output_intervals, output_intervals[1:]):
+        if current[0] == previous[0] and current[1] <= previous[2]:
+            raise ValueError('overlapping_controller_output_ranges')
     return dict(schema=SCHEMA, examples=examples, excluded=excluded)
 
 
