@@ -46,7 +46,9 @@ def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation):
                     _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
                     label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
                     # 연속 3열 이상에서 검은 영역이 실제 분홍 물체 가로 범위 안으로 들어왔는지 본다.
-                    covered = np.where((labels[60:60+h, 25:25+w] == label).sum(axis=1) >= 3)[0]
+                    inside = labels[60:60+h, 25:25+w] == label
+                    three_adjacent = inside[:, :-2] & inside[:, 1:-1] & inside[:, 2:]
+                    covered = np.flatnonzero(three_adjacent.any(axis=1))
                     if len(covered):
                         overlaps.append(int(covered[-1])+1)
                 evidence.update(sideDistalDepthPx=depths,

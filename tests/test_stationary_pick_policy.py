@@ -177,3 +177,15 @@ class StationaryPickPolicyTests(unittest.TestCase):
         self.assertEqual(data['sideOverlapDepthPx'], [27]*3)
         side[600:677, 900:925] = 180
         self.assertIsNone(stationary_pick_evidence(side, jpeg, [900,650,52,172], obs)['sideOverlapDepthPx'])
+
+    def test_disconnected_columns_do_not_count_as_jaw_overlap(self):
+        side = np.full((1080, 1920, 3), 180, np.uint8)
+        side[600:650, 900:920] = 30
+        side[650:710, (900, 909, 919)] = 30
+        box = [900, 650, 52, 172]
+        evidence = stationary_pick_evidence(side, None, box, None)
+        self.assertIsNotNone(evidence['sideDistalDepthPx'])
+        self.assertIsNone(evidence['sideOverlapDepthPx'])
+
+        side[650:659, 900:903] = 30
+        self.assertEqual(stationary_pick_evidence(side, None, box, None)['sideOverlapDepthPx'], [9]*3)
