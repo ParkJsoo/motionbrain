@@ -6,17 +6,19 @@
 
 [![Start pose, lift and post-release retreat on the physical arm](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
 
-The fifth development trial in a prepared tabletop scene showed **approach → grasp → lift → lower → release → empty-arm retreat**. After a person prepared the object and starting pose, a policy using both camera views and the shoulder angle drove the shoulder and gripper sequentially without joint-button input. This policy compares current observations with demonstration poses and applies a stage order and visual stopping conditions. [Physical video](docs/assets/whole-arm-cycle.mp4) · [Trial conditions and evaluation (Korean)](docs/whole-arm-cycle.md)
+After a person prepared the object and starting pose for the fifth development trial, a policy compared both camera views and the shoulder angle with demonstration poses, then drove the shoulder and gripper through **approach → grasp → lift → lower → release → empty-arm retreat** without joint-button input. It chose to end the retreat 1.67° short of the required angle, so the trial missed its preset completion criterion. Object stability over the next three seconds was unobserved. [Physical video](docs/assets/whole-arm-cycle.mp4) · [Trial conditions and evaluation (Korean)](docs/whole-arm-cycle.md)
 
 ## From observations to actions
 
 Of the OWI-535's five DC axes, the shoulder (M4) has direct joint-angle feedback. An external camera observes the arm and object, while a camera above the gripper observes the jaws relative to the object. The learning and control goal is **observe the current state → predict and compare candidate outcomes → execute one action → reassess from new images**.
 
+Can the arm get close enough to close its jaws? In two development trials the policy selected wrist movements and then held. Neither trial completed a pick. In a separate supervised wrist-up test, the side-view horizontal gap fell from **15 to 11px** and the gripper-view vertical gap from **17 to 14px**. Contact remained unverified. After the object was repositioned, an elbow-up test also showed how an expected gain could disappear. [Action choices, measurements and limits (Korean)](docs/evidence/2026-12-02-stationary-approach.md)
+
 ![A recorded pair in Rerun. The side view shows arm parts and the object, and the gripper view shows both jaws around the object.](docs/assets/rerun-wide-arm-pair.jpg)
 
 This Rerun replay shows a recorded pair from a manual grasp demonstration, with the external camera on the left and the gripper camera on the right. Rerun overlays the detected parts on the same image the collector received. Some of the black upper-arm rail remains visible outside the teal mask. [Overlay method and checks across poses (Korean)](docs/live-observation.md#광각-부품-표시-검증)
 
-Across ten shoulder-lowering actions in two held-out-by-turn setups, adding both images, part visibility and planar kinematics reduced mean side-view displacement vector error from 4.74px to 3.23px. The command mean was more accurate in the gripper view. [Offline comparison by episode (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md) In two separate wide-view demonstrations, a rotation measured during an elbow sweep predicted the wrist marker with mean position errors of 3.08px during picking and 9.32px during placing (four time points each). [Sweep transfer and pre-close goal evaluation (Korean)](docs/evidence/2026-11-22-sweep-goal-response.md)
+Across ten shoulder-lowering actions in two held-out-by-turn setups, adding both images, part visibility and planar kinematics reduced mean side-view displacement vector error from 4.74px to 3.23px. The command mean was more accurate in the gripper view. [Offline comparison by episode (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md)
 
 ![Physical control, visual observation, learning and evaluation in MotionBrain](docs/assets/overview.en.svg)
 

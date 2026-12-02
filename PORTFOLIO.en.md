@@ -6,19 +6,13 @@
 
 [![The starting pose, the object lifted and the arm withdrawn after release](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
 
-This 35.5-second video records a development trial with fixed camera views and an operator-prepared object and starting pose. From there, the system used both cameras and the shoulder angle to drive **approach → grasp → lift → lower → release → empty-arm retreat** sequentially without joint-button input. The final view shows the object standing on the table and the arm withdrawn. [Physical trial video](docs/assets/whole-arm-cycle.mp4) · [Execution method and trial conditions (Korean)](docs/whole-arm-cycle.md)
+In this 35.5-second video, a person prepared the object and starting pose. On the fifth development trial a policy used both cameras and the shoulder angle to drive **approach → grasp → lift → lower → release → empty-arm retreat** without joint-button input. The retreat decision fell 1.67° short of the preset angle criterion. Object stability over the next three seconds was unobserved. [Physical trial video](docs/assets/whole-arm-cycle.mp4) · [Evaluation of all five trials (Korean)](docs/whole-arm-cycle.md)
 
-The project connects three areas:
+## When should the gripper keep approaching?
 
-- **Embedded control and ROS2:** sensor feedback, correction after settling and command lifecycle management to handle physical output and stopping.
-- **Robot learning data and action policies:** reconstruction of actions from teleoperated demonstrations, with separate implementations for offline imitation learning, action-effect prediction and the physical policy.
-- **Physical and virtual models with evaluation:** a shared arm model inspected in RViz, Gazebo and MuJoCo, with observations, predictions and model comparisons analyzed in Rerun and W&B.
+I used the external camera to measure the jaw tip against the side of the object, and the gripper camera to measure the clearance to each jaw. In two supervised policy trials, the arm approached and then held. In the first, the side view no longer showed enough of the upper outline to verify its width after one wrist movement. In the second, two wrist movements left no supported candidate with a predicted gain. Neither trial completed a pick.
 
-## Closing the loop from sensor feedback to physical stopping
-
-The shoulder (M4) is the only one of the OWI-535's five DC axes with direct joint-angle feedback. I measured coasting after output cutoff and implemented direction-dependent early cutoff, followed by an AS5600 reading and correction after settling. Across 230–245°, the controller reached its targets in 11/11 trials unloaded and 11/11 with a 23.10 g load. Mean absolute errors between the targets and settled sensor readings were **0.132° and 0.155°**, respectively. Through the Raspberry Pi's physical `ros2_control` path, an operator-confirmed 250.00° target also brought the shoulder to rest at 249.96°. [Controller measurements](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) · [Physical ROS2 interface](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md)
-
-For teleoperation, I added lifecycle management that treats start, keep-alive and stop requests as one gesture. The controller rejects renewals for closed gestures so a late request after button release cannot restart the motor. I verified that request sequence in a native regression test. This control path became the basis for connecting demonstrator input to actual motor activity. [Regression test](tests/native/test_manual_control_lease.cpp) · [Controller behavior](OPERATIONS.en.md)
+In a separate supervised wrist-up test, the side-view horizontal gap fell from **15 to 11px** and the gripper-view vertical gap from **17 to 14px**. Contact remained unverified. In an elbow-up test on a new placement, the state-and-command model and the command-only baseline predicted the same gain. The measurable overlap stayed unchanged and camera registration failed for one post-action image pair, leaving the full score unavailable. [Trial conditions, predictions and measurements (Korean)](docs/evidence/2026-12-02-stationary-approach.md)
 
 ## Turning teleoperation footage into imitation learning data
 
@@ -31,6 +25,8 @@ I recorded nine whole-arm teleoperation demonstrations. Reconstructing seven act
 ![A recorded pair in Rerun. The side view shows arm parts and the object, and the gripper view shows both jaws around the object.](docs/assets/rerun-wide-arm-pair.jpg)
 
 With a wider field of view, the old overlay missed the upper arm and forearm even when both were clearly visible. I located the upper arm using the elbow housing and both rail edges, and the forearm using surface markers and the material connecting them to the wrist. On seven frames from a manual grasp, I checked 28 premarked points per part. Correctly colored points rose from zero on each link to 18 on the upper arm and 24 on the forearm. Some boundaries still disappear at high poses. The overlay lets an observer inspect detections. The action model used the two original camera images. [Part-level results and pose limitations (Korean)](docs/live-observation.md#광각-부품-표시-검증) · [Front and rear policy trials and manual demonstrations (Korean)](docs/relative-action-selection.md#2026-11-21-앞뒤-배치와-광각-수동-시연)
+
+In a separate deep learning experiment, I trained a Faster R-CNN MobileNetV3 detector on the object and gripper. On six images from a new session, the original model recovered the pair, relative position and direction in 0/4 applicable images for each measure. After adding the session to training, all three measures reached 8/8 on the combined training images (12 total). The updated detector still needs an independent session for evaluation. [Training and session-level results (Korean)](docs/evidence/2026-10-30-cv-development.md)
 
 ## Translating a research idea into action selection and a physical policy
 
@@ -45,6 +41,12 @@ In **Rerun**, I replayed both camera views alongside measurements to compare pre
 | Rerun — video, predictions and measurements | W&B — model and stage comparisons |
 | --- | --- |
 | [![Rerun replay of predicted and observed rise after a shoulder command](docs/assets/arm-rerun.png)](docs/assets/arm-rerun.png) | [![W&B report comparing three closes with the jaw-gap target](docs/assets/arm-wandb.png)](docs/assets/arm-wandb.png) |
+
+## Closing the loop from sensor feedback to physical stopping
+
+The shoulder (M4) is the only one of the OWI-535's five DC axes with direct joint-angle feedback. I measured coasting after output cutoff and implemented direction-dependent early cutoff, followed by an AS5600 reading and correction after settling. Across 230–245°, the controller reached its targets in 11/11 trials unloaded and 11/11 with a 23.10 g load. Mean absolute errors between the targets and settled sensor readings were **0.132° and 0.155°**, respectively. Through the Raspberry Pi's physical `ros2_control` path, an operator-confirmed 250.00° target also brought the shoulder to rest at 249.96°. [Controller measurements](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) · [Physical ROS2 interface](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md)
+
+For teleoperation, I added lifecycle management that treats start, keep-alive and stop requests as one gesture. The controller rejects renewals for closed gestures so a late request after button release cannot restart the motor. I verified that request sequence in a native regression test. This control path became the basis for connecting demonstrator input to actual motor activity. [Regression test](tests/native/test_manual_control_lease.cpp) · [Controller behavior](OPERATIONS.en.md)
 
 ## Comparing the physical arm and simulators through shared geometry
 
