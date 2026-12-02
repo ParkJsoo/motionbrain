@@ -52,7 +52,7 @@ def arm_template(args,plan):
     return raw
 
 
-def run(args,plan):
+def run(args,plan,*,verify_before_run=None,verify_before_send=None):
     if not args.onsite or args.confirm_plan_sha256!=plan_digest(plan):raise ValueError('explicit_attended_plan_required')
     reference_template=arm_template(args,plan)
     out=private_path(args.output_dir)
@@ -78,6 +78,12 @@ def run(args,plan):
         store=ArtifactStore(out)
         camera=ActionRecorder(out/'native-camera',args.helper,plan['camera'])
         port=SequencePort(plan['controllerUrl'],token,plan['controllerBootId'],store)
+        options={'arm_reference_template':reference_template} if reference_template is not None else {}
+        if verify_before_run is not None:
+            options['verify_before_run'] = verify_before_run
+        if verify_before_send is not None:
+            options['verify_before_send'] = verify_before_send
+        collector = SupervisedCollection(plan,camera,port,store,**options)
         with db:
             db.execute('INSERT INTO supervised_blocks VALUES (?,?,?,?,NULL)',(plan['sessionId'],plan_digest(plan),str(out),'pending'))
         def interrupted(signum,frame):
@@ -85,8 +91,7 @@ def run(args,plan):
             raise KeyboardInterrupt()
         for sig in (signal.SIGINT,signal.SIGTERM):
             handlers[sig]=signal.signal(sig,interrupted)
-        options={'arm_reference_template':reference_template} if reference_template is not None else {}
-        report=SupervisedCollection(plan,camera,port,store,**options).run(plan_digest(plan))
+        report=collector.run(plan_digest(plan))
         with db:
             db.execute('UPDATE supervised_blocks SET phase=?,result_json=? WHERE session_id=?',
                 ('closed' if report['finalIdleOffVerified'] else 'off_unverified',json.dumps(report,allow_nan=False),plan['sessionId']))
@@ -97,7 +102,7 @@ def run(args,plan):
         journal.close()
 
 
-def main(argv=None):
+def main(argv=None,*,verify_before_run=None,verify_before_send=None):
     args=parser().parse_args(argv)
     if args.mode=='profiles':
         print(json.dumps({'profiles':PROFILES,'maxPulses':3,'shoulderMaxPulses':1,'shoulderUpEnabled':False,'travelSafetyGuaranteed':False},indent=2));return 0
@@ -117,7 +122,13 @@ def main(argv=None):
         plan=validate_plan(_decode_json(args.plan.read_bytes()))
         if hashlib.sha256(args.helper.read_bytes()).hexdigest()!=plan['helperSha256']:raise ValueError('helper_hash_mismatch')
         arm_template(args,plan)
-        if args.mode=='run':return run(args,plan)
+        if args.mode=='run':
+            options = {}
+            if verify_before_run is not None:
+                options['verify_before_run'] = verify_before_run
+            if verify_before_send is not None:
+                options['verify_before_send'] = verify_before_send
+            return run(args,plan,**options)
     print(json.dumps({'planSha256':plan_digest(plan),'pulses':plan['pulses'],'requiredFreeBytes':plan['camera']['maxBytes']+2*1024**3,'hardwareCalls':0,'captures':0},indent=2));return 0
 
 if __name__=='__main__':

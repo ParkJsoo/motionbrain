@@ -1,6 +1,7 @@
 """Attended finite single-joint blocks. No live image measurement or training."""
 from __future__ import annotations
 import copy
+from functools import partial
 import hashlib
 import json
 import math
@@ -94,14 +95,25 @@ def make_plan(*,session_id,capture_group,split,controller_url,boot_id,helper_sha
 
 
 class SupervisedCollection:
-    def __init__(self,plan,camera,port,store,*,clock=time,arm_reference_template=None):
+    def __init__(self,plan,camera,port,store,*,clock=time,arm_reference_template=None,
+                 verify_before_run=None,verify_before_send=None):
         self.plan=validate_plan(plan);self.camera=camera;self.port=port;self.store=store;self.clock=clock;self.used=False
+        if verify_before_run is not None and not callable(verify_before_run):
+            raise ValueError('before_run_verifier_not_callable')
+        if verify_before_send is not None and not callable(verify_before_send):
+            raise ValueError('before_send_verifier_not_callable')
+        self.verify_before_run = verify_before_run
+        self.verify_before_send = verify_before_send
         self.arm_reference_template=arm_reference_template
         if arm_reference_template is not None or 'armReferenceTemplateSha256' in self.plan:
             from learning.arm_session_reference import load_template
             if arm_reference_template is None or 'armReferenceTemplateSha256' not in self.plan:
                 raise ValueError('arm_reference_template_and_plan_pin_required')
             load_template(arm_reference_template,self.plan['armReferenceTemplateSha256'])
+
+    def _verify(self, guard, pulse, rejection):
+        if guard(self.camera, copy.deepcopy(pulse)) is not True:
+            raise ValueError(rejection)
 
     def wait(self,seconds):
         end=self.clock.monotonic()+seconds
@@ -143,7 +155,15 @@ class SupervisedCollection:
                 self.store.write_json(f'trial-{i+1:03d}-intent.json',dict(id=row['id'],pulse=row['pulse'],at=self.clock.monotonic()))
                 row['status']='not_dispatched';touched=True
                 try:
-                    receipt=self.port.execute(row['pulse'],self.camera.check)
+                    options = {}
+                    if self.verify_before_run is not None:
+                        options['after_armed_before_run'] = partial(
+                            self._verify, self.verify_before_run, row['pulse'], 'before_run_verification_rejected')
+                    if self.verify_before_send is not None:
+                        # Native transport invokes this nonblocking check after persisting RUN intent.
+                        options['before_run'] = partial(
+                            self._verify, self.verify_before_send, row['pulse'], 'before_send_verification_rejected')
+                    receipt=self.port.execute(row['pulse'],self.camera.check, **options)
                     if (not isinstance(receipt,dict) or receipt.get('offVerified') is not True or not all(number(receipt.get(k)) for k in ('dispatchBefore','dispatchAfter','offAt'))
                         or not receipt['dispatchBefore']<=receipt['dispatchAfter']<=receipt['offAt']):
                         raise ValueError('execution_receipt_invalid')
