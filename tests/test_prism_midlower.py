@@ -57,6 +57,16 @@ class PrismMidlowerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'base_body_missing'):
             measure_midlower_upright(rgb, box, table_y=825)
 
+    def test_base_must_follow_the_fitted_axis_even_when_the_top_is_hidden(self):
+        rgb, box = self.scene(lambda i: 22 if i >= 166 else 0)
+        rgb[654:685, 920:948] = 30
+        with self.assertRaisesRegex(ValueError, 'pink_pixels_outside_rigid_edges'):
+            measure_midlower_upright(rgb, box, table_y=825)
+
+        rgb, box = self.scene()
+        rgb[825, 900:916] = rgb[825, 932:948] = 180
+        self.assertTrue(measure_midlower_upright(rgb, box, table_y=825)['upright'])
+
     def test_image_coordinates_and_reference(self):
         rgb, box = self.scene()
         for bad_box in (None, [900,654,48], [-1,654,48,172], [900,654,48,12],

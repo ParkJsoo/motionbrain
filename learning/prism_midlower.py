@@ -96,7 +96,7 @@ def measure_midlower_upright(rgb, side_box, *, table_y):
              and max(widths) - min(widths) <= 5, 'nonrigid_visible_silhouette')
 
     # 밴드 밖에서도 예상 양쪽 모서리 바깥으로 드러나는 분홍 돌출/굽힘은 보류한다.
-    ys, xs = np.nonzero(mask[:bottom-6])
+    ys, xs = np.nonzero(mask[:bottom+1])
     outside = np.abs(xs - (slope * ys + intercept)) > median(widths) / 2 + 3
     _require(int(outside.sum()) <= 10, 'pink_pixels_outside_rigid_edges')
     tilt = math.degrees(math.atan(-slope))
