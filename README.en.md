@@ -12,7 +12,7 @@ After a person prepared the object and starting pose for the fifth development t
 
 Of the OWI-535's five DC axes, the shoulder (M4) has direct joint-angle feedback. An external camera observes the arm and object, while a camera above the gripper observes the jaws relative to the object. The learning and control goal is **observe the current state → predict and compare candidate outcomes → execute one action → reassess from new images**.
 
-Can the arm get close enough to close its jaws? In two development trials the policy selected wrist movements and then held. Neither trial completed a pick. In a separate supervised wrist-up test, the side-view horizontal gap fell from **15 to 11px** and the gripper-view vertical gap from **17 to 14px**. Contact remained unverified. After the object was repositioned, an elbow-up test also showed how an expected gain could disappear. [Action choices, measurements and limits (Korean)](docs/evidence/2026-12-02-stationary-approach.md)
+Can the arm get close enough to close its jaws? In two development trials the policy moved the wrist and then held. Neither trial completed a pick. In a separate test, the fixed policy held at the starting pose and a supervised probe tested raising the wrist. The side-view horizontal gap fell from **15 to 11px** and the gripper-view vertical gap from **17 to 14px**. Contact remained unverified. In one elbow-up test after repositioning the object, overlap measured separately in each view changed by 0px. Background registration was insufficient to compute the combined score. [Action choices, measurements and limits (Korean)](docs/evidence/2026-12-02-stationary-approach.md)
 
 ![A recorded pair in Rerun. The side view shows arm parts and the object, and the gripper view shows both jaws around the object.](docs/assets/rerun-wide-arm-pair.jpg)
 
@@ -55,6 +55,12 @@ Start with the gripper release check using synthetic observations. It checks jaw
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
+```
+
+A second synthetic test holds out each evaluation episode from training and compares the state-and-command model with the command-only baseline on the same examples.
+
+```sh
+python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
 ```
 
 Full host tests and firmware builds:
