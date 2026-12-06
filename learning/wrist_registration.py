@@ -5,13 +5,15 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_cross_checked_side, observe_open_side
 from learning.supervised_collection import plan_digest
-from learning.wrist_observation import check_reference, coordinates, observe_window, require
+from learning.wrist_observation import _background, check_reference, coordinates, observe_window, require
 
 # 정지한 배경판과 받침대 쪽만 쓴다. 검증용 패치와 손목·기둥은 추정에서 제외한다.
 _REGIONS = ((80, 85, 490, 805), (1340, 175, 1630, 470), (1330, 682, 1740, 839))
 _CORNERS = np.array([[0., 0.], [1920., 0.], [0., 1080.], [1920., 1080.]])
 _WORK_AREA = np.array([[480., 320.], [1344., 320.], [480., 992.], [1344., 992.]])
+_CENTER = np.array([960., 540.])
 
 
 def _gray(rgb):
@@ -23,12 +25,29 @@ def _project(points, matrix):
     return points @ matrix[:, :2].T + matrix[:, 2]
 
 
+def _limits(matrix):
+    work, outer = (float(np.max(np.linalg.norm(_project(area, matrix)-area, axis=1)))
+                   for area in (_WORK_AREA, _CORNERS))
+    return dict(workPx=work, outerPx=outer, withinLimits=work <= 6 and outer <= 12)
+
+
+def _pose(rgb):
+    try:
+        return observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+    except ValueError as exc:
+        if str(exc) != 'side_forearm_pair_missing_or_ambiguous':
+            raise
+        return observe_cross_checked_side(rgb, view_id=LEGACY_SIDE_VIEW)
+
+
 class WristRegistration:
     """고정 기준당 한 번 준비하고 정지 영상 두 장에서 독립적으로 변환을 추정한다."""
 
     def __init__(self, reference, background_rgb):
         check_reference(reference)
         self.digest = plan_digest(reference)
+        self.landmarks = tuple(map(tuple, reference['landmarks']))
+        self.box = tuple(reference['box'])
         self.origin = _gray(background_rgb)
         require(sha256(background_rgb.tobytes()).hexdigest() == reference['backgroundSha256'],
                 'background_reference_changed')
@@ -46,7 +65,7 @@ class WristRegistration:
             banks.append(points)
         self.points = np.concatenate(banks)
 
-    def align(self, rgb):
+    def _fit(self, rgb):
         gray = _gray(rgb)
         opts = dict(winSize=(25, 25), maxLevel=2,
                     criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, .001))
@@ -64,12 +83,44 @@ class WristRegistration:
                 and min(sum(support[:, 0] < 640), sum(support[:, 0] > 1200)) >= 4
                 and cv2.contourArea(cv2.convexHull(support)) >= 100000, 'weak_background_support')
         matrix = cv2.invertAffineTransform(fit)
+        return matrix, dict(matrix=matrix.tolist(), tracks=len(x), inliers=len(support))
+
+    def align(self, rgb):
+        matrix, stats = self._fit(rgb)
         # 영상 가장자리의 확대·축소와 작업 영역의 실제 픽셀 이동을 구분한다.
-        require(np.max(np.linalg.norm(_project(_CORNERS, matrix)-_CORNERS, axis=1)) <= 12
-                and np.max(np.linalg.norm(_project(_WORK_AREA, matrix)-_WORK_AREA, axis=1)) <= 6,
-                'excessive_camera_shift')
-        return cv2.warpAffine(rgb, matrix, (1920, 1080)), dict(
-            matrix=matrix.tolist(), tracks=len(x), inliers=len(support))
+        require(_limits(matrix)['withinLimits'], 'excessive_camera_shift')
+        return cv2.warpAffine(rgb, matrix, (1920, 1080)), stats
+
+    def diagnose_scale(self, rgb):
+        """매번 최초 기준에서 배율만 추출한다. 구동용 영상이나 승인을 반환하지 않는다."""
+        matrix, stats = self._fit(rgb)
+        scale = float(np.linalg.norm(matrix[0, :2]))
+        require(np.isfinite(scale) and scale > 0, 'invalid_background_scale')
+        correction = cv2.getRotationMatrix2D(tuple(_CENTER), 0., scale)
+        require(np.isfinite(correction).all(), 'invalid_background_scale')
+        corrected = cv2.warpAffine(rgb, correction, (1920, 1080))
+
+        def measure(image):
+            scores = _background(_gray(image), self.origin, self.landmarks)
+            result = dict(patches=scores, backgroundOk=all(
+                .82 <= score <= 1 and max(abs(x), abs(y)) <= 2 for score, x, y in scores))
+            try:
+                pose = _pose(image)
+            except ValueError as exc:
+                return dict(result, poseError=str(exc), boxOk=False)
+            return dict(result, pose=pose, boxOk=all(
+                abs(x-y) <= 3 for x, y in zip(pose['box'], self.box, strict=True)))
+
+        raw, adjusted = measure(rgb), measure(corrected)
+        error = None
+        if 'pose' in raw and 'pose' in adjusted:
+            error = max(abs(x-y) for x, y in zip(raw['pose']['sideOffsetPx'],
+                                                adjusted['pose']['sideOffsetPx'], strict=True))
+        return dict(referenceSha256=self.digest, imageScale=1/scale, fit=stats,
+                    similarity=_limits(matrix), scaleOnly=_limits(correction),
+                    raw=raw, adjusted=adjusted, offsetChangePx=error,
+                    poseConsistent=bool(raw['boxOk'] and adjusted['boxOk'] and error is not None and error <= 2),
+                    controlEligible=False, trainingEligible=False)
 
     def observe(self, info, decisions, decode, reference, background_rgb):
         """원본 디코더를 한 번만 호출한다. 정합은 원본의 물체·턱 이동을 대체할 수 없다."""

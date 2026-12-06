@@ -45,6 +45,30 @@ class RegistrationTest(unittest.TestCase):
         _, record = self.registration.align(zoomed)
         np.testing.assert_allclose(record['matrix'], cv2.invertAffineTransform(matrix), atol=.2)
 
+    def test_scale_diagnostics_always_use_original_reference_and_do_not_unlock_alignment(self):
+        for factor in (1.004, 1.012, .996, 1.0):
+            matrix = cv2.getRotationMatrix2D((960, 540), 0, factor)
+            frame = cv2.warpAffine(self.rgb, matrix, (1920, 1080))
+            result = self.registration.diagnose_scale(frame)
+            self.assertAlmostEqual(result['imageScale'], factor, delta=.0005)
+            self.assertFalse(result['controlEligible'] or result['trainingEligible'])
+            self.assertFalse(result['poseConsistent'])  # 임의 무늬에는 유효한 기둥·턱이 없다.
+            self.assertIsNone(result['offsetChangePx'])
+            if factor == 1.012:
+                self.assertFalse(result['similarity']['withinLimits'])
+                self.assertFalse(result['scaleOnly']['withinLimits'])
+                with self.assertRaisesRegex(ValueError, 'excessive_camera_shift'):
+                    self.registration.align(frame)
+            else:
+                self.assertTrue(result['similarity']['withinLimits'])
+
+    def test_scale_correction_does_not_hide_panning_or_missing_background(self):
+        result = self.registration.diagnose_scale(np.roll(self.rgb, 5, axis=1))
+        self.assertAlmostEqual(result['imageScale'], 1., delta=.0005)
+        self.assertFalse(result['adjusted']['backgroundOk'])
+        with self.assertRaises(ValueError):
+            self.registration.diagnose_scale(np.zeros_like(self.rgb))
+
     def test_registered_pair_cannot_hide_an_invalid_pose_or_camera_motion(self):
         raw = example(1, self.ref)['before']
         raw['rows'][0]['background'][0][1] = 3
@@ -101,10 +125,21 @@ class RegistrationTest(unittest.TestCase):
             moved[4:10, 80:100] = local[0, 0] = len(calls)
             return Image.fromarray(moved), Image.fromarray(local), None
 
-        result = WristRegistration(ref, side).observe(info, w['rows'], decode, ref, side)
+        registration = WristRegistration(ref, side)
+        result = registration.observe(info, w['rows'], decode, ref, side)
         self.assertEqual(len(calls), 2)
         for a, b in zip(result['raw']['rows'], result['aligned']['rows'], strict=True):
             self.assertEqual(a['background'][0][1], 3)
             self.assertEqual(b['background'][0][1], 0)
             self.assertNotEqual(a['hashes'][0], b['hashes'][0])
             self.assertEqual(a['hashes'][1], b['hashes'][1])
+
+        # 실제로 이동한 기둥을 배율 변화로 흡수하면 안 된다.
+        moved = side.copy()
+        moved[655:860, 765:855] = side[655:860, 777:867]
+        matrix = cv2.getRotationMatrix2D((960, 540), 0, 1.006)
+        sample = registration.diagnose_scale(cv2.warpAffine(moved, matrix, (1920, 1080)))
+        self.assertTrue(sample['adjusted']['backgroundOk'])
+        self.assertFalse(sample['poseConsistent'])
+        self.assertAlmostEqual(sample['adjusted']['pose']['box'][0], 773, delta=1)
+        self.assertAlmostEqual(sample['adjusted']['pose']['toolPoint'][0], 852, delta=1)
