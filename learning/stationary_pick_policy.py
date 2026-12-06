@@ -31,7 +31,8 @@ def _contour(mask, box):
     return largest[:, 0, :] + (left, top)
 
 
-def _marked_jaw_projection(side, box, view_id):
+def _marked_jaw_masks(side, box, view_id):
+    """표식에서 추적한 같은 턱 성분을 밝기 기준별로 물체 상자 안에 투영한다."""
     if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
             or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
             or not all(type(i) is int for i in box)):
@@ -53,14 +54,24 @@ def _marked_jaw_projection(side, box, view_id):
     # 두 구도의 판독기 모두 턱끝 왼쪽 경계 5열에서 중앙 y를 구한다. 같은 영역의
     # ±8행 안에 별도 검은 성분도 보이면 물체 인쇄나 배경과 구별할 수 없다.
     edge = np.s_[max(0, sy-8):sy+9, sx:sx+5]
-    overlaps = []
+    masks = []
     for threshold in (65, 80, 95):
         _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
         label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
         visible = labels[edge]
         if not np.any(visible == label) or np.any((visible != 0) & (visible != label)):
             return None
-        inside = labels[60:60+h, 25:25+w] == label
+        masks.append(labels[60:60+h, 25:25+w] == label)
+    return depths, masks
+
+
+def _marked_jaw_projection(side, box, view_id):
+    measured = _marked_jaw_masks(side, box, view_id)
+    if measured is None:
+        return None
+    depths, masks = measured
+    overlaps = []
+    for inside in masks:
         three_adjacent = inside[:, :-2] & inside[:, 1:-1] & inside[:, 2:]
         covered = np.flatnonzero(three_adjacent.any(axis=1))
         if len(covered):
