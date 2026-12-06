@@ -93,10 +93,10 @@ class _SingleJawMissing(ValueError):
     """단일 전완 표식 경로에서 유효한 후보가 하나도 없는 경우."""
 
 
-def _has_distal_mark(hsv, component, left, tip_y):
+def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
     # 노란 표식이 동일한 검은 턱 내부에 있어야 한다. 가까운 배경색은 제외한다.
     lo, hi = max(0, tip_y-28), min(component.shape[0], tip_y+29)
-    roi = np.s_[lo:hi, left:left+40]
+    roi = np.s_[lo:hi, left:left+width]
     yellow = cv2.inRange(hsv[roi], (15, 55, 60), (40, 255, 255))
     contours, _ = cv2.findContours(component[roi].astype(np.uint8), cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
@@ -113,7 +113,23 @@ def _has_distal_mark(hsv, component, left, tip_y):
             and np.all(inside[patch][yellow[patch] != 0]))
 
 
-def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False):
+def _verify_distal_edge(hsv, component, left, tip_y):
+    # 두 탐색 창이 같은 얇은 배선에 닿아도 끝점은 일치할 수 있다.
+    # 끝을 읽은 5열 중 4열 이상에서 같은 턱 성분이 6행 이상 이어져야 한다.
+    edge = component[max(0, tip_y-15):tip_y+16, left:left+12].astype(np.uint8)
+    solid = cv2.erode(edge[:, :5], np.ones((6, 1), np.uint8),
+                      borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    # 고리 모양 배선의 세로 부분을 지나서도 턱 안쪽의 두께가 유지돼야 한다.
+    inner = cv2.erode(edge[:, 5:], np.ones((8, 5), np.uint8),
+                      borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    if np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
+        raise ValueError('side_jaw_edge_too_thin')
+    # 기울어진 턱에서는 노란 표식의 오른쪽 끝이 40열을 넘을 수 있다.
+    if not _has_distal_mark(hsv, component, left, tip_y, width=48):
+        raise ValueError('side_distal_mark_unverified')
+
+
+def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False):
     # 표식 하나만으로 팔 방향을 외삽할 수 없다. 전완의 녹색 표식과
     # 손목에 붙은 작은 분홍 표식을 독립 판독하고 손목에 연결된 턱 윤곽을 찾는다.
     greens = list(_compact_patches(hsv, (45, 23, 50), (95, 170, 230), (16, 58, 15, 58, 220),
@@ -154,6 +170,9 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False):
                     continue
                 if marked_wrist and len(neighbours) != 1:
                     raise ValueError('side_single_marker_jaw_missing_or_ambiguous')
+                # 교차 확인에서는 표식이 없는 경쟁 후보도 버려서 단일화하지 않는다.
+                if verify_distal:
+                    _verify_distal_edge(hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0)
                 candidates.append(tip)
     if not candidates:
         raise _SingleJawMissing('side_single_marker_jaw_missing_or_ambiguous')
@@ -307,13 +326,7 @@ def observe_open_side_height(rgb, *, view_id):
                 withinHeight=0 <= y_offset < box[3], tipOffsetFromTopPx=y_offset)
 
 
-def observe_open_start_side(rgb):
-    """Use a unique original-pixel jaw contour when a second green pair is visible."""
-    box = open_scene_prism_candidate(rgb)
-    if box is None:
-        raise ValueError('side_single_upright_prism_required')
-    bx, by, bw, bh = box
-    regions = _forearm_regions(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
+def _unique_forearm_tip(rgb, regions, object_bottom):
     tips = []
     for region in regions:
         try:
@@ -322,11 +335,47 @@ def observe_open_start_side(rgb):
             # A search entirely below the table-supported object cannot
             # describe the raised jaw. Other clipped or ambiguous pairs veto.
             _, cy, span = region
-            if str(exc) != 'side_jaw_search_region_clipped' or round(cy-1.3*span) < by+bh:
+            if str(exc) != 'side_jaw_search_region_clipped' or round(cy-1.3*span) < object_bottom:
                 raise
-    if len(tips) != 1 or tips[0][1]-by > -.5*bh:
+    if len(tips) != 1:
         raise ValueError('side_forearm_pair_missing_or_ambiguous')
-    tip_x, tip_y = tips[0]
+    return tips[0]
+
+
+def observe_cross_checked_side(rgb, *, view_id):
+    """저장된 접근 영상에서 전완 후보가 여러 개인 경우 손목과 턱 표식으로 대조한다."""
+    if view_id != LEGACY_SIDE_VIEW:
+        raise ValueError('cross_check_requires_legacy_view')
+    if not isinstance(rgb, np.ndarray) or rgb.shape != (1080, 1920, 3) or rgb.dtype != np.uint8:
+        raise ValueError('side_1080p_rgb_required')
+    box = open_scene_prism_candidate(rgb)
+    if box is None:
+        raise ValueError('side_single_upright_prism_required')
+    bx, by, bw, bh = box
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    regions = _forearm_regions(hsv)
+    if len(regions) < 2:
+        raise ValueError('multiple_forearm_pairs_required')
+    tip = _unique_forearm_tip(rgb, regions, by+bh)
+    if not -.5*bh < tip[1]-by < bh:
+        raise ValueError('side_tip_outside_approach')
+    wrist = _single_marker_tip(rgb, hsv, verify_distal=True)
+    if np.linalg.norm(np.subtract(tip, wrist)) > 2:
+        raise ValueError('side_wrist_forearm_disagree')
+    return dict(box=list(box), toolPoint=list(tip), trackingMode='cross_checked_forearm',
+                sideOffsetPx=[tip[0]-(bx+bw/2), tip[1]-by])
+
+
+def observe_open_start_side(rgb):
+    """Use a unique original-pixel jaw contour when a second green pair is visible."""
+    box = open_scene_prism_candidate(rgb)
+    if box is None:
+        raise ValueError('side_single_upright_prism_required')
+    bx, by, bw, bh = box
+    regions = _forearm_regions(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
+    tip_x, tip_y = _unique_forearm_tip(rgb, regions, by+bh)
+    if tip_y-by > -.5*bh:
+        raise ValueError('side_forearm_pair_missing_or_ambiguous')
     return dict(box=list(box), toolPoint=[tip_x, tip_y], trackingMode='open_start_paired_markers',
                 sideOffsetPx=[tip_x-(bx+bw/2),tip_y-by])
 

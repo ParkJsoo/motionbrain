@@ -3,7 +3,9 @@
 import cv2
 import numpy as np
 
-from learning.open_side_approach import LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, observe_side_tip
+from learning.open_side_approach import (
+    LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, observe_cross_checked_side, observe_side_tip,
+)
 from learning.relative_response_policy import distal_depth
 from learning.supervised_collection import PROFILES, SCHEMA, number as _number, plan_digest, validate_plan
 
@@ -31,7 +33,7 @@ def _contour(mask, box):
     return largest[:, 0, :] + (left, top)
 
 
-def _marked_jaw_masks(side, box, view_id):
+def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False):
     """표식에서 추적한 같은 턱 성분을 밝기 기준별로 물체 상자 안에 투영한다."""
     if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
             or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
@@ -44,7 +46,13 @@ def _marked_jaw_masks(side, box, view_id):
     if depths is None:
         return None
     try:
-        tip, _ = observe_side_tip(side, view_id=view_id)
+        if cross_check_forearm is True:
+            observed = observe_cross_checked_side(side, view_id=view_id)
+            if observed['box'] != list(box):
+                return None
+            tip = observed['toolPoint']
+        else:
+            tip, _ = observe_side_tip(side, view_id=view_id)
     except ValueError:
         return None
     patch = side[y-60:y+135, x-25:x+130].max(axis=2)

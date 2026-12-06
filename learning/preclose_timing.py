@@ -7,7 +7,7 @@
 import cv2
 import numpy as np
 
-from learning.open_side_approach import LEGACY_SIDE_VIEW
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_cross_checked_side
 from learning.stationary_pick_policy import CLOSE, _marked_jaw_masks
 
 
@@ -56,19 +56,37 @@ def _near_face(policy, near):
     return np.count_nonzero(visible) >= .8*h
 
 
-def compare_preclose_timing(policy, side, near, *, eligible=None):
-    """첫 닫기 전의 한 쌍을 재생한다. 반환값은 관측 비교용이며 명령이 아니다."""
+def _classification(action):
+    return 'close' if action == CLOSE else 'hold' if action == 'hold' else 'approach'
+
+
+def compare_preclose_timing(policy, side, near, *, eligible=None, cross_check_forearm=False):
+    """첫 닫기 전 영상 한 쌍을 비교한다. 전완 교차 확인은 재생 전용이며 기본값은 꺼짐이다."""
     if eligible is not None:
         if not isinstance(eligible, (tuple, list, set, frozenset)) or not all(
                 isinstance(a, str) and a in policy.labels for a in eligible):
             raise ValueError('invalid_eligible_actions')
     vote = policy.predict(side, near, eligible=eligible)
     action, reason, f = vote['action'], vote['reason'], vote.get('features')
-    baseline = 'close' if action == CLOSE else 'hold' if action == 'hold' else 'approach'
+    baseline = _classification(action)
     result = dict(baseline=baseline, candidate=baseline, baselineAction=action,
                   baselineReason=reason, baselineUnreadable=f is None,
                   candidateUnreadable=f is None, reason='unchanged')
-    # 기존 보류, 정렬 보정, 이미 인식한 닫기 자세는 그대로 둔다.
+    if (cross_check_forearm is True and policy.view_id == policy.calibrated_view == LEGACY_SIDE_VIEW
+            and action == 'hold' and reason == 'two_view_landmarks_unavailable'
+            and vote.get('detail') == 'side_forearm_pair_missing_or_ambiguous'):
+        rgb = np.asarray(side.convert('RGB'))
+        try:
+            observed = observe_cross_checked_side(rgb, view_id=policy.view_id)
+            f = policy._features_from_side(rgb, near, observed)
+        except (ValueError, cv2.error) as exc:
+            return dict(result, reason=str(exc))
+        replay = policy.decide(f, eligible=eligible)
+        action, reason = replay['action'], replay['reason']
+        result.update(candidate=_classification(action), candidateUnreadable=False,
+                      recoveredTip=observed['toolPoint'], recoveredBox=observed['box'],
+                      replayAction=action, reason=reason)
+    # 판독 뒤 정책이 보류하거나 정렬·닫기를 선택했다면 그 판단을 유지한다.
     if (action != 'wrist/down' or reason != 'predicted_close_coordinate_gain'
             or policy.view_id != LEGACY_SIDE_VIEW or f is None
             or (eligible is not None and CLOSE not in eligible)):
@@ -81,7 +99,8 @@ def compare_preclose_timing(policy, side, near, *, eligible=None):
             and abs(f['nx']) <= policy.center_band and f['ny'] < 0
             and min(f['leftMargin'], f['rightMargin']) >= 12):
         return result
-    measured = _marked_jaw_masks(np.asarray(side.convert('RGB')), (x, y, w, h), policy.view_id)
+    measured = _marked_jaw_masks(np.asarray(side.convert('RGB')), (x, y, w, h), policy.view_id,
+                                 cross_check_forearm='recoveredTip' in result)
     if measured is None:
         return dict(result, candidate='hold', candidateUnreadable=True, reason='unverified_side_jaw')
     depths, masks = measured
