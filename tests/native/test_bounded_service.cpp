@@ -200,6 +200,31 @@ static void m2Pilot() {
   dump(*accepted.record);
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+// Run the actual dual-view timer and PWM driver with a synthetic clock.
+static void wristTimer(uint32_t duration, bool late, bool stalled) {
+  nowMs = 1000;
+  auto r = request("wrist-timer");
+  r.motor = 2;
+  r.pwm = -119;
+  r.durationMs = duration;
+  auto accepted = BoundedActions::submit(r);
+  assert(accepted.code == bounded::SubmitCode::Accepted);
+  for (uint32_t elapsed = 1; elapsed <= duration; ++elapsed) {
+    nowMs = 1000 + elapsed;
+    timer.callback(nullptr);
+    if (elapsed == duration || (stalled && elapsed >= 100)) continue;
+    BoundedActions::tick();
+    motorControl.update();
+  }
+  assert(duties[1] == 0 && BoundedActions::active());
+  if (late) nowMs += 20;
+  BoundedActions::tick();
+  motorControl.update();
+  assert(!BoundedActions::active() && accepted.record->outputOff && !duties[1]);
+  assert(BoundedActions::submit(r).code == bounded::SubmitCode::Duplicate);
+  dump(*accepted.record);
+}
+
 static void dual(uint8_t motor, const char* cause) {
   auto r = request("dual");
   r.motor=motor;
@@ -237,6 +262,10 @@ int main(int argc, char** argv) {
   else {
     assert(BoundedActions::enabled());
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+    if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-600")) { wristTimer(600, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-late")) { wristTimer(550, true, false); return 0; }
+    if (!strcmp(argv[1], "wrist-stalled")) { wristTimer(600, false, true); return 0; }
     if (!strncmp(argv[1], "dual-", 5)) { dual(argv[1][5]-'0', argv[1]+7); return 0; }
 #endif
     if (!strcmp(argv[1], "pilot")) m2Pilot();

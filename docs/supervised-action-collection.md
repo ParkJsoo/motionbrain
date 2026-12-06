@@ -18,6 +18,17 @@ M4 위 방향은 이 일반 수집기의 제한을 유지한다. 별도 [M4 위 
 - 명목 명령 기간과 실제 출력 기간은 다르다. 드라이버 PWM 이력을 보존하지만 전류·토크 실측이나 실제 관절 회전이라고 해석하지 않는다.
 - 2026-11-03까지 신규 경로로 M2 전이 17개를 실물 수집·사후 측정했다. 아래 실측 범위 밖의 관절·구도·장치 상태는 별도 검증이 필요하다. 기존 모델의 실물 성공과 신규 데이터의 학습·평가를 구분한다.
 
+## 장치 타이머를 이용한 손목 내림 단발 계측
+
+[`learning.wrist_timer_collection`](../learning/wrist_timer_collection.py)은 `dual_view_timer_v1` 전용 개발 경로다. `wrist_request`로 M2 내림(PWM -119) 550ms 또는 600ms 한 건만 지정한다. 기존 수집 CLI에서는 켜지지 않으며 `/actions` 실패 시 `/sequence`로 대체하거나 재전송하지 않는다.
+
+- 호출자는 영속 원장을 쓰는 `BoundedActionExecutor`와 같은 시계를 쓰는 `BoundedActionHTTP`에 `required_profile="dual_view_timer_v1"`, `total_deadline=True`, `allow_rolled_history=True`를 지정한다. 쓰기는 기본 비활성이다. ARM과 종료 처리는 호출자가 담당한다.
+- `collect_once`에는 확인된 요청, 새 저장 경로의 `ArtifactStore`, 고정 기준, 전후 양안 관측(`capture_window`), 현장 이격·무개입 확인(`scene_clear`), 동작 중 중단 판단(`motion_feedback`)을 전달한다. 전송 직전 두 관측의 중복·신선도와 정지 상태를 확인한다. 정상 종료 후에는 3초 이상 출력 순번이 유지된 뒤 새 관측을 받는다.
+- `cutoffMs`는 명령 시작부터 M2 개별 차단까지, `driverMs`는 첫 비영점 PWM부터 첫 0까지, `terminalMs`는 명령 종료까지의 시간이다. `absPwmMs`는 PWM 절댓값의 시간 적분이다. 차단이 제때 이뤄져도 시간 초과·취소·결과 불명은 측정에서 제외한다.
+- `measure`는 완료된 보고서와 해시를 대조한 원본 기록에서 영상 좌표 변화를 다시 계산한다. `motionbrain.wrist_timer.v1` 자료는 `trainingEligible=false`로 분리한다. 기존 감속 파형의 학습·평가 자료와 섞지 않는다.
+
+`python3 -m unittest tests.test_wrist_timer_collection`은 가상 시계로 펌웨어의 타이머와 드라이버를 실행하고 모의 통신과 합성 관측으로 수집·재판독까지 검사한다. 정상 두 조건에서 차단 시점은 각각 550ms와 600ms, 첫 출력부터 차단까지는 549ms와 599ms였다. 실물의 타이머 지연, 전류, 이동 거리와 위치 반복성은 미검증이다.
+
 ## 첫 실물 수집 결과 (2026-11-03)
 
 M2의 같은 측면 구도에서 부모 링크의 초록 표식 2개와 손목 쪽 강체의 빨강 표식 2개를 사용했다. 전후 상태는 영상상 상대 방향이며 실제 관절각으로 보정하지 않았다.
