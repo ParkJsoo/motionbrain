@@ -24,7 +24,9 @@ static uint32_t nowMs = 0;
 static uint32_t offDelay = 0;
 static unsigned writes = 0;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#include "control/command_bus.h"
 #include <esp_timer.h>
+CommandBus commandBus;
 static FakeTimer timer{};
 static bool locked = false;
 static uint32_t duties[5]{};
@@ -212,6 +214,7 @@ static void m2Pilot() {
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "wrist_ramp_cases.h"
+#include "wrist_finish_cases.h"
 // Run the actual dual-view timer and PWM driver with a synthetic clock.
 static void wristTimer(uint32_t duration, bool late, bool stalled) {
   nowMs = 1000;
@@ -275,6 +278,7 @@ int main(int argc, char** argv) {
     assert(BoundedActions::enabled());
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
     if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }
+    if (!strncmp(argv[1], "finish-", 7)) { wristFinishCase(argv[1]+7); return 0; }
     if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }
     if (!strcmp(argv[1], "wrist-600")) { wristTimer(600, false, false); return 0; }
     if (!strcmp(argv[1], "wrist-late")) { wristTimer(550, true, false); return 0; }

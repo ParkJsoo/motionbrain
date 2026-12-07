@@ -6,12 +6,11 @@ from learning.wrist_timer_collection import timing, wrist_request
 from tests.test_bounded_service_native import NativeServiceFixture, ROOT
 
 
-class WristRampProbeTest(NativeServiceFixture, unittest.TestCase):
-    variants = ('dual', 'wrist_probe')
-
+class WristProbeFixture(NativeServiceFixture):
     def measure(self, case, variant):
         cap, rec, ring = self.run_case(case, variant)
-        profile = 'wrist_ramp_probe_v1' if variant == 'wrist_probe' else 'dual_view_timer_v1'
+        profile = {'dual': 'dual_view_timer_v1', 'wrist_probe': 'wrist_ramp_probe_v1',
+                   'wrist_finish': 'wrist_finish_probe_v1'}[variant]
         self.assertEqual(cap['profile'], profile)
         self.assertFalse(cap['active'])
         self.assertTrue(rec['outputOff'])
@@ -25,6 +24,10 @@ class WristRampProbeTest(NativeServiceFixture, unittest.TestCase):
         self.assertTrue(all(b - a >= 50 for a, b in zip(times, times[1:])))
         self.assertTrue(all(t < rec['durationMs'] for t in times))
         return metrics, times
+
+
+class WristRampProbeTest(WristProbeFixture, unittest.TestCase):
+    variants = ('dual', 'wrist_probe')
 
     def test_bench_schedule_and_unobserved_lead_time(self):
         # 기록에는 안전 검사 시각이 없다. 앞당길 여지가 없는 경우부터 비교한다.

@@ -1,6 +1,8 @@
 // Included by test_bounded_service.cpp with the fake timer and the real driver.
 #include <stdlib.h>
 
+static const unsigned benchWristWrites[] = {23, 77, 127, 179, 230, 292, 343, 395, 460, 512};
+
 static void afterSafety(bool pending = false) {
 #if MOTIONBRAIN_WRIST_RAMP_PROBE
   BoundedActions::tickAfterSafety(pending);
@@ -34,13 +36,12 @@ static void wristRampCase(const char* scenario) {
   if (!strncmp(scenario, "slots-", 6)) {
     // Only the later slots are derived from the bench write times. Earlier
     // safety checks are hypothetical and identical for both compiled variants.
-    const unsigned regular[] = {23, 77, 127, 179, 230, 292, 343, 395, 460, 512};
     const unsigned ahead = static_cast<unsigned>(atoi(scenario + 6));
-    assert(ahead < regular[0]);
+    assert(ahead < benchWristWrites[0]);
     for (unsigned t = 1; t <= 554; ++t) {
       nowMs = 1000 + t;
       timer.callback(nullptr);
-      for (unsigned slot : regular) {
+      for (unsigned slot : benchWristWrites) {
         if (t == slot - ahead) afterSafety();
         if (t == slot) {
           BoundedActions::tick();

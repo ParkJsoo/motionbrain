@@ -278,12 +278,22 @@ void loop() {
   // Guarded routine executor status/timeout scaffold. Physical execution is
   // disabled by firmware policy until explicitly implemented.
   GuardedRoutineExecutor::update();
+  // 같은 제어 스레드에서 통신 작업으로 넘어가기 전에 만료된 손목 명령만 종료한다.
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+  BoundedActions::finishWristIfDue();
+#endif
   
   // 시리얼 명령 처리
   if (!finite_profile::runtime::motionPending() && !M4GoalService::serialHeld() && !goalWindow) serialCommand.update();
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+  BoundedActions::finishWristIfDue();
+#endif
   
   // Wi-Fi AP 업데이트 (클라이언트 접속 상태 확인)
   if (!finite_profile::runtime::motionPending() && !M4GoalService::pending()) wifiAP.update();
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+  BoundedActions::finishWristIfDue();
+#endif
   
   // 웹 서버 업데이트 (HTTP 요청 처리)
   // Never deliver an output after potentially blocking HTTP handling.

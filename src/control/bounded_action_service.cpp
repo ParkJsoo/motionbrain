@@ -3,6 +3,10 @@
 #include "control/bounded_action_service.h"
 #include <esp_system.h>
 #include "control/command.h"
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+#include "control/command_bus.h"
+extern CommandBus commandBus;
+#endif
 #include "control/safety_gate.h"
 #include "control/angle_controller.h"
 #include "control/shoulder_angle_controller.h"
@@ -152,6 +156,19 @@ bool cancelTarget(const bounded::Record& target) {
   return target.state == bounded::State::Cancelled && target.reason == bounded::Reason::Cancelled && target.outputOff;
 }
 #endif
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+static bool wristDue(uint32_t now) {
+  if (!active()) return false;
+  const auto* r = core->registry().at(core->activeOrdinal() - 1);
+  return r && r->state == bounded::State::Running &&
+         now - r->startedAtMs >= r->request.durationMs;
+}
+
+void finishWristIfDue() {
+  // 메인 루프 전용. 만료 전에는 제어 생존 시간도 갱신하지 않는다.
+  if (wristDue(millis())) tick();
+}
+#endif
 void tick() {
   if (!core) return;
   if (active() && teleopAdapter.isDeadmanHeld()) core->cancel(millis(), bounded::Reason::OperatorOverride);
@@ -159,7 +176,19 @@ void tick() {
   if (active() && !motorControl.serviceBoundedDeadline())
     core->cancel(millis(), bounded::Reason::StateChanged);
 #endif
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+  const uint32_t now = millis();
+  // 추가 확인 지점과 기존 tick 모두에서 이미 알려진 개입·차단을 정상 종료로 기록하지 않는다.
+  const bool due = wristDue(now);
+  if (due && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
+    core->cancel(now, bounded::Reason::OperatorOverride);
+  else if (due && !port.allowed())
+    core->cancel(now, bounded::Reason::StateChanged);
+  else
+    core->tick(now);
+#else
   core->tick(millis());
+#endif
   clearFinishedContext();
 }
 #if MOTIONBRAIN_WRIST_RAMP_PROBE
@@ -176,7 +205,7 @@ void tickAfterSafety(bool pendingControl) {
 #endif
 bounded::SubmitResult submit(const bounded::Request& request) {
   if (!core || !enabled()) return {bounded::SubmitCode::SafetyBlocked, nullptr};
-#if MOTIONBRAIN_WRIST_RAMP_PROBE
+#if MOTIONBRAIN_WRIST_RAMP_PROBE || MOTIONBRAIN_WRIST_FINISH_PROBE
   if (request.kind != bounded::Kind::Pulse || request.motor != MotorControl::MOTOR_2 ||
       request.pwm != -119 || (request.durationMs != 550 && request.durationMs != 600))
     return {bounded::SubmitCode::SafetyBlocked, nullptr};
@@ -200,7 +229,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_WRIST_RAMP_PROBE
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+  json += "wrist_finish_probe_v1";
+#elif MOTIONBRAIN_WRIST_RAMP_PROBE
   json += "wrist_ramp_probe_v1";
 #elif MOTIONBRAIN_DUAL_VIEW_TIMER
   json += "dual_view_timer_v1";
