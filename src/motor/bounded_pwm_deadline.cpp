@@ -2,6 +2,7 @@
 // reconciliation and output journal publication stay on the main loop.
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "motor_driver.h"
+#include "control/wrist_stage_trace.h"
 #include <esp_timer.h>
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY || MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
 #error "Dual-view PWM deadline must own the motor driver's PWM write path"
@@ -14,9 +15,17 @@ struct Deadline {
   uint32_t start = 0, duration = 0, lastService = 0, zeroAt = 0;
   uint8_t motor = 0, channel = 0;
   bool expired = false, stalled = false, pending = false;
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  wrist_trace::Cutoff cut{};
+#endif
 } guard;
 
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+void expireLocked(wrist_trace::Source source, uint64_t entered) {
+  const uint64_t acquired = wrist_trace::now();
+#else
 void expireLocked() {
+#endif
   if (!guard.motor || guard.expired) return;
   const uint32_t now = millis();
   const uint32_t age = now - guard.start;
@@ -25,13 +34,26 @@ void expireLocked() {
   // Preserve whichever deadline was first, including after millis rollover.
   guard.stalled = sinceService >= CONTROL_LEASE_MS &&
     (age < guard.duration || sinceService - CONTROL_LEASE_MS > age - guard.duration);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  const uint64_t writing = wrist_trace::now();
+#endif
   ledcWrite(guard.channel, 0);
   guard.zeroAt = millis();
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  guard.cut = {source, entered, acquired, writing, wrist_trace::now(), guard.zeroAt, guard.stalled};
+#endif
   guard.expired = guard.pending = true;
 }
 void timerTick(void*) {
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  const uint64_t entered = wrist_trace::now();
+#endif
   xSemaphoreTake(guard.mutex, portMAX_DELAY);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  expireLocked(wrist_trace::Timer, entered);
+#else
   expireLocked();
+#endif
   xSemaphoreGive(guard.mutex);
 }
 }
@@ -66,8 +88,15 @@ bool MotorControl::armBoundedDeadline(uint8_t motor, uint32_t startMs, uint32_t 
 }
 
 bool MotorControl::serviceBoundedDeadline() {
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  const uint64_t entered = wrist_trace::now();
+#endif
   xSemaphoreTake(guard.mutex, portMAX_DELAY);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  expireLocked(wrist_trace::Service, entered);
+#else
   expireLocked();
+#endif
   const bool healthy = !guard.stalled;
   if (!guard.expired) guard.lastService = millis();
   xSemaphoreGive(guard.mutex);
@@ -77,21 +106,41 @@ bool MotorControl::serviceBoundedDeadline() {
 void MotorControl::publishBoundedCutoff() {
   // All callers hold guard.mutex and run on the control thread.
   if (guard.pending) {
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    wrist_trace::cutoff(guard.cut);
+#endif
     outputLog_.append(guard.zeroAt, actionOrdinal_, guard.motor, 0, bounded::OutputReason::ForcedOff);
     guard.pending = false;
   }
 }
 
 bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::OutputReason reason) {
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  const uint64_t entered = wrist_trace::now();
+  uint32_t at = 0;
+  uint64_t sample = 0;
+#endif
   if (guard.mutex) xSemaphoreTake(guard.mutex, portMAX_DELAY);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  expireLocked(wrist_trace::Driver, entered);
+#else
   expireLocked();
+#endif
   publishBoundedCutoff();
   const bool allowed = !speed || !guard.motor || (motor == guard.motor && !guard.expired);
   if (allowed) {
     ledcWrite(PWM_CHANNELS[motor-1], static_cast<uint8_t>(speed < 0 ? -speed : speed));
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    at = recordActualWrite(motor, speed, reason, actionOrdinal_);
+    sample = wrist_trace::now();
+#else
     recordActualWrite(motor, speed, reason, actionOrdinal_);
+#endif
   }
   if (guard.mutex) xSemaphoreGive(guard.mutex);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  if (allowed) wrist_trace::written(actionOrdinal_, motor, speed, at, sample);
+#endif
   return allowed;
 }
 

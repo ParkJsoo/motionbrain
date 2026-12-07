@@ -1,6 +1,7 @@
 #include "network/output_page.h"
 #include "control/finite_profile_legacy_guard.h"
 #include "control/bounded_action_service.h"
+#include "control/wrist_stage_trace.h"
 #include <esp_system.h>
 #include "control/command.h"
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
@@ -31,6 +32,9 @@ public:
   bounded::Executor* owner = nullptr;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   uint32_t admissionMs = 0;
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  uint64_t admissionUs = 0;
+#endif
   bool deadlineReady = false;
 #endif
   bool allowed() const override {
@@ -49,6 +53,9 @@ public:
   }
   bool start(const bounded::Request& request) override {
     motorControl.setActionOrdinal(owner->activeOrdinal());
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    wrist_trace::begin(owner->activeOrdinal(), admissionMs, request.durationMs, admissionUs);
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
     if (!motorControl.armBoundedDeadline(request.motor, admissionMs, request.durationMs)) return false;
 #endif
@@ -63,6 +70,9 @@ public:
     return motorControl.setSpeed(request.motor, request.pwm);
   }
   void stop(const bounded::Request& request, bounded::Reason) override {
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    wrist_trace::stopping();
+#endif
     if (request.kind == bounded::Kind::Shoulder && shoulderAngleController.isActive()) {
       shoulderAngleController.cancel(ShoulderAngleStopReason::MANUAL_STOP, "bounded action ended");
     }
@@ -72,7 +82,13 @@ public:
       motorControl.releaseBoundedDeadline();
 #endif
   }
-  uint32_t afterStopTime(uint32_t) const override { return millis(); }
+  uint32_t afterStopTime(uint32_t) const override {
+    const uint32_t at = millis();
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    wrist_trace::finished(at);
+#endif
+    return at;
+  }
   bool outputIsOff(const bounded::Request&) const override {
     return !motorControl.hasPendingOutput() && !shoulderAngleController.isActive();
   }
@@ -171,6 +187,7 @@ void finishWristIfDue() {
 #endif
 void tick() {
   if (!core) return;
+  WRIST_STAGE(Check);
   if (active() && teleopAdapter.isDeadmanHeld()) core->cancel(millis(), bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   if (active() && !motorControl.serviceBoundedDeadline())
@@ -220,8 +237,14 @@ bounded::SubmitResult submit(const bounded::Request& request) {
   const uint32_t now = millis();
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   port.admissionMs = now;
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  port.admissionUs = wrist_trace::now();
+#endif
 #endif
   auto result = core->submit(request, now);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  if (result.code == bounded::SubmitCode::Accepted) WRIST_STAGE(Http);
+#endif
   clearFinishedContext();
   return result;
 }
@@ -229,7 +252,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_WRIST_FINISH_PROBE
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  json += "wrist_stage_trace_v1";
+#elif MOTIONBRAIN_WRIST_FINISH_PROBE
   json += "wrist_finish_probe_v1";
 #elif MOTIONBRAIN_WRIST_RAMP_PROBE
   json += "wrist_ramp_probe_v1";

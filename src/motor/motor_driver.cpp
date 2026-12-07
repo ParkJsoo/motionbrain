@@ -1,6 +1,7 @@
 #include "control/whole_arm_service.h"
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
+#include "control/wrist_stage_trace.h"
 #include "debug/debug_log.h"
 #include "safety/safety_monitor.h"
 #include "system/system_init.h"  // SystemState enum 사용
@@ -735,6 +736,9 @@ void MotorControl::update() {
 
     // 실제 PWM 출력 업데이트 (currentSpeed_[i]와 enabled_[i]는 여기서 단일 갱신)
     uint8_t motorId = indexToMotorId(i);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    if (motorId == MOTOR_2 && newSpeed) wrist_trace::decision(actionOrdinal_, currentTime);
+#endif
 #if MOTIONBRAIN_WRIST_RAMP_PROBE
     // 성공한 손목 쓰기는 recordActualWrite에서 기록한 시각을 유지한다.
     // 드라이버 반환 전의 로깅 지연은 다음 50ms 간격에 더하지 않는다.

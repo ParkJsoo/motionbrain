@@ -3,6 +3,7 @@
 #include <memory>
 #include <new>
 #include "control/bounded_action_service.h"
+#include "control/wrist_stage_trace.h"
 #include "control/finite_profile_runtime.h"
 #include "control/finite_profile_json.h"
 #include "control/numeric_validation.h"
@@ -156,6 +157,21 @@ bool MotionBrainWebServer::init(SystemStateManager* systemState, MotorControl* m
   server_.on("/actions", HTTP_GET, [this]() { this->handleActionStatus(); });
   server_.on("/actions/cancel", HTTP_POST, [this]() { this->handleActionCancel(); });
   server_.on("/action_outputs", HTTP_GET, [this]() { this->handleActionOutputs(); });
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  server_.on("/wrist_trace", HTTP_GET, [this]() {
+    sendNoStoreHeaders(server_);
+    if (BoundedActions::active() || !systemState_ || systemState_->getState() != SystemState::IDLE) {
+      sendErrorJson(409, "wrist_trace_busy"); return;
+    }
+    constexpr size_t capacity = 8192;
+    std::unique_ptr<char[]> buffer(new (std::nothrow) char[capacity]);
+    if (!buffer || !wrist_trace::snapshot(server_.arg("bootId").c_str(), server_.arg("commandId").c_str(),
+                                          buffer.get(), capacity)) {
+      sendErrorJson(409, "wrist_trace_unavailable"); return;
+    }
+    server_.send(200, "application/json", buffer.get());
+  });
+#endif
   server_.on("/m4_diagnostics", HTTP_GET, [this]() { this->handleM4Diagnostics(); });
   server_.on("/events", HTTP_GET, [this]() { this->handleEvents(); });
   server_.on("/command", HTTP_POST, [this]() { this->handleCommand(); });

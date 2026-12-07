@@ -1,4 +1,5 @@
 #include "control/whole_arm_service.h"
+#include "control/wrist_stage_trace.h"
 #include "control/m4_goal_service.h"
 #include <Arduino.h>
 #include <esp_system.h>
@@ -215,6 +216,7 @@ void setup() {
  * - 웹 서버 HTTP 요청 처리
  */
 void loop() {
+  WRIST_STAGE(Input);
   M4Diagnostics::trace().loopStarted(M4Diagnostics::nowUs());
   // 상태 머신 업데이트 (타임아웃 체크)
   systemState.update();
@@ -234,6 +236,7 @@ void loop() {
   teleopAdapter.processInput((finiteWindow || goalWindow) ? 128 : 0);
 
   // 센서 기반 safety 평가
+  WRIST_STAGE(Safety);
   const SensorSnapshot& safetySnapshot = getActiveSafetySnapshot();
   safetyMonitor.update(safetySnapshot);
   finite_profile::runtime::update();
@@ -246,8 +249,10 @@ void loop() {
   // M4 AS5600 절대각 갱신 및 폐루프 제어. 모터 출력 업데이트 전에
   // 실행해 목표 도달/센서 고장 시 즉시 M4를 차단한다.
   // M4 I2C diagnostics can block; the finite catalog owns M2 only.
+  WRIST_STAGE(Sensor);
   if (!finiteWindow) shoulderAngleSensor.update(motorControl.getSpeed(MotorControl::MOTOR_4));
   BoundedActions::tick();
+  WRIST_STAGE(Control);
   M4GoalService::update();
   shoulderAngleController.update();
 
@@ -266,6 +271,7 @@ void loop() {
   
   // 모터 제어 업데이트 (점진적 속도 변경 처리)
   BoundedActions::tick();
+  WRIST_STAGE(Motor);
   M4GoalService::update();
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY
   WholeArmService::update();
@@ -273,6 +279,7 @@ void loop() {
   motorControl.update();
 
   // 모션 시퀀스 업데이트 (Phase 2-B)
+  WRIST_STAGE(Routines);
   motionSequence.update();
 
   // Guarded routine executor status/timeout scaffold. Physical execution is
@@ -284,12 +291,14 @@ void loop() {
 #endif
   
   // 시리얼 명령 처리
+  WRIST_STAGE(SerialIO);
   if (!finite_profile::runtime::motionPending() && !M4GoalService::serialHeld() && !goalWindow) serialCommand.update();
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
   BoundedActions::finishWristIfDue();
 #endif
   
   // Wi-Fi AP 업데이트 (클라이언트 접속 상태 확인)
+  WRIST_STAGE(Wifi);
   if (!finite_profile::runtime::motionPending() && !M4GoalService::pending()) wifiAP.update();
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
   BoundedActions::finishWristIfDue();
@@ -298,9 +307,11 @@ void loop() {
   // 웹 서버 업데이트 (HTTP 요청 처리)
   // Never deliver an output after potentially blocking HTTP handling.
   // The next loop refreshes UART input and safety before the sole runtime tick.
+  WRIST_STAGE(Http);
   if (!finite_profile::runtime::motionPending() && !M4GoalService::pending()) webServer.update();
   BoundedActions::tick();
   
   // 최소 딜레이 (CPU 부하 완화 + 웹 서버 응답성 개선)
+  WRIST_STAGE(Delay);
   delay(1);
 }

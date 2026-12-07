@@ -33,10 +33,11 @@ class NativeServiceFixture:
             binary = Path(cls.temp.name) / (str(enabled) if enabled else "default")
             flags = ["-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1"] if enabled else []
             if enabled == "m2": flags += ["-DMOTIONBRAIN_M2_VISUAL_PILOT=1"]
-            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish")
+            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace")
             if dual_timer: flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
             if enabled == "wrist_probe": flags += ["-DMOTIONBRAIN_WRIST_RAMP_PROBE=1"]
-            if enabled == "wrist_finish": flags += ["-DMOTIONBRAIN_WRIST_FINISH_PROBE=1"]
+            if enabled in ("wrist_finish", "wrist_trace"): flags += ["-DMOTIONBRAIN_WRIST_FINISH_PROBE=1"]
+            if enabled == "wrist_trace": flags += ["-DMOTIONBRAIN_WRIST_STAGE_TRACE=1"]
             command = [compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", *sdk_flags, *flags]
             for path in ("tests/native/service_stubs", "tests/native/stubs", "src"):
                 command += ["-I", str(ROOT / path)]
@@ -44,6 +45,8 @@ class NativeServiceFixture:
                 command += ["-I", str(ROOT/"tests/native/whole_arm_stubs"),
                             str(ROOT/"src/motor/bounded_pwm_deadline.cpp"),
                             str(ROOT/"src/control/command_bus.cpp")]
+            if enabled == "wrist_trace":
+                command.append(str(ROOT/"src/control/wrist_stage_trace.cpp"))
             command += [str(ROOT / path) for path in (
                 "tests/native/test_bounded_service.cpp", "src/control/bounded_action_service.cpp",
                 "src/control/bounded_action_executor.cpp", "src/motor/motor_driver.cpp")]
