@@ -162,8 +162,25 @@ void tick() {
   core->tick(millis());
   clearFinishedContext();
 }
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+void tickAfterSafety(bool pendingControl) {
+  // 한 번의 기존 tick에서 만료·정지·안전 차단을 먼저 처리한다.
+  // HTTP 처리 중이나 취소 대상 확인 중에는 이 경로에 들어오지 않는다.
+  tick();
+  if (!active() || pendingControl || teleopAdapter.isControlActive()) return;
+  const uint32_t ordinal = core->activeOrdinal();
+  const auto* running = core->registry().at(ordinal - 1);
+  if (!running || running->state != bounded::State::Running) return;
+  motorControl.updateBoundedWrist(ordinal);
+}
+#endif
 bounded::SubmitResult submit(const bounded::Request& request) {
   if (!core || !enabled()) return {bounded::SubmitCode::SafetyBlocked, nullptr};
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+  if (request.kind != bounded::Kind::Pulse || request.motor != MotorControl::MOTOR_2 ||
+      request.pwm != -119 || (request.durationMs != 550 && request.durationMs != 600))
+    return {bounded::SubmitCode::SafetyBlocked, nullptr};
+#endif
 #if MOTIONBRAIN_M2_VISUAL_PILOT
   // Matches RobotArm::WRIST_UP_IS_FORWARD=true. Verify physical direction before use.
   // This profile narrows /actions only; it does not replace legacy safety/ownership.
@@ -183,7 +200,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+  json += "wrist_ramp_probe_v1";
+#elif MOTIONBRAIN_DUAL_VIEW_TIMER
   json += "dual_view_timer_v1";
 #else
   json += MOTIONBRAIN_M2_VISUAL_PILOT ? "m2_up_pwm180_ms1500" : "general";

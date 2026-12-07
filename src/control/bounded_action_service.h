@@ -19,6 +19,12 @@ namespace BoundedActions {
 bool beforeLegacyCommand(CommandType type);
 void init();
 void tick();
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+#if !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || !MOTIONBRAIN_DUAL_VIEW_TIMER || MOTIONBRAIN_M2_VISUAL_PILOT
+#error "The wrist ramp probe requires the dual-view deadline and exclusive bounded profile"
+#endif
+void tickAfterSafety(bool pendingControl);
+#endif
 bool enabled();
 bool active();
 void cancel(bounded::Reason reason);

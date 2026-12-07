@@ -28,9 +28,19 @@ static unsigned writes = 0;
 static FakeTimer timer{};
 static bool locked = false;
 static uint32_t duties[5]{};
+static uint32_t pwmDelay = 0;
+static uint32_t afterWriteDelay = 0;
 SemaphoreHandle_t xSemaphoreCreateMutex() { return &locked; }
 void xSemaphoreTake(SemaphoreHandle_t m, int) { assert(!*m); *m=true; }
-void xSemaphoreGive(SemaphoreHandle_t m) { assert(*m); *m=false; }
+void xSemaphoreGive(SemaphoreHandle_t m) {
+  assert(*m);
+  *m = false;
+  // Simulate preemption after the driver has journaled its first PWM write.
+  if (duties[1] && afterWriteDelay) {
+    nowMs += afterWriteDelay;
+    afterWriteDelay = 0;
+  }
+}
 int esp_timer_create(const esp_timer_create_args_t* cfg, esp_timer_handle_t* handle) {
   timer.callback=cfg->callback; *handle=&timer; return ESP_OK;
 }
@@ -46,6 +56,7 @@ void ledcWrite(uint8_t channel, uint32_t duty) {
   (void)channel;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   assert(channel<5); duties[channel]=duty;
+  if (duty) nowMs += pwmDelay;
 #endif
   ++writes; if (!duty) nowMs += offDelay;
 }
@@ -200,6 +211,7 @@ static void m2Pilot() {
   dump(*accepted.record);
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#include "wrist_ramp_cases.h"
 // Run the actual dual-view timer and PWM driver with a synthetic clock.
 static void wristTimer(uint32_t duration, bool late, bool stalled) {
   nowMs = 1000;
@@ -213,7 +225,7 @@ static void wristTimer(uint32_t duration, bool late, bool stalled) {
     nowMs = 1000 + elapsed;
     timer.callback(nullptr);
     if (elapsed == duration || (stalled && elapsed >= 100)) continue;
-    BoundedActions::tick();
+    afterSafety();
     motorControl.update();
   }
   assert(duties[1] == 0 && BoundedActions::active());
@@ -262,6 +274,7 @@ int main(int argc, char** argv) {
   else {
     assert(BoundedActions::enabled());
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+    if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }
     if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }
     if (!strcmp(argv[1], "wrist-600")) { wristTimer(600, false, false); return 0; }
     if (!strcmp(argv[1], "wrist-late")) { wristTimer(550, true, false); return 0; }

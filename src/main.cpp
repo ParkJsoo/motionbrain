@@ -237,7 +237,11 @@ void loop() {
   const SensorSnapshot& safetySnapshot = getActiveSafetySnapshot();
   safetyMonitor.update(safetySnapshot);
   finite_profile::runtime::update();
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+  BoundedActions::tickAfterSafety(commandBus.hasPendingControlCommand());
+#else
   BoundedActions::tick();
+#endif
 
   // M4 AS5600 절대각 갱신 및 폐루프 제어. 모터 출력 업데이트 전에
   // 실행해 목표 도달/센서 고장 시 즉시 M4를 차단한다.

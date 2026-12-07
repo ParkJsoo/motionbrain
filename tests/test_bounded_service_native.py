@@ -33,11 +33,13 @@ class NativeServiceFixture:
             binary = Path(cls.temp.name) / (str(enabled) if enabled else "default")
             flags = ["-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1"] if enabled else []
             if enabled == "m2": flags += ["-DMOTIONBRAIN_M2_VISUAL_PILOT=1"]
-            if enabled == "dual": flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
+            dual_timer = enabled in ("dual", "wrist_probe")
+            if dual_timer: flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
+            if enabled == "wrist_probe": flags += ["-DMOTIONBRAIN_WRIST_RAMP_PROBE=1"]
             command = [compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", *sdk_flags, *flags]
             for path in ("tests/native/service_stubs", "tests/native/stubs", "src"):
                 command += ["-I", str(ROOT / path)]
-            if enabled == "dual":
+            if dual_timer:
                 command += ["-I", str(ROOT/"tests/native/whole_arm_stubs"),
                             str(ROOT/"src/motor/bounded_pwm_deadline.cpp")]
             command += [str(ROOT / path) for path in (
