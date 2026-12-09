@@ -165,6 +165,15 @@ def coordinates(window, ref, height=None):
 
 def verify_output(record):
     """입력은 감독 수집기의 계획·전송 의도·보고서와 최종 장치 출력 원장 원본이다."""
+    _verify_wrist_output(record, 'wrist/down')
+
+
+def verify_raise_output(record):
+    """별도 준비 올림만 확인한다. 내림 실험의 증거로 사용하지 않는다."""
+    _verify_wrist_output(record, 'wrist/up')
+
+
+def _verify_wrist_output(record, action):
     plan, report, ring = record['plan'], record['report'], record['ring']
     before, after = record['before'], record['after']
     a, b = before['proof'], after['proof']
@@ -202,7 +211,7 @@ def verify_output(record):
         proof = window['proof']
         return [dict(row, controllerCursor=proof['before']['cursor'], controllerBootId=proof['boot'])
                 for row in window['rows']]
-    entry = dict(action='wrist/down', report=report, afterCursor=end, trailingOutputs=entries[len(trace):])
+    entry = dict(action=action, report=report, afterCursor=end, trailingOutputs=entries[len(trace):])
     require(_receipt(entry, bound(before), bound(after)), 'invalid_output_chain')
     require(record['sceneVerified'] is True, 'unknown_scene')
     require(record['intervention'] is False, 'intervention')

@@ -18,7 +18,7 @@ from learning.dual_view_policy import usable
 from learning.grasp_observation import GripperObservationSource
 from learning.supervised_collection import TimedSendCheck, make_plan, number, plan_digest, validate_plan
 from learning.supervised_measurement import validate_execution
-from learning.wrist_observation import COORDS, coordinates, require, verify_output
+from learning.wrist_observation import COORDS, coordinates, require, verify_output, verify_raise_output
 from learning.wrist_registration import WristRegistration
 from learning.wrist_timer_collection import _distinct, _fresh
 
@@ -45,6 +45,10 @@ def _still(side, references):
 
 def _pose(window, reference, prior=None):
     coordinates(window, reference, 'A')
+    _compare_pose(window, prior)
+
+
+def _compare_pose(window, prior):
     _distinct(window)
     if prior is not None:
         _distinct(prior, window)
@@ -93,6 +97,10 @@ def _setup_history(anchor, ring, reports, plan, now):
 class R1Dispatch:
     """신규 WristObserver와 기존 수집기의 외부 녹화기 한 대를 순차 사용한다."""
 
+    _plan = staticmethod(r1_plan)
+    _start = staticmethod(_pose)
+    _verify = staticmethod(verify_output)
+
     def __init__(self, observer, *, registration_proof, previous_boots, geometry, scene_clear):
         self.observer = observer
         self.vision, self.ref = deepcopy(observer.plan), deepcopy(observer.reference)
@@ -113,7 +121,7 @@ class R1Dispatch:
         self.geometry, self.scene_clear = geometry, scene_clear
         self.registration = WristRegistration(self.ref, observer.background)
         self.policy = capture.load_policy(self.vision)
-        self.plan = r1_plan(self.vision, self.ref)
+        self.plan = self._plan(self.vision, self.ref)
         self.pin = plan_digest(self.plan)
         self.stage = 'new'
 
@@ -147,7 +155,7 @@ class R1Dispatch:
                 before = obs._capture_window()
             finally:
                 obs._read_state('final')
-            _pose(before, self.ref)
+            self._start(before, self.ref)
             require(before['proof']['before']['t'] > self.anchor['after']['t']
                     and obs.reader.outputs() == ring, 'changed_idle_window')
             _, bindings, rows, frames = idle._sources(obs.folder, before['proof'])
@@ -166,7 +174,7 @@ class R1Dispatch:
 
             pair = self.registration.observe(info, rows, decode, self.ref, obs.background)
             require(pair['raw'] == before, 'changed_precheck')
-            _pose(pair['aligned'], self.ref)
+            self._start(pair['aligned'], self.ref)
             self._check_scene('review')
             self.prior = self.store.write_json('r1/before.json', dict(pair=pair, geometry=geometry,
                                                   states=obs.states, planSha256=self.pin))
@@ -265,7 +273,7 @@ class R1Dispatch:
         require(start['t'] > prior['raw']['proof']['after']['t'], 'precheck_clock_regressed')
         pair, geometry, frames, near = self._pairs(camera, start)
         for view in ('raw', 'aligned'):
-            _pose(pair[view], self.ref, prior[view])
+            self._start(pair[view], self.ref, prior[view])
         self._check_scene('dispatch')
         camera_status = _object(self.observer.transport.get('camera', '/status')[0])
         require(camera_status['cameraBootId'] == self.cam and camera_status['hostname'] == 'motionbrain-cam'
@@ -343,7 +351,55 @@ class R1Dispatch:
         _distinct(decision['pair']['raw'], after)
         coordinates(after, self.ref)
         self._check_scene('after')
-        verify_output(dict(plan=self.plan, report=report, intent=intent, ring=ring, before=prior, after=after,
-                           sceneVerified=True, intervention=False))
+        self._verify(dict(plan=self.plan, report=report, intent=intent, ring=ring, before=prior, after=after,
+                          sceneVerified=True, intervention=False))
         self.store.write_json('r1/after.json', dict(dispatch=self.dispatch, states=states, window=after,
                                                   session=post_observer.session, planSha256=self.pin))
+
+
+class AStartRaise(R1Dispatch):
+    """등록 시 두 쌍 모두 sy +7px인 배치에서 최초 준비 올림 한 번만 검사한다."""
+
+    _verify = staticmethod(verify_raise_output)
+
+    @staticmethod
+    def _plan(vision, reference):
+        ext = reference['external']
+        return make_plan(session_id='A-start-raise-01', capture_group='A-start-setup', split='development',
+                         controller_url=vision['controllerUrl'], boot_id=vision['controllerBootId'],
+                         helper_sha256=reference['helperSha256'], device_id=ext['deviceUniqueId'],
+                         view_id=ext['viewConfigurationId'], pose_context='attended-open-jaw-approach',
+                         joint='wrist', direction='up', percent=47, durations=[740])
+
+    def __init__(self, observer, *, registration_proof, **kwargs):
+        super().__init__(observer, registration_proof=registration_proof, **kwargs)
+        proof = self.anchor
+        folder = Path(registration_proof).parent/proof['ids'][0][0].rsplit(':', 1)[0]
+        self.reviewed = idle.read_window(folder, self.vision, proof, self.ref, observer.background)
+        require(proof['after']['cursor'] == 5 and all(r['features']['sy'] == 7 for r in self.reviewed['rows']),
+                'wrong_raise_origin')
+        _distinct(self.reviewed)
+        _, bindings, rows, frames = idle._sources(folder, proof)
+        info = dict(folder=folder, plan=self.vision, proof=proof, bindings=bindings, frames=frames, decoded=None)
+        self.reviewed_images = [_roi(idle._decode(info, r)[0]) for r in rows]
+
+    def prepare(self):
+        return super().prepare()
+
+    def _inspect(self, side, near, jpeg):
+        _still(side, self.reviewed_images)
+        g = super()._inspect(side, near, jpeg)
+        require(g['sideGap'] >= 15, 'raise_clearance')
+        return g
+
+    def _start(self, window, reference, prior=None):
+        coordinates(window, reference)
+        _compare_pose(window, self.reviewed)
+        if prior is not None:
+            _compare_pose(window, prior)
+        require(window['proof']['before']['cursor'] == self.anchor['after']['cursor'], 'changed_raise_cursor')
+        for row in window['rows']:
+            f = row['features']
+            require(0 <= f['sy'] <= 15 and abs(f['nx']) <= 5 and 125 <= f['gap'] <= 140
+                    and min(f['leftMargin'], f['rightMargin']) > 3
+                    and f['sx']-f['sideBox'][2]/2 >= 15, 'wrong_raise_pose')

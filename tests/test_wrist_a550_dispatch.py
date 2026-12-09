@@ -117,6 +117,65 @@ class DispatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gate._send(self.rec, self.plan['pulses'][0])
 
+    def build_raise(self, sy=7):
+        self.f.policy.observe.return_value.update(sx=47, sy=sy)
+        anchor = self.f.observer()
+        anchor._open()
+        proof = anchor._capture_window()['proof']
+        path = self.f.store.root/'off-proof.json'
+        path.write_text(json.dumps(proof))
+        self.f.ref['sceneSha256'] = sha256(path.read_bytes()).hexdigest()
+        self.gate = r1.AStartRaise(self.f.observer(), registration_proof=path,
+                                  previous_boots=[('c'*32, 'd'*32)], geometry=self.geometry, scene_clear=self.clear)
+        self.f.pixel_offset = 9
+        self.plan = self.gate.plan
+        self.rec.plan = deepcopy(self.plan['camera'])
+        self.rec.host_clock_id = self.plan['sessionId']
+
+    def test_single_preparation_is_not_an_a550_trial(self):
+        self.build_raise()
+        self.assertEqual(self.plan['pulses'], [pulse(direction='up', percent=47, ms=740)])
+        self.assertNotEqual(self.plan['sessionId'], 'R1-A550')
+        self.collect()
+        self.assertEqual(self.runs, 1, self.report['errors'])
+        self.clock.sleep(.1)
+        obs = self.f.observer()
+        ring = obs._open()
+        self.f.pixel_offset = 17
+        original = self.f.policy.observe.return_value
+        self.f.policy.observe.side_effect = lambda side, near: dict(
+            original, sy=-20. if side.getpixel((0, 0))[0] > 15 else 7.)
+        post = obs._capture_window()
+        with patch.object(r1.AStartRaise, '_verify', wraps=r1.verify_raise_output) as verify:
+            self.gate.verify_result(ring, obs, post)
+        with self.assertRaisesRegex(ValueError, 'invalid_output_chain'):
+            r1.verify_output(verify.call_args.args[0])
+        with self.assertRaisesRegex(ValueError, 'wrong_start_pose'):
+            r1.coordinates(post, self.f.ref, 'A')
+        with self.assertRaisesRegex(ValueError, 'already_checked'):
+            self.gate.prepare()
+
+    def test_raise_wrong_origin(self):
+        with self.assertRaisesRegex(ValueError, 'wrong_raise_origin'):
+            self.build_raise(sy=-35)
+        self.assertFalse(self.device.requests)
+
+    def test_raise_changed_before_arm(self):
+        self.build_raise()
+        self.f.policy.observe.return_value.update(sy=3.)
+        with self.assertRaisesRegex(ValueError, 'pose_changed'):
+            self.gate.prepare()
+        self.assertFalse(self.device.requests)
+
+    def test_raise_changed_clearance_before_run(self):
+        self.build_raise()
+        self.on_frame = lambda: self.geometry.return_value.update(sideGap=14)
+        self.held()
+
+    def test_raise_freshness_at_send(self):
+        self.build_raise()
+        self.test_first_pair_expires_during_durable_run_intent()
+
     def test_single_run_and_separate_post_window(self):
         self.collect()
         self.assertEqual(self.runs, 1, self.report['errors'])
