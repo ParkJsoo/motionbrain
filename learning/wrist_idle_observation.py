@@ -3,6 +3,7 @@
 현장 승인과 펌웨어 배포 확인은 호출자 책임이다. 보존 바이너리의 해시는 장치의
 플래시를 읽은 증거가 아니다. 정지 시험은 A 시도나 B 후보를 만들지 않는다.
 """
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from ctypes import c_char
 from hashlib import sha256
@@ -26,6 +27,7 @@ from learning.wrist_timer_collection import PROFILE
 SCHEMA = 'motionbrain.wrist_idle_timing.v1'
 CLAIM = 'idle-timing/attempt.json'
 RESULT = 'idle-timing/result.json'
+SELECTION = 'first_consecutive_fresh_pair_window'
 
 
 def _decode(info, row):
@@ -34,9 +36,9 @@ def _decode(info, row):
     stream = folder/'external-stream'
     index = int(sid.rsplit(':', 1)[1])
     stem = f'frame-{index:04d}'
-    frame = _decode_json(_read(stream, f'host-ingress/{index:04d}.json'))
+    frame = info['frames'][index]
     require(sid == f'{folder.name}:{index}' and frame['frameId'] == sid
-            and frame['frameIndex'] == index and frame == info['frames'][index]
+            and frame['frameIndex'] == index
             and frame['imageFile'] == stem+'.bgra.lzbitmap' and frame['metadataFile'] == stem+'.json',
             'unbound_side_frame')
     root, binding = info['bindings'][nid]
@@ -56,7 +58,7 @@ def _decode(info, row):
         side = capture.side_image(stream, frame, info['plan']['external'])
     else:
         # 이 촬영의 side_image가 이미 검증한 화면만 사용한다. 저장 파일과 픽셀은
-        # 종료 후 다시 대조하고, 별도 재검산에서는 원본을 처음부터 해독한다.
+        # 여기에서 검증하고, 별도 재검산에서는 원본을 처음부터 해독한다.
         side, digest = info['decoded'][sid]
         require(digest == frame['imageSha256'] and side.mode == 'RGBA'
                 and side.size == (frame['width'], frame['height']) == (1920, 1080)
@@ -73,35 +75,80 @@ def _decode(info, row):
     return side, capture.gripper_image(root, binding), None
 
 
-def read_window(folder, plan, proof, reference, background_rgb, *, _decoded=None):
-    """종료된 캡처의 원본·메타데이터·선택 순서를 다시 확인한다."""
+def _ready(previous, row, start):
+    at = row['decidedAt']
+    return (previous is not None and usable(previous, start, previous['decidedAt'], .69, .69)
+            and usable(previous, start, at, .69, .69) and usable(row, start, at, .69, .69))
+
+
+def _sources(folder, proof):
     require(re.fullmatch('[a-f0-9]{32}', folder.name) and not folder.is_symlink(), 'wrong_capture_session')
-    summary = _decode_json(_read(folder, 'external-stream/host-ingress/recording-summary.json'))
-    require(summary['status'] in ('partial', 'completed') and not summary['reason']
-            and summary['terminalStatus'] in ('partial', 'completed')
-            and summary['clockBridge']['hostClockId'] == folder.name
-            and summary['recordedFrames'] == len(summary['frames']), 'capture_not_closed')
     bindings = {}
     for path in folder.glob('gripper*/capture-*/source-binding.json'):
         binding = _decode_json(_read(folder, path.relative_to(folder).as_posix()))
         nid = binding['record']['frame']['frameId']
         require(nid not in bindings and path.parent.name == binding['folder'], 'duplicate_near_source')
         bindings[nid] = (path.parent, binding)
-    rows = []
-    for line in _read(folder, 'decisions.jsonl').splitlines():
+    rows, previous = [], None
+    log = _read(folder, 'decisions.jsonl')
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
         row = _decode_json(line)
         require(row.get('activeCommandId') is None and row.get('closeCommandId') is None,
                 'command_in_stationary_window')
+        if 'selection' in proof:
+            require(proof['selection'] == SELECTION and
+                    _ready(previous, row, proof['before']['t']) == (i == len(lines)-1), 'wrong_selection')
+            previous = row
         if [row['frameId'], row['nearFrameId']] in proof['ids']:
             rows.append(row)
+            if 'selection' in proof:
+                require(i >= len(lines)-2, 'wrong_selection')
     require(len(rows) == 2 and [[r['frameId'], r['nearFrameId']] for r in rows] == proof['ids'],
             'wrong_frame_pair')
-    info = dict(folder=folder, plan=plan, proof=proof, frames=summary['frames'], bindings=bindings,
-                decoded=_decoded)
+    frames = {}
+    for row in rows:
+        index = int(row['frameId'].rsplit(':', 1)[1])
+        frames[index] = _decode_json(_read(folder, f'external-stream/host-ingress/{index:04d}.json'))
+    return log, bindings, rows, frames
+
+
+def _prepare(folder, plan, proof, reference, background_rgb, decoded):
+    sources = _sources(folder, proof)
+    _, bindings, rows, frames = sources
+    info = dict(folder=folder, plan=plan, proof=proof, frames=frames, bindings=bindings, decoded=decoded)
     window = wo.observe_window(info, rows, _decode, reference, background_rgb)
+    return window, sources
+
+
+def _finish(folder, reference, window, sources, *, after=None):
+    summary = _decode_json(_read(folder, 'external-stream/host-ingress/recording-summary.json'))
+    require(summary['status'] in ('partial', 'completed') and not summary['reason']
+            and summary['terminalStatus'] in ('partial', 'completed')
+            and summary['clockBridge']['hostClockId'] == folder.name
+            and summary['recordedFrames'] == len(summary['frames']), 'capture_not_closed')
+    _, bindings, rows, frames = sources
+    require(all(0 <= i < len(summary['frames']) and summary['frames'][i] == frame
+                for i, frame in frames.items()), 'unbound_side_frame')
+    if after is not None:
+        # 종료 중에 바뀐 기록·파일은 거부한다. 두 번째 영상 해독은 하지 않는다.
+        require(_sources(folder, window['proof']) == sources, 'capture_sources_changed')
+        for frame in frames.values():
+            for file, digest in (('metadataFile', 'metadataSha256'), ('imageFile', 'imageSha256')):
+                capture.verified(folder/'external-stream'/frame[file], frame[digest])
+        for row in rows:
+            root, binding = bindings[row['nearFrameId']]
+            for name, key in (('esp32-frame.jpg', 'imageSha256'), ('esp32-frame.json', 'metadataSha256')):
+                require(sha256(_read(root, name)).hexdigest() == binding[key], 'unbound_near_frame')
+        window['proof']['after'] = after
     wo.coordinates(window, reference)
     require(len({h for row in window['rows'] for h in row['hashes']}) == 4, 'reused_frame')
     return window
+
+
+def read_window(folder, plan, proof, reference, background_rgb):
+    """종료된 캡처를 캐시 없이 원본에서 다시 판독한다."""
+    return _finish(folder, reference, *_prepare(folder, plan, proof, reference, background_rgb, None))
 
 
 def _off(status, boot, cursor, stamp):
@@ -189,7 +236,7 @@ class WristObserver:
 
     def _capture_window(self):
         self.folder.mkdir(mode=0o700)
-        stop, ids = Event(), []
+        stop = Event()
         boot, camera = self.plan['controllerBootId'], self.plan['gripperBootId']
 
         def boundary(key):
@@ -198,22 +245,36 @@ class WristObserver:
 
         before = boundary('before')
 
-        decoded = {}
+        previous = pending = None
+
+        def prepare(proof, decoded):
+            self.states['verificationStartedAt'] = self.clock.monotonic()
+            prepared = _prepare(self.folder, self.plan, proof, self.reference, self.background, decoded)
+            self.states['verificationFinishedAt'] = self.clock.monotonic()
+            return prepared
 
         def select(side, row):
-            if not usable(row, before['t'], row['decidedAt'], .69, .69):
+            nonlocal previous, pending
+            require(pending is None, 'capture_after_selection')
+            if previous is None or not _ready(previous[1], row, before['t']):
+                previous = side, row
                 return
-            ids.append([row['frameId'], row['nearFrameId']])
-            decoded[row['frameId']] = (side, row['imageSha256'])
-            if len(ids) == 2:
-                stop.set()
+            # 두 쌍이 처음 함께 유효해진 시점에 고정한다. 판독 실패 후 대체하지 않는다.
+            stop.set()
+            pairs = previous, (side, row)
+            ids = [[r['frameId'], r['nearFrameId']] for _, r in pairs]
+            proof = dict(before=before, boot=boot, cameraBoot=camera, ids=ids, error=None, selection=SELECTION)
+            decoded = {r['frameId']: (image, r['imageSha256']) for image, r in pairs}
+            pending = worker.submit(prepare, proof, decoded)
 
-        capture.capture(self.plan, self.folder, self.session, stopping=stop, mailbox=Array(c_char, 65536),
-                        allow_observation_stop=True, on_decoded_side=select)
-        after = boundary('after')
-        require(len(ids) == 2, 'missing_fresh_pair')
-        proof = dict(before=before, after=after, boot=boot, cameraBoot=camera, ids=ids, error=None)
-        return read_window(self.folder, self.plan, proof, self.reference, self.background, _decoded=decoded)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            capture.capture(self.plan, self.folder, self.session, stopping=stop, mailbox=Array(c_char, 65536),
+                            allow_observation_stop=True, on_decoded_side=select)
+            self.states['captureClosedAt'] = self.clock.monotonic()
+            after = boundary('after')
+            require(pending is not None, 'missing_fresh_pair')
+            prepared = pending.result()
+        return _finish(self.folder, self.reference, *prepared, after=after)
 
     def observe_after_a550(self, registration, *, scene_check):
         """실제 수집 근거가 있을 때만 기존 판정기로 연결한다. 장면 확인을 추정하지 않는다."""
@@ -275,6 +336,13 @@ def _timing(plan, states, window, reference):
     check, at = states['checkAt'], states['decidedAt']
     require(number(check) and number(at) and start <= proof['before']['t'] < proof['after']['t']
             <= check <= end <= at, 'clock_regressed')
+    # 기존 decodeSeconds는 종료 직후 OFF 확인부터 최종 조회 전까지의 잔여 시간이다.
+    if 'selection' in proof:
+        opened, finished, closed = (states[k] for k in (
+            'verificationStartedAt', 'verificationFinishedAt', 'captureClosedAt'))
+        last = window['rows'][-1]['decidedAt']
+        require(all(map(number, (opened, finished, closed))) and last <= opened <= finished <= check
+                and last <= closed <= proof['after']['t'], 'clock_regressed')
     return dict(scope='stationary_timing_only', controlEligible=False, trainingEligible=False,
                 evaluationEligible=False, finalCheckSeconds=end-check,
                 decodeSeconds=check-proof['after']['t'], **shadow.window_freshness(window, at))

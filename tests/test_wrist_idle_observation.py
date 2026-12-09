@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -57,6 +58,8 @@ class IdleTimingTests(unittest.TestCase):
         self.requests = []
         self.profile = idle.PROFILE
         self.delay = 0.
+        self.intervals = (.1, .1)
+        self.before_close = lambda: None
         self.change = lambda path, payload: None
         self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('offline')))
         self.enterContext(patch.object(idle.capture, 'load_policy', return_value=self.policy))
@@ -107,9 +110,9 @@ class IdleTimingTests(unittest.TestCase):
         stream = ArtifactStore(folder/'external-stream'/'host-ingress')
         frames = []
         with (folder/'decisions.jsonl').open('x') as log:
-            for i in range(2):
+            for i, interval in enumerate(self.intervals):
                 self.assertFalse(stopping.is_set())
-                self.clock.sleep(.1)
+                self.clock.sleep(interval)
                 self.camera.body = cv2.imencode('.jpg', np.full((240, 320, 3), i*100, np.uint8))[1].tobytes()
                 record = source.capture(deadline=self.clock.now+1.)
                 begin = record['sourceEarliest']
@@ -134,11 +137,12 @@ class IdleTimingTests(unittest.TestCase):
                            availableAt=frame['stdoutReadAt']), nearClock=dict(sourceEarliest=begin,
                            sourceLatest=record['sourceLatest'], availableAt=record['persistedAt']))
                 log.write(json.dumps(row)+'\n')
+                log.flush()
                 on_decoded_side(side, dict(row, imageSha256=frame['imageSha256']))
-        self.assertTrue(stopping.is_set())
+        self.before_close()
         source.close()
         stream.write_json('recording-summary.json', dict(status='partial', terminalStatus='partial', reason=None,
-                          clockBridge=dict(hostClockId=session), frames=frames, recordedFrames=2))
+                          clockBridge=dict(hostClockId=session), frames=frames, recordedFrames=len(frames)))
         self.clock.sleep(self.delay)
 
     def run_probe(self):
@@ -164,6 +168,91 @@ class IdleTimingTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             obs.measure_once()
         self.assertEqual(self.capture.call_count, 1)
+
+    def test_first_jointly_fresh_window_frozen_before_recorder_closes(self):
+        self.intervals = (.1, .7, .1)
+        done = Event()
+        original = idle._prepare
+
+        def prepare(*args):
+            result = original(*args)
+            if args[-1] is not None:
+                self.assertNotIn('after', result[0]['proof'])
+                done.set()
+            return result
+
+        self.before_close = lambda: self.assertTrue(done.wait(3))
+        with patch.object(idle, '_prepare', side_effect=prepare):
+            obs, receipt, result = self.run_probe()
+        record = read_json_artifact(self.store.root, receipt)
+        self.assertTrue(result['fresh'])
+        self.assertEqual([sid for sid, _ in record['window']['proof']['ids']],
+                         [f'{obs.session}:1', f'{obs.session}:2'])
+        self.assertEqual(len(self.camera.calls), 3)
+        self.assertLessEqual(record['states']['verificationStartedAt'], record['states']['captureClosedAt'])
+        # 앞선 두 쌍도 유효했다고 바꾸면 나중 두 쌍을 고른 기록은 인정할 수 없다.
+        log = obs.folder/'decisions.jsonl'
+        rows = list(map(json.loads, log.read_bytes().splitlines()))
+        rows[0]['extClock'] = rows[1]['extClock']
+        rows[0]['nearClock'] = rows[1]['nearClock']
+        rows[0]['decidedAt'] = rows[1]['decidedAt']
+        log.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        with self.assertRaisesRegex(ValueError, 'wrong_selection'):
+            idle.replay(self.store.root, receipt, self.bg)
+
+    def test_no_jointly_fresh_window_still_checks_off(self):
+        self.intervals = (.1, .7)
+        with self.assertRaisesRegex(ValueError, 'missing_fresh_pair'):
+            self.observer().measure_once()
+        self.assertEqual(self.requests[-2:], ['/status', '/collection_status'])
+        self.assertFalse((self.store.root/idle.RESULT).exists())
+
+    def test_finished_work_cannot_override_closure_or_changed_originals(self):
+        original = idle._prepare
+        done = Event()
+
+        def prepare(*args):
+            result = original(*args)
+            done.set()
+            return result
+
+        for fault in ('failed', 'summary', 'log', 'binding', 'near', 'side', 'interrupted'):
+            with self.subTest(fault=fault), patch.object(idle, '_prepare', side_effect=prepare):
+                done.clear()
+                self.store = ArtifactStore(self.root/fault)
+                obs = self.observer()
+
+                def changed(*args, **kwargs):
+                    self.frames(*args, **kwargs)
+                    self.assertTrue(done.wait(3))
+                    if fault == 'interrupted':
+                        raise KeyboardInterrupt()
+                    if fault in ('failed', 'summary'):
+                        path = obs.folder/'external-stream/host-ingress/recording-summary.json'
+                        data = json.loads(path.read_bytes())
+                        if fault == 'failed':
+                            data['terminalStatus'] = 'failed'
+                        else:
+                            data['frames'][0]['sourceEarliest'] += .001
+                        path.write_text(json.dumps(data))
+                    elif fault == 'log':
+                        with (obs.folder/'decisions.jsonl').open('a') as log:
+                            log.write('{"activeCommandId":"unexpected"}\n')
+                    elif fault == 'binding':
+                        path = obs.folder/'gripper/capture-0001/source-binding.json'
+                        data = json.loads(path.read_bytes())
+                        data['record']['persistedAt'] += .001
+                        path.write_text(json.dumps(data))
+                    elif fault == 'near':
+                        (obs.folder/'gripper/capture-0001/esp32-frame.jpg').write_bytes(b'changed')
+                    else:
+                        (obs.folder/'external-stream/frame-0000.bgra.lzbitmap').write_bytes(b'changed')
+
+                self.capture.side_effect = changed
+                with self.assertRaises(KeyboardInterrupt if fault == 'interrupted' else ValueError):
+                    obs.measure_once()
+                self.assertEqual(self.requests[-2:], ['/status', '/collection_status'])
+                self.assertFalse((self.store.root/idle.RESULT).exists())
 
     def test_live_reuse_rejects_changed_pixels_and_files(self):
         for fault in ('pixels', 'binding', 'metadata', 'image'):
