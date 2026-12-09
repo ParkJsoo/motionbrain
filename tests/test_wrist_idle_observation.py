@@ -59,6 +59,7 @@ class IdleTimingTests(unittest.TestCase):
         self.profile = idle.PROFILE
         self.delay = 0.
         self.intervals = (.1, .1)
+        self.pixel_offset = 0
         self.before_close = lambda: None
         self.change = lambda path, payload: None
         self.enterContext(patch('socket.socket.connect', side_effect=AssertionError('offline')))
@@ -89,7 +90,7 @@ class IdleTimingTests(unittest.TestCase):
             value = dict(bootId=self.device.boot, evidence='driver_write', clockDomain='controller_boot_millis',
                          dropped=0, entries=deepcopy(self.device.entries))
         elif path == '/status':
-            value = dict(cameraBootId=self.camera.boot, frameWidth=320, frameHeight=240)
+            value = dict(cameraBootId=self.camera.boot, hostname='motionbrain-cam', frameWidth=320, frameHeight=240)
         elif path == '/collection_status':
             seq = self.device.entries[-1]['sequence']
             value = dict(self.device.status(), schemaVersion='collection.v1', outputProof=dict(
@@ -113,13 +114,13 @@ class IdleTimingTests(unittest.TestCase):
             for i, interval in enumerate(self.intervals):
                 self.assertFalse(stopping.is_set())
                 self.clock.sleep(interval)
-                self.camera.body = cv2.imencode('.jpg', np.full((240, 320, 3), i*100, np.uint8))[1].tobytes()
+                self.camera.body = cv2.imencode('.jpg', np.full((240, 320, 3), i*100+self.pixel_offset, np.uint8))[1].tobytes()
                 record = source.capture(deadline=self.clock.now+1.)
                 begin = record['sourceEarliest']
                 frame = dict(frameId=f'{session}:{i}', frameIndex=i, imageFile=f'frame-{i:04d}.bgra.lzbitmap',
                              metadataFile=f'frame-{i:04d}.json', sourceEarliest=begin, sourceLatest=begin+.01,
                              stdoutReadAt=begin+.02)
-                side = Image.new('RGBA', (1920, 1080), (i+1, 50, 50, 255))
+                side = Image.new('RGBA', (1920, 1080), (i+1+self.pixel_offset, 50, 50, 255))
                 pixels = side.tobytes('raw', 'BGRA')
                 frame.update(width=1920, height=1080, rawByteLength=len(pixels),
                              imageSha256=sha256(pixels[:4]).hexdigest(), pixelSha256=sha256(pixels).hexdigest())

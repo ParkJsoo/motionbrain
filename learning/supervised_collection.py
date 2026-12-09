@@ -1,6 +1,7 @@
 """Attended finite single-joint blocks. No live image measurement or training."""
 from __future__ import annotations
 import copy
+from dataclasses import dataclass
 from functools import partial
 import hashlib
 import json
@@ -94,6 +95,16 @@ def make_plan(*,session_id,capture_group,split,controller_url,boot_id,helper_sha
     return validate_plan(plan)
 
 
+@dataclass(frozen=True)
+class TimedSendCheck:
+    """기존 최종 확인이 정확히 True일 때만 전송 시각에 적용할 추가 범위를 제공한다."""
+    check: object
+    bounds: object
+
+    def __call__(self, camera, pulse):
+        return self.check(camera, pulse)
+
+
 class SupervisedCollection:
     def __init__(self,plan,camera,port,store,*,clock=time,arm_reference_template=None,
                  verify_before_run=None,verify_before_send=None):
@@ -114,6 +125,8 @@ class SupervisedCollection:
     def _verify(self, guard, pulse, rejection):
         if guard(self.camera, copy.deepcopy(pulse)) is not True:
             raise ValueError(rejection)
+        if isinstance(guard, TimedSendCheck) and guard is self.verify_before_send:
+            return guard
 
     def wait(self,seconds):
         end=self.clock.monotonic()+seconds

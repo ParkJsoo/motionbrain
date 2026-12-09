@@ -241,7 +241,8 @@ class WristObserver:
 
         def boundary(key):
             status = self.states[key] = self._status()
-            return _off(status, boot, self.cursor, self.clock.monotonic())
+            stamp = self.states[key+'At'] = self.clock.monotonic()
+            return _off(status, boot, self.cursor, stamp)
 
         before = boundary('before')
 

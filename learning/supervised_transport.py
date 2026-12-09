@@ -16,6 +16,7 @@ import urllib.request
 from learning.controller_latency import deadline
 from learning.device_adapter import _NoRedirect
 from learning.http_phase_trace import HttpPhaseTrace
+from learning.supervised_collection import TimedSendCheck
 
 
 JOINTS = {
@@ -376,12 +377,19 @@ class SequencePort:
                             # neither a failed guard nor an ambiguous RUN may
                             # authorize a second dispatch.
                             before_run, self._before_run = self._before_run, None
-                            if before_run is not None:
-                                before_run()
-                            remaining = budget - (self.clock.monotonic() - started)
+                            guard = before_run() if before_run is not None else None
+                            timed = isinstance(guard, TimedSendCheck)
+                            if timed:
+                                checked, expires = guard.bounds()
+                                if not finite_number(checked) or not finite_number(expires):
+                                    raise ValueError('invalid_dispatch_window')
+                            dispatch_at = self.clock.monotonic()
+                            remaining = budget - (dispatch_at - started)
                             if remaining <= 0:
                                 raise TimeoutError('request_deadline')
-                            self.last_dispatch_before = self.clock.monotonic()
+                            if timed and not checked <= dispatch_at < expires:
+                                raise ValueError('expired_dispatch_observation')
+                            self.last_dispatch_before = dispatch_at
                             self.may_have_run = True
                         with request_opener.open(request, timeout=remaining) as response:
                             raw = response.read(65537)
