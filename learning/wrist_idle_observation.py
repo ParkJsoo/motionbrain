@@ -52,11 +52,28 @@ def _decode(info, row):
     for stamp, source, key in ((row['extClock'], frame, 'stdoutReadAt'), (row['nearClock'], near, 'persistedAt')):
         require(stamp == dict(sourceEarliest=source['sourceEarliest'], sourceLatest=source['sourceLatest'],
                               availableAt=source[key]), 'unbound_frame_clock')
-    return (capture.side_image(stream, frame, info['plan']['external']),
-            capture.gripper_image(root, binding), None)
+    if info['decoded'] is None:
+        side = capture.side_image(stream, frame, info['plan']['external'])
+    else:
+        # 이 촬영의 side_image가 이미 검증한 화면만 사용한다. 저장 파일과 픽셀은
+        # 종료 후 다시 대조하고, 별도 재검산에서는 원본을 처음부터 해독한다.
+        side, digest = info['decoded'][sid]
+        require(digest == frame['imageSha256'] and side.mode == 'RGBA'
+                and side.size == (frame['width'], frame['height']) == (1920, 1080)
+                and frame['rawByteLength'] == 1920*1080*4, 'unbound_decoded_side')
+        meta = _decode_json(capture.verified(stream/frame['metadataFile'], frame['metadataSha256']))
+        require(meta['sourceFrameId'] == sid and meta['sessionId'] == folder.name
+                and meta['imageSha256'] == digest and meta['pixelSha256'] == frame['pixelSha256']
+                and all(meta[k] == info['plan']['external'][k] for k in (
+                    'deviceUniqueId', 'viewConfigurationId', 'configurationSha256',
+                    'width', 'height', 'videoRotationAngle', 'videoMirrored')), 'external_view_changed')
+        capture.verified(stream/frame['imageFile'], digest)
+        require(sha256(side.tobytes('raw', 'BGRA')).hexdigest() == frame['pixelSha256'],
+                'decoded_side_changed')
+    return side, capture.gripper_image(root, binding), None
 
 
-def read_window(folder, plan, proof, reference, background_rgb):
+def read_window(folder, plan, proof, reference, background_rgb, *, _decoded=None):
     """종료된 캡처의 원본·메타데이터·선택 순서를 다시 확인한다."""
     require(re.fullmatch('[a-f0-9]{32}', folder.name) and not folder.is_symlink(), 'wrong_capture_session')
     summary = _decode_json(_read(folder, 'external-stream/host-ingress/recording-summary.json'))
@@ -79,7 +96,8 @@ def read_window(folder, plan, proof, reference, background_rgb):
             rows.append(row)
     require(len(rows) == 2 and [[r['frameId'], r['nearFrameId']] for r in rows] == proof['ids'],
             'wrong_frame_pair')
-    info = dict(folder=folder, plan=plan, proof=proof, frames=summary['frames'], bindings=bindings)
+    info = dict(folder=folder, plan=plan, proof=proof, frames=summary['frames'], bindings=bindings,
+                decoded=_decoded)
     window = wo.observe_window(info, rows, _decode, reference, background_rgb)
     wo.coordinates(window, reference)
     require(len({h for row in window['rows'] for h in row['hashes']}) == 4, 'reused_frame')
@@ -180,10 +198,13 @@ class WristObserver:
 
         before = boundary('before')
 
-        def select(_, row):
+        decoded = {}
+
+        def select(side, row):
             if not usable(row, before['t'], row['decidedAt'], .69, .69):
                 return
             ids.append([row['frameId'], row['nearFrameId']])
+            decoded[row['frameId']] = (side, row['imageSha256'])
             if len(ids) == 2:
                 stop.set()
 
@@ -192,7 +213,7 @@ class WristObserver:
         after = boundary('after')
         require(len(ids) == 2, 'missing_fresh_pair')
         proof = dict(before=before, after=after, boot=boot, cameraBoot=camera, ids=ids, error=None)
-        return read_window(self.folder, self.plan, proof, self.reference, self.background)
+        return read_window(self.folder, self.plan, proof, self.reference, self.background, _decoded=decoded)
 
     def observe_after_a550(self, registration, *, scene_check):
         """실제 수집 근거가 있을 때만 기존 판정기로 연결한다. 장면 확인을 추정하지 않는다."""

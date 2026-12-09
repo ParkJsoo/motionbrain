@@ -44,6 +44,7 @@ class IdleTimingTests(unittest.TestCase):
                         nearIdentitySha256=plan_digest(dict(camera='gripper',
                             timestampSemantics='first_dma_buffer', observationPolicy=POLICY)))
         ext = self.ref['external']
+        ext.update(videoRotationAngle=0, videoMirrored=False)
         self.plan = dict(external=ext, controllerUrl='http://controller.invalid', gripperUrl='http://cam.invalid',
                          controllerBootId=self.device.boot, gripperBootId=self.camera.boot,
                          helper=str(self.image), helperSha256=digest, maxAge=.69, maxSkew=.69, seconds=5,
@@ -61,8 +62,8 @@ class IdleTimingTests(unittest.TestCase):
         self.enterContext(patch.object(idle.capture, 'load_policy', return_value=self.policy))
         self.enterContext(patch.object(idle.wo, 'load_policy', return_value=self.policy))
         self.enterContext(patch.object(idle.wo, '_background', return_value=[[1., 0, 0]]*3))
-        self.enterContext(patch.object(idle.capture, 'side_image', side_effect=lambda root, f, ext:
-                                       Image.new('RGB', (1920, 1080), (f['frameIndex']+1, 50, 50))))
+        self.decode = self.enterContext(patch.object(idle.capture, 'decode', side_effect=lambda data, size, digest:
+                                        data * (size // 4)))
         self.capture = self.enterContext(patch.object(idle.capture, 'capture', side_effect=self.frames))
 
     def observer(self):
@@ -115,6 +116,16 @@ class IdleTimingTests(unittest.TestCase):
                 frame = dict(frameId=f'{session}:{i}', frameIndex=i, imageFile=f'frame-{i:04d}.bgra.lzbitmap',
                              metadataFile=f'frame-{i:04d}.json', sourceEarliest=begin, sourceLatest=begin+.01,
                              stdoutReadAt=begin+.02)
+                side = Image.new('RGBA', (1920, 1080), (i+1, 50, 50, 255))
+                pixels = side.tobytes('raw', 'BGRA')
+                frame.update(width=1920, height=1080, rawByteLength=len(pixels),
+                             imageSha256=sha256(pixels[:4]).hexdigest(), pixelSha256=sha256(pixels).hexdigest())
+                metadata = dict(plan['external'], sourceFrameId=frame['frameId'], sessionId=session,
+                                imageSha256=frame['imageSha256'], pixelSha256=frame['pixelSha256'])
+                raw = json.dumps(metadata).encode()
+                frame['metadataSha256'] = sha256(raw).hexdigest()
+                (stream.root.parent/frame['metadataFile']).write_bytes(raw)
+                (stream.root.parent/frame['imageFile']).write_bytes(pixels[:4])
                 frames.append(frame)
                 stream.write_json(f'{i:04d}.json', frame)
                 self.clock.sleep(.01)
@@ -123,7 +134,7 @@ class IdleTimingTests(unittest.TestCase):
                            availableAt=frame['stdoutReadAt']), nearClock=dict(sourceEarliest=begin,
                            sourceLatest=record['sourceLatest'], availableAt=record['persistedAt']))
                 log.write(json.dumps(row)+'\n')
-                on_decoded_side(None, row)
+                on_decoded_side(side, dict(row, imageSha256=frame['imageSha256']))
         self.assertTrue(stopping.is_set())
         source.close()
         stream.write_json('recording-summary.json', dict(status='partial', terminalStatus='partial', reason=None,
@@ -142,6 +153,7 @@ class IdleTimingTests(unittest.TestCase):
 
     def test_read_only_originals_and_once(self):
         obs, _, result = self.run_probe()
+        self.assertEqual(self.decode.call_count, 2)  # 저장 후 원본 재검산만 두 번 해독한다.
         self.assertTrue(result['fresh'])
         self.assertEqual(len(result['ageSeconds']), 2)
         self.assertAlmostEqual(result['ageSeconds'][0], .175)
@@ -152,6 +164,31 @@ class IdleTimingTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             obs.measure_once()
         self.assertEqual(self.capture.call_count, 1)
+
+    def test_live_reuse_rejects_changed_pixels_and_files(self):
+        for fault in ('pixels', 'binding', 'metadata', 'image'):
+            with self.subTest(fault=fault):
+                self.store = ArtifactStore(self.root/fault)
+                obs = self.observer()
+
+                def changed(*args, on_decoded_side, **kwargs):
+                    def submit(side, row):
+                        if fault == 'binding':
+                            row['imageSha256'] = '0'*64
+                        on_decoded_side(side, row)
+                        if fault == 'pixels':
+                            side.putpixel((0, 0), (0, 0, 0, 0))
+                    self.frames(*args, on_decoded_side=submit, **kwargs)
+                    if fault in ('metadata', 'image'):
+                        ext = '.json' if fault == 'metadata' else '.bgra.lzbitmap'
+                        (obs.folder/'external-stream'/('frame-0000'+ext)).write_bytes(b'changed')
+
+                self.capture.side_effect = changed
+                with self.assertRaises(ValueError):
+                    obs.measure_once()
+                self.assertFalse((self.store.root/idle.RESULT).exists())
+                self.assertEqual(self.requests[-2:], ['/status', '/collection_status'])
+        self.decode.assert_not_called()
 
     def test_closure_and_final_read_count_at_boundary(self):
         self.delay = .514
