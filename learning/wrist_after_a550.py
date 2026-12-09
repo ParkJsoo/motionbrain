@@ -113,6 +113,19 @@ def _predict(window, model):
     return votes
 
 
+def window_freshness(window, at):
+    """마지막 OFF 응답 뒤, 두 쌍 모두에 보수적인 호스트 시간 경계를 적용한다."""
+    rows = window['rows']
+    require(len(rows) == 2, 'wrong_frame_pair')
+    ages, skews = [], []
+    for row in rows:
+        a, b = row['extClock'], row['nearClock']
+        ages.append(at-min(a['sourceEarliest'], b['sourceEarliest']))
+        skews.append(max(a['sourceLatest']-b['sourceEarliest'], b['sourceLatest']-a['sourceEarliest']))
+    return dict(ageSeconds=ages, skewSeconds=skews, fresh=all(
+        usable(row, window['proof']['before']['t'], at, .69, .69) for row in rows))
+
+
 def _evaluate(reg, fetch):
     """최초 판정과 재검산이 같은 순서로 근거를 소비한다. 저장 시각과 판정 시각은 별개다."""
     result = dict(decision='hold', controlEligible=False, trainingEligible=False, evaluationEligible=False,
@@ -153,10 +166,9 @@ def _evaluate(reg, fetch):
         at = fetch('decidedAt')
         require(number(at) and number(check_at) and received <= check_at <= final['sampledAt'] <= at,
                 'clock_regressed')
-        result.update(decidedAt=at, cursor=cursor, ageSeconds=[
-            at-min(r['extClock']['sourceEarliest'], r['nearClock']['sourceEarliest']) for r in window['rows']])
-        require(all(usable(row, window['proof']['before']['t'], at, .69, .69) for row in window['rows']),
-                'expired_at_decision')
+        timing = window_freshness(window, at)
+        result.update(decidedAt=at, cursor=cursor, ageSeconds=timing['ageSeconds'])
+        require(timing['fresh'], 'expired_at_decision')
         result['votes'] = votes
         if all(v['candidate'] for v in votes.values()):
             result.update(decision='candidate', reason='both_methods_agree')
@@ -170,6 +182,7 @@ def _evaluate(reg, fetch):
 def observe_once(store, registration, *, ring, read_state, capture_window, clock=time):
     """기본 수집기와 같은 저장소·단조 시계로 한 번만 판정한다.
 
+    ring은 보존 원장 또는 시도 선점 후에만 호출할 읽기 전용 원장 조회 함수다.
     read_state()는 새 IDLE 원본 status, 같은 호스트의 확인 시각 sampledAt,
     cameraBoot, sceneVerified, intervention을 반환한다.
     capture_window()는 observe_window로 원본을 판독한 새 정지 구간을 반환한다.
@@ -180,7 +193,8 @@ def observe_once(store, registration, *, ring, read_state, capture_window, clock
     claim = store.write_json(CLAIM, dict(schema=SCHEMA, registration=registration))
     inputs = {}
     files = {'report': 'report.json', 'intent': 'trial-001-intent.json'}
-    sources = dict(initial=read_state, final=read_state, window=capture_window, ring=lambda: ring)
+    sources = dict(initial=read_state, final=read_state, window=capture_window,
+                   ring=ring if callable(ring) else lambda: ring)
 
     def fetch(name):
         if name in files:
