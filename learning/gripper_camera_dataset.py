@@ -53,6 +53,8 @@ def read_frame(root, name, session_id):
         require(all(k in intent and intent[k] == metadata[k] for k in (
             'sessionId','hostClockId','clockDomain','requestStartedAt','transport','port','baudRate',
             'hardwareMac','identityRequest','identityReply','uartRequest','retry')), 'gripper_uart_intent_changed')
+        require(all((k in intent) == (k in metadata) and intent.get(k) == metadata.get(k)
+                    for k in ('retainedPty','ptyBaudRate')), 'gripper_uart_intent_changed')
     else:
         boot, requested, captured = _http_source(metadata)
     require(len(body) <= 2_000_000, 'gripper_image_size')

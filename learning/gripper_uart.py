@@ -1,6 +1,9 @@
 """Nonce-bound, single-request JPEG acquisition from the gripper camera UART."""
+import copy
+import os
 import re
 import secrets
+import stat
 import time
 import zlib
 from pathlib import Path
@@ -9,6 +12,7 @@ from learning.manual_collection_dataset import require
 
 
 BAUD = 460800
+PTY_BAUD = 9600
 TRANSPORT = 'uart_mb1'
 MAX_JPEG = 32768
 MAX_HEADER = 192
@@ -16,14 +20,25 @@ HEX32 = r'[0-9a-f]{32}'
 MAC = r'[0-9a-f]{12}'
 UINT = r'(?:0|[1-9][0-9]{0,18})'
 FRAME = re.compile(rf'MB1 F ({HEX32}) ({HEX32}) ({UINT}) ({UINT}) ({UINT}) ([0-3]) ({UINT}) ([0-9a-f]{{8}})\n')
+PTY_PATH = re.compile(r'/dev/(?:ttys[0-9]+|pts/[0-9]+)')
 
 
-def check_config(config):
-    require(isinstance(config, dict) and set(config) == {'port', 'hardwareMac'}
+def check_config(config, *, boot=None):
+    require(isinstance(config, dict) and set(config) in (
+                {'port', 'hardwareMac'}, {'port', 'hardwareMac', 'retainedPty'})
             and isinstance(config['port'], str) and config['port'].startswith('/dev/') and Path(config['port']).name != 'dev'
             and '..' not in Path(config['port']).parts and not any(c.isspace() for c in config['port'])
             and isinstance(config['hardwareMac'], str) and re.fullmatch(MAC, config['hardwareMac']),
             'invalid_gripper_serial_config')
+    if 'retainedPty' in config:
+        pty = config['retainedPty']
+        require(isinstance(boot, str) and re.fullmatch(HEX32, boot),
+                'retained_gripper_camera_boot_required')
+        require(isinstance(pty, dict) and set(pty) == {'path','device','boot'}
+                and isinstance(pty['path'], str) and PTY_PATH.fullmatch(pty['path'])
+                and type(pty['device']) is int and pty['device'] > 0
+                and pty['boot'] == boot
+                and not PTY_PATH.fullmatch(config['port']), 'invalid_retained_gripper_pty')
 
 
 def identity_fields(receipt):
@@ -52,15 +67,19 @@ def verify_frame(receipt, jpeg):
     require(receipt['transport'] == TRANSPORT and receipt['retry'] is False
             and receipt['baudRate'] == BAUD, 'gripper_uart_transport')
     boot, requested, captured, age, size, crc = frame_fields(receipt)
+    if 'retainedPty' in receipt or 'ptyBaudRate' in receipt:
+        require('retainedPty' in receipt and receipt.get('ptyBaudRate') == PTY_BAUD,
+                'gripper_uart_pty_transport')
+        check_config({k:receipt[k] for k in ('port','hardwareMac','retainedPty')}, boot=boot)
     prefix = receipt['uartHeader'].rsplit(' ', 1)[0].encode('ascii')
     require(len(jpeg) == size and format(zlib.crc32(jpeg, zlib.crc32(prefix)), '08x') == crc,
             'gripper_uart_frame_integrity')
     return boot, requested, captured, age
 
 
-def _open(port):
+def _open(port, *, baud=BAUD):
     import serial
-    device = serial.Serial(port=None, baudrate=BAUD, timeout=.1, write_timeout=.1, exclusive=True,
+    device = serial.Serial(port=None, baudrate=baud, timeout=.1, write_timeout=.1, exclusive=True,
                            bytesize=8, parity='N', stopbits=1, xonxoff=False, rtscts=False, dsrdtr=False)
     device.dtr = False
     device.rts = False
@@ -76,9 +95,10 @@ def _open(port):
 class GripperUart:
     """One exclusive handle is retained across observation-store rotation."""
     def __init__(self, config, boot, *, clock=time, open_device=_open):
-        check_config(config)
+        check_config(config, boot=boot)
         require(isinstance(boot, str) and re.fullmatch(HEX32, boot), 'camera_boot_binding_required')
         self.port, self.mac, self.boot = config['port'], config['hardwareMac'], boot
+        self.pty = dict(config['retainedPty']) if 'retainedPty' in config else None
         self.clock, self.open_device = clock, open_device
         self.device = self.identity = None
         self.sequence = 0
@@ -119,9 +139,26 @@ class GripperUart:
         if self.identity is None:
             try:
                 self._remaining(deadline)
-                self.device = self.open_device(self.port)
+                if self.pty is None:
+                    self.device = self.open_device(self.port)
+                else:
+                    # Check the OS slave node before opening it. Verify the opened
+                    # descriptor again before sending the identification challenge.
+                    path = self.pty['path']
+                    node = os.lstat(path)
+                    require(stat.S_ISCHR(node.st_mode) and node.st_rdev == self.pty['device'],
+                            'retained_gripper_pty_changed')
+                    self.device = self.open_device(path, baud=PTY_BAUD)
+                    fd = self.device.fileno()
+                    opened = os.fstat(fd)
+                    require(stat.S_ISCHR(opened.st_mode) and opened.st_rdev == node.st_rdev
+                            and os.isatty(fd) and os.ttyname(fd) == path,
+                            'retained_gripper_pty_changed')
                 request = f'MB1 I {secrets.token_hex(16)}\n'
                 self.identity = dict(identityRequest=request, hardwareMac=self.mac)
+                if self.pty is not None:
+                    self.identity.update(port=self.port, baudRate=BAUD,
+                                         retainedPty=self.pty.copy(), ptyBaudRate=PTY_BAUD)
                 self._send(request, deadline)
                 reply, tail = self._header(deadline, self.identity)
                 self.identity['identityReply'] = reply
@@ -131,14 +168,14 @@ class GripperUart:
             except BaseException:
                 self.close()
                 raise
-        return dict(self.identity)
+        return copy.deepcopy(self.identity)
 
     def intent(self):
         require(self.identity is not None and not self.closed, 'gripper_uart_not_identified')
         require(self.sequence < 2**64-1, 'gripper_uart_sequence_exhausted')
         _, epoch = identity_fields(self.identity)
         self.sequence += 1
-        return dict(self.identity, transport=TRANSPORT, baudRate=BAUD, port=self.port,
+        return dict(copy.deepcopy(self.identity), transport=TRANSPORT, baudRate=BAUD, port=self.port,
                     uartRequest=f'MB1 C {epoch}{self.sequence:016x} {self.boot}\n')
 
     def capture(self, receipt, deadline):

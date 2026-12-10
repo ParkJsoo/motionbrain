@@ -1,12 +1,16 @@
 """Exercise the wired source using an in-memory endpoint at the camera boundary."""
 import io
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import json
 import multiprocessing
+import os
 from pathlib import Path
+import select
 import tempfile
+import threading
 import time
+import tty
 import unittest
 from unittest.mock import Mock, patch
 import zlib
@@ -17,7 +21,7 @@ from learning.artifacts import ArtifactStore
 from learning.dual_view_capture import capture, gripper_image
 from learning.grasp_observation import GripperObservationSource
 from learning.gripper_camera_dataset import read_frame
-from learning.gripper_uart import BAUD, GripperUart, _open
+from learning.gripper_uart import BAUD, PTY_BAUD, GripperUart, _open
 from tests.test_grasp_observation import BOOT, Clock, SCENE
 
 
@@ -142,12 +146,12 @@ class UartTests(unittest.TestCase):
                     source.capture(deadline=52.)
         self.assertEqual([w.split()[1] for w in self.camera.writes],[b'I',b'I'])
 
-    def test_normal_capture_selects_wired_source_without_http(self):
+    def capture_once(self, config):
         helper = self.root/'helper'
         helper.write_bytes(b'test')
         plan = dict(seconds=2,external={'deviceUniqueId':'id','viewConfigurationId':'test'},
                     helper=str(helper),helperSha256=hashlib.sha256(b'test').hexdigest(),
-                    gripperBootId=BOOT,gripperSerial=CONFIG,scene=SCENE,maxAge=.69,maxSkew=.69)
+                    gripperBootId=BOOT,gripperSerial=config,scene=SCENE,maxAge=.69,maxSkew=.69)
         recorder = Mock(lock=nullcontext())
         now = time.monotonic()
         recorder.frames = [dict(frameId='session:1',frameIndex=1,sourceEarliest=now,sourceLatest=now,
@@ -157,22 +161,144 @@ class UartTests(unittest.TestCase):
         stop = ctx.Event()
         run = self.root/'normal'
         run.mkdir()
-        wire = GripperUart(CONFIG,BOOT,open_device=lambda p:self.camera)
-        with patch('learning.dual_view_capture.GripperUart',return_value=wire) as build, \
-                patch('learning.dual_view_capture.ActionRecorder',return_value=recorder), \
+        with patch('learning.dual_view_capture.ActionRecorder',return_value=recorder), \
                 patch('learning.dual_view_capture.side_image',return_value=Image.new('RGB',(32,24))), \
                 patch('learning.dual_view_capture.load_policy') as load, \
                 patch('urllib.request.build_opener',side_effect=AssertionError('unexpected HTTP')):
             load.return_value.predict.return_value = dict(action='hold')
             capture(plan,run,'session',stop,ctx.Array('c',8192),allow_observation_stop=True,
                     on_decoded_side=lambda image,row:stop.set())
-        build.assert_called_once_with(CONFIG,BOOT)
         actual_near = load.return_value.predict.call_args.args[1]
         self.assertEqual(actual_near.size,(320,240))
         vote = json.loads((run/'decisions.jsonl').read_bytes())
         self.assertEqual(vote['nearFrameId'],f'{BOOT}:202124')
         self.assertEqual([w.split()[1] for w in self.camera.writes],[b'I',b'C'])
+        return run/'gripper'/'capture-0001'
+
+    def test_normal_capture_selects_wired_source_without_http(self):
+        wire = GripperUart(CONFIG,BOOT,open_device=lambda p:self.camera)
+        with patch('learning.dual_view_capture.GripperUart',return_value=wire) as build:
+            self.capture_once(CONFIG)
+        build.assert_called_once_with(CONFIG,BOOT)
         self.assertEqual(self.camera.close_count,1)
+
+    @contextmanager
+    def relay(self, *, disconnect_on_capture=False):
+        master, slave = os.openpty()
+        tty.setraw(slave)
+        pty = dict(path=os.ttyname(slave),device=os.fstat(slave).st_rdev,boot=BOOT)
+        stopped = threading.Event()
+        errors = []
+
+        def serve():
+            line = bytearray()
+            try:
+                while not stopped.is_set():
+                    if not select.select([master],[],[],.02)[0]:
+                        continue
+                    chunk = os.read(master,128)
+                    if not chunk:
+                        return
+                    line.extend(chunk)
+                    if not line.endswith(b'\n'):
+                        continue
+                    self.camera.write(bytes(line))
+                    if disconnect_on_capture and line.startswith(b'MB1 C '):
+                        return
+                    view = memoryview(bytes(self.camera.buffer))
+                    self.camera.buffer.clear()
+                    while view:
+                        view = view[os.write(master,view):]
+                    line.clear()
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                os.close(master)
+
+        worker = threading.Thread(target=serve,daemon=True)
+        worker.start()
+        try:
+            yield pty
+        finally:
+            stopped.set()
+            worker.join(2.)
+            os.close(slave)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors,[])
+
+    def test_normal_capture_through_retained_pty_and_replay_after_close(self):
+        with self.relay() as pty:
+            folder = self.capture_once(dict(CONFIG,retainedPty=pty))
+        frame, receipt, boot = read_frame(folder,'frame','session')
+        self.assertEqual((frame['frameId'],boot),(f'{BOOT}:202124',BOOT))
+        self.assertEqual((receipt['port'],receipt['baudRate']),(CONFIG['port'],BAUD))
+        self.assertEqual((receipt['retainedPty'],receipt['ptyBaudRate']),(pty,PTY_BAUD))
+        self.assertEqual((folder/'esp32-frame.jpg').read_bytes(),self.camera.jpeg)
+        path = folder/'esp32-frame.json'
+        changed = dict(receipt,retainedPty=dict(pty,device=pty['device']+1))
+        path.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ValueError,'intent_changed'):
+            read_frame(folder,'frame','session')
+        path.write_text(json.dumps({k:v for k,v in receipt.items() if k not in ('retainedPty','ptyBaudRate')}))
+        with self.assertRaisesRegex(ValueError,'intent_changed'):
+            read_frame(folder,'frame','session')
+
+    def test_retained_binding_checked_before_open_and_again_on_fd(self):
+        with self.relay() as pty:
+            for invalid in (dict(pty,path=CONFIG['port']),dict(pty,boot='b'*32),
+                            dict(pty,device=True),dict(pty,path='/dev/pts/../ttyUSB0')):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError,'invalid_retained'):
+                    GripperUart(dict(CONFIG,retainedPty=invalid),BOOT,open_device=self.opened)
+            wrong = dict(pty,device=pty['device']+1)
+            source = GripperUart(dict(CONFIG,retainedPty=wrong),BOOT,open_device=self.opened)
+            with self.assertRaisesRegex(ValueError,'retained_gripper_pty_changed'):
+                source.start(time.monotonic()+1)
+            self.opened.assert_not_called()
+
+            with tempfile.TemporaryFile() as unrelated:
+                swapped = Mock()
+                swapped.fileno.return_value = unrelated.fileno()
+                opener=Mock(return_value=swapped)
+                source = GripperUart(dict(CONFIG,retainedPty=pty),BOOT,open_device=opener)
+                with self.assertRaisesRegex(ValueError,'retained_gripper_pty_changed'):
+                    source.start(time.monotonic()+1)
+                opener.assert_called_once_with(pty['path'],baud=PTY_BAUD)
+                swapped.write.assert_not_called()
+                swapped.close.assert_called_once()
+
+    def test_plan_only_requires_confirmed_boot_for_retained_pty(self):
+        from tools.run_dual_view_policy import main
+        helper = self.root/'helper'
+        helper.write_bytes(b'test')
+        plan = dict(profiles={},helper=str(helper),helperSha256=hashlib.sha256(b'test').hexdigest(),
+                    seconds=2,maxActions=1,maxAge=.69,maxSkew=.69)
+        pty = dict(path='/dev/ttys001',device=123,boot=BOOT)
+        path = self.root/'plan.json'
+        with patch('tools.run_dual_view_policy.load_policy',return_value=Mock(labels=[])) as load, \
+                redirect_stdout(io.StringIO()):
+            for fields in ({}, {'gripperBootId':None}):
+                with self.subTest(fields=fields):
+                    path.write_text(json.dumps(dict(plan,gripperSerial=dict(CONFIG,retainedPty=pty),**fields)))
+                    with self.assertRaisesRegex(ValueError,'retained_gripper_camera_boot_required'):
+                        main(['--plan',str(path)])
+            load.assert_not_called()
+            path.write_text(json.dumps(dict(plan,gripperSerial=CONFIG)))
+            self.assertEqual(main(['--plan',str(path)]),0)
+            path.write_text(json.dumps(dict(plan,gripperSerial=dict(CONFIG,retainedPty=pty),gripperBootId=BOOT)))
+            self.assertEqual(main(['--plan',str(path)]),0)
+
+    def test_relay_interruption_stops_one_capture_and_archives_failure(self):
+        with self.relay(disconnect_on_capture=True) as pty:
+            wire = GripperUart(dict(CONFIG,retainedPty=pty),BOOT)
+            source = GripperObservationSource(None,'trial',BOOT,SCENE,ArtifactStore(self.root/'interrupted'),uart=wire)
+            source.start(deadline=time.monotonic()+1)
+            with self.assertRaises((OSError,TimeoutError)):
+                source.capture(deadline=time.monotonic()+1)
+            with self.assertRaisesRegex(ValueError,'not_active'):
+                source.capture(deadline=time.monotonic()+1)
+            self.assertTrue(wire.closed)
+            self.assertTrue((source.store.root/'capture-0001/capture-failure.json').is_file())
+        self.assertEqual([w.split()[1] for w in self.camera.writes],[b'I',b'C'])
 
     def test_reject_corruption_partial_stale_and_timeout_without_resubmission(self):
         for name in ('crc','header_tamper','truncated','old_nonce','reboot','stale','timeout'):

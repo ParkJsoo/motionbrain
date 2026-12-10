@@ -182,7 +182,7 @@ def main(argv=None):
         raise ValueError('invalid_async_action_lookup')
     if 'gripperSerial' in p:
         from learning.gripper_uart import check_config
-        check_config(p['gripperSerial'])
+        check_config(p['gripperSerial'], boot=p.get('gripperBootId'))
     # Camera votes can arrive between controller lookups. Keep the controller
     # polling cadence when checking an ACK-aligned wired pair more frequently.
     fast_feedback = async_lookup and (short_joint == 'wrist' or
