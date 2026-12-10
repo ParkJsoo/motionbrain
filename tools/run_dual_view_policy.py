@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run a finite two-camera policy session on the selected capture volume."""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import argparse
 import hashlib
 import json
@@ -100,6 +100,53 @@ def capture_parent(plan):
             os.close(fd)
     else:
         raise ValueError('invalid_capture_storage')
+
+
+class _CaptureStop:
+    """One parent writes the stop byte. The collector only reads it."""
+    def __init__(self, context):
+        self._flag = context.RawValue('B', 0)
+
+    def set(self):
+        self._flag.value = 1
+
+    def is_set(self):
+        return self._flag.value != 0
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(.005, left))
+        return True
+
+
+def _stop_capture(child):
+    """Return a failure reason when the collector failed or needed a signal."""
+    if child.pid is None:
+        return None
+    # Allow an in-flight frame and the recorder's normal finalization to finish.
+    child.join(timeout=10)
+    if not child.is_alive():
+        return 'capture_process_failed' if child.exitcode != 0 else None
+    child.terminate()
+    child.join(timeout=1)
+    if not child.is_alive():
+        return 'capture_terminated'
+    child.kill()
+    child.join(timeout=1)
+    return 'capture_unreaped' if child.is_alive() else 'capture_killed'
+
+
+def _stop_viewer(viewer):
+    viewer.terminate()
+    try:
+        viewer.wait(timeout=6)
+    except subprocess.TimeoutExpired:
+        viewer.kill()
+        viewer.wait(timeout=2)
 
 
 def main(argv=None):
@@ -232,7 +279,7 @@ def main(argv=None):
         root.mkdir(mode=0o700)
         (root/'plan.json').write_bytes(raw)
         print(root, flush=True)
-        stop = ctx.Event()
+        stop = _CaptureStop(ctx)
         use_response = 'responsePolicy' in p
         close_context = ctx.Array('c', 8192) if use_response else None
         active_context = ctx.Array('c', 8192) if use_response else None
@@ -282,8 +329,9 @@ def main(argv=None):
                     viewer_log.close()
             child.start()
             if args.observe:
-                child.join()
-                outcome = 'observation_failed' if args.allow_observation_stop and child.exitcode != 0 else 'observation_finished'
+                # Allow the full requested recording plus camera startup and recorder teardown.
+                child.join(timeout=p['seconds'] + 30)
+                outcome = 'observation_timeout' if child.is_alive() else 'observation_finished'
             else:
                 measurement_status = None
                 until = time.monotonic()+20
@@ -340,23 +388,22 @@ def main(argv=None):
             if outcome == 'observe_after_lift':
                 # Retain fresh OFF observations for scoring without issuing further commands.
                 child.join(timeout=3)
-            print(outcome, flush=True)
             viewer_failed = viewer is not None and viewer.poll() is not None
         finally:
-            stop.set()
-            if child.pid is not None:
-                child.join()
-            if viewer is not None:
-                viewer.terminate()
-                try:
-                    viewer.wait(timeout=6)
-                except subprocess.TimeoutExpired:
-                    viewer.kill()
-                    viewer.wait()
-            if executor:
-                executor.close()
-            signal.signal(signal.SIGTERM, previous)
-        return int(child.exitcode != 0 or viewer_failed or
+            with ExitStack() as cleanup:
+                cleanup.callback(signal.signal, signal.SIGTERM, previous)
+                if executor is not None:
+                    cleanup.callback(executor.close)
+                if viewer is not None:
+                    cleanup.callback(_stop_viewer, viewer)
+                stop.set()
+                capture_failure = _stop_capture(child)
+        if capture_failure == 'capture_process_failed' and args.observe:
+            outcome = 'observation_failed'
+        elif capture_failure is not None:
+            outcome = capture_failure
+        print(outcome, flush=True)
+        return int(viewer_failed or
                    (args.execute and args.measure_shoulder_entry and outcome != 'measured_in_close_range') or
                    (args.execute and short_joint and outcome != short_measured) or
                    outcome not in ('action_budget', 'hold_or_uncommissioned', 'observation_finished', 'observe_after_lift',

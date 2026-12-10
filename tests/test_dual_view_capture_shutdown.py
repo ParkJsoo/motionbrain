@@ -1,0 +1,146 @@
+from contextlib import nullcontext, redirect_stdout
+import hashlib
+import io
+import json
+import multiprocessing
+from pathlib import Path
+import signal
+import tempfile
+from threading import Thread
+import time
+import unittest
+from unittest.mock import Mock, call, patch
+
+from tools import run_dual_view_policy as runner
+
+
+def _capture_waiter(stop, reply):
+    with reply:
+        reply.send(stop.wait(.005))
+        reply.send(stop.wait(30))
+
+
+class CaptureStopTests(unittest.TestCase):
+    def test_stop_after_live_or_killed_waiter(self):
+        for kill_waiter in (False, True):
+            with self.subTest(kill_waiter=kill_waiter):
+                ctx = multiprocessing.get_context('spawn')
+                stop = runner._CaptureStop(ctx)
+                receive, send = ctx.Pipe(duplex=False)
+                child = ctx.Process(target=_capture_waiter, args=(stop, send))
+                child.start()
+                send.close()
+                try:
+                    self.assertTrue(receive.poll(5))
+                    self.assertIs(receive.recv(), False)
+                    if kill_waiter:
+                        # Kill while the next wait is outstanding.
+                        time.sleep(.05)
+                        child.kill()
+                        child.join(timeout=3)
+                        self.assertFalse(child.is_alive())
+                    # Even a broken stop signal cannot hang the regression suite.
+                    setter = Thread(target=stop.set, daemon=True)
+                    setter.start()
+                    setter.join(timeout=2)
+                    self.assertFalse(setter.is_alive())
+                    self.assertTrue(stop.is_set())
+                    if kill_waiter:
+                        self.assertEqual(runner._stop_capture(child), 'capture_process_failed')
+                    else:
+                        self.assertTrue(receive.poll(2))
+                        self.assertIs(receive.recv(), True)
+                        self.assertIsNone(runner._stop_capture(child))
+                finally:
+                    receive.close()
+                    if child.is_alive():
+                        child.kill()
+                        child.join(timeout=3)
+                    child.close()
+
+
+class CaptureShutdownTests(unittest.TestCase):
+    def test_shutdown_escalates_only_as_needed_and_always_bounds_join(self):
+        cases = [
+            ([False], 0, None, []),
+            ([False], 1, 'capture_process_failed', []),
+            ([True, False], 0, 'capture_terminated', [call.terminate(), call.join(timeout=1), call.is_alive()]),
+            ([True, True, False], -9, 'capture_killed', [
+                call.terminate(), call.join(timeout=1), call.is_alive(), call.kill(), call.join(timeout=1), call.is_alive()]),
+            ([True, True, True], None, 'capture_unreaped', [
+                call.terminate(), call.join(timeout=1), call.is_alive(), call.kill(), call.join(timeout=1), call.is_alive()]),
+        ]
+        for alive, exitcode, expected, escalation in cases:
+            with self.subTest(expected=expected):
+                child = Mock(pid=5, exitcode=exitcode)
+                child.is_alive.side_effect = alive
+                self.assertEqual(runner._stop_capture(child), expected)
+                self.assertEqual(child.method_calls, [call.join(timeout=10), call.is_alive(), *escalation])
+        unstarted = Mock(pid=None)
+        self.assertIsNone(runner._stop_capture(unstarted))
+        self.assertEqual(unstarted.method_calls, [])
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        helper = self.root / 'helper'
+        helper.write_bytes(b'test')
+        self.plan = self.root / 'plan.json'
+        self.plan.write_text(json.dumps(dict(
+            profiles={}, helper=str(helper), helperSha256=hashlib.sha256(b'test').hexdigest(),
+            seconds=75, maxActions=1, maxAge=.69, maxSkew=.69,
+            controllerUrl='http://localhost', controllerBootId='0' * 32,
+            external={'viewConfigurationId': 'test'})))
+        self.ctx = Mock()
+        self.child = self.ctx.Process.return_value
+        self.child.pid = 5
+        self.child.exitcode = 0
+        self.output = io.StringIO()
+        self.enterContext(patch.object(runner.multiprocessing, 'get_context', return_value=self.ctx))
+        self.enterContext(patch.object(runner, 'load_policy', return_value=Mock(labels=[])))
+        self.enterContext(patch.object(runner, 'capture_parent', return_value=nullcontext(self.root)))
+        self.enterContext(redirect_stdout(self.output))
+
+    def test_observation_waits_for_full_plan_and_finishes(self):
+        self.child.is_alive.side_effect = [False, False]
+        self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 0)
+        self.assertEqual(self.child.join.call_args_list, [call(timeout=105), call(timeout=10)])
+        self.ctx.RawValue.assert_called_once_with('B', 0)
+        self.assertEqual(self.ctx.RawValue.return_value.value, 1)
+        self.child.terminate.assert_not_called()
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_finished')
+
+    def test_observation_timeout_is_failure_even_if_stop_succeeds(self):
+        self.child.is_alive.side_effect = [True, False]
+        self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_timeout')
+
+    def test_nonzero_capture_exit_is_observation_failure_without_stop_file(self):
+        self.child.is_alive.side_effect = [False, False]
+        self.child.exitcode = 1
+        self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
+
+    def test_forced_capture_overrides_action_success_and_releases_executor(self):
+        self.child.is_alive.side_effect = [False, True, False]
+        digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
+        handler = signal.getsignal(signal.SIGTERM)
+        with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
+                patch.object(runner, 'Catalog', return_value=Mock(profiles={'test': {}})), \
+                patch.object(runner, 'BoundedActionHTTP') as transport, \
+                patch.object(runner, 'IdlePose'), patch.object(runner, 'BoundedActionExecutor') as executor, \
+                patch.object(runner, 'run_actions', return_value='action_budget'):
+            transport.return_value.reader.capability.return_value = dict(
+                bootId='0' * 32, enabled=True, active=False, profile='dual_view_timer_v1')
+            exitcode = runner.main(['--plan', str(self.plan), '--execute', '--confirm-plan-sha256', digest])
+        self.assertEqual(exitcode, 1)
+        self.assertEqual(self.ctx.RawValue.return_value.value, 1)
+        self.child.terminate.assert_called_once_with()
+        executor.return_value.close.assert_called_once_with()
+        self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'capture_terminated')
+
+
+if __name__ == '__main__':
+    unittest.main()
