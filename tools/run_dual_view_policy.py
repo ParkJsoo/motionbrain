@@ -224,6 +224,9 @@ def main(argv=None):
     ack_aligned_capture = p.get('ackAlignedGripperCapture', False)
     if type(ack_aligned_capture) is not bool or (ack_aligned_capture and sync_dispatch):
         raise ValueError('invalid_gripper_dispatch_alignment')
+    overlap_pose = p.get('overlapPoseWithCapture', False)
+    if type(overlap_pose) is not bool or (overlap_pose and not ack_aligned_capture):
+        raise ValueError('overlapping_pose_requires_ack_alignment')
     async_lookup = p.get('asyncActionLookup', False)
     if type(async_lookup) is not bool:
         raise ValueError('invalid_async_action_lookup')
@@ -263,6 +266,7 @@ def main(argv=None):
     control = VisualControl(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
+                          overlapPoseWithCapture=overlap_pose,
                           asyncFeedbackIntervalMs=20 if fast_feedback else None,
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
@@ -292,7 +296,10 @@ def main(argv=None):
                                 boundary_margin=boundary_margin)
             angle, checked_at = read_pose()
             on_off_pose(catalog.eligible_at(angle), checked_at)
-        gripper_gate = GripperDispatchGate(ctx.Event(), ctx.Event()) if args.execute and ack_aligned_capture else None
+        gripper_gate = None
+        if args.execute and ack_aligned_capture:
+            paused_at = ctx.RawValue('d', 0.) if overlap_pose else None
+            gripper_gate = GripperDispatchGate(ctx.Event(), ctx.Event(), paused_at=paused_at)
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
@@ -382,7 +389,7 @@ def main(argv=None):
                                                         'elbow/up' if 'developmentPick' in p else None),
                                           lookup_worker=lookup_worker, refresh_expired_dispatch=refresh_expired_dispatch,
                                           on_off_pose=on_off_pose if pose_aware else None, terminal_pick=terminal_pick,
-                                          recover_cancel_reads=recover_cancel_reads)
+                                          recover_cancel_reads=recover_cancel_reads, overlap_pose_with_capture=overlap_pose)
                 if measurement_status is not None and outcome in ('action_budget', 'device_stopped'):
                     outcome = measurement_status
             if outcome == 'observe_after_lift':

@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -346,7 +347,8 @@ class DualViewTest(unittest.TestCase):
     def test_gripper_request_waits_for_release_and_stops_if_session_ends(self):
         for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
-                gate = GripperDispatchGate(threading.Event(), threading.Event())
+                pause_time = SimpleNamespace(value=0.)
+                gate = GripperDispatchGate(threading.Event(), threading.Event(), paused_at=pause_time)
                 stop = threading.Event()
                 gate.request_pause()
                 may_capture = []
@@ -355,6 +357,7 @@ class DualViewTest(unittest.TestCase):
                 child.start()
                 try:
                     self.assertTrue(gate.paused.wait(1.))
+                    self.assertGreater(pause_time.value,0.)
                     self.assertFalse(may_capture)
                     if interrupted:
                         stop.set()
@@ -363,6 +366,7 @@ class DualViewTest(unittest.TestCase):
                     child.join(1.)
                     self.assertEqual(may_capture, [not interrupted])
                     self.assertFalse(gate.paused.is_set())
+                    self.assertEqual(pause_time.value,0.)
                 finally:
                     stop.set()
                     gate.resume()
@@ -424,6 +428,132 @@ class DualViewTest(unittest.TestCase):
                 else:
                     self.assertEqual(outcome,'not_sent')
                     self.assertFalse(ack)
+
+    def test_overlapping_final_get_admits_the_first_pair_after_a_254ms_ack(self):
+        label = 'wrist/down'
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap), tempfile.TemporaryDirectory() as tmp:
+                pause_time = SimpleNamespace(value=0.)
+                gate = GripperDispatchGate(threading.Event(), threading.Event(), paused_at=pause_time)
+                pause_at = 100.43
+
+                class Clock(FakeClock):
+                    def sleep(self, seconds):
+                        super().sleep(seconds)
+                        if gate.requested.is_set() and self.now >= pause_at:
+                            pause_time.value = pause_at
+                            gate.paused.set()
+
+                class Port(VisualPort):
+                    def preflight(self, request):
+                        self.clock.sleep(.26)
+                        return super().preflight(request)
+
+                    def submit(self, request):
+                        self.clock.sleep(.254)
+                        return super().submit(request)
+
+                clock = Clock()
+                port = Port(clock)
+                port.running_reads = 5
+                acknowledged = []
+
+                def off_pose():
+                    if gate.requested.is_set():
+                        clock.sleep(.16)
+                    return 210, clock.monotonic()
+
+                def active(request, _, ack):
+                    if request:
+                        self.assertTrue(gate.paused.is_set())
+                        acknowledged.append(ack)
+
+                def latest():
+                    now = clock.monotonic()
+                    if acknowledged and not gate.requested.is_set() and now >= acknowledged[0]+.18:
+                        return pair(label, acknowledged[0]+.01, 5)
+                    if now >= pause_at:
+                        return dict(pair(label, 100.25, 4), previousPair=pair(label, 100.095, 3))
+                    if now >= 100.25:
+                        return dict(pair(label, 100.095, 3), previousPair=pair(label, 100.015, 2))
+                    return dict(pair(label, 100.015, 2), previousPair=pair(label, 100.005, 1))
+
+                control = VisualControl(latest, .69, .69, clock=clock.monotonic, dispatch_reserve=.4)
+                catalog = Catalog({label: {'command': command(*ACTIONS[label])}})
+                rows = []
+                core = BoundedActionExecutor(Path(tmp)/'actions.db', port, catalog, clock=clock)
+                try:
+                    outcome = run_actions(control, catalog, core, 'a'*32, off_pose, 1, rows.append,
+                        sleep=clock.sleep, gripper_gate=gate, on_active=active, overlap_pose_with_capture=overlap)
+                finally:
+                    core.close()
+                row, = rows
+                self.assertFalse(gate.requested.is_set())
+                self.assertFalse(port.cancels)
+                if not overlap:
+                    self.assertEqual(outcome, 'not_sent')
+                    self.assertEqual(row['finalAdmissionError'], 'insufficient_visual_time_before_submit')
+                    self.assertFalse(port.posts)
+                    continue
+                self.assertEqual(outcome, 'action_budget')
+                self.assertEqual(len(port.posts), 1)
+                self.assertEqual(row['admissionPairs'], [['side-3','near-3'], ['side-4','near-4']])
+                self.assertEqual(row['alignedPoseAdmissions'], [row['admissionPairs']])
+                last_get = row['startPoseChecks'][-1]
+                self.assertLess(last_get['queryStartedAt'], row['gripperPausedAt'])
+                self.assertLessEqual(row['gripperPausedAt'], last_get['offConfirmedAt'])
+                self.assertAlmostEqual(acknowledged[0] - last_get['offConfirmedAt'], .254)
+                self.assertGreaterEqual(row['dispatchVisualRemainingMs'], 400)
+                fresh = next(check for check in row['motionFeedback'] if check['postAckPair'])
+                self.assertEqual(fresh['frames'], ['side-5','near-5'])
+                self.assertLess(fresh['at'], 100.25+.69)
+
+    def test_overlap_rechecks_pose_after_wait_and_preserves_visual_rejection(self):
+        label = 'wrist/down'
+        for case in ('late_pause', 'pose_changed', 'stale_receipt', 'hidden_dissent', 'wrong_menu', 'active'):
+            with self.subTest(case=case):
+                clock = FakeClock()
+                gate = GripperDispatchGate(threading.Event(), threading.Event(), paused_at=SimpleNamespace(value=0.))
+                stamps = []
+
+                def sleep(seconds):
+                    clock.sleep(seconds)
+                    if clock.monotonic() >= 100.04 and gate.requested.is_set():
+                        gate.paused_at.value = 100.04
+                        gate.paused.set()
+
+                def pose():
+                    stamps.append(clock.monotonic())
+                    if len(stamps)==2 and case=='pose_changed':
+                        raise ValueError('pose_candidate_menu_changed')
+                    sleep(.01 if case in ('late_pause','pose_changed') else .09)
+                    return 210, (99.9 if case=='stale_receipt' else clock.monotonic())
+
+                def latest():
+                    stopped = gate.paused.is_set()
+                    menu = 99.1 if stopped and case=='wrong_menu' else 99.
+                    sample = dict(pair(label, 100.01 if stopped else 99.97, int(stopped)+2),
+                                  candidateVerifiedOffAt=menu)
+                    sample['previousPair'] = dict(pair(label,99.95,1), candidateVerifiedOffAt=menu)
+                    if stopped and case=='hidden_dissent':
+                        sample['lastDissent'][label] = 100.
+                    if stopped and case=='active':
+                        sample['activeCommandId'] = 'foreign'
+                    return sample
+
+                control = VisualControl(latest,.69,.69,clock=clock.monotonic)
+                kwargs = dict(gripper_gate=gate,sleep=sleep,candidate_boundary=99.,overlap_pose_with_capture=True)
+                if case=='late_pause':
+                    first,last=control.dispatch_admission(label,99.,pose,**kwargs)
+                    self.assertEqual((first['frameId'],last['frameId']),('side-1','side-3'))
+                    self.assertEqual(len(stamps),2)
+                    self.assertGreaterEqual(stamps[1], gate.paused_at.value)
+                else:
+                    reason = {'pose_changed':'pose_candidate_menu_changed','stale_receipt':'final_pose_receipt_time_unverified',
+                              'hidden_dissent':'visual_start_changed','wrong_menu':'final_admission_expired',
+                              'active':'final_admission_expired'}[case]
+                    with self.assertRaisesRegex(ValueError,reason):
+                        control.dispatch_admission(label,99.,pose,**kwargs)
 
     def test_two_views_must_agree_on_demonstrated_action(self):
         images = [Image.new('RGB', (32, 24), (20*i, 50, 220-20*i)) for i in range(10)]

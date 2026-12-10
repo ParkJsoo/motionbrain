@@ -111,8 +111,9 @@ class Catalog:
 class GripperDispatchGate:
     """Pause between GETs, then let the capture process request its next frame."""
 
-    def __init__(self, requested, paused):
+    def __init__(self, requested, paused, *, paused_at=None):
         self.requested, self.paused = requested, paused
+        self.paused_at = paused_at
 
     def request_pause(self):
         if self.requested.is_set() or self.paused.is_set():
@@ -125,6 +126,10 @@ class GripperDispatchGate:
     def before_capture(self, stopping, until, *, check, clock=time.monotonic):
         check()
         if self.requested.is_set():
+            # Single capture writer. Publish the time between captures before the
+            # event lets the dispatch owner read it.
+            if self.paused_at is not None:
+                self.paused_at.value = clock()
             self.paused.set()
             try:
                 while self.requested.is_set():
@@ -132,6 +137,8 @@ class GripperDispatchGate:
                         return False
                     check()
             finally:
+                if self.paused_at is not None:
+                    self.paused_at.value = 0.
                 self.paused.clear()
             check()
         return not stopping.is_set() and clock() < until
@@ -224,9 +231,21 @@ class VisualControl:
 
     def dispatch_admission(self, label, boundary, verify_pose, *, synchronize=False,
                            gripper_gate=None, sleep=time.sleep, before_aligned_pose=None,
-                           candidate_boundary=None):
+                           candidate_boundary=None, overlap_pose_with_capture=False):
         """Keep the last pose verification next to submit; optionally align it with a new vote."""
+        if type(overlap_pose_with_capture) is not bool or (overlap_pose_with_capture and
+                (gripper_gate is None or gripper_gate.paused_at is None)):
+            raise ValueError('overlapping_pose_requires_timestamped_gripper_gate')
+
+        def checked_pose_time():
+            began = self.clock()
+            _, received = verify_pose()
+            if not finite(received) or not began <= received <= self.clock():
+                raise ValueError('final_pose_receipt_time_unverified')
+            return received
+
         clocks = ('extClock', 'nearClock')
+        reuse_pose = False
         if synchronize or gripper_gate is not None:
             initial = self.latest()
             started = self.clock()
@@ -234,23 +253,44 @@ class VisualControl:
             oldest = min(initial[k]['sourceEarliest'] for k in clocks)
             if gripper_gate is not None:
                 gripper_gate.request_pause()
+            if overlap_pose_with_capture:
+                # Finish the in-flight camera capture and the final OFF GET concurrently.
+                # If the capture is still running on return, verify OFF again once paused.
+                received = checked_pose_time()
+                reuse_pose = gripper_gate.paused.is_set() and before_aligned_pose is None
             # Wait with all outputs OFF, ahead of the final device read. Never extend an
             # active feedback deadline to compensate for device, camera or disk latency.
             while self.clock() < started + self.age:
+                if overlap_pose_with_capture:
+                    # Read the mailbox *after* the event. The capture writer has then
+                    # published its last vote and cannot issue another GET until ACK.
+                    paused = gripper_gate.paused.is_set()
                 sample = self.latest()
                 self._check_dispatch_vote(sample,label,boundary,self.clock(),oldest=oldest)
-                ready = (gripper_gate.paused.is_set() if gripper_gate is not None else
-                         all(sample[k]['sourceEarliest'] > initial[k]['sourceEarliest'] for k in clocks)
-                         and all(sample[k] != initial[k] for k in ('frameId', 'nearFrameId')))
+                if gripper_gate is None:
+                    ready = (all(sample[k]['sourceEarliest'] > initial[k]['sourceEarliest'] for k in clocks)
+                             and all(sample[k] != initial[k] for k in ('frameId', 'nearFrameId')))
+                else:
+                    ready = paused if overlap_pose_with_capture else gripper_gate.paused.is_set()
                 pairs = self.admission(sample, boundary, candidate_boundary=candidate_boundary) if ready else None
                 if pairs:
+                    if overlap_pose_with_capture:
+                        paused_at = gripper_gate.paused_at.value
+                        if not finite(paused_at) or not started <= paused_at <= self.clock():
+                            raise ValueError('gripper_pause_time_unverified')
+                        reuse_pose = reuse_pose and paused_at <= received
                     if before_aligned_pose is not None:
                         before_aligned_pose(pairs)
                     break
+                reuse_pose = False
                 sleep(.01)
             else:
                 raise ValueError('final_admission_expired')
-        verify_pose()
+        if not reuse_pose:
+            if overlap_pose_with_capture:
+                checked_pose_time()
+            else:
+                verify_pose()
         current = self.latest()
         now = self.clock()
         aligned = synchronize or gripper_gate is not None
@@ -307,7 +347,8 @@ class VisualControl:
 
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
-                lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False, recover_cancel_reads=False):
+                lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
+                recover_cancel_reads=False, overlap_pose_with_capture=False):
     """One owner at a time. Each dispatch needs two independent pairs after OFF."""
     close_id = None
     for _ in range(max_actions):
@@ -340,8 +381,12 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         pose_checks = []
 
         def read_start_pose():
+            if overlap_pose_with_capture:
+                query_started = control.clock()
             angle, proved_at = off_pose()
             pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
+            if overlap_pose_with_capture:
+                pose_checks[-1]['queryStartedAt'] = query_started
             return angle, proved_at
 
         def pair_ids(pairs):
@@ -374,9 +419,10 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
                 return angle, proved_at
 
             def verify_dispatch_pose():
-                angle, _ = verify_pose()
+                angle, proved_at = verify_pose()
                 if candidate_menu is not None and candidate_menu != catalog.eligible_at(angle):
                     raise ValueError('pose_candidate_menu_changed')
+                return angle, proved_at
 
             def check_admission():
                 def remember_aligned_pose(pairs):
@@ -385,7 +431,11 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
                 candidate_boundary = final_boundary if on_off_pose is not None else None
                 checked = control.dispatch_admission(label, final_boundary, verify_dispatch_pose,
                     synchronize=sync_dispatch, gripper_gate=gripper_gate, sleep=sleep,
-                    before_aligned_pose=remember_aligned_pose, candidate_boundary=candidate_boundary)
+                    before_aligned_pose=None if overlap_pose_with_capture else remember_aligned_pose,
+                    candidate_boundary=candidate_boundary, overlap_pose_with_capture=overlap_pose_with_capture)
+                if overlap_pose_with_capture:
+                    gate_timing['gripperPausedAt'] = gripper_gate.paused_at.value
+                    remember_aligned_pose(checked)
                 if terminal_pick and any(pair.get('closeCommandId') != close_id for pair in checked):
                     raise ValueError('terminal_pick_context_changed')
                 if side_stop:
