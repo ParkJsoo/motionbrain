@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from learning.artifacts import _read, _decode_json
+from learning.gripper_uart import TRANSPORT, verify_frame
 from learning.manual_collection_dataset import require, digest
 
 
@@ -18,16 +19,7 @@ POLICY = dict(inputRequestMaximumSecondsBeforeCommand=40.,
               exposureSynchronizationVerified=False)
 
 
-def read_frame(root, name, session_id):
-    metadata = _decode_json(_read(root, f'esp32-{name}.json'))
-    body = _read(root, f'esp32-{name}.jpg')
-    require(metadata.get('sessionId') == session_id and metadata.get('hostClockId') == session_id
-            and metadata.get('clockDomain') == 'python_monotonic', 'gripper_host_clock_binding')
-    times = [metadata.get(k) for k in ('requestStartedAt', 'receivedAt', 'persistedAt')]
-    require(all(type(x) in (int, float) and math.isfinite(x) for x in times)
-            and times == sorted(times), 'gripper_receipt_times')
-    require(digest(body) == metadata.get('sha256') and body.startswith(b'\xff\xd8')
-            and body.endswith(b'\xff\xd9'), 'gripper_image_hash')
+def _http_source(metadata):
     headers = {k.lower(): v for k, v in metadata['headers'].items()}
     prefix = 'x-motionbrain-'
     boot = headers.get(prefix+'camera-boot-id', '')
@@ -41,6 +33,28 @@ def read_frame(root, name, session_id):
             and headers.get(prefix+'capture-mode') == 'after_request'
             and headers.get(prefix+'clock-domain') == 'camera_boot_us'
             and headers.get(prefix+'timestamp-semantics') == 'first_dma_buffer', 'gripper_fresh_source_identity')
+    return boot, requested, captured
+
+
+def read_frame(root, name, session_id):
+    metadata = _decode_json(_read(root, f'esp32-{name}.json'))
+    body = _read(root, f'esp32-{name}.jpg')
+    require(metadata.get('sessionId') == session_id and metadata.get('hostClockId') == session_id
+            and metadata.get('clockDomain') == 'python_monotonic', 'gripper_host_clock_binding')
+    times = [metadata.get(k) for k in ('requestStartedAt', 'receivedAt', 'persistedAt')]
+    require(all(type(x) in (int, float) and math.isfinite(x) for x in times)
+            and times == sorted(times), 'gripper_receipt_times')
+    require(digest(body) == metadata.get('sha256') and body.startswith(b'\xff\xd8')
+            and body.endswith(b'\xff\xd9'), 'gripper_image_hash')
+    source = {}
+    if metadata.get('transport') == TRANSPORT:
+        boot, requested, captured, source['sourceAgeUs'] = verify_frame(metadata, body)
+        intent = _decode_json(_read(root, 'capture-intent.json'))
+        require(all(k in intent and intent[k] == metadata[k] for k in (
+            'sessionId','hostClockId','clockDomain','requestStartedAt','transport','port','baudRate',
+            'hardwareMac','identityRequest','identityReply','uartRequest','retry')), 'gripper_uart_intent_changed')
+    else:
+        boot, requested, captured = _http_source(metadata)
     require(len(body) <= 2_000_000, 'gripper_image_size')
     image = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
     require(image is not None and 16 <= image.shape[0] <= 960
@@ -48,7 +62,7 @@ def read_frame(root, name, session_id):
     pixels = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
     return dict(frameId=f'{boot}:{captured}', pixelSha256=digest(pixels.tobytes()),
                 imageSha256=digest(body), width=image.shape[1], height=image.shape[0],
-                capturedUs=int(captured), requestedUs=int(requested)), metadata, boot
+                capturedUs=int(captured), requestedUs=int(requested), **source), metadata, boot
 
 
 def bind_gripper_pair(row, root):

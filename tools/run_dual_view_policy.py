@@ -180,6 +180,14 @@ def main(argv=None):
     async_lookup = p.get('asyncActionLookup', False)
     if type(async_lookup) is not bool:
         raise ValueError('invalid_async_action_lookup')
+    if 'gripperSerial' in p:
+        from learning.gripper_uart import check_config
+        check_config(p['gripperSerial'])
+    # Camera votes can arrive between controller lookups. Keep the controller
+    # polling cadence when checking an ACK-aligned wired pair more frequently.
+    fast_feedback = async_lookup and (short_joint == 'wrist' or
+                                      (ack_aligned_capture and 'gripperSerial' in p))
+    feedback_interval = .02 if fast_feedback else None
     refresh_expired_dispatch = p.get('refreshExpiredDispatch', False)
     if type(refresh_expired_dispatch) is not bool:
         raise ValueError('invalid_dispatch_refresh')
@@ -208,6 +216,7 @@ def main(argv=None):
     control = VisualControl(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
+                          asyncFeedbackIntervalMs=20 if fast_feedback else None,
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
                           demonstrated=sorted(set(policy.labels)),
@@ -255,7 +264,7 @@ def main(argv=None):
                             boundary_margin=boundary_margin)
             pose()
             executor = BoundedActionExecutor(ROOT/'.local'/'dual-view-actions.sqlite', port, catalog, max_polls=200,
-                                             async_feedback_interval=.02 if short_joint == 'wrist' and async_lookup else None)
+                                             async_feedback_interval=feedback_interval)
         def interrupt(signum, frame):
             raise KeyboardInterrupt()
         viewer = None

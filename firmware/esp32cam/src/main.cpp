@@ -18,6 +18,15 @@
 #if MOTIONBRAIN_REGISTER_DIAGNOSTIC
 #include "ov2640_register_diagnostic_esp32.h"
 #endif
+#ifndef MOTIONBRAIN_WIRED_CAPTURE
+#define MOTIONBRAIN_WIRED_CAPTURE 0
+#endif
+#if MOTIONBRAIN_WIRED_CAPTURE
+#if MOTIONBRAIN_REGISTER_DIAGNOSTIC
+#error "Wired capture and register diagnostics need separate firmware environments"
+#endif
+#include "wired_capture_esp32.h"
+#endif
 
 // AI Thinker ESP32-CAM pin map.
 #define PWDN_GPIO_NUM     32
@@ -40,6 +49,9 @@
 namespace {
 
 char cameraBootId[33] = {};
+#if MOTIONBRAIN_WIRED_CAPTURE
+camera_wired::CapturePort wiredCapture;
+#endif
 
 #ifndef MOTIONBRAIN_CAMERA_HOSTNAME
 #define MOTIONBRAIN_CAMERA_HOSTNAME "motionbrain-cam"
@@ -657,6 +669,12 @@ void handleStatus() {
   String json = "{";
   json += "\"node\":\"esp32cam\",";
   json += "\"cameraBootId\":\"" + String(cameraBootId) + "\",";
+#if MOTIONBRAIN_WIRED_CAPTURE
+  json += "\"wiredCapture\":true,\"wiredBaud\":" + String(camera_wired::BAUD) + ",";
+  json += "\"wiredCaptureRequests\":" + String(wiredCapture.requests) + ",";
+  json += "\"wiredCaptureCompleted\":" + String(wiredCapture.completed) + ",";
+  json += "\"wiredCaptureFailed\":" + String(wiredCapture.failed) + ",";
+#endif
   json += "\"sourceClockDomain\":\"camera_boot_us\",\"timestampSemantics\":\"first_dma_buffer\",";
   json += "\"hostname\":\"" + String(MOTIONBRAIN_CAMERA_HOSTNAME) + "\",";
   json += "\"wifi\":\"configured\",";
@@ -1063,6 +1081,9 @@ void setup() {
   loopHeartbeatMs = millis();
   startHttpSupervisorTask();
   Serial.println("Camera HTTP server ready");
+#if MOTIONBRAIN_WIRED_CAPTURE
+  wiredCapture.begin();
+#endif
 #endif
 }
 
@@ -1074,6 +1095,9 @@ void loop() {
 #else
   loopHeartbeatMs = millis();
   server.handleClient();
+#if MOTIONBRAIN_WIRED_CAPTURE
+  wiredCapture.poll(cameraBootId);
+#endif
   loopHeartbeatMs = millis();
   delay(1);
 #endif

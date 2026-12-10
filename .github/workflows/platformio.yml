@@ -54,5 +54,8 @@ jobs:
       - name: Build ESP32-CAM firmware
         run: pio run -d firmware/esp32cam
 
+      - name: Build wired gripper camera
+        run: pio run -d firmware/esp32cam -e esp32cam_wired_capture
+
       - name: Build finite ESP32-CAM register diagnostic
         run: pio run -d firmware/esp32cam -e esp32cam_register_diag

@@ -46,6 +46,8 @@ pio run
 pio run -d firmware/esp32cam
 ```
 
+집게 카메라의 유선 촬영을 사용할 때는 `pio run -d firmware/esp32cam -e esp32cam_wired_capture`로 카메라 앱을 빌드하고 호스트 환경에 `pyserial`을 설치한다. 양안 정책 계획의 `gripperSerial`에 직렬 장치 경로 `port`와 카메라 Wi-Fi MAC `hardwareMac`(구분 기호 없는 소문자 16진수 12자리)을 지정한다. `gripperBootId`에는 현재 카메라의 `/status`가 보고하는 부팅 ID를 넣는다. 호스트는 460800baud에서 두 식별자를 확인한 뒤 요청 이후 촬영된 JPEG와 CRC를 검증한다. `wiredCaptureCompleted`는 카메라가 유선 전송을 마친 횟수다. 양안 정책이 기한 안에 사용한 영상 수는 정책 기록에서 확인한다.
+
 STM32 프로젝트는 `firmware/stm32/MotionBrainSensor/`에 있다. 로컬 STM32CubeIDE 설정 후 `tools/stm32_build.sh`로 빌드한다. 업로드 스크립트는 빌드와 별개다.
 
 ROS2 Jazzy 환경의 빌드·테스트:

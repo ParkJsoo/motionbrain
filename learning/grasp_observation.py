@@ -1,8 +1,7 @@
 """Explicit read-only gripper capture and analyst-reviewed grasp observations.
 
-Construction, latest() and check() never contact a device. Only capture()/observe()
-issue a single fresh-camera GET. No motor transport, perception model, context
-adaptation, retry or automatic affirmative contact/retention judgment is present.
+Construction, latest() and check() never contact a device. A wired start
+identifies the device. Each capture requests one fresh frame.
 """
 from __future__ import annotations
 
@@ -17,6 +16,7 @@ import urllib.request
 from learning.artifacts import _read
 from learning.controller_latency import deadline as request_deadline
 from learning.gripper_camera_dataset import POLICY, read_frame
+from learning.gripper_uart import TRANSPORT
 from learning.manual_collection_dataset import digest, require
 from learning.relative_action_learning import point_state, state_fields
 from learning.registered_gripper_crosssection import SHAFT_PREFIX
@@ -40,12 +40,16 @@ class GripperObservationSource:
     session_id is the existing read_frame hostClockId/sessionId identity.
     """
     def __init__(self, url, session_id, expected_boot_id, scene_context, store, *,
-                 timeout=6., max_captures=24, clock=time, opener=None):
-        parsed = urllib.parse.urlsplit(url)
-        require(parsed.scheme == 'http' and parsed.hostname and not parsed.username
-                and not parsed.password and parsed.path in ('', '/') and not parsed.query
-                and not parsed.fragment and not any(c.isspace() for c in url), 'plain_camera_origin_required')
-        parsed.port
+                 timeout=6., max_captures=24, clock=time, opener=None, uart=None):
+        if uart is None:
+            parsed = urllib.parse.urlsplit(url)
+            require(parsed.scheme == 'http' and parsed.hostname and not parsed.username
+                    and not parsed.password and parsed.path in ('', '/') and not parsed.query
+                    and not parsed.fragment and not any(c.isspace() for c in url), 'plain_camera_origin_required')
+            parsed.port
+        else:
+            require(url is None and opener is None and uart.boot == expected_boot_id,
+                    'gripper_uart_source_binding')
         require(isinstance(session_id, str) and re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,100}', session_id),
                 'camera_session_identity_required')
         require(isinstance(expected_boot_id, str) and re.fullmatch('[0-9a-f]{32}', expected_boot_id),
@@ -53,10 +57,13 @@ class GripperObservationSource:
         require(_number(timeout) and 0 < timeout <= 6
                 and type(max_captures) is int and 1 <= max_captures <= 100, 'bounded_camera_capture_required')
         require(callable(scene_context) or isinstance(scene_context, dict), 'actual_scene_context_required')
-        self.url, self.session_id, self.boot = url.rstrip('/'), session_id, expected_boot_id
+        self.url, self.session_id, self.boot = url.rstrip('/') if url else None, session_id, expected_boot_id
         self.scene_context, self.store, self.clock = scene_context, store, clock
         self.timeout, self.max_captures = timeout, max_captures
-        self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self.uart = uart
+        self.opener = opener
+        if uart is None and opener is None:
+            self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self.started = self.closed = self.failed = False
         self.count, self.previous_capture_us = 0, None
         self._bindings = {}
@@ -65,6 +72,16 @@ class GripperObservationSource:
         require(not self.started and not self.closed, 'camera_source_single_use')
         require(_number(deadline) and self.clock.monotonic() < deadline, 'observation_deadline')
         self.started = True
+        if self.uart is not None:
+            try:
+                identity = self.uart.start(min(deadline, self.clock.monotonic()+self.timeout))
+                self.store.write_json('uart-identity.json', identity)
+            except BaseException as exc:
+                self.failed = True
+                self.uart.close()
+                self.store.write_json('uart-identity-failure.json', dict(errorType=type(exc).__name__,
+                                      observed=self.uart.identity, failedAt=self.clock.monotonic()))
+                raise
 
     def _scene(self):
         scene = self.scene_context() if callable(self.scene_context) else self.scene_context
@@ -81,31 +98,36 @@ class GripperObservationSource:
         self.count += 1
         folder = f'capture-{self.count:04d}'
         name = folder + '/esp32-frame'
-        metadata = dict(sessionId=self.session_id, hostClockId=self.session_id,
-                        clockDomain='python_monotonic', requestStartedAt=self.clock.monotonic(),
-                        method='GET', path='/capture', query={'fresh': '1'}, retry=False, headers={})
+        intent = (self.uart.intent() if self.uart is not None else
+                  dict(method='GET', path='/capture', query={'fresh':'1'}, headers={}))
+        metadata = dict(intent, sessionId=self.session_id, hostClockId=self.session_id,
+                        clockDomain='python_monotonic', requestStartedAt=self.clock.monotonic(), retry=False)
         try:
             self.store.write_json(folder+'/capture-intent.json', metadata)
             remaining = min(self.timeout, deadline-self.clock.monotonic())
             require(remaining > 0, 'observation_deadline')
-            with request_deadline(remaining):
-                try:
-                    response = self.opener.open(urllib.request.Request(self.url+'/capture?fresh=1',
-                                                                     method='GET'), timeout=remaining)
-                except urllib.error.HTTPError as exc:
-                    response = exc
-                metadata['headersReceivedAt'] = self.clock.monotonic()
-                with response:
-                    metadata['status'] = response.status
-                    metadata['headers'] = {k: v for k, v in response.headers.items()
-                                           if k.lower().startswith('x-motionbrain-')}
-                    body = response.read(2_000_001)
-                    metadata['receivedAt'] = self.clock.monotonic()
+            if self.uart is not None:
+                body = self.uart.capture(metadata, min(deadline,self.clock.monotonic()+remaining))
+            else:
+                with request_deadline(remaining):
+                    try:
+                        response = self.opener.open(urllib.request.Request(self.url+'/capture?fresh=1',
+                                                                         method='GET'), timeout=remaining)
+                    except urllib.error.HTTPError as exc:
+                        response = exc
+                    metadata['headersReceivedAt'] = self.clock.monotonic()
+                    with response:
+                        metadata['status'] = response.status
+                        metadata['headers'] = {k: v for k, v in response.headers.items()
+                                               if k.lower().startswith('x-motionbrain-')}
+                        body = response.read(2_000_001)
+                        metadata['receivedAt'] = self.clock.monotonic()
             # Preserve received bytes even if JPEG, headers or status are bad.
             image = self.store._write(name+'.jpg', body)
             metadata.update(sha256=image['sha256'], persistedAt=self.clock.monotonic())
             self.store.write_json(name+'.json', metadata)
-            require(metadata['status'] == 200 and len(body) <= 2_000_000, 'camera_capture_response_invalid')
+            if self.uart is None:
+                require(metadata['status'] == 200 and len(body) <= 2_000_000, 'camera_capture_response_invalid')
             frame, checked_metadata, boot = read_frame(self.store.root/folder, 'frame', self.session_id)
             require(boot == self.boot, 'camera_boot_binding_changed')
             require(self.previous_capture_us is None or frame['requestedUs'] > self.previous_capture_us,
@@ -128,8 +150,12 @@ class GripperObservationSource:
             return record
         except BaseException as exc:
             self.failed = True
-            self.store.write_json(folder+'/capture-failure.json', dict(errorType=type(exc).__name__,
-                                                                      failedAt=self.clock.monotonic()))
+            failure = dict(errorType=type(exc).__name__, failedAt=self.clock.monotonic())
+            if self.uart is not None:
+                self.uart.close()
+                failure['uartRequest'] = metadata['uartRequest']
+                failure['rawHeaderHex'] = metadata.get('rawHeaderHex',metadata.get('uartHeader','').encode('ascii').hex())
+            self.store.write_json(folder+'/capture-failure.json', failure)
             raise
 
     def verify(self, record):
@@ -157,14 +183,17 @@ class GripperObservationSource:
         self.verify(record)
         folder = self._bindings[record['frame']['frameId']]['folder']
         frame, metadata, _ = read_frame(self.store.root/folder, 'frame', self.session_id)
-        require(metadata.get('status') == 200 and metadata.get('method') == 'GET'
-                and metadata.get('path') == '/capture' and metadata.get('query') == {'fresh': '1'}
-                and metadata.get('retry') is False, 'camera_capture_interval_request_changed')
+        if metadata.get('transport') == TRANSPORT:
+            age = str(frame['sourceAgeUs'])
+        else:
+            require(metadata.get('status') == 200 and metadata.get('method') == 'GET'
+                    and metadata.get('path') == '/capture' and metadata.get('query') == {'fresh': '1'}
+                    and metadata.get('retry') is False, 'camera_capture_interval_request_changed')
+            age = {k.lower(): v for k, v in metadata['headers'].items()}.get('x-motionbrain-source-age-us')
         start, headers, received = (metadata.get(k) for k in
                                     ('requestStartedAt', 'headersReceivedAt', 'receivedAt'))
         require(all(_number(t) for t in (start, headers, received))
                 and start <= headers <= received, 'camera_capture_interval_header_time_required')
-        age = {k.lower(): v for k, v in metadata['headers'].items()}.get('x-motionbrain-source-age-us')
         require(isinstance(age, str) and re.fullmatch('[0-9]{1,20}', age)
                 and 0 <= int(age) <= 2**64-1
                 and 0 < frame['requestedUs'] < frame['capturedUs'] <= 2**64-1,
@@ -183,7 +212,9 @@ class GripperObservationSource:
     def check(self):
         require(self.started and not self.closed and not self.failed, 'camera_source_not_active')
 
-    def close(self):
+    def close(self, *, keep_uart=False):
+        if self.uart is not None and not keep_uart:
+            self.uart.close()
         self.closed = True
         return dict(status='failed' if self.failed else 'completed', captures=self.count,
                     controllerWrites=0, automaticRetry=False)

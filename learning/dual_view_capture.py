@@ -15,6 +15,7 @@ from learning.artifacts import ArtifactStore, _decode_json
 from learning.dual_view_policy import ACTIONS, DualViewPolicy, thumbnail, usable
 from learning.action_execution import canonical_request, checked_record, finite
 from learning.grasp_observation import GripperObservationSource
+from learning.gripper_uart import GripperUart
 from learning.lossless_frame import decode
 
 
@@ -330,6 +331,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
     camera = gripper = None
     emitted = 0
     try:
+        uart = GripperUart(plan['gripperSerial'], plan['gripperBootId']) if 'gripperSerial' in plan else None
         policy = load_policy(plan)
         observer = WidePhaseObserver(plan) if 'phaseObserver' in plan and 'developmentPick' not in plan else None
         duration = plan['seconds']
@@ -352,18 +354,19 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         previous_capture_us = None
         with (root/'decisions.jsonl').open('x') as log:
             while not stopping.is_set() and time.monotonic() < until:
-                # Finish the current GET and persist its full result before checking.
+                # Finish the current capture and persist its full result before checking.
                 # A capture or recorder failure keeps its original unsuccessful exit.
                 if allow_observation_stop and observation_stop_requested(root):
                     camera.check()
                     break
                 if gripper is None or gripper.count == gripper.max_captures:
                     if gripper is not None:
-                        gripper.close()
+                        gripper.close(keep_uart=uart is not None)
                     block += 1
                     folder = root/('gripper' if block == 1 else f'gripper-{block:02d}')
-                    gripper = GripperObservationSource(plan['gripperUrl'], session, plan['gripperBootId'],
-                        plan['scene'], ArtifactStore(folder), timeout=2., max_captures=100)
+                    gripper = GripperObservationSource(plan['gripperUrl'] if uart is None else None,
+                        session, plan['gripperBootId'], plan['scene'], ArtifactStore(folder),
+                        timeout=2., max_captures=100, uart=uart)
                     # The directory rotates, but device time and the camera boot continue.
                     gripper.previous_capture_us = previous_capture_us
                     gripper.start(deadline=time.monotonic()+2.)

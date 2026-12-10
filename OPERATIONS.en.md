@@ -46,6 +46,8 @@ pio run
 pio run -d firmware/esp32cam
 ```
 
+For wired gripper-camera capture, build the camera app with `pio run -d firmware/esp32cam -e esp32cam_wired_capture` and install `pyserial` in the host environment. In the dual-view policy plan, set `gripperSerial.port` to the serial device path and `gripperSerial.hardwareMac` to the camera’s Wi-Fi MAC as 12 lowercase hex digits without separators. Set `gripperBootId` to the current boot ID from the camera’s `/status` endpoint. The host checks both identifiers at 460800 baud and verifies the CRC of each JPEG captured after its request. The camera reports completed wired transfers in `wiredCaptureCompleted`. The policy trace records which pairs it used before expiry.
+
 The STM32 project is under `firmware/stm32/MotionBrainSensor/`. Configure local STM32CubeIDE and build with `tools/stm32_build.sh`. Upload helpers are separate from building.
 
 In a ROS2 Jazzy environment:

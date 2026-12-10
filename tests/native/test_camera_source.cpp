@@ -2,8 +2,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <string>
 #include "source_frame_metadata.h"
 #include "bounded_response_write.h"
+#include "wired_capture.h"
 
 void testBoundedResponseWriter() {
   using camera_http::SendResult;
@@ -39,8 +41,84 @@ void testBoundedResponseWriter() {
   assert(written == 2 && calls == 2);
 }
 
+void testWiredRequests() {
+  using namespace camera_wired;
+  const std::string nonce = "fedcba9876543210fedcba9876543210";
+  const std::string boot = "0123456789abcdef0123456789abcdef";
+  const std::string query = "MB1 C " + nonce + " " + boot;
+  Input input;
+  Request request;
+  auto line = [&](const std::string& text, uint32_t now) {
+    for (char byte : text) assert(!input.feed(byte, now, request));
+    return input.feed('\n', now, request);
+  };
+  assert(line("MB1 I "+boot, 0));
+  assert(request.operation == Operation::Identify && request.nonce == boot);
+  assert(line(query, 1));
+  assert(request.operation == Operation::Capture && request.expectedBoot == boot && request.nonce == nonce);
+  assert(line("MB1 Z "+nonce, 6) && request.operation == Operation::Invalid);
+  assert(line("MB1 C "+nonce+" A", 7) && request.operation == Operation::Invalid);
+  assert(!line(query+"0", 8));
+  assert(!line("MB1 I "+std::string(32,'A'), 9));
+  assert(!line(std::string(1000,'x')+query, 10));
+  assert(!line(query.substr(0,10)+std::string(1,0)+query.substr(11), 11));
+  assert(!line(query+"\r", 12));
+
+  assert(!input.feed('M', UINT32_MAX-10, request));
+  assert(!line(query.substr(1), 260));
+  assert(line(query, 261));
+
+  RequestHistory history;
+  const std::string identify = "MB1 I "+nonce;
+  const std::string first = "MB1 C 00000000000000010000000000000001 "+boot;
+  const std::string second = "MB1 C 00000000000000010000000000000002 "+boot;
+  auto admit = [&](const std::string& text) {
+    assert(line(text, 300));
+    return history.admit(request, boot.c_str());
+  };
+  assert(!strcmp(admit(first),"session_mismatch"));
+  assert(!admit(identify) && history.epoch == 1);
+  assert(!strcmp(admit("MB1 C 00000000000000010000000000000000 "+boot),"invalid_sequence"));
+  assert(!strcmp(admit(second),"invalid_sequence"));
+  assert(!strcmp(admit("MB1 C 00000000000000010000000000000001 "+nonce),"boot_mismatch"));
+  assert(!admit(first));
+  assert(!strcmp(admit(first),"invalid_sequence"));  // Even if image acquisition failed.
+  assert(!admit(second));
+  assert(!strcmp(admit(first),"invalid_sequence"));
+  assert(!admit(identify) && history.epoch == 2);    // Replaying an I cannot revive the first session.
+  assert(!strcmp(admit(first),"session_mismatch"));
+  assert(!admit("MB1 C 00000000000000020000000000000001 "+boot));
+  assert(!admit("MB1 C 0000000000000002ffffffffffffffff "+boot));
+  assert(!strcmp(admit("MB1 C 00000000000000020000000000000002 "+boot),"invalid_sequence"));
+  history.epoch = UINT64_MAX;
+  assert(!strcmp(admit(identify),"epoch_exhausted") && history.epoch == UINT64_MAX);
+}
+
+void testWiredFrame(bool emit) {
+  using namespace camera_wired;
+  const char* nonce = "fedcba9876543210fedcba9876543210";
+  const char* boot = "0123456789abcdef0123456789abcdef";
+  const uint8_t jpeg[] = {0xff,0xd8,0,0x0a,0xff,0,0xff,0xd9};
+  const auto source = camera_source::identify(boot,12,345,13000000);
+  char header[192];
+  assert(!frameHeader(header,1,nonce,12000000,source,2,jpeg,sizeof(jpeg)));
+  assert(!frameHeader(header,sizeof(header),nonce,source.capturedUs,source,2,jpeg,sizeof(jpeg)));
+  assert(!frameHeader(header,sizeof(header),nonce,12000000,source,4,jpeg,sizeof(jpeg)));
+  assert(!frameHeader(header,sizeof(header),nonce,12000000,source,0,jpeg+1,sizeof(jpeg)-1));
+  assert(!frameHeader(header,sizeof(header),nonce,12000000,source,0,jpeg,sizeof(jpeg)-1));
+  assert(!frameHeader(header,sizeof(header),nonce,12000000,source,0,jpeg,MAX_JPEG_BYTES+1));
+  const auto n = frameHeader(header,sizeof(header),nonce,12000000,source,2,jpeg,sizeof(jpeg));
+  assert(n && n == strlen(header) && header[n-1] == '\n');
+  if (emit) {
+    std::cout.write(header,n);
+    std::cout.write(reinterpret_cast<const char*>(jpeg),sizeof(jpeg));
+  }
+}
+
 int main(int argc, char** argv) {
   testBoundedResponseWriter();
+  testWiredRequests();
+  testWiredFrame(argc > 1 && !strcmp(argv[1], "wired"));
   const char* boot = "0123456789abcdef0123456789abcdef";
   const auto first = camera_source::identify(boot, 12, 345, 13000000);
   assert(first.valid && first.capturedUs == 12000345 && first.sourceAgeUs == 999655);

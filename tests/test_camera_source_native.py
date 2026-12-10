@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +32,15 @@ class CameraSourceNativeTest(unittest.TestCase):
 
     def test_buffer_identity_capture_age_reboot_and_invalid_timestamp(self):
         subprocess.run([str(self.binary)], check=True, capture_output=True, timeout=10)
+
+    def test_uart_integrity_includes_source_header_and_complete_binary_jpeg(self):
+        output = subprocess.check_output([str(self.binary), "wired"], timeout=10)
+        line, body = output.split(b'\n', 1)
+        prefix, checksum = line.rsplit(b' ', 1)
+        self.assertEqual(prefix, b'MB1 F fedcba9876543210fedcba9876543210 '
+                                 b'0123456789abcdef0123456789abcdef 12000000 12000345 999655 2 8')
+        self.assertEqual(body, bytes.fromhex('ff d8 00 0a ff 00 ff d9'))
+        self.assertEqual(checksum, f'{zlib.crc32(prefix + body):08x}'.encode())
 
     def test_wire_metadata_roundtrips_through_production_python_parser(self):
         bridge = ROOT / "ros2_ws/src/motionbrain_ros_bridge"
