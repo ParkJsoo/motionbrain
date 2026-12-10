@@ -278,8 +278,8 @@ class VisualControl:
         deadline = admitted + self.age
         def check(request, acknowledged):
             nonlocal deadline
-            now = self.clock()
             sample = self.latest()
+            now = self.clock()
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
             if now >= deadline or sample is None or sample.get('fault'):
                 outcome, reason = 'cancel', 'observation_expired_or_camera_stopped'

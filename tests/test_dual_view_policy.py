@@ -32,6 +32,24 @@ class VisualPort(FakePort):
 
 
 class DualViewTest(unittest.TestCase):
+    def test_feedback_expires_while_waiting_for_new_pair(self):
+        label = 'wrist/down'
+        now = [1.5]
+        admitted = pair(label, 1., 1)
+        observed = pair(label, 1.6, 2)
+
+        def latest():
+            now[0] += .006
+            return observed
+
+        trace = []
+        control = VisualControl(latest, .69, .69, clock=lambda: now[0])
+        feedback = control.feedback(label, .9, trace, admitted_pair=admitted)
+        now[0] = 1.688
+        self.assertEqual(feedback({}, 1.55), 'cancel')
+        self.assertEqual(trace[-1]['reason'], 'observation_expired_or_camera_stopped')
+        self.assertAlmostEqual(trace[-1]['at'], 1.694)
+
     def test_profile_without_calibration_envelope_checks_actual_shoulder_direction(self):
         down = dict(command(4, -1), targetDegrees=213)
         catalog = Catalog({'shoulder/down': {'command': down},
