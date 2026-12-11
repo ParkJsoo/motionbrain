@@ -24,6 +24,14 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',', ':'),allow_nan=False).encode()).hexdigest()
 
 
+def retained_m4_preflight_evidence(row):
+    evidence = (row.get('result') or {}).get('m4PreflightEvidence')
+    request = row.get('request', {}).get('action')
+    if isinstance(request, dict) and isinstance(evidence, dict) and evidence.get('request') == request:
+        return {'m4PreflightEvidence': copy.deepcopy(evidence)}
+    return {}
+
+
 def validate_row(row):
     from learning.action_execution import SCHEMA, canonical_request
     if row['request'].get('executorSchema') != SCHEMA:
@@ -278,6 +286,8 @@ class BoundedActionJournal(M4CommandJournal):
             ids=[]
             for row in self.interrupted():
                 attempted=row['phase']=='dispatching';phase='outcome_unknown' if attempted else 'not_sent'
-                self._save_history(row,phase,BoundedActionExecutor._result(row['commandId'],phase,'explicit_interrupted_recovery',attempted))
+                self._save_history(row,phase,BoundedActionExecutor._result(
+                    row['commandId'],phase,'explicit_interrupted_recovery',attempted,
+                    **retained_m4_preflight_evidence(row)))
                 ids.append(row['commandId'])
             return ids

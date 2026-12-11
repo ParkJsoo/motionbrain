@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from learning.runner import _action_matches, KNOWN_TERMINAL
-from learning.action_journal import BoundedActionJournal
+from learning.action_journal import BoundedActionJournal, retained_m4_preflight_evidence
 from learning.device_adapter import TransientDeviceReadError
 
 SCHEMA = "motionbrain.host_bounded_action.v1"
@@ -223,6 +223,7 @@ class BoundedActionExecutor:
                 dispatched = row["phase"] == "dispatching"
                 evidence = ({"outputBaseline": row["result"]["outputBaseline"]}
                             if dispatched and "outputBaseline" in (row.get("result") or {}) else {})
+                evidence.update(retained_m4_preflight_evidence(row))
                 self._save(row["commandId"], "outcome_unknown" if dispatched else "not_sent",
                            self._result(row["commandId"], "outcome_unknown" if dispatched else "not_sent",
                                         "executor_restarted", dispatched, **evidence))
@@ -270,6 +271,12 @@ class BoundedActionExecutor:
                 self.failed = True
                 return self._result(cid, "outcome_unknown", "journal_unavailable")
 
+    def _m4_preflight_evidence(self, request):
+        evidence = getattr(self.port, 'm4_preflight_evidence', None)
+        if isinstance(evidence, dict) and evidence.get('request') == request:
+            return {'m4PreflightEvidence': copy.deepcopy(evidence)}
+        return {}
+
     def confirm(self, cid, *, confirmed_request, dispatch_guard, motion_feedback=None, lookup_worker=None, recover_cancel_reads=False):
         """Caller must confirm the exact displayed request and supply a fresh gate.
 
@@ -313,12 +320,14 @@ class BoundedActionExecutor:
                 baseline_evidence = ({"outputBaseline": {
                     "verifiedOffSequence": baseline["verifiedOffSequence"], "dropped": baseline["dropped"]}}
                     if rolled_history else {})
+                baseline_evidence.update(self._m4_preflight_evidence(r))
                 fresh()
             except Exception as exc:
                 if 'row' not in locals() or row is None:
                     self.failed = True
                     return self._result(cid, "outcome_unknown", "journal_unavailable")
-                return self._save(cid, "not_sent", self._result(cid, "not_sent", type(exc).__name__))
+                return self._save(cid, "not_sent", self._result(cid, "not_sent", type(exc).__name__,
+                    **self._m4_preflight_evidence(row['request']['action'])))
             started = None
             visual_cancel = False
             cancel_applied = False
@@ -366,7 +375,8 @@ class BoundedActionExecutor:
                             "outputOffHostBounds": self._bounds(started, received, "terminal_round_trip"),
                             "outputSequenceBounds": {"first": outputs["entries"][0]["sequence"],
                                 "last": outputs["entries"][-1]["sequence"], "evidenceRef": "host-journal:"+cid}}
-                        result = self._result(cid, "known_terminal", "controller_output_off", True, action=action)
+                        result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
+                                              **self._m4_preflight_evidence(r))
                         if visual_cancel:
                             result.update(cancelAttempted=True, cancelConfirmed=cancel_applied and record['state'] == 'cancelled'
                                           and record['reason'] == 'cancelled', **cancel_timing)
@@ -441,7 +451,9 @@ class BoundedActionExecutor:
                 result = self._save(cid, "outcome_unknown" if attempted else "not_sent",
                     self._result(cid, "outcome_unknown" if attempted else "not_sent", type(exc).__name__, attempted,
                                  **({"cancelAttempted": True, "cancelConfirmed": False} if visual_cancel else {}),
-                                 **(baseline_evidence if attempted else {}), **cancel_timing))
+                                 **(baseline_evidence if attempted else {
+                                     k:v for k,v in baseline_evidence.items() if k == 'm4PreflightEvidence'}),
+                                 **cancel_timing))
                 if attempted:
                     # One best-effort targeted cancel, durably reserved first.
                     result = self.cancel(cid)

@@ -5,6 +5,7 @@ in receipts. No redirects, proxies, retries, legacy /shoulder fallback or arm AP
 """
 from __future__ import annotations
 
+import copy
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +37,7 @@ class BoundedActionHTTP:
         self.total_deadline = total_deadline
         self._prepared = None
         self._prepared_cancel = None
+        self.m4_preflight_evidence = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def preflight(self, request):
@@ -50,6 +52,7 @@ class BoundedActionHTTP:
 
     def _preflight(self, request):
         self._prepared = None
+        self.m4_preflight_evidence = None
         r = canonical_request(request)
         if not self.writes_enabled:
             raise DeviceReadError("bounded_action_writes_disabled")
@@ -67,7 +70,15 @@ class BoundedActionHTTP:
                 or type(capability.get("recordCapacity")) is not int
                 or not 0 <= capability["recordCount"] < capability["recordCapacity"]):
             raise DeviceReadError("controller_not_ready")
-        status = self.reader.status()
+        compact_m4 = self.allow_rolled_history and r['kind'] == 'shoulder'
+        if compact_m4:
+            self.m4_preflight_evidence = dict(schemaVersion='motionbrain.m4_preflight.v1',
+                                             request=copy.deepcopy(r), maximumAgeMs=20, verified=False)
+            receipt, _ = self.transport.get('controller', '/status')
+            self.m4_preflight_evidence['fullStatusReceipt'] = copy.deepcopy(receipt)
+            status = _object(receipt)
+        else:
+            status = self.reader.status()
         sensor, teleop, motors = status.get("sensor", {}), status.get("teleop", {}), status.get("motors", {})
         if (status.get("state") != "ARMED" or sensor.get("connected") is not True
                 or sensor.get("imuOk") is not True or sensor.get("faultLatched") is not False
@@ -80,7 +91,8 @@ class BoundedActionHTTP:
         if r["kind"] == "shoulder":
             m4 = status.get("shoulderAngle", {})
             if (any(m4.get(k) is not True for k in ("available", "sensorConnected", "sensorFresh", "sensorReady"))
-                    or m4.get("active") is not False or not finite(m4.get("ageMs")) or not 0 <= m4["ageMs"] <= 20
+                    or m4.get("active") is not False or not finite(m4.get("ageMs")) or m4["ageMs"] < 0
+                    or (not compact_m4 and m4['ageMs'] > 20)
                     or not finite(m4.get("angleDeg")) or not finite(m4.get("softMinDeg")) or not finite(m4.get("softMaxDeg"))
                     or not m4["softMinDeg"] <= m4["angleDeg"] <= m4["softMaxDeg"]
                     or not m4["softMinDeg"] <= r["targetDegrees"] <= m4["softMaxDeg"]):
@@ -89,7 +101,22 @@ class BoundedActionHTTP:
         if self.allow_rolled_history:
             cursor = output_snapshot_cursor(output)
             receipt, _ = self.transport.get("controller", "/collection_status")
-            self.verify_off_cursor(_object(receipt), r["bootId"], cursor, state="ARMED")
+            if compact_m4:
+                self.m4_preflight_evidence['collectionStatusReceipt'] = copy.deepcopy(receipt)
+            collection = _object(receipt)
+            self.verify_off_cursor(collection, r["bootId"], cursor, state="ARMED")
+            if compact_m4:
+                current = collection.get('shoulderAngle', {})
+                # The later, already-required OFF snapshot supplies the current
+                # M4 state. Never overwrite the older full-status measurement.
+                if (not isinstance(current, dict)
+                        or any(current.get(k) is not True for k in
+                               ('available', 'sensorConnected', 'sensorFresh', 'sensorReady'))
+                        or current.get('active') is not False or not finite(current.get('ageMs'))
+                        or not 0 <= current['ageMs'] <= 20 or not finite(current.get('angleDeg'))
+                        or not m4['softMinDeg'] <= current['angleDeg'] <= m4['softMaxDeg']):
+                    raise DeviceReadError('m4_state_unverified')
+                self.m4_preflight_evidence['verified'] = True
             output = {**output, "verifiedOffSequence": cursor}
         elif output["dropped"] != 0:
             raise DeviceReadError("output_history_dropped")
