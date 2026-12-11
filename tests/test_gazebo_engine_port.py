@@ -38,6 +38,9 @@ class EngineWorld:
         self.responses = {}
         self.integral = {motor: 0. for motor in JOINTS}
         self.bad_off = False
+        self.off_settle_ms = 0
+        self.missing_off_motor = None
+        self.step_calls = []
         self.step(.2)
 
     def monotonic(self):
@@ -47,6 +50,7 @@ class EngineWorld:
         return {JOINTS[motor]: value for motor, value in self.positions_by_motor.items()}
 
     def step(self, seconds, *, notify=True):
+        self.step_calls.append((seconds, notify))
         for _ in range(math.ceil(seconds*1000-1e-9)):
             start, end = self.driver.now, self.driver.now+MS
             self.driver.pre_update(start, end, self.positions_by_motor)
@@ -61,10 +65,13 @@ class EngineWorld:
             for motor, speed in speeds.items():
                 self.positions_by_motor[motor] += speed*.001
                 self.integral[motor] += speed*.001
-            if self.bad_off and self.driver.active:
+            if self.driver.active:
                 row = self.driver.rows[self.driver.active]
                 if row['offAppliedAtNs'] is not None:
-                    speeds[3] = .000011
+                    if self.bad_off or end-row['offAppliedAtNs'] < self.off_settle_ms*MS:
+                        speeds[3] = .000011
+                    if self.missing_off_motor is not None:
+                        speeds.pop(self.missing_off_motor)
             self.driver.post_update(start, end, speeds)
         if notify and self.on_step:
             self.on_step()
@@ -77,6 +84,11 @@ class EngineWorld:
         token = uuid.uuid4().hex
         self.queue.append((token, op, payload))
         self.step(.001, notify=False)
+        if op == 'cancel':
+            for _ in range(59):
+                if self.driver.rows[payload['request']['commandId']]['record']['state'] != 'running':
+                    break
+                self.step(.001, notify=False)
         return self.responses[token]
 
 
@@ -185,6 +197,142 @@ class EnginePortTest(unittest.TestCase):
             port.lookup(self.request(port))
         with self.assertRaisesRegex(ValueError, 'coefficient_mismatch'):
             GazeboEnginePort(world, radians_per_pwm_second=standard_motor_coefficients(.002))
+
+    def stopping_world(self, *, settle_ms=9, missing_motor=None):
+        world = EngineWorld()
+        world.off_settle_ms = settle_ms
+        world.missing_off_motor = missing_motor
+        port = GazeboEnginePort(world, radians_per_pwm_second=standard_motor_coefficients())
+        request = self.request(port)
+        port.submit(request)
+        world.step(.55)
+        return world, port, request
+
+    def test_off_in_progress_is_confirmed_before_executor_calls_late_visual_cancel(self):
+        world = EngineWorld()
+        world.off_settle_ms = 9
+        port = GazeboEnginePort(world, radians_per_pwm_second=standard_motor_coefficients())
+        request = self.request(port)
+        feedback_times = []
+
+        def feedback(request, acknowledged):
+            feedback_times.append(world.monotonic())
+            return 'cancel' if world.monotonic() >= .75 else 'continue'
+
+        with tempfile.TemporaryDirectory() as folder, closing(self.executor(folder, port)) as executor:
+            executor.propose(request)
+            result = executor.confirm('pulse', confirmed_request=request, dispatch_guard=lambda _: None,
+                                      motion_feedback=feedback)
+        self.assertEqual('known_terminal', result['executionState'])
+        self.assertEqual('completed', result['action']['record']['state'])
+        self.assertEqual(550, result['action']['record']['elapsedMs'])
+        self.assertEqual(0, result['action']['record']['overrunMs'])
+        self.assertNotIn('cancelAttempted', result)
+        self.assertLess(max(feedback_times), .75)
+        self.assertEqual(['start'], [op for op, _ in world.exchanges])
+        self.assertEqual(.759, result['action']['outputOffHostBounds']['latest'])
+        self.assertEqual(759*MS, world.driver.rows['pulse']['offVerifiedAtNs'])
+
+    def test_lookup_waits_only_the_remaining_original_off_window(self):
+        for settle_ms, state, expected_time in [(2, 'completed', .752), (9, 'completed', .759),
+                                                 (50, 'completed', .800), (51, 'outcome_unknown', .800)]:
+            with self.subTest(settle_ms=settle_ms):
+                world, port, request = self.stopping_world(settle_ms=settle_ms)
+                before = len(world.step_calls)
+                self.assertEqual(state, port.lookup(request)['state'])
+                self.assertAlmostEqual(expected_time, world.monotonic())
+                self.assertEqual([(0.001, False)]*round((expected_time-.751)*1000),
+                                 world.step_calls[before:])
+                self.assertEqual(['start'], [op for op, _ in world.exchanges])
+                if state == 'outcome_unknown':
+                    frozen = copy.deepcopy(world.driver.rows['pulse'])
+                    world.step(.05)
+                    self.assertEqual('outcome_unknown', port.lookup(request)['state'])
+                    self.assertEqual(frozen, world.driver.rows['pulse'])
+
+    def test_running_lookup_does_not_wait_and_existing_cancel_stays_available(self):
+        world = EngineWorld()
+        port = GazeboEnginePort(world, radians_per_pwm_second=standard_motor_coefficients())
+        request = self.request(port)
+        port.submit(request)
+        before = list(world.step_calls)
+        self.assertEqual('running', port.lookup(request)['state'])
+        self.assertEqual(before, world.step_calls)
+        result = port.cancel(request)
+        self.assertEqual('cancelled', result['state'])
+        self.assertTrue(result['cancelApplied'])
+        self.assertEqual(['start', 'cancel'], [op for op, _ in world.exchanges])
+
+    def test_wait_does_not_change_shoulder_timeout_or_hide_missing_terminal(self):
+        world = EngineWorld()
+        world.off_settle_ms = 9
+        port = GazeboEnginePort(world, radians_per_pwm_second=standard_motor_coefficients())
+        request = dict(self.request(port), kind='shoulder', motor=4, pwm=0, percent=100, targetDegrees=360)
+        port.submit(request)
+        world.step(.55)
+        result = port.lookup(request)
+        self.assertEqual(('timed_out', 'deadline_exceeded', 550),
+                         (result['state'], result['reason'], result['elapsedMs']))
+        world, port, request = self.stopping_world()
+        port.hide_terminal = True
+        with self.assertRaisesRegex(TimeoutError, 'terminal_loss'):
+            port.lookup(request)
+        self.assertEqual(759*MS, world.driver.rows['pulse']['offVerifiedAtNs'])
+
+    def test_missing_axis_is_unknown_without_wait_or_rehabilitation(self):
+        world, port, request = self.stopping_world(missing_motor=2)
+        before = list(world.step_calls)
+        self.assertEqual('outcome_unknown', port.lookup(request)['state'])
+        self.assertEqual(before, world.step_calls)
+        self.assertEqual(['start'], [op for op, _ in world.exchanges])
+
+    def test_missing_off_evidence_is_rejected_before_any_extra_step(self):
+        for change in ('missing_off', 'missing_entry', 'nonzero_entry', 'missing_readback'):
+            with self.subTest(change=change):
+                world, port, request = self.stopping_world()
+                row = world.driver.rows['pulse']
+                if change == 'missing_off':
+                    row['offAppliedAtNs'] = None
+                elif change == 'missing_entry':
+                    world.driver.entries.pop()
+                elif change == 'nonzero_entry':
+                    world.driver.entries[-1]['pwm'] = 95
+                else:
+                    row['offChecks'] = []
+                before = list(world.step_calls)
+                with self.assertRaises(ValueError):
+                    port.lookup(request)
+                self.assertEqual(before, world.step_calls)
+
+    def test_clock_identity_or_epoch_change_during_wait_fails_after_one_step(self):
+        for fault in ('stalled', 'backwards', 'jumped', 'off_changed', 'ordinal_changed',
+                      'epoch_changed', 'owner_changed'):
+            with self.subTest(fault=fault):
+                world, port, request = self.stopping_world()
+                original_step = world.step
+
+                def changed_step(seconds, *, notify=True):
+                    if fault == 'stalled':
+                        return
+                    original_step(seconds, notify=notify)
+                    if fault == 'backwards':
+                        world.driver.now -= 2*MS
+                    elif fault == 'jumped':
+                        world.driver.now += MS
+                    elif fault == 'off_changed':
+                        world.driver.rows['pulse']['offAppliedAtNs'] += MS
+                    elif fault == 'ordinal_changed':
+                        world.driver.rows['pulse']['record']['ordinal'] += 1
+                    elif fault == 'epoch_changed':
+                        world.driver.epoch = uuid.uuid4().hex
+                    elif fault == 'owner_changed':
+                        world.driver.owner = uuid.uuid4().hex
+
+                with patch.object(world, 'step', side_effect=changed_step) as stepping:
+                    with self.assertRaises(ValueError):
+                        port.lookup(request)
+                self.assertEqual(1, stepping.call_count)
+                self.assertEqual(['start'], [op for op, _ in world.exchanges])
 
     def test_late_clock_never_makes_verified_output_bounds_older_than_receipt(self):
         class DelayedClockWorld(EngineWorld):

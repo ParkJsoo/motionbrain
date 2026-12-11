@@ -61,13 +61,52 @@ class GazeboEnginePort(GazeboActionPort):
         return dict(accepted=True, code=response['code'], record=copy.deepcopy(self.records[cid]))
 
     def lookup(self, request):
-        self._check(request)
-        self._snapshot()
-        record = copy.deepcopy(self.records[request['commandId']])
-        checked_engine_row(self.world.engine_snapshot()['rows'][request['commandId']], request)
+        request = self._check(request)
+        state = self._snapshot()
+        row = state['rows'][request['commandId']]
+        record = checked_engine_row(row, request)
+        if record['state'] == 'running' and row['phase'] == 'stopping':
+            record = self._await_applied_off(request, state)
         if self.hide_terminal and record['state'] != 'running':
             raise TimeoutError('injected_simulation_terminal_loss')
         return record
+
+    def _await_applied_off(self, request, state):
+        """이미 쓴 OFF의 남은 확인창만 읽는다. 출력 요청·취소를 새로 보내지 않는다."""
+        cid = request['commandId']
+        first = state['rows'][cid]
+        off = first['offAppliedAtNs']
+        identity = (first['record']['ordinal'], first['record']['startedAtMs'])
+        previous = None
+        for _ in range(50):
+            row = state['rows'][cid]
+            record = checked_engine_row(row, request)
+            at = state['atNs']
+            if (type(off) is not int or off % MS or off < identity[1]*MS
+                    or type(at) is not int or at % MS or at != round(self.monotonic()*1e9)
+                    or at <= off or at > off+50*MS
+                    or (previous is not None and at != previous+MS)
+                    or state['owner'] != self.world.owner
+                    or row['offAppliedAtNs'] != off
+                    or (record['ordinal'], record['startedAtMs']) != identity):
+                raise ValueError('engine_off_confirmation_clock_or_identity_invalid')
+            if record['state'] != 'running':
+                if record['state'] != 'outcome_unknown' and row['offVerifiedAtNs'] > at:
+                    raise ValueError('engine_off_verification_time_invalid')
+                return record  # Preserve timed_out / unknown; never relabel the result.
+            last = state['entries'][-1] if state['entries'] else {}
+            if (state['failed'] or state['active'] != cid
+                    or row['phase'] != 'stopping'
+                    or any(last.get(k) != v for k, v in dict(actionOrdinal=identity[0],
+                           motor=request['motor'], pwm=0, reason='forced_off', atMs=off//MS).items())
+                    or not row['offChecks'] or row['offChecks'][-1]['stepEndNs'] != at):
+                raise ValueError('engine_applied_off_evidence_missing')
+            if at == off+50*MS:
+                raise TimeoutError('engine_off_confirmation_window_expired')
+            previous = at
+            self.world.step(.001, notify=False)
+            state = self._snapshot()
+        raise TimeoutError('engine_off_confirmation_window_expired')
 
     def cancel(self, request):
         request = self._check(request)
