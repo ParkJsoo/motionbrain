@@ -30,7 +30,7 @@ docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy
   --max-actions 1
 ```
 
-`--max-actions`의 기본값은 0이며 카메라 관측만 정책에 전달한다. 앞선 가상 명령 계약 검사는 두 실행 예시 모두 수행한다. 가상 속도는 기본 `0.001 rad/s/PWM`이며 `--coefficient`로 지정할 수 있다. 실제 PWM·토크·하중 반응을 비교하려면 별도 계측으로 이 값을 보정해야 한다.
+`--max-actions`의 기본값은 0이며 카메라 관측만 정책에 전달한다. 앞선 가상 명령 계약 검사는 두 실행 예시 모두 수행한다. 가상 속도 크기는 기본 `0.001 rad/s/PWM`이며 `--coefficient`에 유한한 양수로 지정한다. 표준 URDF의 pitch 양의 각도가 상승하는 축 정의에 맞춰 M3의 계수 부호만 음수, 나머지 모터는 양수를 적용한다. 실물 명령의 M3 `up`은 음의 PWM, `down`은 양의 PWM이므로 이 변환이 필요하다. 포트 API는 별도 모델을 위한 사용자 지정 부호 계수를 계속 지원한다. 이 방향 매핑과 속도 크기의 동역학 보정은 별개이며, 실제 PWM·토크·하중 반응을 비교하려면 별도 계측으로 크기를 보정해야 한다.
 
 출력 폴더는 새 경로여야 한다. `MOTIONBRAIN_GAZEBO_DIR`에 절대 경로를 지정하면 다른 `.local` 실험 폴더를 `/output`에 연결할 수 있다. 컨테이너는 `network_mode: none`, 별도 Gazebo partition으로 시작하고 서버 종료까지 같은 진입점이 관리한다.
 

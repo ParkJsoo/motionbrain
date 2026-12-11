@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 from learning.action_execution import ActionLimits, BoundedActionExecutor
 from learning.dual_view_capture import load_policy
 from learning.dual_view_policy import Catalog, VisualControl, run_actions, usable
-from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS
+from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS, standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
 
 
@@ -206,14 +206,17 @@ def main():
     parser.add_argument('--decisions', type=int, default=6)
     parser.add_argument('--max-actions', type=int, default=0)
     parser.add_argument('--coefficient', type=float, default=.001,
-                        help='모든 모터의 임시 rad/s/PWM 계수')
+                        help='표준 URDF 방향에 적용할 양의 임시 rad/s/PWM 크기')
     args = parser.parse_args()
     if not 2 <= args.decisions <= 100 or not 0 <= args.max_actions <= 20:
         parser.error('decisions 2..100, max-actions 0..20 범위가 필요합니다')
+    try:
+        coefficients = standard_motor_coefficients(args.coefficient)
+    except ValueError as exc:
+        parser.error(str(exc))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     world = GazeboWorld()
-    coefficients = {motor: args.coefficient for motor in JOINTS}
     world.step(.2)
     for name, frame in zip(('external', 'gripper'), world.pair(after=0)):
         frame['image'].save(output / (name + '.png'))

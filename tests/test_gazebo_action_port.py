@@ -1,6 +1,7 @@
 """Gazebo 포트의 재전송·종료 불명확·영상 시각 계약 회귀 검증."""
 import tempfile
 import threading
+from io import StringIO
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -9,9 +10,10 @@ from PIL import Image
 
 from learning.action_execution import ActionLimits, BoundedActionExecutor
 from learning.dual_view_policy import VisualControl
-from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS
+from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS, standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld, velocity_confirmed
-from tools.run_gazebo_policy import policy_run
+from learning.supervised_transport import JOINTS as SEMANTIC_JOINTS
+from tools.run_gazebo_policy import main, policy_run
 
 
 class SteppedWorld:
@@ -41,6 +43,46 @@ class SteppedWorld:
 class ImagePolicy:
     def predict(self, side, near, **kwargs):
         return dict(action='elbow/down', reason='test_image_vote', features={})
+
+
+class GazeboMotorDirectionTest(unittest.TestCase):
+    def test_standard_coefficients_separate_semantic_direction_from_speed_magnitude(self):
+        self.assertEqual({1: .001, 2: .001, 3: -.001, 4: .001, 5: .001}, standard_motor_coefficients())
+        self.assertEqual({1: .002, 2: .002, 3: -.002, 4: .002, 5: .002}, standard_motor_coefficients(.002))
+        for invalid in (0, -.001, float('nan'), float('inf'), True, '.001'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'positive_finite'):
+                standard_motor_coefficients(invalid)
+
+    def test_invalid_cli_magnitude_is_rejected_before_world_or_output_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)/'never-created'
+            for invalid in ('0', '-.001', 'nan', 'inf'):
+                with self.subTest(invalid=invalid), \
+                        patch('sys.argv', ['run_gazebo_policy.py', '--output', str(output), '--coefficient='+invalid]), \
+                        patch('sys.stderr', new=StringIO()), patch('tools.run_gazebo_policy.GazeboWorld') as world:
+                    with self.assertRaises(SystemExit) as raised:
+                        main()
+                    self.assertEqual(2, raised.exception.code)
+                    world.assert_not_called()
+                    self.assertFalse(output.exists())
+
+    def test_semantic_pitch_up_down_moves_standard_joint_in_expected_direction(self):
+        for joint in ('wrist', 'elbow'):
+            motor, signs = SEMANTIC_JOINTS[joint]
+            for direction, expected_sign in [('up', 1), ('down', -1)]:
+                with self.subTest(joint=joint, direction=direction):
+                    world = SteppedWorld()
+                    port = GazeboActionPort(world, radians_per_pwm_second=standard_motor_coefficients())
+                    request = dict(bootId=port.boot, commandId=joint+'-'+direction,
+                                   kind='pulse', motor=motor, pwm=95*signs[direction],
+                                   durationMs=200, targetDegrees=0, percent=0)
+                    port.submit(request)
+                    self.assertAlmostEqual(expected_sign*.095, world.speeds[JOINTS[motor]])
+                    port.sleep(.1)
+                    self.assertAlmostEqual(expected_sign*.0095, world.positions()[JOINTS[motor]])
+                    port.sleep(.1)
+                    self.assertEqual('completed', port.lookup(request)['state'])
+                    self.assertEqual(0, world.speeds[JOINTS[motor]])
 
 
 class PostOffCameraWorld(SteppedWorld):

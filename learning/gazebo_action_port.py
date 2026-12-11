@@ -19,6 +19,16 @@ JOINTS = {
     4: 'shoulder_pitch_joint',
     5: 'base_yaw_joint',
 }
+# 표준 URDF의 pitch +각도는 상승이다. 실물 명령의 M3 down은 +PWM이므로
+# M3만 반전한다. 속도 크기는 실측 동역학 보정값이 아니다.
+STANDARD_MOTOR_POLARITIES = {1: 1, 2: 1, 3: -1, 4: 1, 5: 1}
+
+
+def standard_motor_coefficients(magnitude=.001):
+    """표준 URDF의 명령 방향에 양의 임시 rad/s/PWM 크기를 결합한다."""
+    if type(magnitude) not in (float, int) or not math.isfinite(magnitude) or magnitude <= 0:
+        raise ValueError('positive_finite_simulation_coefficient_required')
+    return {motor: polarity * magnitude for motor, polarity in STANDARD_MOTOR_POLARITIES.items()}
 
 
 class GazeboActionPort:
