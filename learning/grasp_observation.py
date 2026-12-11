@@ -104,15 +104,17 @@ class GripperObservationSource:
                         clockDomain='python_monotonic', requestStartedAt=self.clock.monotonic(), retry=False)
         try:
             self.store.write_json(folder+'/capture-intent.json', metadata)
+            metadata['intentPersistedAt'] = self.clock.monotonic()
             remaining = min(self.timeout, deadline-self.clock.monotonic())
             require(remaining > 0, 'observation_deadline')
             if self.uart is not None:
                 body = self.uart.capture(metadata, min(deadline,self.clock.monotonic()+remaining))
             else:
                 with request_deadline(remaining):
+                    request = urllib.request.Request(self.url+'/capture?fresh=1', method='GET')
+                    metadata['httpOpenStartedAt'] = self.clock.monotonic()
                     try:
-                        response = self.opener.open(urllib.request.Request(self.url+'/capture?fresh=1',
-                                                                         method='GET'), timeout=remaining)
+                        response = self.opener.open(request, timeout=remaining)
                     except urllib.error.HTTPError as exc:
                         response = exc
                     metadata['headersReceivedAt'] = self.clock.monotonic()
@@ -151,6 +153,9 @@ class GripperObservationSource:
         except BaseException as exc:
             self.failed = True
             failure = dict(errorType=type(exc).__name__, failedAt=self.clock.monotonic())
+            failure['captureTiming'] = {key: metadata[key] for key in (
+                'hostClockId', 'requestStartedAt', 'intentPersistedAt', 'httpOpenStartedAt',
+                'headersReceivedAt', 'receivedAt', 'persistedAt') if key in metadata}
             if self.uart is not None:
                 self.uart.close()
                 failure['uartRequest'] = metadata['uartRequest']
