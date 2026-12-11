@@ -240,9 +240,14 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   const float requestedLead = directionUp_
     ? UP_STOP_LEAD_DEGREES
     : DOWN_STOP_LEAD_DEGREES;
+  // On short upward moves, reserving only the stop window makes lead + window
+  // reach the starting angle. Keep the slow-zone travel before applying lead;
+  // downward lead and the actual stop/settle/correction thresholds stay intact.
+  const float leadReserve = directionUp_
+    ? SLOW_ZONE_DEGREES
+    : STOP_THRESHOLD_WINDOW_DEGREES;
   const float usableLead = fminf(requestedLead,
-                                 fmaxf(0.0f, fabsf(initialError) -
-                                                   STOP_THRESHOLD_WINDOW_DEGREES));
+                                 fmaxf(0.0f, fabsf(initialError) - leadReserve));
   stopThresholdDegrees_ = targetDegrees_ + (directionUp_ ? -usableLead : usableLead);
   startDegrees_ = currentDegrees_;
   finalErrorDegrees_ = initialError;
