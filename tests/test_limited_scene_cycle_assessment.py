@@ -83,6 +83,36 @@ class LimitedSceneAssessmentTests(unittest.TestCase):
         missing = record(); missing['near'] = None
         self.assertRejected(gates.table_return(base, missing, record(), 3.))
 
+    def test_final_table_checks_every_pair_including_intermediate_drift(self):
+        base = dict(bottom=834., center=[690., 744.], upright=True)
+        def moved(dx, dy=0.):
+            return dict(base, center=[690.+dx, 744.+dy])
+        observations = [moved(0), moved(8), moved(0)]
+        result = gates.final_table_stability(base, observations)
+        self.assertTrue(result['accepted'], result)
+        self.assertEqual(result['evidence']['maximumCenterDistancePx'], 8.)
+        self.assertFalse(result['evidence']['rawSourceFreshnessVerified'])
+        for objects in ([moved(0), moved(9), moved(0)],
+                        [moved(-5), moved(0), moved(5)],
+                        [moved(0), moved(0, 9)]):
+            with self.subTest(objects=objects):
+                self.assertRejected(gates.final_table_stability(base, objects), 'not_stable')
+
+    def test_final_table_requires_visible_upright_objects_at_the_baseline(self):
+        base = dict(bottom=834., center=[690., 744.], upright=True)
+        for invalid in (None, dict(base, upright=False), dict(base, bottom=841.),
+                        dict(base, center=[703., 744.]), dict(base, center=[690., float('nan')]),
+                        dict(base, bottom=True), dict(base, upright=1)):
+            with self.subTest(invalid=invalid):
+                self.assertRejected(gates.final_table_stability(base, [base, invalid]))
+        for objects in (None, [], [base]):
+            self.assertRejected(gates.final_table_stability(base, objects))
+        self.assertRejected(gates.final_table_stability(dict(base, upright=False), [base, base]))
+        original = copy.deepcopy(base)
+        result = gates.final_table_stability(base, [base, base])
+        result['evidence']['observedObjects'][0]['center'][0] = 0
+        self.assertEqual(base, original)
+
     def test_release_needs_opening_both_jaw_margins_and_table_position(self):
         before, after, table = record(gap=60), record(gap=100), record()
         result = gates.released(before, after, table)

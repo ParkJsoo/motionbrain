@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+from itertools import combinations
 import math
 import re
 
@@ -157,6 +158,36 @@ def _table(base, current):
     _require(current['upright'], 'external_object_not_upright')
     _require(abs(current['bottom']-base['bottom']) <= 6.
              and abs(current['center'][0]-base['center'][0]) <= 12., 'object_not_at_saved_table_image_position')
+
+
+def final_table_stability(table_baseline, objects):
+    """정지 후 전체 관측에서 탁상 위치·직립과 중심 이동 8px 이내를 검사한다.
+
+    호출자가 구도, 원본 시각, 3초 관측 구간과 출력 OFF를 검증해야 한다.
+    입력은 기존 외부 판독기의 bottom/center/upright 물체 기록이다.
+    """
+    def evaluate():
+        _require(isinstance(objects, (list, tuple)) and len(objects) >= 2,
+                 'final_table_observations_required')
+        for obj in [table_baseline, *objects]:
+            _require(isinstance(obj, dict) and type(obj.get('upright')) is bool
+                     and _number(obj.get('bottom')) and 0 <= obj['bottom'] <= 1080
+                     and isinstance(obj.get('center'), (list, tuple))
+                     and len(obj['center']) == 2 and all(_number(x) for x in obj['center'])
+                     and 0 <= obj['center'][0] <= 1920
+                     and 0 <= obj['center'][1] <= obj['bottom'],
+                     'final_table_object_invalid')
+        _require(table_baseline['upright'], 'saved_table_object_not_upright')
+        for obj in objects:
+            _table(table_baseline, obj)
+        distance = max(_distance(first['center'], second['center'])
+                       for first, second in combinations(objects, 2))
+        _require(distance <= POLICY['maximumStableCenterDistancePx'],
+                 'external_object_not_stable')
+        return dict(savedTableObject=copy.deepcopy(table_baseline),
+                    observedObjects=copy.deepcopy(list(objects)),
+                    observationCount=len(objects), maximumCenterDistancePx=distance)
+    return _result('final_table_stability', evaluate)
 
 
 def table_return(before_lift, early, late, min_span_seconds):
