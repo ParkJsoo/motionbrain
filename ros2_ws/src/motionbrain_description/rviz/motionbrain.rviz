@@ -27,6 +27,11 @@ Visualization Manager:
       Name: Last measured M4 display status
       Topic:
         Value: /motionbrain/display_status
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Policy observation and outcome
+      Topic:
+        Value: /motionbrain/policy_trace
   Enabled: true
   Global Options:
     Background Color: 222; 228; 235
@@ -40,11 +45,11 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 0.5
+      Distance: 0.75
       Focal Point:
         X: 0.055
         Y: 0.0
-        Z: 0.10
+        Z: 0.18
       Name: Current View
       Pitch: 0.1
       Yaw: 1.57079632679

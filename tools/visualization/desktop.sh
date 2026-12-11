@@ -40,6 +40,9 @@ PYPOSE
     ros2 run joint_state_publisher_gui joint_state_publisher_gui --ros-args "${pose_args[@]}" >/tmp/joints.log 2>&1 &
     fi
     rviz2 -d /workspace/ros2_ws/src/motionbrain_description/rviz/motionbrain.rviz >/tmp/rviz.log 2>&1 &
+    if [[ -n "${POLICY_TRACE_FILE:-}" ]]; then
+        python3 /opt/motionbrain/tools/visualization/policy_trace_publisher.py "$POLICY_TRACE_FILE" >/tmp/policy-trace.log 2>&1 &
+    fi
 fi
 trap 'kill $(jobs -pr) 2>/dev/null || true' EXIT INT TERM
 wait -n

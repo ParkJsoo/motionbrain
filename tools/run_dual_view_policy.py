@@ -167,11 +167,14 @@ def main(argv=None):
                         help='use one separately gated short wrist calibration step')
     parser.add_argument('--rerun-url', help='display these same collected frames in an existing Rerun viewer')
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
+    parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
     if args.allow_observation_stop and not args.observe:
         parser.error('--allow-observation-stop requires --observe')
     if args.part_overlay and not args.rerun_url:
         parser.error('--part-overlay requires --rerun-url')
+    if args.rviz_trace and not args.rviz_trace.resolve().is_relative_to(ROOT / '.local'):
+        parser.error('--rviz-trace must be under .local')
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
@@ -322,6 +325,7 @@ def main(argv=None):
         def interrupt(signum, frame):
             raise KeyboardInterrupt()
         viewer = None
+        trace_viewer = None
         previous = signal.signal(signal.SIGTERM, interrupt)
         try:
             if args.rerun_url:
@@ -335,6 +339,12 @@ def main(argv=None):
                 finally:
                     viewer_log.close()
             child.start()
+            if args.rviz_trace:
+                with (root/'rviz-trace.log').open('x') as trace_log:
+                    trace_viewer = subprocess.Popen(
+                        [sys.executable, str(ROOT/'tools/visualization/policy_trace.py'),
+                         '--source', str(root), '--output', str(args.rviz_trace), '--follow'],
+                        stdout=trace_log, stderr=trace_log)
             if args.observe:
                 # Allow the full requested recording plus camera startup and recorder teardown.
                 child.join(timeout=p['seconds'] + 30)
@@ -395,7 +405,8 @@ def main(argv=None):
             if outcome == 'observe_after_lift':
                 # Retain fresh OFF observations for scoring without issuing further commands.
                 child.join(timeout=3)
-            viewer_failed = viewer is not None and viewer.poll() is not None
+            viewer_failed = ((viewer is not None and viewer.poll() is not None)
+                             or (trace_viewer is not None and trace_viewer.poll() is not None))
         finally:
             with ExitStack() as cleanup:
                 cleanup.callback(signal.signal, signal.SIGTERM, previous)
@@ -403,6 +414,8 @@ def main(argv=None):
                     cleanup.callback(executor.close)
                 if viewer is not None:
                     cleanup.callback(_stop_viewer, viewer)
+                if trace_viewer is not None:
+                    cleanup.callback(_stop_viewer, trace_viewer)
                 stop.set()
                 capture_failure = _stop_capture(child)
         if capture_failure == 'capture_process_failed' and args.observe:

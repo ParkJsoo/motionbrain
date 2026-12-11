@@ -1,0 +1,9 @@
+services:
+  rviz:
+    environment:
+      POLICY_TRACE_FILE: /opt/motionbrain/policy/policy-snapshot.json
+    volumes:
+      - ${MOTIONBRAIN_POLICY_TRACE_DIR:-../../.local/visual-tools/policy}:/opt/motionbrain/policy:ro
+      - ../../learning:/opt/motionbrain/learning:ro
+      - ./policy_trace_publisher.py:/opt/motionbrain/tools/visualization/policy_trace_publisher.py:ro
+      - ./desktop.sh:/usr/local/bin/motionbrain-visual-desktop:ro

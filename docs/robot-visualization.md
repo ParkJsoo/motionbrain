@@ -64,6 +64,32 @@ python tools/visualization/update_pose.py \
 
 ## 수집 파일 추종과 M1 평가 표시
 
+양안 정책 실행의 `decisions.jsonl`과 `actions.jsonl`을 RViz에 연결하려면
+아래 경로를 사용한다. 선택된 명령, 후보 점수, 원본 프레임·시각,
+검증된 출력 OFF 이후 좌표 변화와 사전 예측 오차를 같은 세션에서 표시한다.
+원본 영상은 기존 Rerun 표시 경로를 함께 사용한다.
+
+```bash
+python3 tools/visualization/policy_trace.py \
+  --source .local/<양안_수집_세션> --output .local/visual-tools/policy
+docker compose -f tools/visualization/compose.yaml \
+  -f tools/visualization/compose.policy.yaml up -d rviz
+```
+
+기본은 `REPLAY`로 표시하는 저장 기록 재생이다. 현재 촬영에서는 기존
+`tools/run_dual_view_policy.py` 명령에 `--rviz-trace .local/visual-tools/policy`를
+추가한다. 이 옵션은 새 장치 요청이나 구동 명령 없이 저장 기록을 읽는다.
+`FRESH`는 원본 관측의 시간 예산 내 표시이며, 수집 종료·지연 뒤에는
+`STALE`로 바뀐다. 호스트 부팅·수집 세션이 다른 기록은 live로 추종하지 않는다.
+화면의 팔 모델 자세는 여전히 표시용 가정이며, 관측 좌표를 실제 3D 위치나
+mm 단위 여유로 환산하지 않는다.
+
+측정은 명령에 결합된 서로 다른 사전 관측 2쌍 이상과 검증 OFF 뒤의
+서로 다른 사후 관측 2~4쌍 중앙값으로 계산한다. 다음 명령의 전송 결과가
+불명확하여 구간을 나눌 수 없으면 앞선 명령의 측정을 확정하지 않는다.
+예측이 없는 닫기·들기도 유효한 실측은 표시하며 예측 오차는 생략한다.
+이 표시는 평가 횟수를 늘리거나 제어 허용을 부여하지 않는다.
+
 수집기가 저장한 외부 영상 파일을 따라 표시하는 경로는 추가 카메라 요청 없이
 동작한다. 저장 중·수신 지연·수집 종료 후 마지막 기록을 구분하며, 광학 노출에
 동기화된 실시간 영상이나 실물 관절 추종을 뜻하지 않는다.
