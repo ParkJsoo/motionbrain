@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 from gz.sim8 import Joint, Model
 from gz.transport13 import Node
@@ -13,6 +14,7 @@ from gz.msgs10.stringmsg_pb2 import StringMsg
 
 from learning.gazebo_action_port import JOINTS
 from learning.gazebo_deadline import DeadlineDriver, REQUEST_TOPIC, STATE_TOPIC
+from learning.gazebo_initial_pose_system import InitialPoseGate, OPPOSING_JOINT
 
 
 class DeadlineSystem:
@@ -31,6 +33,20 @@ class DeadlineSystem:
         self.pending = None
         self.fatal = None
         self.last_publish = 0.
+        self.initial_pose = None
+        config = ET.fromstring(sdf.to_string(''))
+        initial_json = config.findtext('initial_pose_json')
+        if initial_json is not None:
+            self.initial_pose = InitialPoseGate(json.loads(initial_json))
+            self.opposing_joint = Joint(model.joint_by_name(ecm, OPPOSING_JOINT))
+            if not self.opposing_joint.valid(ecm):
+                raise ValueError('layout_opposing_joint_missing')
+            self.opposing_joint.enable_position_check(ecm)
+            try:
+                self.initial_pose.apply(self.joints, ecm, self.opposing_joint)
+            except ValueError as exc:
+                self.fatal = str(exc)
+                self.driver._fault('layout_initialization_failed', 0, 0)
         self.trace_path = Path(os.environ['MOTIONBRAIN_GAZEBO_SERVER_LOGS'])/'engine-steps.jsonl'
         self.trace = self.trace_path.open('x', buffering=1)
         self.node = Node()
@@ -57,6 +73,10 @@ class DeadlineSystem:
         self.responses.clear()
         self.pending = None
         self.fatal = None
+        if self.initial_pose is not None:
+            self.initial_pose.invalidate_reset()
+            self.fatal = self.initial_pose.error
+            self.driver._fault('layout_initialization_failed', 0, 0)
         for joint in self.joints.values():
             joint.set_velocity(ecm, [0.])
 
@@ -80,6 +100,8 @@ class DeadlineSystem:
                     raise ValueError('engine_response_registry_full')
                 try:
                     if envelope['op'] == 'start':
+                        if self.initial_pose is not None and self.initial_pose.state != 'verified':
+                            raise ValueError('layout_initial_pose_not_verified')
                         code = self.driver.start(envelope['payload'], start, positions)
                         result = dict(ok=True, code=code)
                     else:
@@ -110,12 +132,20 @@ class DeadlineSystem:
                 self.trace.write(json.dumps(trace, allow_nan=False)+'\n')
             except (OSError, ValueError):
                 self.driver._fault('engine_step_journal_failed', end, end)
+            initial_pose = getattr(self, 'initial_pose', None)
+            opposing = ((self.opposing_joint.position(ecm) or [None])[0]
+                        if initial_pose is not None else None)
+            if initial_pose is not None and not initial_pose.observe(trace['positions'], end, opposing):
+                self.fatal = initial_pose.error or 'layout_initial_pose_not_verified'
+                self.driver._fault('layout_initialization_failed', start, end)
             self.driver.post_update(start, end, velocities)
             self.pending = None
         elif time.monotonic()-self.last_publish < .05:
             return
         snapshot = self.driver.snapshot()
         snapshot.update(responses=self.responses, fatal=self.fatal, stepJournal=str(self.trace_path))
+        if getattr(self, 'initial_pose', None) is not None:
+            snapshot['initialPose'] = self.initial_pose.snapshot()
         self.publisher.publish(StringMsg(data=json.dumps(snapshot, allow_nan=False)))
         self.last_publish = time.monotonic()
 
