@@ -1,0 +1,207 @@
+"""실제 M4 제어·유한 실행·타이머·호스트 기록 검증을 가상 시각으로 연결한다.
+
+센서 값·합성 응답·기한은 소프트웨어 분기용 입력이며 실물 응답/새 실행 프로필이 아니다.
+"""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from learning.action_execution import canonical_request, checked_record, selected_outputs
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class BoundedShoulderNativeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        compiler = next((p for n in ("clang++", "g++", "c++") if (p := shutil.which(n))), None)
+        if not compiler:
+            raise unittest.SkipTest("C++ compiler unavailable; integrated M4 contract not executed")
+        cls.temp = tempfile.TemporaryDirectory(prefix="motionbrain-bounded-shoulder-")
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.binary = Path(cls.temp.name) / "bounded-shoulder"
+        flags = []
+        if sys.platform == "darwin" and shutil.which("xcrun"):
+            sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"],
+                                 capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+            flags = ["-isysroot", sdk]
+        command = [compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", *flags,
+                   "-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1", "-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
+        for path in ("tests/native/bounded_shoulder_stubs", "tests/native/service_stubs",
+                     "tests/native/shoulder_stubs", "tests/native/stubs", "src",
+                     "tests/native/whole_arm_stubs"):
+            command += ["-I", str(ROOT / path)]
+        command += [str(ROOT / path) for path in (
+            "tests/native/test_bounded_shoulder_service.cpp",
+            "src/control/shoulder_angle_controller.cpp", "src/motion/robot_arm.cpp",
+            "src/control/bounded_action_service.cpp", "src/control/bounded_action_executor.cpp",
+            "src/motor/motor_driver.cpp", "src/motor/bounded_pwm_deadline.cpp",
+            "src/control/command_bus.cpp")]
+        result = subprocess.run([*command, "-o", str(cls.binary)],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
+
+    def run_case(self, case):
+        result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        baseline, status, raw, output, meta = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(status["profile"], "dual_view_timer_v1")
+        # Expectations come from the fixture's input, never the returned record.
+        duration = 1150 if case in ("up-short", "no-response-short") else 2000
+        if case in ("exact-deadline", "late-deadline"):
+            duration = 800
+        if case == "up-initial-drive":
+            duration = 2500
+        if case == "near-deadline":
+            duration = 150
+        request = canonical_request(dict(bootId=status["bootId"], commandId="synthetic-shoulder",
+            kind="shoulder", motor=4, pwm=0, durationMs=duration,
+            targetDegrees=227. if case == "down-complete" else 230., percent=100))
+        record = checked_record(raw, request)
+        selected = selected_outputs(output, record, baseline)
+        self.assertFalse(status["active"])
+        self.assertTrue(record["outputOff"])
+        self.assertEqual(meta["scriptedSensorOnly"], case != "near-plant")
+        self.assertEqual(meta["syntheticPlant"], case == "near-plant")
+        driven = [e for e in selected["entries"] if e["pwm"]]
+        self.assertTrue(driven)
+        self.assertTrue(all(e["motor"] == 4 and abs(e["pwm"]) <= 100 for e in driven))
+        self.assertEqual({e["motor"] for e in selected["entries"][-5:]}, set(range(1, 6)))
+        self.assertTrue(all(e["pwm"] == 0 for e in selected["entries"][-5:]))
+        return record, selected["entries"], meta
+
+    def test_near_up_waits_for_stop_window_then_full_settling(self):
+        record, entries, meta = self.run_case("near-window")
+        self.assertEqual(meta["firstOffMs"], 220)
+        self.assertGreaterEqual(record["elapsedMs"], 820)
+        self.assertTrue(all(e["pwm"] == 0 for e in entries
+                            if e["atMs"] - record["startedAtMs"] >= 220))
+
+    def test_near_up_one_encoder_count_then_stall_is_not_success(self):
+        record, _, meta = self.run_case("near-one-count")
+        self.assertEqual((record["state"], record["reason"], meta["stopReason"]),
+                         ("failed", "controller_failed", "NO_PROGRESS"))
+
+    def test_applied_pwm_plant_reaches_and_settles_within_same_two_seconds(self):
+        record, _, meta = self.run_case("near-plant")
+        self.assertTrue(record["targetReached"])
+        self.assertLess(record["elapsedMs"], 2000)
+        self.assertGreaterEqual(record["elapsedMs"] - meta["firstOffMs"], 600)
+        self.assertEqual(meta["corrections"], 0)
+
+    def test_near_up_overshoot_requires_settle_and_reverse_correction(self):
+        record, entries, meta = self.run_case("near-overshoot")
+        self.assertGreaterEqual(record["elapsedMs"], 1600)
+        self.assertEqual(meta["corrections"], 1)
+        self.assertTrue(any(e["pwm"] < 0 for e in entries))
+        self.assertTrue(all(e["pwm"] >= -35 for e in entries))
+
+    def test_near_up_sensor_cancel_and_deadline_keep_output_off(self):
+        for case, state in (("near-sensor-fault", "failed"),
+                            ("near-cancel", "cancelled"), ("near-deadline", "timed_out")):
+            with self.subTest(case=case):
+                record, _, _ = self.run_case(case)
+                self.assertEqual(record["state"], state)
+                self.assertFalse(record["targetReached"])
+
+    def test_up_lead_boundaries_preserve_continuous_stop_position(self):
+        for index in range(6):
+            with self.subTest(error=(1.49, 1.5, 1.51, 2.39, 2.4, 2.41)[index]):
+                _, _, meta = self.run_case(f"near-edge-{index}")
+                self.assertEqual(meta["firstOffMs"], 40)
+
+    def test_whole_deadline_includes_initial_settle_correction_and_final_settle(self):
+        short, _, short_meta = self.run_case("up-short")
+        longer, _, long_meta = self.run_case("up-complete")
+        self.assertEqual((short["state"], short["elapsedMs"], short["targetReached"]),
+                         ("timed_out", 1150, False))
+        self.assertEqual((longer["state"], longer["reason"], longer["targetReached"]),
+                         ("completed", "target_reached", True))
+        self.assertGreaterEqual(longer["elapsedMs"], 1500)
+        self.assertLess(longer["elapsedMs"], longer["durationMs"])
+        self.assertEqual(short_meta["corrections"], long_meta["corrections"])
+
+    def test_longer_whole_deadline_can_allow_more_output_and_does_not_ensure_success(self):
+        short, _, short_meta = self.run_case("no-response-short")
+        longer, entries, long_meta = self.run_case("no-response-long")
+        self.assertEqual(short["state"], "timed_out")
+        self.assertEqual(longer["state"], "timed_out")
+        self.assertFalse(longer["targetReached"])
+        self.assertGreater(long_meta["corrections"], short_meta["corrections"])
+        self.assertTrue(any(e["pwm"] and (e["atMs"] - longer["startedAtMs"]) % 2**32 > 1150
+                            for e in entries))
+
+    def test_downward_native_correction_remains_default_35_percent(self):
+        record, entries, _ = self.run_case("down-complete")
+        self.assertEqual(record["state"], "completed")
+        driven = [e["pwm"] for e in entries if e["pwm"]]
+        self.assertTrue(all(-35 <= pwm < 0 for pwm in driven))
+
+    def test_initial_100_percent_ramp_then_75_percent_correction_and_settle(self):
+        record, entries, _ = self.run_case("up-initial-drive")
+        first_off = next(i for i, e in enumerate(entries) if e["motor"] == 4 and e["pwm"] == 0)
+        self.assertEqual(max(e["pwm"] for e in entries[:first_off]), 100)
+        correction = [e["pwm"] for e in entries[first_off+1:] if e["pwm"]]
+        self.assertTrue(correction)
+        self.assertEqual(max(correction), 75)
+        self.assertGreaterEqual(record["elapsedMs"], 2200)
+
+    def test_mcu_reply_cannot_change_the_independently_fixed_request(self):
+        reply = subprocess.run([str(self.binary), "up-complete"],
+                               capture_output=True, text=True, check=True, timeout=10)
+        for field, value in (("commandId", "different-valid-id"), ("targetDegrees", 231.),
+                             ("percent", 99), ("durationMs", 2500), ("bootId", "f"*32)):
+            with self.subTest(field=field):
+                lines = [json.loads(line) for line in reply.stdout.splitlines()]
+                lines[2][field] = value
+                changed = subprocess.CompletedProcess(reply.args, 0,
+                    stdout="\n".join(json.dumps(line) for line in lines), stderr="")
+                with patch("subprocess.run", return_value=changed), self.assertRaisesRegex(ValueError, "action_record_mismatch"):
+                    self.run_case("up-complete")
+
+    def test_exact_deadline_and_late_main_loop_keep_timer_off_and_record_overrun(self):
+        for case, overrun in (("exact-deadline", 0), ("late-deadline", 40)):
+            with self.subTest(case=case):
+                record, entries, _ = self.run_case(case)
+                self.assertEqual((record["state"], record["overrunMs"]), ("timed_out", overrun))
+                after_deadline = [e for e in entries if
+                                  (e["atMs"] - record["startedAtMs"]) % 2**32 >= 800]
+                self.assertTrue(after_deadline)
+                self.assertEqual(after_deadline[0]["atMs"] - record["startedAtMs"], 800)
+                self.assertTrue(all(e["pwm"] == 0 for e in after_deadline))
+
+    def test_control_lease_cuts_before_whole_deadline(self):
+        record, entries, _ = self.run_case("lease-stall")
+        self.assertEqual((record["state"], record["reason"]), ("cancelled", "state_changed"))
+        self.assertTrue(any(e["pwm"] == 0 and e["atMs"] - record["startedAtMs"] == 850 for e in entries))
+
+    def test_cancel_operator_sensor_and_safety_failures_stay_non_success(self):
+        for case, expected in (("cancel", ("cancelled", "cancelled")),
+                               ("operator-stop", ("cancelled", "operator_override")),
+                               ("stale-sensor", ("failed", "controller_failed")),
+                               ("safety", ("failed", "safety_blocked"))):
+            with self.subTest(case=case):
+                record, _, _ = self.run_case(case)
+                self.assertEqual((record["state"], record["reason"]), expected)
+                self.assertFalse(record["targetReached"])
+
+    def test_duplicate_conflict_and_post_terminal_updates_do_not_restart(self):
+        record, _, meta = self.run_case("duplicate")
+        self.assertEqual(record["state"], "completed")
+        self.assertEqual(meta["corrections"], 1)
+
+    def test_clock_wrap_preserves_complete_record_and_output_sequence(self):
+        record, _, _ = self.run_case("wrap")
+        self.assertEqual(record["state"], "completed")
+        self.assertLess(record["endedAtMs"], record["startedAtMs"])
+
+
+if __name__ == "__main__":
+    unittest.main()

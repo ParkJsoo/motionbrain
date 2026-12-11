@@ -108,6 +108,15 @@ manifest의 최상위 필드는 다음과 같다.
 요청·수신·저장 순서를 검사한다. 저장 시각을 카메라의 정확한 노출 시각으로
 바꾸지 않는다.
 
+`GripperObservationSource`의 HTTP 원본에는 `requestStartedAt`(요청 의도 저장 전),
+`intentPersistedAt`(의도 파일 저장·검증 완료), `httpOpenStartedAt`(HTTP 열기 호출 직전),
+`headersReceivedAt`, `receivedAt`, `persistedAt`을 같은 호스트 단조 시계로 남긴다.
+의도 저장 지연과 HTTP 열기부터 헤더 수신까지의 지연을 구분하되, 후자의 값만으로
+연결·네트워크·카메라 내부 시간을 나누지는 않는다. 실패 파일의 `captureTiming`에는
+실제로 도달한 단계만 남으며, HTTP 호출 전 실패에는 `httpOpenStartedAt`이 없다.
+추가 시각은 진단용이다. 기존 원본 구간은 `requestStartedAt`부터 `receivedAt`까지로
+유지하며, 신선도·기한·재시도·기존 기록의 적격 판정을 바꾸지 않는다.
+
 관측기 바인딩은 `motionbrain.development_gripper_source_binding.v1`이며
 `context`, `references`, `configurationSha256`을 포함한다. 기준 영상 항목은
 재생 manifest와 같은 `id`, 상대 `path`, `sha256`, `points`, `rois`다.

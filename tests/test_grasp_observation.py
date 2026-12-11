@@ -111,6 +111,69 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(record['context']['imageShape'], [24, 32])
         self.source.verify(record)
 
+    def test_capture_timing_separates_intent_persistence_from_http_without_rebinding_source(self):
+        from unittest.mock import patch
+        write_json, open_camera = self.store.write_json, self.camera.open
+        def delayed_write(relative, value):
+            result = write_json(relative, value)
+            if relative.endswith('/capture-intent.json'): self.clock.sleep(.12)
+            return result
+        def delayed_open(request, timeout):
+            self.clock.sleep(.8)
+            return open_camera(request, timeout)
+        self.source.start(deadline=60.)
+        with patch.object(self.store, 'write_json', delayed_write), patch.object(self.camera, 'open', delayed_open):
+            record = self.source.capture(deadline=60.)
+        metadata = json.loads((self.store.root/'capture-0001/esp32-frame.json').read_bytes())
+        self.assertAlmostEqual(metadata['intentPersistedAt']-metadata['requestStartedAt'], .12)
+        self.assertEqual(metadata['httpOpenStartedAt'], metadata['intentPersistedAt'])
+        self.assertAlmostEqual(metadata['headersReceivedAt']-metadata['httpOpenStartedAt'], .81)
+        self.assertEqual(record['sourceEarliest'], 50.)
+        self.assertEqual(record['sourceLatest'], metadata['receivedAt'])
+        self.assertEqual(len(self.camera.calls), 1)
+        self.source.verify(record)
+
+    def test_timeout_preserves_only_reached_capture_timing_stages(self):
+        from unittest.mock import patch
+        write_json, open_camera = self.store.write_json, self.camera.open
+        def delayed_write(relative, value):
+            result = write_json(relative, value)
+            if relative.endswith('/capture-intent.json'): self.clock.sleep(.12)
+            return result
+        def delayed_open(request, timeout):
+            self.clock.sleep(.8)
+            return open_camera(request, timeout)
+        self.camera.error = TimeoutError('fake timeout')
+        self.source.start(deadline=60.)
+        with patch.object(self.store, 'write_json', delayed_write), patch.object(self.camera, 'open', delayed_open):
+            with self.assertRaises(TimeoutError): self.source.capture(deadline=60.)
+        failure = json.loads((self.store.root/'capture-0001/capture-failure.json').read_bytes())
+        timing = failure['captureTiming']
+        self.assertEqual(timing['hostClockId'], 'trial')
+        self.assertAlmostEqual(timing['intentPersistedAt']-timing['requestStartedAt'], .12)
+        self.assertAlmostEqual(failure['failedAt']-timing['httpOpenStartedAt'], .8)
+        self.assertNotIn('headersReceivedAt', timing)
+        self.assertNotIn('receivedAt', timing)
+        self.assertEqual(len(self.camera.calls), 1)
+        with self.assertRaisesRegex(ValueError, 'not_active'): self.source.capture(deadline=60.)
+        self.assertEqual(len(self.camera.calls), 1)
+
+    def test_intent_persistence_exhausting_deadline_records_no_http_start(self):
+        from unittest.mock import patch
+        write_json = self.store.write_json
+        def delayed_write(relative, value):
+            result = write_json(relative, value)
+            if relative.endswith('/capture-intent.json'): self.clock.sleep(.6)
+            return result
+        self.source.start(deadline=51.)
+        with patch.object(self.store, 'write_json', delayed_write):
+            with self.assertRaisesRegex(ValueError, 'observation_deadline'):
+                self.source.capture(deadline=50.5)
+        failure = json.loads((self.store.root/'capture-0001/capture-failure.json').read_bytes())
+        self.assertAlmostEqual(failure['captureTiming']['intentPersistedAt'], 50.6)
+        self.assertNotIn('httpOpenStartedAt', failure['captureTiming'])
+        self.assertEqual(self.camera.calls, [])
+
     def timing_record(self, age='4000', delay=3000):
         self.camera.source_age_us, self.camera.capture_delay_us = age, delay
         self.source.start(deadline=60.)
