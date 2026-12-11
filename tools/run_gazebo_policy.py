@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Gazebo의 양안 영상으로 기존 정책을 실행하고 bounded 계약을 검증한다."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from learning.action_execution import ActionLimits, BoundedActionExecutor
+from learning.dual_view_capture import load_policy
+from learning.dual_view_policy import Catalog, VisualControl, run_actions, usable
+from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS
+from learning.gazebo_transport import GazeboWorld
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
+
+
+def observation_fault_checks(policy, plan, frames, candidates, now):
+    rows = []
+    for scenario in ('delay', 'drop', 'duplicate', 'reorder'):
+        observer = GazeboPolicyObserver(policy, max_age=plan['maxAge'], max_skew=plan['maxSkew'])
+        sample = observer.observe(*frames, now=now, candidates=candidates)
+        if scenario in ('delay', 'drop'):
+            fresh_usable = usable(sample, candidates['after'], now, plan['maxAge'], plan['maxSkew'])
+            late = now + plan['maxAge'] + 1
+            if scenario == 'delay':
+                observer = GazeboPolicyObserver(policy, max_age=plan['maxAge'], max_skew=plan['maxSkew'])
+                sample = observer.observe(*frames, now=late, candidates=candidates)
+            control = VisualControl(lambda: sample, plan['maxAge'], plan['maxSkew'], clock=lambda: late)
+            expired_usable = usable(sample, candidates['after'], late, plan['maxAge'], plan['maxSkew'])
+            passed = (fresh_usable and not expired_usable and control.decision(candidates['after']) == 'hold'
+                      and control.admission(sample, candidates['after'],
+                                            candidate_boundary=candidates['after']) is None)
+            reason = 'expired_observation_not_admitted'
+        else:
+            repeated = [frame.copy() for frame in frames]
+            if scenario == 'reorder':
+                for frame in repeated:
+                    frame['sourceAt'] -= .001
+            try:
+                observer.observe(*repeated, now=now, candidates=candidates)
+            except ValueError as exc:
+                reason = str(exc)
+                passed = reason == 'simulation_camera_duplicate_or_reordered'
+            else:
+                reason, passed = 'unexpected_observation_admission', False
+        rows.append(dict(scenario=scenario, passed=passed, reason=reason,
+                         injectedMetadata=True, sourceFrameIds=[frame['id'] for frame in frames]))
+        if scenario in ('delay', 'drop'):
+            rows[-1].update(freshUsable=fresh_usable, expiredUsable=expired_usable,
+                            policyAction=sample['modelAction'])
+    return rows
+
+
+def contract_checks(world, output, coefficients):
+    rows = []
+    for scenario in ('normal', 'cancel', 'missing_terminal'):
+        first_check = len(world.motor_checks)
+        port = GazeboActionPort(world, radians_per_pwm_second=coefficients)
+        limits = ActionLimits(motor=3, max_duration_ms=200, max_pwm=95, max_percent=0,
+                              min_degrees=0, max_degrees=0)
+        executor = BoundedActionExecutor(output / (scenario + '.sqlite'), port, limits,
+                                         clock=port, poll_interval=.05)
+        request = dict(bootId=port.boot, commandId=uuid.uuid4().hex, kind='pulse', motor=3,
+                       pwm=95, durationMs=200, targetDegrees=0, percent=0)
+        before = world.positions()[JOINTS[3]]
+        try:
+            port.hide_terminal = scenario == 'missing_terminal'
+            executor.propose(request)
+            kwargs = {'motion_feedback': lambda request, start: 'cancel'} if scenario == 'cancel' else {}
+            result = executor.confirm(request['commandId'], confirmed_request=request,
+                                      dispatch_guard=lambda _: None, **kwargs)
+            replay = executor.confirm(request['commandId'], confirmed_request=request,
+                                      dispatch_guard=lambda _: None)
+            after = world.positions()[JOINTS[3]]
+            world.step(.05)
+            stopped_drift = world.positions()[JOINTS[3]] - after
+            if scenario == 'missing_terminal':
+                second = {**request, 'commandId': uuid.uuid4().hex}
+                executor.propose(second)
+                blocked = executor.confirm(second['commandId'], confirmed_request=second,
+                                           dispatch_guard=lambda _: None)
+                passed = result['executionState'] == 'outcome_unknown' and blocked['executionState'] == 'not_sent'
+            else:
+                passed = result['executionState'] == 'known_terminal'
+                if scenario == 'normal':
+                    passed = passed and abs(after-before) > 1e-5
+                else:
+                    passed = passed and result.get('cancelConfirmed') is True
+            passed = (passed and port.submit_count == 1 and port.active is None
+                      and replay.get('replayed') is True and abs(stopped_drift) <= 1e-5)
+            rows.append(dict(scenario=scenario, passed=passed, result=result,
+                             jointDisplacementRadians=after-before, submits=port.submit_count,
+                             stoppedDriftRadians=stopped_drift,
+                             cancels=port.cancel_count, simulation=True,
+                             transportEvents=list(world.events)))
+            rows[-1]['actuatorEvidence'] = world.motor_checks[first_check:]
+            write(output / 'contract-checks.json', rows)
+        finally:
+            port.close()
+            executor.close()
+    return rows
+
+
+def policy_run(world, plan, output, coefficients, decisions, max_actions):
+    policy = load_policy(plan)
+    catalog = Catalog(plan['profiles'])
+    port = GazeboActionPort(world, radians_per_pwm_second=coefficients)
+    observer = GazeboPolicyObserver(policy, max_age=plan['maxAge'], max_skew=plan['maxSkew'])
+    executor = BoundedActionExecutor(output / 'policy.sqlite', port, catalog, clock=port, poll_interval=.05)
+    candidates = None
+    active = None
+    close = None
+    actions = []
+    votes = []
+    latest = None
+    last_pair = -1.
+    control = VisualControl(lambda: latest, plan['maxAge'], plan['maxSkew'], clock=port.monotonic,
+                            dispatch_reserve=plan.get('minDispatchVisualReserve', 0.))
+
+    def collect():
+        nonlocal latest, last_pair
+        side, near = world.pair(after=last_pair)
+        latest = observer.observe(side, near, now=world.monotonic(), active=active,
+                                  candidates=candidates, close=close)
+        last_pair = dict(external=side['sourceAt'], gripper=near['sourceAt'])
+        index = len(votes)
+        votes.append(latest)
+        with (output / 'decisions.jsonl').open('a') as stream:
+            stream.write(json.dumps(latest, allow_nan=False) + '\n')
+        for name, frame in [('external', side), ('gripper', near)]:
+            frame['image'].save(output / f'{index:03}-{name}.png')
+
+    def sleep(seconds):
+        # Each step advances sensors and the finite output deadline together.
+        port.sleep(max(.05, seconds))
+        collect()
+
+    def off_pose():
+        if port.active is not None:
+            raise ValueError('simulation_output_active')
+        return port.shoulder_angle(), world.monotonic()
+
+    def on_off_pose(labels, boundary):
+        nonlocal candidates
+        candidates = dict(after=boundary, labels=labels)
+
+    def on_active(request, vote, acknowledged):
+        nonlocal active
+        active = None if request is None else dict(
+            commandId=request['commandId'], after=acknowledged,
+            action=dict(label=vote['action'], startFeatures=vote['features']))
+
+    def record(result):
+        nonlocal close
+        actions.append(dict(result, simulation=True))
+        with (output / 'actions.jsonl').open('a') as stream:
+            stream.write(json.dumps(actions[-1], allow_nan=False) + '\n')
+        if result.get('actionLabel') == 'gripper/close' and result['executionState'] == 'known_terminal':
+            close = dict(after=result['action']['outputOffHostBounds']['latest'], receipt=result)
+
+    # The executor's wait calls also collect fresh active-motion observations.
+    executor.clock = SimpleNamespace(monotonic=port.monotonic, sleep=sleep)
+    try:
+        on_off_pose(catalog.eligible_at(port.shoulder_angle()), world.monotonic())
+        for _ in range(decisions):
+            sleep(.1)
+        outcome = 'observation_only'
+        if max_actions:
+            outcome = run_actions(control, catalog, executor, port.boot, off_pose, max_actions,
+                                  record, sleep=sleep, on_active=on_active, on_off_pose=on_off_pose)
+        return dict(decisions=votes, actions=actions, simulation=True, outcome=outcome,
+                    observationFaultChecks=observation_fault_checks(
+                        policy, plan, world.pair(after=0), candidates, world.monotonic()),
+                    completedAutonomousPick=False,
+                    limitation='camera_geometry_and_contact_need_independent_validation')
+    finally:
+        port.close()
+        executor.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--plan', type=Path)
+    parser.add_argument('--decisions', type=int, default=6)
+    parser.add_argument('--max-actions', type=int, default=0)
+    parser.add_argument('--coefficient', type=float, default=.001,
+                        help='모든 모터의 임시 rad/s/PWM 계수')
+    args = parser.parse_args()
+    if not 2 <= args.decisions <= 100 or not 0 <= args.max_actions <= 20:
+        parser.error('decisions 2..100, max-actions 0..20 범위가 필요합니다')
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    world = GazeboWorld()
+    coefficients = {motor: args.coefficient for motor in JOINTS}
+    world.step(.2)
+    for name, frame in zip(('external', 'gripper'), world.pair(after=0)):
+        frame['image'].save(output / (name + '.png'))
+    result = dict(schemaVersion='motionbrain.gazebo_policy_validation.v1', simulation=True,
+                  serverLogDirectory=os.environ.get('MOTIONBRAIN_GAZEBO_SERVER_LOGS'),
+                  coefficients=coefficients, calibratedDynamics=False,
+                  contractChecks=contract_checks(world, output, coefficients))
+    if args.plan:
+        raw = args.plan.read_bytes()
+        plan = json.loads(raw)
+        result['planSha256'] = hashlib.sha256(raw).hexdigest()
+        result['policy'] = policy_run(world, plan, output, coefficients, args.decisions, args.max_actions)
+    write(output / 'result.json', result)
+    passed = all(row['passed'] for row in result['contractChecks'])
+    if 'policy' in result:
+        passed = passed and all(row['passed'] for row in result['policy']['observationFaultChecks'])
+    print(json.dumps(dict(contractChecksPassed=passed, result=str(output / 'result.json'),
+                          policyActions=len(result.get('policy', {}).get('actions', [])))))
+    return 0 if passed else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

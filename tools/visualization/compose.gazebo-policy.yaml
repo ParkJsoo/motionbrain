@@ -1,0 +1,15 @@
+name: motionbrain-policy
+services:
+  policy:
+    image: motionbrain-visual-tools:jazzy
+    network_mode: none
+    environment:
+      GZ_PARTITION: motionbrain_policy_isolated
+      GZ_IP: 127.0.0.1
+      DISPLAY: ':3'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    volumes:
+      - ../..:/workspace:ro
+      - ${MOTIONBRAIN_GAZEBO_DIR:-../../.local/gazebo-policy}:/output
+    entrypoint: ['/bin/bash', '/workspace/tools/visualization/gazebo_policy_entry.sh']
+    command: ['--output', '/output/run']
