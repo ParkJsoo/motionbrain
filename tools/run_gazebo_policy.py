@@ -19,6 +19,8 @@ from learning.dual_view_capture import load_policy
 from learning.dual_view_policy import Catalog, VisualControl, run_actions, usable
 from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS, standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
+from learning.gazebo_engine_port import GazeboEnginePort
+from learning.gazebo_engine_transport import GazeboEngineWorld
 
 
 def write(path, value):
@@ -62,18 +64,25 @@ def observation_fault_checks(policy, plan, frames, candidates, now):
     return rows
 
 
+def action_port(world, coefficients):
+    port_type = GazeboEnginePort if getattr(world, 'engine_deadline', False) else GazeboActionPort
+    return port_type(world, radians_per_pwm_second=coefficients)
+
+
 def contract_checks(world, output, coefficients):
     rows = []
+    duration = 550 if getattr(world, 'engine_deadline', False) else 200
     for scenario in ('normal', 'cancel', 'missing_terminal'):
         first_check = len(world.motor_checks)
-        port = GazeboActionPort(world, radians_per_pwm_second=coefficients)
-        limits = ActionLimits(motor=3, max_duration_ms=200, max_pwm=95, max_percent=0,
+        port = action_port(world, coefficients)
+        limits = ActionLimits(motor=3, max_duration_ms=duration, max_pwm=95, max_percent=0,
                               min_degrees=0, max_degrees=0)
         executor = BoundedActionExecutor(output / (scenario + '.sqlite'), port, limits,
                                          clock=port, poll_interval=.05)
         request = dict(bootId=port.boot, commandId=uuid.uuid4().hex, kind='pulse', motor=3,
-                       pwm=95, durationMs=200, targetDegrees=0, percent=0)
-        before = world.positions()[JOINTS[3]]
+                       pwm=95, durationMs=duration, targetDegrees=0, percent=0)
+        before_all = world.positions()
+        before = before_all[JOINTS[3]]
         try:
             port.hide_terminal = scenario == 'missing_terminal'
             executor.propose(request)
@@ -82,9 +91,11 @@ def contract_checks(world, output, coefficients):
                                       dispatch_guard=lambda _: None, **kwargs)
             replay = executor.confirm(request['commandId'], confirmed_request=request,
                                       dispatch_guard=lambda _: None)
-            after = world.positions()[JOINTS[3]]
+            after_all = world.positions()
+            after = after_all[JOINTS[3]]
             world.step(.05)
-            stopped_drift = world.positions()[JOINTS[3]] - after
+            stopped_all = world.positions()
+            stopped_drift = stopped_all[JOINTS[3]] - after
             if scenario == 'missing_terminal':
                 second = {**request, 'commandId': uuid.uuid4().hex}
                 executor.propose(second)
@@ -95,6 +106,10 @@ def contract_checks(world, output, coefficients):
                 passed = result['executionState'] == 'known_terminal'
                 if scenario == 'normal':
                     passed = passed and abs(after-before) > 1e-5
+                    if getattr(world, 'engine_deadline', False):
+                        record = result.get('action', {}).get('record', {})
+                        passed = (passed and record['state'] == 'completed'
+                                  and record['elapsedMs'] == duration and record['overrunMs'] == 0)
                 else:
                     passed = passed and result.get('cancelConfirmed') is True
             passed = (passed and port.submit_count == 1 and port.active is None
@@ -105,7 +120,14 @@ def contract_checks(world, output, coefficients):
                              cancels=port.cancel_count, simulation=True,
                              transportEvents=list(world.events)))
             rows[-1]['actuatorEvidence'] = world.motor_checks[first_check:]
+            if getattr(world, 'engine_deadline', False):
+                rows[-1]['engineReceipt'] = world.engine_snapshot()
+                rows[-1].update(beforeJointPositions=before_all, afterJointPositions=after_all,
+                                stoppedDriftAllJoints={name: stopped_all[name]-value
+                                                      for name, value in after_all.items()})
             write(output / 'contract-checks.json', rows)
+            if getattr(world, 'engine_deadline', False) and rows[-1]['engineReceipt']['failed']:
+                break
         finally:
             port.close()
             executor.close()
@@ -133,7 +155,7 @@ def prepare_policy_plan(plan, max_actions):
 
 def policy_run(world, plan, output, coefficients, decisions, max_actions, *, prepared=None):
     policy, catalog, terminal_pick = prepared or prepare_policy_plan(plan, max_actions)
-    port = GazeboActionPort(world, radians_per_pwm_second=coefficients)
+    port = action_port(world, coefficients)
     observer = GazeboPolicyObserver(policy, max_age=plan['maxAge'], max_skew=plan['maxSkew'])
     executor = BoundedActionExecutor(output / 'policy.sqlite', port, catalog, clock=port, poll_interval=.05)
     candidates = None
@@ -226,6 +248,8 @@ def main():
     parser.add_argument('--plan', type=Path)
     parser.add_argument('--decisions', type=int, default=6)
     parser.add_argument('--max-actions', type=int, default=0)
+    parser.add_argument('--engine-deadline', action='store_true',
+                        help='동일 옵션 world의 엔진 유한 출력 영수증 사용(표준 계수 .001 전용)')
     parser.add_argument('--coefficient', type=float, default=.001,
                         help='표준 URDF 방향에 적용할 양의 임시 rad/s/PWM 크기')
     args = parser.parse_args()
@@ -233,6 +257,8 @@ def main():
         parser.error('decisions 2..100, max-actions 0..20 범위가 필요합니다')
     try:
         coefficients = standard_motor_coefficients(args.coefficient)
+        if args.engine_deadline and args.coefficient != .001:
+            raise ValueError('engine_deadline_requires_standard_coefficient')
         plan = prepared = raw = None
         if args.plan:
             raw = args.plan.read_bytes()
@@ -242,13 +268,14 @@ def main():
         parser.error(str(exc))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    world = GazeboWorld()
+    world = GazeboEngineWorld() if args.engine_deadline else GazeboWorld()
     world.step(.2)
     for name, frame in zip(('external', 'gripper'), world.pair(after=0)):
         frame['image'].save(output / (name + '.png'))
     result = dict(schemaVersion='motionbrain.gazebo_policy_validation.v1', simulation=True,
                   serverLogDirectory=os.environ.get('MOTIONBRAIN_GAZEBO_SERVER_LOGS'),
                   coefficients=coefficients, calibratedDynamics=False,
+                  engineDeadline=args.engine_deadline,
                   contractChecks=contract_checks(world, output, coefficients))
     if args.plan:
         result['planSha256'] = hashlib.sha256(raw).hexdigest()

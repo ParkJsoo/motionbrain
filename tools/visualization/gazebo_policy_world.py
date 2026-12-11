@@ -67,7 +67,18 @@ def visual_development_scene(world, robot):
     child(ET.SubElement(visual, 'material'), 'diffuse', '.5 .5 .5 1')
 
 
-def build(source, output, *, development_scene=False):
+def engine_deadline_driver(robot):
+    """JointController를 제거해 엔진 내부 유한 출력 작성자 하나만 설치한다."""
+    for plugin in list(robot.findall('plugin')):
+        if plugin.get('name') in ('gz::sim::systems::JointController',
+                                  'gz::sim::systems::JointPositionController'):
+            robot.remove(plugin)
+    plugin = ET.SubElement(robot, 'plugin', filename='gz-sim-python-system-loader-system',
+                           name='gz::sim::systems::PythonSystemLoader')
+    child(plugin, 'module_name', 'learning.gazebo_deadline_system')
+
+
+def build(source, output, *, development_scene=False, engine_deadline=False):
     tree = ET.parse(source)
     world = tree.getroot().find('world')
     world.set('name', 'motionbrain_policy')
@@ -93,6 +104,8 @@ def build(source, output, *, development_scene=False):
         child(controller, 'joint_name', joint)
         child(controller, 'topic', '/motionbrain/policy/' + joint + '/cmd_vel')
         child(controller, 'initial_velocity', '0')
+    if engine_deadline:
+        engine_deadline_driver(robot)
     external = ET.SubElement(world, 'model', name='policy_external_camera')
     child(external, 'static', 'true')
     link = ET.SubElement(external, 'link', name='camera')
@@ -128,10 +141,13 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--visual-development-scene', action='store_true',
                         help='가상 받침·표식·카메라 배치와 중력 0을 사용하는 영상 정책 개발 장면')
+    parser.add_argument('--engine-deadline', action='store_true',
+                        help='엔진 내부 1ms 유한 출력과 실제 속도 OFF 영수증을 사용하는 실험 옵션')
     args = parser.parse_args()
     if not args.output.resolve().is_relative_to(ROOT / '.local'):
         parser.error('가상 장면은 .local 아래에 저장해야 합니다')
-    build(args.source, args.output, development_scene=args.visual_development_scene)
+    build(args.source, args.output, development_scene=args.visual_development_scene,
+          engine_deadline=args.engine_deadline)
 
 
 if __name__ == '__main__':

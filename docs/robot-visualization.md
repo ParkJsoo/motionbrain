@@ -136,7 +136,53 @@ docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy
 
 기존 실행기가 닫기 명령 ID에 결합된 OFF 영수증과 OFF 뒤의 서로 다른 신선한 양안 관측 두 쌍을 확인해야 들기를 허용한다. 종료 불명확·OFF 미확인·다른 닫기 ID·이전 또는 만료 영상은 들기를 차단한다. HTTP 전용 플래그 대신 Gazebo의 관절 읽기와 카메라 원본 시각을 사용한다. 일반 접근의 `timed_out` 중단은 유지하며, 전용 닫기에서 확인된 시간 제한 영수증을 사용하는 의미도 기존 실행기와 같다.
 
-이 연결은 관측 특징만 모의 입력하고 실제 정책·공통 실행기와 가짜 world를 거치는 소프트웨어 회귀로 검증했다. 실제 Gazebo RGB 영상에서 전용 모드의 닫기·들기와 실물 실행은 미검증이며 집기 성공을 뜻하지 않는다. 현재 어깨보다 낮은 들기 목표는 기존 후보 검사에서 제외하며, 가상 초기 자세·목표각의 호환성을 성공용으로 바꾸지 않는다. 기존 `contractChecks`의 `normal` 통과는 확인된 종료와 OFF를 뜻하며, 정확한 시간 내 `completed`를 보장하지 않는다.
+이 연결은 관측 특징만 모의 입력하고 실제 정책·공통 실행기와 가짜 world를 거치는 소프트웨어 회귀로 검증했다. 실제 Gazebo RGB 영상에서 전용 모드의 닫기·들기와 실물 실행은 미검증이며 집기 성공을 뜻하지 않는다. 현재 어깨보다 낮은 들기 목표는 기존 후보 검사에서 제외하며, 가상 초기 자세·목표각의 호환성을 성공용으로 바꾸지 않는다. 기본 `contractChecks`의 `normal` 통과는 확인된 종료와 OFF를 뜻하며, 정확한 시간 내 `completed`를 보장하지 않는다.
+
+## 선택적 엔진 내부 유한 출력
+
+기본 host 제어 경로에서는 정지 명령의 실제 속도를 읽는 동안 가상 시각이
+진행하므로 정확한 pulse 기한에도 1ms 초과가 생길 수 있다. 다음 실험 옵션은
+기존 `JointController`를 단일 Python 시스템으로 교체한다. 공통 실물 실행기와
+정책의 timeout 판정은 바꾸지 않는다.
+
+```bash
+python3 tools/visualization/gazebo_policy_world.py \
+  --source .local/visual-tools/world.sdf --output .local/gazebo-engine/world.sdf \
+  --visual-development-scene --engine-deadline
+MOTIONBRAIN_GAZEBO_DIR="$PWD/.local/gazebo-engine" \
+  docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm \
+  -e GZ_PARTITION=motionbrain_policy_engine_example policy \
+  --output /output/run --engine-deadline
+```
+
+1ms 스텝과 표준 방향의 임시 속도 계수 `.001 rad/s/PWM` 전용이다. 엔진은
+한 소유자·한 활성 ID만 수락하고, 같은 ID의 내용 변경·다른 epoch·50ms 수락
+유효기간이 지난 요청을 거부한다. 실제 수락 경계부터 요청 기간을 계산하며,
+만료 경계의 `PreUpdate`에서 다섯 출력 모두 0을 쓴다. 취소가 만료와 같은
+경계에 도착하면 만료를 먼저 처리한다. 전송·종료가 불명확한 명령을 다시 보내지 않는다.
+
+출력 적용 경계와 `PostUpdate`의 실제 속도 확인 시각은 별개다. 시작은 요청한
+축의 추종을 확인하고, 비명령 축의 결합 반응은 원본 수치로 남긴다. OFF는
+최대 50ms 안에 다섯 축 모두 기존 `1e-5 rad/s` 기준을 만족하는 첫 스텝에서
+확정한다. 그때까지 다음 명령·새 관측에 의한 제어 진입을 허용하지 않는다.
+기한 내 확인이 없으면 해당 epoch는 불변 `outcome_unknown`으로 차단된다.
+OFF 이후 관측 기준은 적용 경계가 아니라 확인된 시각 이후이며, `/clock`이
+영수증 시각에 도달하기 전에는 공통 실행기에 응답하지 않는다.
+
+전용 서버 로그 폴더의 `engine-steps.jsonl`에는 5개 SDK 쓰기가 성공한 매 스텝의
+요청 벡터·실제 속도·관절 위치를 기록한다. 오류 뒤 정지 계획을 실제 OFF 쓰기로
+기록하지 않으며, unknown 이후 안전 출력과 실측은 원래 실패 영수증과 분리한다.
+이 옵션의 normal probe는 550ms `completed`, 초과 0과 실제 OFF를 요구한다.
+소프트웨어 모의 엔진 검증과 실제 엔진 진단을 구분하며, 결합 움직임·질량·마찰을
+실물 동역학으로 보정한 경로가 아니다. 닫기·들기 완주와 실물 집기는 미검증이다.
+
+중력 0의 영상 개발 장면에서 정상·취소·종료 영수증 누락을 각각 1회 실행해
+3개 계약 검사를 통과했다. 정상 명령은 550개의 1ms 비영 출력 스텝 뒤 종료했고,
+11ms 뒤 실제 5축 OFF를 확인했다. 영수증 누락은 엔진이 정지했어도 호스트에서
+불명확한 결과로 남아 후속 명령을 차단했다. 앞선 개발 시험 2회는 속도 확인
+실패로 중단했으며 성공 횟수에 포함하지 않는다. 두 번째 시험에서 다른 축의
+결합 반응을 거부한 원인을 확인했다. 이 결과는 제어 연결 검증이며 반복 집기
+성능이나 실물 반응의 근거가 아니다.
 
 ## 선택적 Gazebo 접촉 진단
 
