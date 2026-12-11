@@ -2,7 +2,7 @@
 
 [문서 색인](README.md) · [프로젝트](../README.md) · [실물 보정](arm-calibration.md) · [학습 설계](visual-action-learning.md)
 
-다섯 도구를 연결해 팔 모델과 저장된 실제 평가를 확인한다. RViz는 관절·좌표계, Gazebo와 MuJoCo는 같은 URDF에서 변환한 가상 팔, Rerun은 실제 평가의 두 카메라와 사전 예측·실측, W&B는 모델·기준선 지표를 담당한다. W&B의 로컬 지표 미리보기는 W&B 웹 대시보드와 구분한다. 실물 제어·실시간 자세 추종·가상 데이터 수집·정책 학습은 이 연결의 검증 범위에 포함하지 않는다.
+다섯 도구를 연결해 팔 모델과 저장된 실제 평가를 확인한다. RViz는 관절·좌표계, Gazebo와 MuJoCo는 같은 URDF에서 변환한 가상 팔, Rerun은 실제 평가의 두 카메라와 사전 예측·실측, W&B는 모델·기준선 지표를 담당한다. W&B의 로컬 지표 미리보기는 W&B 웹 대시보드와 구분한다. 이 기본 표시 연결에는 실물 제어·실시간 자세 추종·가상 데이터 수집·정책 학습을 포함하지 않는다. 아래의 Gazebo 정책 실행과 접촉 진단은 별도로 선택하는 경로다.
 
 현재 카메라 영상·관측점·실측 M4를 계속 갱신하려면 별도의 [읽기 전용 실시간 표시](live-observation.md)를 사용한다. 아래 저장 평가 재생과는 다른 입력 경로이며, 실물 제어·학습·전체 팔 자세 추종을 수행하지 않는다.
 
@@ -123,6 +123,20 @@ W&B SDK는 지표·평가표를 `offline` 모드로 기록한다. 로컬 비교 
 ```
 
 별도 게시 승인과 사용자의 정상 W&B 로그인이 완료된 경우에만 같은 명령에 `--publish`와 필요한 `--entity`를 추가한다. 프로젝트 공개 범위·요금·계정 조건은 게시 전에 확인한다. 오프라인 실행 폴더를 통째로 동기화하는 대신 위 허용 목록으로 새 실행을 만든다. 포털에 웹 링크를 연결하려면 `--receipt .local/visual-evaluation/wandb-publication.json`처럼 새 영수증 경로를 지정한다. 영수증의 모델 해시·지표·평가 사례가 현재 실험과 일치할 때만 링크와 검증 문구를 표시한다.
+
+## 선택적 Gazebo 닫기·들기 검증
+
+[격리된 Gazebo 정책 실행](gazebo-policy-validation.md)의 계획에 `terminalPickVerification: true`, `maxActions: 2`를 명시하고 `profiles`를 `gripper/close`, `shoulder/up` 두 개로만 구성하면 닫기→들기 전용 모드를 사용한다. CLI도 `--max-actions 2`여야 한다. 모드는 실제 JSON 불리언만 받으며 정책 해시·프로필·관측 시간 예산과 함께 Gazebo 연결 및 출력 폴더 생성 전에 검사한다. 기본 일반 접근 모드와 혼합하지 않는다.
+
+```bash
+docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy \
+  --output /output/terminal-pick-check \
+  --plan /workspace/.local/gazebo-policy/terminal-plan.json --max-actions 2
+```
+
+기존 실행기가 닫기 명령 ID에 결합된 OFF 영수증과 OFF 뒤의 서로 다른 신선한 양안 관측 두 쌍을 확인해야 들기를 허용한다. 종료 불명확·OFF 미확인·다른 닫기 ID·이전 또는 만료 영상은 들기를 차단한다. HTTP 전용 플래그 대신 Gazebo의 관절 읽기와 카메라 원본 시각을 사용한다. 일반 접근의 `timed_out` 중단은 유지하며, 전용 닫기에서 확인된 시간 제한 영수증을 사용하는 의미도 기존 실행기와 같다.
+
+이 연결은 관측 특징만 모의 입력하고 실제 정책·공통 실행기와 가짜 world를 거치는 소프트웨어 회귀로 검증했다. 실제 Gazebo RGB 영상에서 전용 모드의 닫기·들기와 실물 실행은 미검증이며 집기 성공을 뜻하지 않는다. 현재 어깨보다 낮은 들기 목표는 기존 후보 검사에서 제외하며, 가상 초기 자세·목표각의 호환성을 성공용으로 바꾸지 않는다. 기존 `contractChecks`의 `normal` 통과는 확인된 종료와 OFF를 뜻하며, 정확한 시간 내 `completed`를 보장하지 않는다.
 
 ## 선택적 Gazebo 접촉 진단
 

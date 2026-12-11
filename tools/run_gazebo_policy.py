@@ -112,9 +112,27 @@ def contract_checks(world, output, coefficients):
     return rows
 
 
-def policy_run(world, plan, output, coefficients, decisions, max_actions):
-    policy = load_policy(plan)
+def prepare_policy_plan(plan, max_actions):
+    """실행 전 정책·프로필·관측 계약과 명시적 닫기→들기 범위를 검증한다."""
+    if not isinstance(plan, dict):
+        raise ValueError('simulation_policy_plan_required')
+    terminal_pick = plan.get('terminalPickVerification', False)
+    if type(terminal_pick) is not bool:
+        raise ValueError('terminal_pick_requires_boolean')
+    if terminal_pick and ('responsePolicy' not in plan or 'developmentPick' in plan
+                          or set(plan['profiles']) != {'gripper/close', 'shoulder/up'}
+                          or type(plan.get('maxActions')) is not int or plan['maxActions'] != 2
+                          or type(max_actions) is not int or max_actions != 2):
+        raise ValueError('terminal_pick_requires_close_lift_plan')
     catalog = Catalog(plan['profiles'])
+    VisualControl(lambda: None, plan['maxAge'], plan['maxSkew'],
+                  dispatch_reserve=plan.get('minDispatchVisualReserve', 0.))
+    policy = load_policy(plan)
+    return policy, catalog, terminal_pick
+
+
+def policy_run(world, plan, output, coefficients, decisions, max_actions, *, prepared=None):
+    policy, catalog, terminal_pick = prepared or prepare_policy_plan(plan, max_actions)
     port = GazeboActionPort(world, radians_per_pwm_second=coefficients)
     observer = GazeboPolicyObserver(policy, max_age=plan['maxAge'], max_skew=plan['maxSkew'])
     executor = BoundedActionExecutor(output / 'policy.sqlite', port, catalog, clock=port, poll_interval=.05)
@@ -181,7 +199,9 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions):
         outcome = 'observation_only'
         if max_actions:
             outcome = run_actions(control, catalog, executor, port.boot, off_pose, max_actions,
-                                  record, sleep=sleep, on_active=on_active, on_off_pose=on_off_pose)
+                                  record, sleep=sleep, on_active=on_active, on_off_pose=on_off_pose,
+                                  terminal_pick=terminal_pick,
+                                  finish_after='shoulder/up' if terminal_pick else None)
             if actions and actions[-1]['executionState'] == 'known_terminal':
                 boundary = world.monotonic()
                 on_off_pose(catalog.eligible_at(port.shoulder_angle()), boundary)
@@ -190,6 +210,7 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions):
                     if not usable(latest, boundary, world.monotonic(), plan['maxAge'], plan['maxSkew']):
                         raise ValueError('simulation_post_off_observation_invalid')
         return dict(decisions=votes, actions=actions, simulation=True, outcome=outcome,
+                    terminalPickVerification=terminal_pick,
                     observationFaultChecks=observation_fault_checks(
                         policy, plan, world.pair(after=0), candidates, world.monotonic()),
                     completedAutonomousPick=False,
@@ -212,7 +233,12 @@ def main():
         parser.error('decisions 2..100, max-actions 0..20 범위가 필요합니다')
     try:
         coefficients = standard_motor_coefficients(args.coefficient)
-    except ValueError as exc:
+        plan = prepared = raw = None
+        if args.plan:
+            raw = args.plan.read_bytes()
+            plan = json.loads(raw)
+            prepared = prepare_policy_plan(plan, args.max_actions)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -225,10 +251,9 @@ def main():
                   coefficients=coefficients, calibratedDynamics=False,
                   contractChecks=contract_checks(world, output, coefficients))
     if args.plan:
-        raw = args.plan.read_bytes()
-        plan = json.loads(raw)
         result['planSha256'] = hashlib.sha256(raw).hexdigest()
-        result['policy'] = policy_run(world, plan, output, coefficients, args.decisions, args.max_actions)
+        result['policy'] = policy_run(world, plan, output, coefficients, args.decisions, args.max_actions,
+                                      prepared=prepared)
     write(output / 'result.json', result)
     passed = all(row['passed'] for row in result['contractChecks'])
     if 'policy' in result:

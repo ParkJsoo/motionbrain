@@ -1,0 +1,268 @@
+"""엔진 없이 실제 정책·관측·실행 경로의 명시적 닫기→들기 연결을 검증한다."""
+import copy
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS, standard_motor_coefficients
+from learning.gazebo_transport import GazeboWorld
+from learning.open_side_approach import LEGACY_SIDE_VIEW
+from learning.relative_response_policy import RelativeResponsePolicy
+from tests.test_gazebo_action_port import SteppedWorld
+from tests.test_relative_response_policy import artifact, features
+from tools.run_gazebo_policy import main, policy_run, prepare_policy_plan
+
+
+class TerminalCameraWorld(SteppedWorld):
+    def __init__(self, *, readback_ms=0, camera_fault=None):
+        super().__init__()
+        self.readback_ms, self.camera_fault = readback_ms, camera_fault
+        self.close_off = None
+        self.writes = []
+        self.frames = {}
+        self.condition = threading.Condition()
+        self.timeout = .02
+
+    def velocity(self, joint, value):
+        self.writes.append((joint, value, self.now))
+        super().velocity(joint, value)
+        self.now = round(self.now + self.readback_ms / 1000, 9)
+        if joint == JOINTS[1] and value == 0:
+            self.close_off = self.now
+
+    def step(self, seconds):
+        super().step(seconds)
+        at = self.now - .001
+        sources = [at, at]
+        if self.close_off is not None:
+            if self.camera_fault == 'pre_off_near':
+                sources[1] = self.close_off - .001
+            elif self.camera_fault == 'skew':
+                sources[0] -= .02
+        with self.condition:
+            self.frames = {name: dict(id=f'{name}:{source}', sourceAt=source, availableAt=self.now,
+                                     image=Image.new('RGB', (32, 24)))
+                           for name, source in zip(('external', 'gripper'), sources)}
+            self.condition.notify_all()
+
+    def pair(self, *, after):
+        frames = GazeboWorld.pair(self, after=after)
+        if self.close_off is not None and self.camera_fault == 'stale':
+            # The source frame is new, but delayed processing makes it expire.
+            self.now = round(self.now + .2, 9)
+        return frames
+
+    def features(self):
+        f = dict(features(sx=6, sy=32, ny=18), distalDepth=[55, 55, 55], sideBox=[0, 0, 60, 180])
+        if self.close_off is not None:
+            f.update(sx=0, sy=54, ny=6, gap=60, leftMargin=0, rightMargin=0)
+        return f
+
+
+class GazeboTerminalPickTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        close = dict(kind='pulse', motor=1, pwm=-95, durationMs=200, targetDegrees=0, percent=0)
+        lift = dict(kind='shoulder', motor=4, pwm=0, durationMs=1000, targetDegrees=181, percent=100)
+        self.plan = dict(terminalPickVerification=True, maxActions=2,
+                         profiles={'gripper/close': dict(command=close), 'shoulder/up': dict(command=lift)},
+                         external=dict(viewConfigurationId=LEGACY_SIDE_VIEW), maxAge=.5, maxSkew=.2)
+        model = artifact()
+        for label, profile in self.plan['profiles'].items():
+            model['responses'][label]['command'] = profile['command']
+        self.approach = dict(kind='pulse', motor=2, pwm=-95, durationMs=200, targetDegrees=0, percent=0)
+        model['responses']['wrist/down']['command'] = self.approach
+        model_path = self.root/'model.json'
+        raw = json.dumps(model).encode()
+        model_path.write_bytes(raw)
+        self.plan['responsePolicy'] = dict(artifact=str(model_path), sha256=hashlib.sha256(raw).hexdigest())
+
+    def run_policy(self, world, *, plan=None, port_fault=None, wrong_close_id=False):
+        output = self.root/'run'
+        output.mkdir()
+        ports = []
+
+        def make_port(*args, **kwargs):
+            port = GazeboActionPort(*args, **kwargs)
+            ports.append(port)
+            if port_fault == 'missing_terminal':
+                port.hide_terminal = True
+            if port_fault == 'off_unverified':
+                original = port.lookup
+
+                def lookup(request):
+                    record = original(request)
+                    if record['state'] != 'running':
+                        record['outputOff'] = False
+                    return record
+
+                port.lookup = lookup
+            return port
+
+        original_observe = GazeboPolicyObserver.observe
+
+        def observe(observer, *args, **kwargs):
+            vote = original_observe(observer, *args, **kwargs)
+            if wrong_close_id and vote.get('closeCommandId'):
+                vote['closeCommandId'] = 'different-close-command'
+            return vote
+
+        with patch.object(RelativeResponsePolicy, 'observe', side_effect=lambda side, near: world.features()), \
+                patch('tools.run_gazebo_policy.GazeboActionPort', side_effect=make_port), \
+                patch.object(GazeboPolicyObserver, 'observe', new=observe):
+            result = policy_run(world, plan or self.plan, output, standard_motor_coefficients(), 2, 2)
+        return result, ports[0]
+
+    def test_explicit_mode_uses_actual_policy_close_receipt_and_two_new_pairs_before_lift(self):
+        world = TerminalCameraWorld(readback_ms=1)
+        result, port = self.run_policy(world)
+        self.assertTrue(result['terminalPickVerification'])
+        self.assertEqual('observe_after_lift', result['outcome'])
+        self.assertEqual(['gripper/close', 'shoulder/up'], [r['actionLabel'] for r in result['actions']])
+        close, lift = result['actions']
+        self.assertEqual('timed_out', close['action']['record']['state'])
+        self.assertEqual(201, close['action']['record']['elapsedMs'])
+        self.assertTrue(close['action']['record']['outputOff'])
+        self.assertEqual('completed', lift['action']['record']['state'])
+        self.assertEqual(2, port.submit_count)
+        self.assertFalse(result['completedAutonomousPick'])
+        decisions = {v['frameId']: v for v in result['decisions']}
+        off = close['action']['outputOffHostBounds']['latest']
+        self.assertEqual(2, len(lift['admissionPairs']))
+        self.assertEqual(2, len({tuple(pair) for pair in lift['admissionPairs']}))
+        for side_id, near_id in lift['admissionPairs']:
+            vote = decisions[side_id]
+            self.assertEqual(near_id, vote['nearFrameId'])
+            self.assertEqual(close['commandId'], vote['closeCommandId'])
+            self.assertGreater(vote['extClock']['sourceEarliest'], off)
+            self.assertGreater(vote['nearClock']['sourceEarliest'], off)
+        self.assertEqual(0, world.speeds[JOINTS[1]])
+        self.assertEqual(0, world.speeds[JOINTS[4]])
+
+    def test_wrong_close_command_id_cannot_dispatch_lift(self):
+        result, port = self.run_policy(TerminalCameraWorld(), wrong_close_id=True)
+        self.assertEqual('terminal_pick_context_mismatch', result['outcome'])
+        self.assertEqual(1, port.submit_count)
+
+    def test_lift_target_below_current_shoulder_is_not_replaced_or_executed(self):
+        world = TerminalCameraWorld()
+        world.angles[JOINTS[4]] = .1  # Above the plan's 181 degree lift target.
+        result, port = self.run_policy(world)
+        self.assertEqual('hold_or_uncommissioned', result['outcome'])
+        self.assertEqual(1, port.submit_count)
+        self.assertEqual('no_executable_lift', result['decisions'][-1]['reason'])
+        self.assertFalse(any(e['motor'] == 4 for e in port.entries))
+
+    def test_unknown_terminal_or_unverified_off_cannot_dispatch_lift(self):
+        for fault in ('missing_terminal', 'off_unverified'):
+            with self.subTest(fault=fault):
+                if (self.root/'run').exists():
+                    (self.root/'run').rename(self.root/('previous-'+fault))
+                result, port = self.run_policy(TerminalCameraWorld(), port_fault=fault)
+                self.assertEqual('outcome_unknown', result['outcome'])
+                self.assertEqual(1, port.submit_count)
+                self.assertFalse(any(e['motor'] == 4 for e in port.entries))
+
+    def test_pre_off_stale_and_skewed_images_cannot_dispatch_lift(self):
+        for fault, expected in [('pre_off_near', 'gazebo_camera_pair_missing'),
+                                ('stale', 'post_off_observation_invalid'),
+                                ('skew', 'post_off_observation_invalid')]:
+            with self.subTest(fault=fault):
+                if (self.root/'run').exists():
+                    (self.root/'run').rename(self.root/('previous-'+fault))
+                plan = copy.deepcopy(self.plan)
+                plan.update(maxAge=.1 if fault == 'stale' else .5,
+                            maxSkew=.01 if fault == 'skew' else .2)
+                world = TerminalCameraWorld(camera_fault=fault)
+                with self.assertRaisesRegex((ValueError, TimeoutError), expected):
+                    self.run_policy(world, plan=plan)
+                self.assertFalse(any(joint == JOINTS[4] for joint, _, _ in world.writes))
+
+    def test_ordinary_mode_still_stops_on_timed_out_close(self):
+        plan = copy.deepcopy(self.plan)
+        plan['terminalPickVerification'] = False
+        result, port = self.run_policy(TerminalCameraWorld(readback_ms=1), plan=plan)
+        self.assertFalse(result['terminalPickVerification'])
+        self.assertEqual('device_stopped', result['outcome'])
+        self.assertEqual(1, port.submit_count)
+
+    def test_ordinary_approach_timeout_still_stops_without_another_command(self):
+        plan = copy.deepcopy(self.plan)
+        del plan['terminalPickVerification']
+        plan['profiles'] = {'wrist/down': dict(command=self.approach)}
+        world = TerminalCameraWorld(readback_ms=1)
+        world.features = lambda: features(sy=-120, ny=-18)
+        result, port = self.run_policy(world, plan=plan)
+        self.assertEqual('device_stopped', result['outcome'])
+        self.assertEqual('wrist/down', result['actions'][0]['actionLabel'])
+        self.assertEqual('timed_out', result['actions'][0]['action']['record']['state'])
+        self.assertEqual(1, port.submit_count)
+
+    def test_invalid_plan_is_rejected_before_output_directory_and_world(self):
+        cases = []
+        for invalid in (1, 'true', None):
+            p = copy.deepcopy(self.plan)
+            p['terminalPickVerification'] = invalid
+            cases.append((p, 2))
+        for budget in (0, 1, 3):
+            cases.append((copy.deepcopy(self.plan), budget))
+            p = copy.deepcopy(self.plan)
+            p['maxActions'] = budget
+            cases.append((p, 2))
+        for missing in ('maxActions', 'responsePolicy'):
+            p = copy.deepcopy(self.plan)
+            del p[missing]
+            cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['profiles'].pop('shoulder/up')
+        cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['profiles']['gripper/open'] = dict(command={**p['profiles']['gripper/close']['command'], 'pwm': 95})
+        cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['responsePolicy'].update(openStartApproach=True, approachEvaluation='close_coordinates')
+        cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['responsePolicy']['sha256'] = '0'*64
+        cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['maxAge'] = 1.
+        cases.append((p, 2))
+        p = copy.deepcopy(self.plan)
+        p['profiles']['gripper/close']['command']['pwm'] = -94
+        cases.append((p, 2))
+        cases.append(([], 2))
+        for index, (plan, budget) in enumerate(cases):
+            with self.subTest(index=index):
+                source, output = self.root/'plan.json', self.root/'never-created'
+                source.write_text(json.dumps(plan))
+                with patch('sys.argv', ['run_gazebo_policy.py', '--plan', str(source), '--output', str(output),
+                                        '--max-actions', str(budget)]), patch('sys.stderr', new=StringIO()), \
+                        patch('tools.run_gazebo_policy.GazeboWorld') as world:
+                    with self.assertRaises(SystemExit) as raised:
+                        main()
+                    self.assertEqual(2, raised.exception.code)
+                    self.assertFalse(output.exists())
+                    world.assert_not_called()
+
+    def test_missing_mode_is_ordinary_and_true_mode_enables_existing_optical_verification(self):
+        policy, _, terminal = prepare_policy_plan(self.plan, 2)
+        self.assertTrue(terminal)
+        self.assertTrue(policy.check_shallow_color_core)
+        del self.plan['terminalPickVerification']
+        policy, _, terminal = prepare_policy_plan(self.plan, 1)
+        self.assertFalse(terminal)
+        self.assertFalse(policy.check_shallow_color_core)
+
+
+if __name__ == '__main__':
+    unittest.main()
