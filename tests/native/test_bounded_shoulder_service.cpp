@@ -1,5 +1,6 @@
 // Production shoulder + bounded service/executor + driver + ESP deadline.
-// Sensor values are scripted software inputs, never fitted physical dynamics.
+// Sensor values are scripted or generated from an explicit synthetic plant,
+// never fitted physical dynamics.
 #include "control/bounded_action_service.h"
 #include "control/shoulder_angle_controller.h"
 #include "control/command.h"
@@ -15,6 +16,7 @@
 #include "safety/safety_monitor.h"
 #include <esp_timer.h>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -73,6 +75,15 @@ static bool named(const char* mode, const char* value) { return !std::strcmp(mod
 int main(int argc, char** argv) {
   assert(argc == 2);
   const char* mode = argv[1];
+  const bool near = !std::strncmp(mode, "near-", 5);
+  const bool plant = named(mode, "near-plant");
+  const bool overshoot = named(mode, "near-overshoot");
+  const bool edge = !std::strncmp(mode, "near-edge-", 10);
+  // Independent input/output boundary examples, not the controller's formula.
+  const float edgeErrors[] = {1.49f, 1.50f, 1.51f, 2.39f, 2.40f, 2.41f};
+  const float edgeStops[] = {229.65f, 229.65f, 229.64f, 228.76f, 228.75f, 228.75f};
+  const int edgeIndex = edge ? std::atoi(mode + 10) : 0;
+  assert(!edge || (edgeIndex >= 0 && edgeIndex < 6));
   const bool down = named(mode, "down-complete");
   const bool initialDrive = named(mode, "up-initial-drive");
   const bool completes = named(mode, "up-complete") || initialDrive || down || named(mode, "duplicate") || named(mode, "wrap");
@@ -82,11 +93,13 @@ int main(int argc, char** argv) {
   uint32_t duration = named(mode, "up-short") || named(mode, "no-response-short") ? 1150 : 2000;
   if (initialDrive) duration = 2500;
   if (late || named(mode, "exact-deadline")) duration = 800;
+  if (named(mode, "near-deadline")) duration = 150;
   if (named(mode, "wrap")) nowMs = UINT32_MAX - 1000;
   assert(motorControl.init());
   assert(motorControl.getDefaultSpeed() == 100);
   systemState.state = SystemState::ARMED;
-  shoulderAngleSensor.angle = initialDrive ? 226.f : down ? 228.f : 229.f;
+  shoulderAngleSensor.angle = near ? (edge ? 230.f - edgeErrors[edgeIndex] : 229.f)
+    : initialDrive ? 226.f : down ? 228.f : 227.5f;
   shoulderAngleSensor.sampleAt = nowMs;
   shoulderAngleController.init(&systemState, &robotArm, &motorControl, &safetyMonitor, &shoulderAngleSensor);
   BoundedActions::init();
@@ -105,8 +118,14 @@ int main(int argc, char** argv) {
   const auto submitted = BoundedActions::submit(request);
   assert(submitted.code == bounded::SubmitCode::Accepted && submitted.record);
   const auto* record = submitted.record;
+  double plantAngle = shoulderAngleSensor.angle;
+  uint32_t firstOff = 0;
+  const size_t commandWrites = writes.size();
 
   for (uint32_t elapsed = 1; elapsed <= duration + 500; ++elapsed) {
+    // Explicit zero-inertia assumption: 0.03 deg/s per applied PWM count.
+    // Integrate actual LEDC output, including its ramp; never the target request.
+    if (plant) plantAngle += (pins[27] ? 1. : -1.) * duty[3] * .03 * .001;
     nowMs = started + elapsed;
     timer.callback(nullptr); // Still runs when the main control loop is delayed.
     if (elapsed % 10) continue;
@@ -116,13 +135,33 @@ int main(int argc, char** argv) {
     if ((late && elapsed == 840) || (stalled && elapsed == 900)) motorControl.update();
     if (elapsed % 20 == 0 && !(named(mode, "stale-sensor") && elapsed > 700)) {
       shoulderAngleSensor.sampleAt = nowMs;
-      if (initialDrive) {
+      if (near) {
+        if (plant) {
+          const double encoderStep = 360. / 4096.;
+          shoulderAngleSensor.angle = 229.f + std::round((plantAngle - 229.) / encoderStep) * encoderStep;
+        } else if (edge) {
+          shoulderAngleSensor.angle = edgeStops[edgeIndex] + (elapsed < 40 ? -.01f : .01f);
+        } else if (overshoot) {
+          shoulderAngleSensor.angle = elapsed < 200 ? 229.f : elapsed < 1000 ? 230.6f : 230.1f;
+        } else {
+          shoulderAngleSensor.angle = 229.f + 360.f / 4096.f;
+          if (named(mode, "near-window")) {
+            if (elapsed >= 200) shoulderAngleSensor.angle = 229.64f;
+            if (elapsed >= 220) shoulderAngleSensor.angle = 229.66f;
+          }
+        }
+      } else if (initialDrive) {
         if (elapsed >= 600) shoulderAngleSensor.angle = 228.9f;
         if (elapsed >= 1600) shoulderAngleSensor.angle = 229.9f;
       } else {
-        if (elapsed >= 20) shoulderAngleSensor.angle = down ? 227.98f : 229.02f;
+        if (elapsed >= 20) shoulderAngleSensor.angle = down ? 227.98f : 228.9f;
         if (reaches && elapsed >= 900) shoulderAngleSensor.angle = down ? 227.1f : 229.9f;
       }
+    }
+    if (edge && elapsed == 60) BoundedActions::cancel(bounded::Reason::Cancelled);
+    if (elapsed == 100) {
+      if (named(mode, "near-cancel")) BoundedActions::cancel(bounded::Reason::Cancelled);
+      if (named(mode, "near-sensor-fault")) shoulderAngleSensor.ready = false;
     }
     if (elapsed == 800) {
       if (named(mode, "cancel")) BoundedActions::cancel(bounded::Reason::Cancelled);
@@ -139,10 +178,39 @@ int main(int argc, char** argv) {
     BoundedActions::tick();
     shoulderAngleController.update();
     motorControl.update();
+    if (near && elapsed == 20) assert(motorControl.hasPendingOutput());
+    if (named(mode, "near-window") && elapsed == 200) assert(motorControl.hasPendingOutput());
+    if ((edge && elapsed == 40) || (named(mode, "near-window") && elapsed == 220)) {
+      assert(!motorControl.hasPendingOutput() && duty[3] == 0);
+      assert(record->state == bounded::State::Running && shoulderAngleController.isActive());
+    }
+    for (size_t i = commandWrites; !firstOff && i < writes.size(); ++i)
+      if (writes[i].motor == 4 && writes[i].pwm == 0) firstOff = writes[i].at - started;
     if (record->state != bounded::State::Running) break;
   }
   assert(record->state != bounded::State::Running && record->outputOff);
-  if (completes) {
+  if (near) {
+    if (plant || overshoot || named(mode, "near-window")) {
+      assert(record->state == bounded::State::Completed && record->targetReached);
+      assert(record->reason == bounded::Reason::TargetReached && record->elapsedMs < 2000);
+      assert(std::fabs(shoulderAngleSensor.angle - 230.f) <= .4f);
+      assert(firstOff > 20 && record->elapsedMs >= firstOff + 600);
+      assert(corrections() == (overshoot ? 1u : 0u));
+      if (overshoot) assert(record->elapsedMs >= 1600);
+    } else if (named(mode, "near-one-count")) {
+      assert(record->state == bounded::State::Failed && !record->targetReached);
+      assert(shoulderAngleController.getLastStopReason() == ShoulderAngleStopReason::NO_PROGRESS);
+      assert(record->elapsedMs >= 900 && record->elapsedMs <= 920 && corrections() == 0);
+    } else if (edge || named(mode, "near-cancel")) {
+      assert(record->state == bounded::State::Cancelled && !record->targetReached);
+    } else if (named(mode, "near-sensor-fault")) {
+      assert(record->state == bounded::State::Failed && !record->targetReached);
+      assert(shoulderAngleController.getLastStopReason() == ShoulderAngleStopReason::SENSOR_FAULT);
+    } else {
+      assert(named(mode, "near-deadline") && record->state == bounded::State::TimedOut);
+      assert(record->elapsedMs == 150 && !record->targetReached);
+    }
+  } else if (completes) {
     assert(record->state == bounded::State::Completed && record->reason == bounded::Reason::TargetReached);
     assert(record->targetReached && record->elapsedMs >= 1200 && record->overrunMs == 0);
     assert(corrections() == 1);
@@ -178,13 +246,18 @@ int main(int argc, char** argv) {
     if (stalled) assert(uint32_t(w.at - started) < 850);
     positive += w.pwm > 0; negative += w.pwm < 0;
   }
-  assert(down ? negative > 0 && positive == 0 : positive > 0 && negative == 0);
+  if (overshoot) {
+    assert(positive > 0 && negative > 0);
+    for (const auto& w : writes) if (w.pwm < 0) assert(w.pwm >= -35);
+  } else assert(down ? negative > 0 && positive == 0 : positive > 0 && negative == 0);
   String status, result, output;
   BoundedActions::appendStatusJson(status);
   BoundedActions::appendRecordJson(result, *record);
   BoundedActions::appendOutputJson(output);
   std::puts(baseline.c_str()); std::puts(status.c_str());
   std::puts(result.c_str()); std::puts(output.c_str());
-  std::printf("{\"corrections\":%u,\"positiveWrites\":%u,\"negativeWrites\":%u,\"scriptedSensorOnly\":true}\n",
-              corrections(), positive, negative);
+  std::printf("{\"corrections\":%u,\"positiveWrites\":%u,\"negativeWrites\":%u,\"scriptedSensorOnly\":%s,"
+              "\"syntheticPlant\":%s,\"firstOffMs\":%u,\"finalAngle\":%.8f,\"stopReason\":\"%s\"}\n",
+              corrections(), positive, negative, plant ? "false" : "true", plant ? "true" : "false",
+              firstOff, shoulderAngleSensor.angle, shoulderAngleController.getLastStopReasonString());
 }

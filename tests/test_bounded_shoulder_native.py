@@ -1,6 +1,6 @@
 """실제 M4 제어·유한 실행·타이머·호스트 기록 검증을 가상 시각으로 연결한다.
 
-센서 값과 기한은 소프트웨어 분기용 입력이며 실물 응답/새 실행 프로필이 아니다.
+센서 값·합성 응답·기한은 소프트웨어 분기용 입력이며 실물 응답/새 실행 프로필이 아니다.
 """
 import json
 from pathlib import Path
@@ -59,6 +59,8 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             duration = 800
         if case == "up-initial-drive":
             duration = 2500
+        if case == "near-deadline":
+            duration = 150
         request = canonical_request(dict(bootId=status["bootId"], commandId="synthetic-shoulder",
             kind="shoulder", motor=4, pwm=0, durationMs=duration,
             targetDegrees=227. if case == "down-complete" else 230., percent=100))
@@ -66,13 +68,54 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         selected = selected_outputs(output, record, baseline)
         self.assertFalse(status["active"])
         self.assertTrue(record["outputOff"])
-        self.assertTrue(meta["scriptedSensorOnly"])
+        self.assertEqual(meta["scriptedSensorOnly"], case != "near-plant")
+        self.assertEqual(meta["syntheticPlant"], case == "near-plant")
         driven = [e for e in selected["entries"] if e["pwm"]]
         self.assertTrue(driven)
         self.assertTrue(all(e["motor"] == 4 and abs(e["pwm"]) <= 100 for e in driven))
         self.assertEqual({e["motor"] for e in selected["entries"][-5:]}, set(range(1, 6)))
         self.assertTrue(all(e["pwm"] == 0 for e in selected["entries"][-5:]))
         return record, selected["entries"], meta
+
+    def test_near_up_waits_for_stop_window_then_full_settling(self):
+        record, entries, meta = self.run_case("near-window")
+        self.assertEqual(meta["firstOffMs"], 220)
+        self.assertGreaterEqual(record["elapsedMs"], 820)
+        self.assertTrue(all(e["pwm"] == 0 for e in entries
+                            if e["atMs"] - record["startedAtMs"] >= 220))
+
+    def test_near_up_one_encoder_count_then_stall_is_not_success(self):
+        record, _, meta = self.run_case("near-one-count")
+        self.assertEqual((record["state"], record["reason"], meta["stopReason"]),
+                         ("failed", "controller_failed", "NO_PROGRESS"))
+
+    def test_applied_pwm_plant_reaches_and_settles_within_same_two_seconds(self):
+        record, _, meta = self.run_case("near-plant")
+        self.assertTrue(record["targetReached"])
+        self.assertLess(record["elapsedMs"], 2000)
+        self.assertGreaterEqual(record["elapsedMs"] - meta["firstOffMs"], 600)
+        self.assertEqual(meta["corrections"], 0)
+
+    def test_near_up_overshoot_requires_settle_and_reverse_correction(self):
+        record, entries, meta = self.run_case("near-overshoot")
+        self.assertGreaterEqual(record["elapsedMs"], 1600)
+        self.assertEqual(meta["corrections"], 1)
+        self.assertTrue(any(e["pwm"] < 0 for e in entries))
+        self.assertTrue(all(e["pwm"] >= -35 for e in entries))
+
+    def test_near_up_sensor_cancel_and_deadline_keep_output_off(self):
+        for case, state in (("near-sensor-fault", "failed"),
+                            ("near-cancel", "cancelled"), ("near-deadline", "timed_out")):
+            with self.subTest(case=case):
+                record, _, _ = self.run_case(case)
+                self.assertEqual(record["state"], state)
+                self.assertFalse(record["targetReached"])
+
+    def test_up_lead_boundaries_preserve_continuous_stop_position(self):
+        for index in range(6):
+            with self.subTest(error=(1.49, 1.5, 1.51, 2.39, 2.4, 2.41)[index]):
+                _, _, meta = self.run_case(f"near-edge-{index}")
+                self.assertEqual(meta["firstOffMs"], 40)
 
     def test_whole_deadline_includes_initial_settle_correction_and_final_settle(self):
         short, _, short_meta = self.run_case("up-short")
