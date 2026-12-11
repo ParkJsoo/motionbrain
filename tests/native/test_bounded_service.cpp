@@ -1,5 +1,6 @@
 // Real service + executor + motor driver; fake peripherals and other controllers.
 #include "control/bounded_action_service.h"
+#include "control/wrist_stage_trace.h"
 #include "control/safety_gate.h"
 #include "control/angle_controller.h"
 #include "control/shoulder_angle_controller.h"
@@ -24,13 +25,48 @@ static uint32_t nowMs = 0;
 static uint32_t offDelay = 0;
 static unsigned writes = 0;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#include "control/command_bus.h"
 #include <esp_timer.h>
+CommandBus commandBus;
 static FakeTimer timer{};
 static bool locked = false;
 static uint32_t duties[5]{};
+static uint32_t pwmDelay = 0;
+static uint32_t afterWriteDelay = 0;
+static uint32_t mutexDelay = 0;
+static uint32_t wristOffDelay = 0;
+static unsigned pauseAfterService = 0;
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+static uint64_t epochUs = 0;
+static uint32_t fractionUs = 0;
+int64_t esp_timer_get_time() {
+  static uint32_t previous = 0;
+  if (nowMs < previous) epochUs += (uint64_t(1) << 32) * 1000;
+  previous = nowMs;
+  return epochUs + uint64_t(nowMs) * 1000 + fractionUs;
+}
+#endif
 SemaphoreHandle_t xSemaphoreCreateMutex() { return &locked; }
-void xSemaphoreTake(SemaphoreHandle_t m, int) { assert(!*m); *m=true; }
-void xSemaphoreGive(SemaphoreHandle_t m) { assert(*m); *m=false; }
+void xSemaphoreTake(SemaphoreHandle_t m, int) {
+  assert(!*m); *m=true;
+  nowMs += mutexDelay; mutexDelay = 0;
+}
+void xSemaphoreGive(SemaphoreHandle_t m) {
+  assert(*m);
+  *m = false;
+  if (pauseAfterService) {
+    const bool fire = pauseAfterService == 1;
+    pauseAfterService = 0;
+    nowMs += 150;
+    if (fire) timer.callback(nullptr);
+    nowMs += 11;
+  }
+  // Simulate preemption after the driver has journaled its first PWM write.
+  if (duties[1] && afterWriteDelay) {
+    nowMs += afterWriteDelay;
+    afterWriteDelay = 0;
+  }
+}
 int esp_timer_create(const esp_timer_create_args_t* cfg, esp_timer_handle_t* handle) {
   timer.callback=cfg->callback; *handle=&timer; return ESP_OK;
 }
@@ -46,6 +82,8 @@ void ledcWrite(uint8_t channel, uint32_t duty) {
   (void)channel;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   assert(channel<5); duties[channel]=duty;
+  if (duty) nowMs += pwmDelay;
+  if (!duty && channel == 1) nowMs += wristOffDelay;
 #endif
   ++writes; if (!duty) nowMs += offDelay;
 }
@@ -66,6 +104,21 @@ static void dump(const bounded::Record& record) {
   BoundedActions::appendRecordJson(result, record);
   BoundedActions::appendOutputJson(output);
   puts(status.c_str()); puts(result.c_str()); puts(output.c_str());
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+  const auto& req = record.request;
+  char data[8192];
+  assert(!wrist_trace::snapshot(req.bootId, req.commandId, data, sizeof(data)));
+  systemState.state = SystemState::IDLE;
+  assert(!wrist_trace::snapshot("wrong", req.commandId, data, sizeof(data)));
+  assert(!wrist_trace::snapshot(req.bootId, "wrong", data, sizeof(data)));
+  assert(!wrist_trace::snapshot(req.bootId, req.commandId, data, 64));
+  if (wrist_trace::snapshot(req.bootId, req.commandId, data, sizeof(data))) {
+    puts(data);
+    char again[8192];
+    assert(wrist_trace::snapshot(req.bootId, req.commandId, again, sizeof(again)));
+    assert(!strcmp(data, again));
+  } else puts("null");
+#endif
 }
 static void pulse() {
   auto r = request("pulse-1");
@@ -200,6 +253,36 @@ static void m2Pilot() {
   dump(*accepted.record);
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#include "wrist_ramp_cases.h"
+#include "wrist_finish_cases.h"
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+#include "wrist_trace_cases.h"
+#endif
+// Run the actual dual-view timer and PWM driver with a synthetic clock.
+static void wristTimer(uint32_t duration, bool late, bool stalled) {
+  nowMs = 1000;
+  auto r = request("wrist-timer");
+  r.motor = 2;
+  r.pwm = -119;
+  r.durationMs = duration;
+  auto accepted = BoundedActions::submit(r);
+  assert(accepted.code == bounded::SubmitCode::Accepted);
+  for (uint32_t elapsed = 1; elapsed <= duration; ++elapsed) {
+    nowMs = 1000 + elapsed;
+    timer.callback(nullptr);
+    if (elapsed == duration || (stalled && elapsed >= 100)) continue;
+    afterSafety();
+    motorControl.update();
+  }
+  assert(duties[1] == 0 && BoundedActions::active());
+  if (late) nowMs += 20;
+  BoundedActions::tick();
+  motorControl.update();
+  assert(!BoundedActions::active() && accepted.record->outputOff && !duties[1]);
+  assert(BoundedActions::submit(r).code == bounded::SubmitCode::Duplicate);
+  dump(*accepted.record);
+}
+
 static void dual(uint8_t motor, const char* cause) {
   auto r = request("dual");
   r.motor=motor;
@@ -237,6 +320,15 @@ int main(int argc, char** argv) {
   else {
     assert(BoundedActions::enabled());
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
+    if (!strncmp(argv[1], "trace-", 6)) { wristTraceCase(argv[1]+6); return 0; }
+#endif
+    if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }
+    if (!strncmp(argv[1], "finish-", 7)) { wristFinishCase(argv[1]+7); return 0; }
+    if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-600")) { wristTimer(600, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-late")) { wristTimer(550, true, false); return 0; }
+    if (!strcmp(argv[1], "wrist-stalled")) { wristTimer(600, false, true); return 0; }
     if (!strncmp(argv[1], "dual-", 5)) { dual(argv[1][5]-'0', argv[1]+7); return 0; }
 #endif
     if (!strcmp(argv[1], "pilot")) m2Pilot();

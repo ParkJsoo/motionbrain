@@ -147,6 +147,9 @@ class RelativeResponsePolicy:
                     or str(exc) != 'side_forearm_pair_missing_or_ambiguous'):
                 raise
             observed = observe_open_start_side(rgb)
+        return self._features_from_side(rgb, near, observed)
+
+    def _features_from_side(self, rgb, near, observed):
         image = cv2.cvtColor(np.asarray(near.convert('RGB')), cv2.COLOR_RGB2BGR)
         ok, encoded = cv2.imencode('.png', image)
         if not ok:

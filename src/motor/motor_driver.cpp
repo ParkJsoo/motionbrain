@@ -1,6 +1,7 @@
 #include "control/whole_arm_service.h"
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
+#include "control/wrist_stage_trace.h"
 #include "debug/debug_log.h"
 #include "safety/safety_monitor.h"
 #include "system/system_init.h"  // SystemState enum 사용
@@ -520,6 +521,9 @@ const bounded::AppliedOutputLog& MotorControl::outputLog() const {
 uint32_t MotorControl::recordActualWrite(uint8_t motorId, int16_t pwm,
                                         bounded::OutputReason reason, uint32_t ordinal) {
   const uint32_t writtenAt = millis();
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+  if (ordinal && motorId == MOTOR_2 && pwm != 0) lastUpdateTime_[MOTOR_2 - 1] = writtenAt;
+#endif
   // The ring may deduplicate or overwrite; command evidence must see each write.
   outputLog_.append(writtenAt, ordinal, motorId, pwm, reason);
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
@@ -663,6 +667,17 @@ bool MotorControl::releaseFiniteProfileLease(uint32_t lease) {
 }
 #endif
 
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+void MotorControl::updateBoundedWrist(uint32_t ordinal) {
+  if (!ordinal || actionOrdinal_ != ordinal || targetSpeed_[MOTOR_2 - 1] != -119) return;
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    if (i != MOTOR_2 - 1 && (currentSpeed_[i] || targetSpeed_[i])) return;
+  }
+  // 동일한 단계 크기, 갱신 간격, 차단 검사를 거친다. 밀린 단계는 몰아서 쓰지 않는다.
+  update();
+}
+#endif
+
 /**
  * 모터 제어 업데이트 (주기적으로 호출)
  * 점진적 속도 변경 처리
@@ -721,10 +736,20 @@ void MotorControl::update() {
 
     // 실제 PWM 출력 업데이트 (currentSpeed_[i]와 enabled_[i]는 여기서 단일 갱신)
     uint8_t motorId = indexToMotorId(i);
+#if MOTIONBRAIN_WRIST_STAGE_TRACE
+    if (motorId == MOTOR_2 && newSpeed) wrist_trace::decision(actionOrdinal_, currentTime);
+#endif
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+    // 성공한 손목 쓰기는 recordActualWrite에서 기록한 시각을 유지한다.
+    // 드라이버 반환 전의 로깅 지연은 다음 50ms 간격에 더하지 않는다.
+    const bool written = setMotorSpeedInternal(motorId, newSpeed);
+    if (!written || !actionOrdinal_ || motorId != MOTOR_2 || !newSpeed) {
+      lastUpdateTime_[i] = currentTime;
+    }
+#else
     setMotorSpeedInternal(motorId, newSpeed);
-    
-    // 마지막 업데이트 시간 갱신
     lastUpdateTime_[i] = currentTime;
+#endif
   }
 }
 

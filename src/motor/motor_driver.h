@@ -207,6 +207,9 @@ public:
    * loop()에서 주기적으로 호출해야 함
    */
   void update();
+#if MOTIONBRAIN_WRIST_RAMP_PROBE
+  void updateBoundedWrist(uint32_t ordinal);
+#endif
 
   // Applied signed PWM writes, not measured shaft speed. Ordinal 0 is legacy/
   // unowned output; the bounded executor owns attribution while an action runs.

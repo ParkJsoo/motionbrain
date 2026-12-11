@@ -13,7 +13,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class BoundedServiceNativeTest(unittest.TestCase):
+class NativeServiceFixture:
+    variants = (False, True, "m2", "dual")
+
     @classmethod
     def setUpClass(cls):
         compiler = next((p for n in ("clang++", "g++", "c++") if (p := shutil.which(n))), None)
@@ -27,17 +29,24 @@ class BoundedServiceNativeTest(unittest.TestCase):
             sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"],
                                  check=True, capture_output=True, text=True, timeout=30).stdout.strip()
             sdk_flags = ["-isysroot", sdk]
-        for enabled in (False, True, "m2", "dual"):
+        for enabled in cls.variants:
             binary = Path(cls.temp.name) / (str(enabled) if enabled else "default")
             flags = ["-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1"] if enabled else []
             if enabled == "m2": flags += ["-DMOTIONBRAIN_M2_VISUAL_PILOT=1"]
-            if enabled == "dual": flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
+            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace")
+            if dual_timer: flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
+            if enabled == "wrist_probe": flags += ["-DMOTIONBRAIN_WRIST_RAMP_PROBE=1"]
+            if enabled in ("wrist_finish", "wrist_trace"): flags += ["-DMOTIONBRAIN_WRIST_FINISH_PROBE=1"]
+            if enabled == "wrist_trace": flags += ["-DMOTIONBRAIN_WRIST_STAGE_TRACE=1"]
             command = [compiler, "-std=c++11", "-Wall", "-Wextra", "-Werror", *sdk_flags, *flags]
             for path in ("tests/native/service_stubs", "tests/native/stubs", "src"):
                 command += ["-I", str(ROOT / path)]
-            if enabled == "dual":
+            if dual_timer:
                 command += ["-I", str(ROOT/"tests/native/whole_arm_stubs"),
-                            str(ROOT/"src/motor/bounded_pwm_deadline.cpp")]
+                            str(ROOT/"src/motor/bounded_pwm_deadline.cpp"),
+                            str(ROOT/"src/control/command_bus.cpp")]
+            if enabled == "wrist_trace":
+                command.append(str(ROOT/"src/control/wrist_stage_trace.cpp"))
             command += [str(ROOT / path) for path in (
                 "tests/native/test_bounded_service.cpp", "src/control/bounded_action_service.cpp",
                 "src/control/bounded_action_executor.cpp", "src/motor/motor_driver.cpp")]
@@ -52,6 +61,8 @@ class BoundedServiceNativeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
+
+class BoundedServiceNativeTest(NativeServiceFixture, unittest.TestCase):
     def test_dual_timer_cuts_pwm_without_control_loop_and_owns_stop_reason(self):
         for motor in range(1, 6):
             for cause in ("deadline", "stalled", "manual", "cancel"):
