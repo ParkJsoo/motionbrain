@@ -32,7 +32,42 @@ def camera(link, name, pose, width, height, fov):
     child(clip, 'far', '5')
 
 
-def build(source, output):
+def visual_development_scene(world, robot):
+    """영상 정책의 입출력 연결을 위한 명시적 가상 배치. 실물 보정값 없음."""
+    child(robot, 'pose', '0 0 .10 0 0 0')
+    # The Bullet display model drifts under zero velocity commands with gravity.
+    # This opt-in visual development scene explicitly uses compensated dynamics.
+    world.find('gravity').text = '0 0 0'
+    external = world.find("model[@name='policy_external_camera']/link/sensor/pose")
+    external.text = '.18 .65 .15 0 0 -1.57079632679'
+    robot.find("link[@name='tool0']/sensor/pose").text = '0 0 .06 3.14159265359 1.57079632679 0'
+    prism = world.find("model[@name='policy_pink_prism']")
+    prism.find('pose').text = '.31 0 .035 0 0 0'
+    material = prism.find('link/visual/material')
+    material.find('diffuse').text = '0 0 0 1'
+    material.find('ambient').text = '0 0 0 1'
+    child(material, 'emissive', '1 .03 .38 1')
+    forearm = robot.find("link[@name='forearm_link']")
+    for index, (x, z) in enumerate([(.09, .01), (.07, .0125)]):
+        visual = ET.SubElement(forearm, 'visual', name='policy_green_mark_' + str(index))
+        child(visual, 'pose', f'{x} .027 {z} 0 0 0')
+        box = ET.SubElement(ET.SubElement(visual, 'geometry'), 'box')
+        child(box, 'size', '.009 .001 .009')
+        material = ET.SubElement(visual, 'material')
+        child(material, 'diffuse', '0 0 0 1')
+        child(material, 'ambient', '0 0 0 1')
+        child(material, 'emissive', '.45 .68 .48 1')
+    riser = ET.SubElement(world, 'model', name='policy_virtual_riser')
+    child(riser, 'static', 'true')
+    child(riser, 'pose', '0 0 .05 0 0 0')
+    visual = ET.SubElement(ET.SubElement(riser, 'link', name='riser'), 'visual', name='riser')
+    cylinder = ET.SubElement(ET.SubElement(visual, 'geometry'), 'cylinder')
+    child(cylinder, 'radius', '.08')
+    child(cylinder, 'length', '.1')
+    child(ET.SubElement(visual, 'material'), 'diffuse', '.5 .5 .5 1')
+
+
+def build(source, output, *, development_scene=False):
     tree = ET.parse(source)
     world = tree.getroot().find('world')
     world.set('name', 'motionbrain_policy')
@@ -78,6 +113,8 @@ def build(source, output):
     material = ET.SubElement(visual, 'material')
     child(material, 'diffuse', '1 .03 .38 1')
     child(material, 'ambient', '1 .03 .38 1')
+    if development_scene:
+        visual_development_scene(world, robot)
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         raise FileExistsError(output)
@@ -89,10 +126,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--visual-development-scene', action='store_true',
+                        help='가상 받침·표식·카메라 배치와 중력 0을 사용하는 영상 정책 개발 장면')
     args = parser.parse_args()
     if not args.output.resolve().is_relative_to(ROOT / '.local'):
         parser.error('가상 장면은 .local 아래에 저장해야 합니다')
-    build(args.source, args.output)
+    build(args.source, args.output, development_scene=args.visual_development_scene)
 
 
 if __name__ == '__main__':

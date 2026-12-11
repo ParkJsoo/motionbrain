@@ -12,6 +12,13 @@ from PIL import Image as PILImage
 from learning.gazebo_action_port import JOINTS
 
 
+def velocity_confirmed(requested, measured):
+    """가상 비영 속도의 수치 추종 오차와 OFF 판정 한도를 구분한다."""
+    tolerance = 1e-5 if requested == 0 else min(1e-4, abs(requested) * .01)
+    return (math.isfinite(requested) and math.isfinite(measured)
+            and abs(measured - requested) <= tolerance)
+
+
 class GazeboWorld:
     def __init__(self, *, world_name='motionbrain_policy', timeout=10.):
         if not os.environ.get('GZ_PARTITION', '').startswith('motionbrain_policy_'):
@@ -150,7 +157,7 @@ class GazeboWorld:
                         raise TimeoutError('gazebo_joint_state_missing_after_write')
                     self.condition.wait(remaining)
                 measured = self.joints.get(joint, (None, None))[1]
-                if measured is not None and abs(measured - value) <= 1e-5:
+                if measured is not None and velocity_confirmed(value, measured):
                     self.motor_checks.append(dict(joint=joint, requestedVelocity=value,
                                                   measuredVelocity=measured,
                                                   publishedAt=started, observedAt=self.joint_time))

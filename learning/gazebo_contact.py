@@ -69,6 +69,13 @@ def add_contact_model(tree, *, object_mass=.02, friction=.6):
     obj = world.find(f"model[@name='{OBJECT}']") if world is not None else None
     if robot is None or obj is None:
         raise ValueError('policy_robot_and_object_required')
+    try:
+        gravity = [float(value) for value in world.findtext('gravity', '').split()]
+    except ValueError as exc:
+        raise ValueError('contact_world_requires_downward_gravity') from exc
+    if (len(gravity) != 3 or not all(math.isfinite(value) for value in gravity)
+            or gravity[0] != 0 or gravity[1] != 0 or gravity[2] >= 0):
+        raise ValueError('contact_world_requires_downward_gravity')
     if any(link.findall('collision') for link in robot.findall('link')):
         raise ValueError('robot_contact_model_already_present')
     if world.find("plugin[@name='gz::sim::systems::Contact']") is None:
@@ -134,6 +141,7 @@ def add_contact_model(tree, *, object_mass=.02, friction=.6):
     manifest = dict(schema='motionbrain.gazebo_contact.v1', calibrationStatus='uncalibrated',
                     controlEligible=False, robot=ROBOT, object=OBJECT, robotCollisions=count,
                     objectSizeMeters=size, objectMassKg=object_mass, friction=friction,
+                    gravityMetersPerSecondSquared=gravity,
                     assumedRanges=dict(objectMassKg=[.001, .2], friction=[0, 2]),
                     contactTopics=topics, objectPoseTopic=f'/model/{OBJECT}/pose',
                     physicalFitTrials=0, independentPhysicalValidationTrials=0,

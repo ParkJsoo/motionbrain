@@ -4,7 +4,7 @@
 
 `run_gazebo_policy.py`는 Gazebo 두 카메라의 원본 시각과 RGB 영상을 기존 `RelativeResponsePolicy` 관측기에 전달한다. 실행에는 `Catalog`, `VisualControl`, `run_actions`, `BoundedActionExecutor`를 사용한다. 계획의 `maxAge`, `maxSkew`, `minDispatchVisualReserve`를 적용하며 새 관측 두 쌍, 명령 ID와 종료 기록을 검사한다.
 
-현재 장면의 카메라 자세·분홍 물체 위치·관절 속도 계수는 가정값이다. 실제 고정 정책을 적용한 첫 검증에서는 양안 특징이 성립하지 않아 `hold_or_uncommissioned`로 멈췄다. 접근·닫기·들기의 연속 성공은 미검증이며 카메라와 턱끝 보정, 접촉 모델의 별도 평가가 필요하다.
+기본 장면의 카메라 자세·분홍 물체 위치·관절 속도 계수는 가정값이다. 기본 장면에 실제 고정 정책을 적용한 첫 검증에서는 양안 특징이 성립하지 않아 `hold_or_uncommissioned`로 멈췄다. 아래 영상 정책 개발 장면은 관측 가능한 가상 시작 조건을 제공한다. 접근·닫기·들기의 연속 성공은 미검증이며 카메라와 턱끝 보정, 접촉 모델의 별도 평가가 필요하다.
 
 ## 실행
 
@@ -33,6 +33,27 @@ docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy
 `--max-actions`의 기본값은 0이며 카메라 관측만 정책에 전달한다. 앞선 가상 명령 계약 검사는 두 실행 예시 모두 수행한다. 가상 속도는 기본 `0.001 rad/s/PWM`이며 `--coefficient`로 지정할 수 있다. 실제 PWM·토크·하중 반응을 비교하려면 별도 계측으로 이 값을 보정해야 한다.
 
 출력 폴더는 새 경로여야 한다. `MOTIONBRAIN_GAZEBO_DIR`에 절대 경로를 지정하면 다른 `.local` 실험 폴더를 `/output`에 연결할 수 있다. 컨테이너는 `network_mode: none`, 별도 Gazebo partition으로 시작하고 서버 종료까지 같은 진입점이 관리한다.
+
+## 영상 정책 개발 장면
+
+`--visual-development-scene`은 가상 받침 높이 100mm, 외부 카메라 시점, 집게 카메라의 방향과 높이 60mm, 전완 녹색 표식 두 개, 가상 분홍 물체의 위치와 발광 재질을 지정한다. 영상에서 특징점을 찾도록 구성한 개발 조건이며 실물 카메라 보정값은 없다. 원래 고정 정책·모델·검출기를 그대로 사용한다.
+
+```bash
+python3 tools/visualization/gazebo_policy_world.py \
+  --source .local/visual-tools/world.sdf \
+  --output .local/gazebo-policy-development/world.sdf \
+  --visual-development-scene
+MOTIONBRAIN_GAZEBO_DIR="$PWD/.local/gazebo-policy-development" \
+  docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy \
+  --output /output/first-command \
+  --plan /workspace/.local/gazebo-policy/plan.json --max-actions 1
+```
+
+이 옵션의 월드 중력은 0이다. 기존 Bullet 표시 모델은 중력이 있는 상태에서 0 속도 명령에도 손목이 약 −0.015rad/s로 움직였으므로, 시각 정책 연결의 개발 조건으로 중력 보상을 명시한다. 접촉·하중·유지 성능은 중력이 있는 별도 모델로 평가해야 한다. 접촉 모델 생성기는 유한한 `[0, 0, z<0]` 중력만 허용하며 무중력·상향·비스듬한 중력을 거부한다. 원본 중력의 크기는 유지하고 생성 명세에 기록한다.
+
+비영 가상 속도 명령의 추종 확인은 절대 오차 `1e-4 rad/s`와 요청 크기의 1% 중 작은 값을 한도로 사용한다. −0.12rad/s 요청의 실제 엔진 응답 −0.11995346rad/s에서 확인한 약 0.04%의 수치 오차를 수용하면서, 작은 요청에서 실제 속도 0이 통과하는 것을 막는다. OFF 속도와 OFF 이후 50ms 변위의 한도는 각각 `1e-5 rad/s`, `1e-5 rad`이다. 정책의 영상 신선도·선택 기준과 실물 출력 한도는 이 가상 속도 허용오차와 독립적이다.
+
+정책 명령이 확인된 종료에 도달하면 추가 명령 없이 새로운 관측 두 쌍을 기록한다. 각 쌍의 양쪽 카메라 원본 시각이 OFF 이후여야 하며, 각각 기존 신선도·카메라 시각차 기준도 통과해야 한다. 수신 지연으로 뒤늦게 도착한 OFF 이전 영상은 건너뛰고, 유효하지 않은 새 쌍이나 제한 시간 내 미수신은 실패로 남긴다. 일반 접근 명령이 `timed_out`으로 종료되면 기존 `run_actions` 계약에 따라 실행을 마친다.
 
 ## 결과와 시각 계약
 

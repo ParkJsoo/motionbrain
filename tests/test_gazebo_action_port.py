@@ -1,13 +1,17 @@
 """Gazebo 포트의 재전송·종료 불명확·영상 시각 계약 회귀 검증."""
 import tempfile
+import threading
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from learning.action_execution import ActionLimits, BoundedActionExecutor
 from learning.dual_view_policy import VisualControl
 from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, JOINTS
+from learning.gazebo_transport import GazeboWorld, velocity_confirmed
+from tools.run_gazebo_policy import policy_run
 
 
 class SteppedWorld:
@@ -39,7 +43,97 @@ class ImagePolicy:
         return dict(action='elbow/down', reason='test_image_vote', features={})
 
 
+class PostOffCameraWorld(SteppedWorld):
+    """Render source frames independently of their later arrival at the receiver."""
+    def __init__(self, *, delayed=None, invalid_first=None):
+        super().__init__()
+        self.condition = threading.Condition()
+        self.timeout = 1.
+        self.frames = {}
+        self.off = False
+        self.post_off_steps = 0
+        self.delayed, self.invalid_first = delayed, invalid_first
+        self.renderer = None
+
+    def publish_pair(self, sources):
+        with self.condition:
+            self.frames = {
+                name: dict(id=f'{name}:{at}', sourceAt=at, availableAt=self.now,
+                           image=Image.new('RGB', (32, 24)))
+                for name, at in zip(('external', 'gripper'), sources)}
+            self.condition.notify_all()
+
+    def step(self, seconds):
+        super().step(seconds)
+        sources = (self.now-.02, self.now-.01)
+        if self.off:
+            self.post_off_steps += 1
+            if self.post_off_steps == 1 and self.delayed:
+                self.publish_pair(self.delayed)
+                self.renderer = threading.Timer(.03, self.publish_pair, args=(sources,))
+                self.renderer.start()
+                return
+            if self.post_off_steps == 1 and self.invalid_first:
+                sources = self.invalid_first
+        self.publish_pair(sources)
+
+    pair = GazeboWorld.pair
+
+
+class GazeboPostOffObservationTest(unittest.TestCase):
+    def run_policy(self, world, output, *, age=.5, skew=.2):
+        command = dict(kind='pulse', motor=3, pwm=95, durationMs=200, targetDegrees=0, percent=0)
+        plan = dict(profiles={'elbow/down': dict(command=command)}, maxAge=age, maxSkew=skew)
+
+        def finish_action(control, catalog, executor, boot, off_pose, max_actions, record, **kwargs):
+            world.now = 2.
+            world.off = True
+            record(dict(actionLabel='elbow/down', executionState='known_terminal'))
+            return 'action_budget'
+
+        with patch('tools.run_gazebo_policy.load_policy', return_value=ImagePolicy()), \
+                patch('tools.run_gazebo_policy.run_actions', side_effect=finish_action):
+            try:
+                return policy_run(world, plan, output, {motor: .001 for motor in JOINTS}, 2, 1)
+            finally:
+                if world.renderer:
+                    world.renderer.join()
+
+    def test_delayed_pre_off_frame_from_either_camera_is_not_one_of_two_post_off_pairs(self):
+        for delayed in [(1.8, 2.02), (2.02, 1.9)]:
+            with self.subTest(delayed=delayed), tempfile.TemporaryDirectory() as directory:
+                world = PostOffCameraWorld(delayed=delayed)
+                result = self.run_policy(world, Path(directory))
+                self.assertEqual(4, len(result['decisions']))
+                self.assertEqual(2, world.post_off_steps)
+                for vote in result['decisions'][-2:]:
+                    self.assertGreater(vote['extClock']['sourceEarliest'], 2.)
+                    self.assertGreater(vote['nearClock']['sourceEarliest'], 2.)
+
+    def test_invalid_first_post_off_pair_fails_before_a_second_pair_can_hide_it(self):
+        for sources, age, skew in [((2.01, 2.02), .05, .2), ((2.01, 2.08), .5, .02)]:
+            with self.subTest(sources=sources), tempfile.TemporaryDirectory() as directory:
+                world = PostOffCameraWorld(invalid_first=sources)
+                with self.assertRaisesRegex(ValueError, 'post_off_observation_invalid'):
+                    self.run_policy(world, Path(directory), age=age, skew=skew)
+                self.assertEqual(1, world.post_off_steps)
+                self.assertEqual(3, len((Path(directory)/'decisions.jsonl').read_text().splitlines()))
+                self.assertEqual(1, len((Path(directory)/'actions.jsonl').read_text().splitlines()))
+
+
 class GazeboActionPortTest(unittest.TestCase):
+    def test_nonzero_solver_tolerance_keeps_off_threshold_strict(self):
+        self.assertTrue(velocity_confirmed(-.12, -.1199534609913826))
+        self.assertTrue(velocity_confirmed(-.12, -.1199001))
+        self.assertFalse(velocity_confirmed(-.12, -.1198999))
+        self.assertTrue(velocity_confirmed(0., .00000999))
+        self.assertFalse(velocity_confirmed(0., .00001001))
+        self.assertFalse(velocity_confirmed(-.12, float('nan')))
+        self.assertFalse(velocity_confirmed(1e-6, 0.))
+        self.assertFalse(velocity_confirmed(-1e-6, 1e-6))
+        self.assertTrue(velocity_confirmed(1e-6, 1.005e-6))
+        self.assertFalse(velocity_confirmed(1e-6, 1.011e-6))
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

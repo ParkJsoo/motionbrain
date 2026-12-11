@@ -152,8 +152,11 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions):
         return port.shoulder_angle(), world.monotonic()
 
     def on_off_pose(labels, boundary):
-        nonlocal candidates
+        nonlocal candidates, last_pair
         candidates = dict(after=boundary, labels=labels)
+        previous = last_pair if isinstance(last_pair, dict) else {
+            name: last_pair for name in ('external', 'gripper')}
+        last_pair = {name: max(previous[name], boundary) for name in ('external', 'gripper')}
 
     def on_active(request, vote, acknowledged):
         nonlocal active
@@ -179,6 +182,13 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions):
         if max_actions:
             outcome = run_actions(control, catalog, executor, port.boot, off_pose, max_actions,
                                   record, sleep=sleep, on_active=on_active, on_off_pose=on_off_pose)
+            if actions and actions[-1]['executionState'] == 'known_terminal':
+                boundary = world.monotonic()
+                on_off_pose(catalog.eligible_at(port.shoulder_angle()), boundary)
+                for _ in range(2):
+                    sleep(.1)
+                    if not usable(latest, boundary, world.monotonic(), plan['maxAge'], plan['maxSkew']):
+                        raise ValueError('simulation_post_off_observation_invalid')
         return dict(decisions=votes, actions=actions, simulation=True, outcome=outcome,
                     observationFaultChecks=observation_fault_checks(
                         policy, plan, world.pair(after=0), candidates, world.monotonic()),

@@ -24,6 +24,8 @@ class GazeboContactTest(unittest.TestCase):
             self.assertFalse(manifest['controlEligible'])
             self.assertEqual(17, manifest['robotCollisions'])
             self.assertEqual(5, len(manifest['contactTopics']))
+            self.assertEqual([0., 0., -9.81], manifest['gravityMetersPerSecondSquared'])
+            self.assertEqual(original.findtext('world/gravity'), updated.findtext('world/gravity'))
             self.assertEqual('/motionbrain/contact/object', updated.findtext("world/model[@name='policy_pink_prism']/link/sensor/contact/topic"))
             obj = updated.find("world/model[@name='policy_pink_prism']")
             self.assertEqual('false', obj.findtext('static'))
@@ -32,6 +34,26 @@ class GazeboContactTest(unittest.TestCase):
                 add_contact_model(updated)
             with self.assertRaises(ValueError):
                 add_contact_model(original, friction=float('nan'))
+
+    def test_contact_world_requires_finite_downward_gravity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            generate_models(ROOT/'ros2_ws/src/motionbrain_description/urdf/motionbrain.urdf', folder)
+            build(folder/'world.sdf', folder/'development.sdf', development_scene=True)
+            original = ET.parse(folder/'development.sdf')
+            for gravity in ['0 0 0', '0 0 9.8', '.1 0 -9.8', '0 .1 -9.8',
+                            '0 0 nan', '0 0 -inf', '0 -9.8', '0 0 -9.8 1', '', 'invalid']:
+                with self.subTest(gravity=gravity):
+                    original.find('world/gravity').text = gravity
+                    with self.assertRaisesRegex(ValueError, 'requires_downward_gravity'):
+                        add_contact_model(original)
+            original.find('world/gravity').text = '0 0 -9.8'
+            updated, manifest = add_contact_model(original)
+            self.assertEqual('0 0 -9.8', updated.findtext('world/gravity'))
+            self.assertEqual([0., 0., -9.8], manifest['gravityMetersPerSecondSquared'])
+            original.find('world').remove(original.find('world/gravity'))
+            with self.assertRaisesRegex(ValueError, 'requires_downward_gravity'):
+                add_contact_model(original)
 
     def test_bottom_accounts_for_tilt(self):
         self.assertAlmostEqual(.065, object_bottom([0, 0, .1], [0, 0, 0, 1], [.02, .02, .07]))
