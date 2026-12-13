@@ -35,6 +35,7 @@ static uint32_t pwmDelay = 0;
 static uint32_t afterWriteDelay = 0;
 static uint32_t mutexDelay = 0;
 static uint32_t wristOffDelay = 0;
+static uint32_t m3PostStopDelay = 0;
 static unsigned pauseAfterService = 0;
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
 static uint64_t epochUs = 0;
@@ -54,6 +55,10 @@ void xSemaphoreTake(SemaphoreHandle_t m, int) {
 void xSemaphoreGive(SemaphoreHandle_t m) {
   assert(*m);
   *m = false;
+  if (m3PostStopDelay && writes == 21) {
+    nowMs += m3PostStopDelay;
+    m3PostStopDelay = 0;
+  }
   if (pauseAfterService) {
     const bool fire = pauseAfterService == 1;
     pauseAfterService = 0;
@@ -253,6 +258,7 @@ static void m2Pilot() {
   dump(*accepted.record);
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#include "m3_window_cases.h"
 #include "wrist_ramp_cases.h"
 #include "wrist_finish_cases.h"
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
@@ -323,6 +329,7 @@ int main(int argc, char** argv) {
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
     if (!strncmp(argv[1], "trace-", 6)) { wristTraceCase(argv[1]+6); return 0; }
 #endif
+    if (!strncmp(argv[1], "m3-", 3)) { m3WindowCase(argv[1]+3); return 0; }
     if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }
     if (!strncmp(argv[1], "finish-", 7)) { wristFinishCase(argv[1]+7); return 0; }
     if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }

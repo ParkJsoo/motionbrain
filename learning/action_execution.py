@@ -80,6 +80,20 @@ class ActionLimits:
         return r
 
 
+M3_WINDOW_PROFILE = "m3_stop_window_v1"
+
+
+def m3_window_request(request):
+    """Reserve a distinct ID namespace for the isolated, one-shot bench profile."""
+    cid = request['commandId']
+    if not cid.startswith('m3-window-'):
+        return False
+    if (not re.fullmatch(r'm3-window-[0-9a-f]{32}', cid)
+            or (request['kind'], request['motor'], request['pwm'], request['durationMs']) != ('pulse', 3, 95, 550)):
+        raise ValueError('invalid_m3_window_request')
+    return True
+
+
 def checked_record(record, request):
     if not _action_matches({"request": request, "record": record}, request):
         raise ValueError("action_record_mismatch")
@@ -95,13 +109,18 @@ def checked_record(record, request):
         raise ValueError("invalid_action_state")
     if not isinstance(record.get("reason"), str):
         raise ValueError("invalid_action_reason")
+    bench = m3_window_request(request)
+    if bench and record["ordinal"] != 1:
+        raise ValueError("unexpected_m3_window_ordinal")
     if record["state"] in KNOWN_TERMINAL:
         if (record["outputOff"] is not True
                 or (record["endedAtMs"]-record["startedAtMs"]) % 2**32 != record["elapsedMs"]
                 or record["overrunMs"] != max(0, record["elapsedMs"]-request["durationMs"])):
             raise ValueError("invalid_action_terminal")
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
-        if state == "completed":
+        if state == "completed" and bench:
+            valid = reason == "m3_stop_window" and 540 <= elapsed <= 550 and not reached
+        elif state == "completed":
             valid = record["overrunMs"] == 0 and (
                 (request["kind"] == "pulse" and reason == "duration_elapsed" and elapsed == request["durationMs"] and not reached)
                 or (request["kind"] == "shoulder" and reason == "target_reached" and reached))
@@ -192,10 +211,30 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
+    if record.get('commandId', '').startswith('m3-window-'):
+        _check_m3_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
         window["historicalDropped"] = log["dropped"]
     return window
+
+
+def _check_m3_window_outputs(record, entries):
+    """Keep evidence of late cutoff, but never accept a reversed or incomplete stop."""
+    zero = next(i for i, e in enumerate(entries) if not e['pwm'])
+    drive, stops = entries[:zero], entries[zero:]
+    timer = [e['motor'] for e in stops] == [3, 1, 2, 3, 4, 5]
+    if (not timer and [e['motor'] for e in stops] != [1, 2, 3, 4, 5]
+            or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
+            or any(e['motor'] != 3 or e['reason'] != 'driver_write'
+                   or e['pwm'] != min(10*i, 95) for i, e in enumerate(drive, 1))):
+        raise ValueError('unverified_m3_window_outputs')
+    if record['state'] in ('completed', 'timed_out'):
+        cutoff = (stops[0]['atMs']-record['startedAtMs']) % 2**32
+        if (not timer or not drive or cutoff < 540
+                or (drive[-1]['atMs']-record['startedAtMs']) % 2**32 >= 540
+                or record['state'] == 'completed' and cutoff > 550):
+            raise ValueError('unverified_m3_window_cutoff')
 
 
 class BoundedActionExecutor:

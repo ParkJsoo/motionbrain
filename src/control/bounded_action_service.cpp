@@ -4,7 +4,7 @@
 #include "control/wrist_stage_trace.h"
 #include <esp_system.h>
 #include "control/command.h"
-#if MOTIONBRAIN_WRIST_FINISH_PROBE
+#if MOTIONBRAIN_WRIST_FINISH_PROBE || MOTIONBRAIN_M3_STOP_WINDOW
 #include "control/command_bus.h"
 extern CommandBus commandBus;
 #endif
@@ -44,6 +44,9 @@ public:
     return safetyGate.allows(command, result);
   }
   bool idle() const override {
+#if MOTIONBRAIN_M3_STOP_WINDOW
+    if (commandBus.hasPendingControlCommand()) return false;
+#endif
     // Core checks existing IDs first. Only a new admission may revoke a finite
     // owner; old duplicate/conflicting requests must remain read-only.
     if (!FiniteProfileLegacy::allowed(CommandType::MOTOR_RUN)) return false;
@@ -57,7 +60,12 @@ public:
     wrist_trace::begin(owner->activeOrdinal(), admissionMs, request.durationMs, admissionUs);
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
-    if (!motorControl.armBoundedDeadline(request.motor, admissionMs, request.durationMs)) return false;
+#if MOTIONBRAIN_M3_STOP_WINDOW
+    const uint32_t cutoff = bounded::M3_CUTOFF_MS;
+#else
+    const uint32_t cutoff = request.durationMs;
+#endif
+    if (!motorControl.armBoundedDeadline(request.motor, admissionMs, cutoff)) return false;
 #endif
     webServer.clearManualControlLeases();
     teleopAdapter.resetOutputCache();
@@ -193,7 +201,12 @@ void tick() {
   if (active() && !motorControl.serviceBoundedDeadline())
     core->cancel(millis(), bounded::Reason::StateChanged);
 #endif
-#if MOTIONBRAIN_WRIST_FINISH_PROBE
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  if (active() && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
+    core->cancel(millis(), bounded::Reason::OperatorOverride);
+  else
+    core->tick(millis());
+#elif MOTIONBRAIN_WRIST_FINISH_PROBE
   const uint32_t now = millis();
   // 추가 확인 지점과 기존 tick 모두에서 이미 알려진 개입·차단을 정상 종료로 기록하지 않는다.
   const bool due = wristDue(now);
@@ -252,7 +265,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_WRIST_STAGE_TRACE
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  json += "m3_stop_window_v1";
+#elif MOTIONBRAIN_WRIST_STAGE_TRACE
   json += "wrist_stage_trace_v1";
 #elif MOTIONBRAIN_WRIST_FINISH_PROBE
   json += "wrist_finish_probe_v1";
@@ -270,7 +285,11 @@ void appendStatusJson(String& json) {
   json += active() ? "true" : "false";
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  json += ",\"recordCapacity\":1,\"clockDomain\":\"controller_boot_millis\"}";
+#else
   json += ",\"recordCapacity\":32,\"clockDomain\":\"controller_boot_millis\"}";
+#endif
 }
 void appendRecordJson(String& json, const bounded::Record& r, const bool* cancelApplied) {
   json += "{\"bootId\":\""; json += r.request.bootId;

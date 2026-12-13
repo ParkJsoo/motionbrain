@@ -11,7 +11,8 @@ import urllib.parse
 import urllib.request
 from contextlib import nullcontext
 
-from learning.action_execution import canonical_request, finite, output_snapshot_cursor
+from learning.action_execution import (M3_WINDOW_PROFILE, canonical_request, finite,
+                                       m3_window_request, output_snapshot_cursor)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
 
@@ -64,6 +65,12 @@ class BoundedActionHTTP:
         capability = self.reader.capability()
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
+        bench = m3_window_request(r)
+        if bench or capability.get("profile") == M3_WINDOW_PROFILE:
+            if (not bench or self.required_profile != M3_WINDOW_PROFILE
+                    or not self.allow_rolled_history or capability.get("recordCount") != 0
+                    or capability.get("recordCapacity") != 1):
+                raise DeviceReadError("m3_window_bench_only")
         if (capability["bootId"] != r["bootId"] or capability["enabled"] is not True
                 or capability["active"] is not False
                 or type(capability.get("recordCount")) is not int
@@ -120,6 +127,11 @@ class BoundedActionHTTP:
             output = {**output, "verifiedOffSequence": cursor}
         elif output["dropped"] != 0:
             raise DeviceReadError("output_history_dropped")
+        if bench and (output.get('verifiedOffSequence') != 5 or output['dropped'] != 0
+                      or [e.get('motor') for e in output['entries']] != [1, 2, 3, 4, 5]
+                      or any(e.get('pwm') != 0 or e.get('reason') != 'forced_off'
+                             or e.get('actionOrdinal') != 0 for e in output['entries'])):
+            raise DeviceReadError("m3_window_requires_fresh_boot")
         self._prepared = (r, prepared)
         self._prepared_cancel = (r, prepared_cancel)
         return output

@@ -5,6 +5,12 @@
 
 namespace bounded {
 
+#if MOTIONBRAIN_M3_STOP_WINDOW
+// Only the isolated M3 bench build uses an earlier PWM deadline.
+constexpr uint32_t M3_CUTOFF_MS = 540;
+constexpr uint32_t M3_DEADLINE_MS = 550;
+#endif
+
 // The adapter must make stop unconditional (including faults/disarmed state).
 // outputIsOff confirms the driver's software state, not measured electrical or
 // mechanical stopping. All calls are synchronous on the firmware control loop.
