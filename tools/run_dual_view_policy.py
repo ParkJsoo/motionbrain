@@ -160,6 +160,8 @@ def main(argv=None):
     parser.add_argument('--confirm-plan-sha256')
     parser.add_argument('--measure-shoulder-entry', action='store_true',
                         help='use the separately gated single shoulder calibration step')
+    parser.add_argument('--measure-powered-elbow', action='store_true',
+                        help='one wired, monitored 540 ms elbow response on dual_view_timer_v1')
     response_modes = parser.add_mutually_exclusive_group()
     response_modes.add_argument('--measure-elbow-response', action='store_true',
                                 help='use one separately gated short elbow calibration step')
@@ -248,7 +250,13 @@ def main(argv=None):
     if dispatch_reserve and not ack_aligned_capture:
         raise ValueError('dispatch_visual_reserve_requires_ack_alignment')
     policy = load_policy(p)
-    catalog = Catalog(profiles)
+    if args.measure_powered_elbow != ('poweredElbowMeasurement' in p):
+        raise ValueError('powered_elbow_requires_explicit_mode_and_plan')
+    if args.measure_powered_elbow:
+        from learning import powered_elbow_measurement as powered
+        catalog = powered.PoweredElbowCatalog(p, profiles)
+    else:
+        catalog = Catalog(profiles)
     verified(Path(p['helper']), p['helperSha256'])
     if (type(p['seconds']) is not int or not 2 <= p['seconds'] <= 120 or
             type(p['maxActions']) is not int or not 1 <= p['maxActions'] <= 32):
@@ -266,7 +274,8 @@ def main(argv=None):
             lock.release()
         return json.loads(data) if data else None
 
-    control = VisualControl(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
+    control_type = powered.PoweredElbowControl if args.measure_powered_elbow else VisualControl
+    control = control_type(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,
@@ -328,6 +337,8 @@ def main(argv=None):
         trace_viewer = None
         previous = signal.signal(signal.SIGTERM, interrupt)
         try:
+            if args.execute and args.measure_powered_elbow:
+                catalog.check_entry(pose.cursor, executor.journal)
             if args.rerun_url:
                 viewer_log = (root/'display.jsonl').open('x')
                 try:
@@ -362,6 +373,12 @@ def main(argv=None):
                         log.flush()
                         if result['executionState'] == 'known_terminal':
                             pose.cursor = result['action']['outputSequenceBounds']['last']
+                            if args.measure_powered_elbow:
+                                observed = powered.observe_result(control, pose, result, on_off_pose, catalog)
+                                with (root/'powered-elbow.json').open('x') as evidence:
+                                    json.dump(observed, evidence, allow_nan=False)
+                                measurement_status = ('powered_elbow_verified' if observed['complete'] and observed['timing']['normal']
+                                                      else 'powered_elbow_incomplete')
                             if args.measure_shoulder_entry:
                                 with (root/'shoulder-entry-measurement.json').open('x') as evidence:
                                     try:
@@ -420,6 +437,8 @@ def main(argv=None):
         elif capture_failure is not None:
             outcome = capture_failure
         print(outcome, flush=True)
+        if args.execute and args.measure_powered_elbow:
+            return int(viewer_failed or outcome != 'powered_elbow_verified')
         return int(viewer_failed or
                    (args.execute and args.measure_shoulder_entry and outcome != 'measured_in_close_range') or
                    (args.execute and short_joint and outcome != short_measured) or

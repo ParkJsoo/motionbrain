@@ -27,6 +27,12 @@ Executor::Executor(Port& port, const char* bootId)
 bool Executor::validRequest(const Request& r) {
   if (!validId(r.bootId, sizeof(r.bootId)) || !validId(r.commandId, sizeof(r.commandId)) ||
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 ||
+      r.durationMs != M3_DEADLINE_MS || strlen(r.commandId) != 42 ||
+      strncmp(r.commandId, "m3-window-", 10) != 0 ||
+      strspn(r.commandId + 10, "0123456789abcdef") != 32) return false;
+#endif
   if (r.kind == Kind::Pulse)
     return r.motor >= 1 && r.motor <= 5 && r.motor != 4 && r.pwm != 0 &&
            r.pwm >= -255 && r.pwm <= 255 && r.targetDegrees == 0 && r.percent == 0;
@@ -47,6 +53,10 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   Record* existing = registry_.find(request.commandId);
   if (existing) return {samePayload(existing->request, request) ? SubmitCode::Duplicate : SubmitCode::Conflict, existing};
   if (!validRequest(request)) return {SubmitCode::Invalid, nullptr};
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  // A duplicate stays read-only. No second submission in this boot.
+  if (registry_.count()) return {SubmitCode::SafetyBlocked, nullptr};
+#endif
   if (active_ || !port_.idle()) return {SubmitCode::Busy, nullptr};
   if (!port_.allowed()) return {SubmitCode::SafetyBlocked, nullptr};
   // Reserve the ID before invoking any output-capable operation.
@@ -87,6 +97,15 @@ void Executor::tick(uint32_t now) {
     return;
   }
   active_->elapsedMs = now - active_->startedAtMs;
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  // Never backdate the terminal timestamp to the PWM cutoff. finish() still
+  // charges the entire synchronous stop against the original 550 ms limit.
+  if (active_->elapsedMs >= M3_CUTOFF_MS) {
+    if (!port_.allowed()) finish(now, State::Failed, Reason::SafetyBlocked);
+    else finish(now, State::Completed, Reason::StopWindow);
+    return;
+  }
+#endif
   // Deadline precedes all controller work. The integrator must call tick before
   // its shoulder-controller update and motor ramp update on every loop.
   if (active_->elapsedMs >= active_->request.durationMs) {
@@ -142,6 +161,7 @@ const char* toString(State value) {
 const char* toString(Reason value) {
   switch (value) {
     case Reason::None: return "none";
+    case Reason::StopWindow: return "m3_stop_window";
     case Reason::DurationElapsed: return "duration_elapsed";
     case Reason::DeadlineExceeded: return "deadline_exceeded";
     case Reason::TargetReached: return "target_reached";

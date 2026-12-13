@@ -1,0 +1,78 @@
+// Native replay with fake peripheral clocks. No MCU or serial connection.
+static void m3WindowCase(const char* scenario) {
+  const auto is = [scenario](const char* name) { return !strcmp(scenario, name); };
+  const uint32_t start = is("wrap") ? UINT32_MAX - 200 : 1000;
+  nowMs = start;
+  auto r = request("m3-window-0123456789abcdef0123456789abcdef");
+  r.motor = 3;
+  r.pwm = 95;
+  r.durationMs = 550;
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  for (int i = 0; i < 5; i++) {
+    auto bad = r;
+    if (i == 0) bad.motor = 2;
+    if (i == 1) bad.pwm = -95;
+    if (i == 2) bad.durationMs++;
+    if (i == 3) strcpy(bad.commandId, "ordinary");
+    if (i == 4) bad.commandId[10] = 'Z';
+    assert(BoundedActions::submit(bad).code == bounded::SubmitCode::Invalid);
+  }
+  assert(writes == 5 && !BoundedActions::active());
+#else
+  strcpy(r.commandId, "ordinary");
+#endif
+  const auto a = BoundedActions::submit(r);
+  assert(a.code == bounded::SubmitCode::Accepted);
+  const unsigned steps[] = {21,103,154,204,256,322,373,423,474,530};
+  for (auto step : steps) {
+    if (is("stall") && step > 373) break;
+    nowMs = start + step;
+    timer.callback(nullptr);
+    BoundedActions::tick();
+    motorControl.update();
+  }
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  const unsigned cutoff = 540;
+#else
+  const unsigned cutoff = 550;
+#endif
+  if (is("cancel")) {
+    nowMs = start + cutoff - 1;
+    assert(BoundedActions::cancelTarget(*a.record));
+  } else {
+    if (is("pending")) {
+      Command stop;
+      stop.type = CommandType::STOP;
+      assert(commandBus.enqueue(stop));
+    }
+    if (is("deadman")) teleopAdapter.held = true;
+    if (is("manual")) teleopAdapter.active = true;
+    if (is("fault")) safetyGate.allowed = false;
+    if (is("unknown")) shoulderAngleController.active = true;
+    nowMs = start + (is("stall") ? 523 : cutoff + (is("late") ? 11 : 1));
+    timer.callback(nullptr);
+    assert(!duties[2]);
+    motorControl.update();
+    assert(!duties[2]);
+    if (is("blocked")) nowMs = start + 552;
+    if (!strncmp(scenario,"cost-",5)) m3PostStopDelay = atoi(scenario + 5);
+    else m3PostStopDelay = 1;
+    BoundedActions::tick();
+  }
+  if (is("unknown")) {
+    assert(BoundedActions::active() && !a.record->outputOff);
+    shoulderAngleController.active = false;
+    BoundedActions::tick();
+    assert(BoundedActions::active());
+  } else {
+    assert(!BoundedActions::active() && a.record->outputOff);
+  }
+  const auto saved = writes;
+  assert(BoundedActions::submit(r).code == bounded::SubmitCode::Duplicate);
+#if MOTIONBRAIN_M3_STOP_WINDOW
+  r.commandId[10] = 'f';
+  assert(BoundedActions::submit(r).code == bounded::SubmitCode::SafetyBlocked);
+#endif
+  assert(writes == saved);
+  dump(*a.record);
+}
