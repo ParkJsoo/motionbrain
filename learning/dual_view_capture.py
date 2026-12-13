@@ -212,6 +212,12 @@ def publish_close_context(mailbox, session, boot, result):
     if result is None:
         _send_context(mailbox, None)
         return
+    receipt = verified_close_receipt(boot, result)
+    after = receipt['action']['outputOffHostBounds']['latest']
+    _send_context(mailbox, dict(session=session, boot=boot, after=after, receipt=receipt))
+
+
+def verified_close_receipt(boot, result):
     a = result['action']
     req = canonical_request(a['request'])
     rec = checked_record(a['record'], req)
@@ -232,7 +238,7 @@ def publish_close_context(mailbox, session, boot, result):
         raise ValueError('close_driver_deadline_exceeded')
     receipt = dict(executionState='known_terminal', commandId=req['commandId'],
                    action=dict(request=req, record=rec, outputLog=log, outputOffHostBounds=a['outputOffHostBounds']))
-    _send_context(mailbox, dict(session=session, boot=boot, after=after, receipt=receipt))
+    return receipt
 
 
 def response_vote(policy, side, near, earliest, active, close, *, measure=False, candidates=None,

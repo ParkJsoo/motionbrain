@@ -1,0 +1,371 @@
+"""고정 측면 구도의 닫기 이후 단계 재생. 제어기 호출·출력 권한이 없는 개발용 정책.
+
+호출자는 동일 회차의 원본 해시, 연속 관측(가림·결측 포함), 정지 조회와 모델
+투표를 보존한다. 수동 시연에서는 assess_window만 독립적으로 비교할 수 있다.
+영상상 복귀는 접촉력이나 물체의 하중이 탁자로 옮겨갔다는 증명이 아니다.
+"""
+from itertools import combinations
+import hashlib
+import io
+import math
+import re
+
+import numpy as np
+
+from learning.action_execution import canonical_request, checked_record, finite, selected_outputs
+from learning.action_port import BoundedActionHTTP
+from learning.device_adapter import DeviceReadError
+from learning.dual_view_capture import verified_close_receipt
+from learning.dual_view_policy import ACTIONS, Catalog, VisualControl, thumbnail, usable
+from learning.limited_scene_cycle_assessment import POLICY, final_table_stability
+from learning.near_gripper_tip_observer import FRAGMENT_SCHEMA, NearGripperTipObserver, validate_observation
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
+from learning.pink_prism_height import pink_prism_box
+from learning.supervised_transport import SequencePort
+from learning.whole_arm_release import SCHEMA, released_for_cycle, validate_geometry
+
+STAGES = ('close', 'lift', 'lower', 'release', 'retreat')
+LABELS = ('gripper/close', 'shoulder/up', 'shoulder/down', 'gripper/open', 'shoulder/up')
+CLOCKS = ('extClock', 'nearClock')
+AGE = .69
+# 이격의 개발용 영상 기준. 물리적 여유 거리로 환산하지 않는다.
+TIP_ABOVE_TOP_PX = 20
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+class PostcloseProposer:
+    """기존 단계별 양안 시연의 최근접 투표. advance만으로 다음 단계로 건너뛰지 않는다."""
+
+    def __init__(self, bank_bytes, sha256, configuration_sha256):
+        _require(hashlib.sha256(bank_bytes).hexdigest() == sha256
+                 and re.fullmatch('[0-9a-f]{64}', configuration_sha256), 'bank_binding_changed')
+        self.sha256, self.configuration = sha256, configuration_sha256
+        self.stages = {}
+        with np.load(io.BytesIO(bank_bytes), allow_pickle=False) as bank:
+            images, stages, labels = (bank[k] for k in ('features', 'stages', 'labels'))
+        _require(images.shape == (len(labels), 4608) and labels.shape == stages.shape == (len(labels),)
+                 and images.dtype == np.float32 and np.isfinite(images).all()
+                 and images.min() >= 0 and images.max() <= 1, 'invalid_stage_features')
+        for stage, action in zip(STAGES, LABELS):
+            mask = stages == ('held_lift' if stage == 'lift' else stage)
+            _require(set(labels[mask]) == {action, 'advance'}, 'incomplete_stage_bank')
+            self.stages[stage] = images[mask], labels[mask]
+
+    def vote(self, stage, side, near, *, view_id, configuration_sha256):
+        _require(view_id == LEGACY_SIDE_VIEW and self.configuration == configuration_sha256
+                 and side.size == (1920, 1080) and near.size == (320, 240), 'stage_view_mismatch')
+        images, labels = self.stages[stage]
+        query = np.concatenate([thumbnail(image).ravel() for image in (side, near)])
+        distances = np.mean((images-query)**2, axis=1)
+        closest = set(labels[distances == distances.min()])
+        proposal = str(next(iter(closest))) if len(closest) == 1 else 'ambiguous'
+        label = proposal if proposal in ACTIONS else 'hold'
+        return dict(stage=stage, bankSha256=self.sha256, nearestMse=float(distances.min()),
+                    proposal=proposal, action=label, modelAction=label, policyAction=label)
+
+
+def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=False):
+    """side_image로 복원한 RGB와 검증한 집게 원본을 같은 시각의 판독에 결합한다."""
+    _require(view_id == LEGACY_SIDE_VIEW and finite(reference_height) and reference_height > 0
+             and rgb.shape == (1080, 1920, 3) and rgb.dtype == np.uint8, 'unregistered_prism_view')
+    box = pink_prism_box(rgb, reference_height)
+    _require(box is not None, 'missing_or_ambiguous_prism')
+    x, y, w, h = box
+    obj = dict(bbox=list(box), center=[x+w/2, y+h/2], bottom=y+h, upright=h >= 2*w)
+    row = {k: sample[k] for k in (*CLOCKS, 'frameId', 'nearFrameId', 'decidedAt')}
+    for key in ('stage', 'bankSha256', 'fault', 'activeCommandId', 'closeCommandId', 'candidateVerifiedOffAt',
+                'nearObservationMode', 'sideObservationMode', 'lastDissent', 'previousCommandId',
+                'policyAction', 'modelAction', 'action'):
+        if key in sample:
+            row[key] = sample[key]
+    _require(isinstance(near_jpeg, bytes) and near_jpeg.startswith(b'\xff\xd8')
+             and near_jpeg.endswith(b'\xff\xd9'), 'near_source_missing')
+    row.update(schema=SCHEMA, viewId=view_id, referenceHeight=reference_height,
+               external=dict(imageSha256=hashlib.sha256(rgb.tobytes()).hexdigest(), object=obj),
+               nearSha256=hashlib.sha256(near_jpeg).hexdigest())
+    if retreat:
+        # 이격하면서 집게 카메라에서 기둥이 사라질 수 있다. 측면에서 별도로 확인한다.
+        tip, mode = observe_side_tip(rgb, view_id=view_id)
+        row.update(tipY=tip[1], trackingMode=mode)
+    else:
+        row['near'] = NearGripperTipObserver(policy_version=3).observe(near_jpeg)
+    return row
+
+
+def _check_pair(row, base, boundary, *, retreat=False):
+    _require(not row.get('fault') and not row.get('activeCommandId')
+             and re.fullmatch('[0-9a-f]{64}', row['nearSha256']), 'stationary_pair_required')
+    height = row['referenceHeight']
+    _require(row['schema'] == SCHEMA and row['viewId'] == LEGACY_SIDE_VIEW
+             and finite(height) and height > 0 and height == base['referenceHeight']
+             and usable(row, boundary, row['decidedAt'], AGE, AGE), 'changed_view_or_stale_pair')
+    validate_geometry(row['external'])
+    obj = row['external']['object']
+    _require(obj['upright'] and .94*height <= obj['bbox'][3] <= 1.08*height, 'upright_scale_required')
+    if retreat:
+        _require(row['trackingMode'] == 'paired_markers' and finite(row['tipY'])
+                 and 0 <= row['tipY'] <= obj['bbox'][1]-TIP_ABOVE_TOP_PX, 'retreat_not_clear')
+    else:
+        near = row['near']
+        validate_observation(near)
+        _require(near['schemaVersion'] == FRAGMENT_SCHEMA and near['imageSha256'] == row['nearSha256'],
+                 'near_observation_contract_changed')
+    return obj
+
+
+def _between(frames, before, after):
+    if not isinstance(frames, list) or len(frames) != 2:
+        return False
+    for key, frame in zip(('frameId', 'nearFrameId'), frames):
+        session, index = frame.rsplit(':', 1)
+        left, lo = before[key].rsplit(':', 1)
+        right, hi = after[key].rsplit(':', 1)
+        if not (session == left == right and index.isdecimal() and int(lo) < int(index) < int(hi)):
+            return False
+    return True
+
+
+def _sequence(previous, row):
+    for field, clock in zip(('frameId', 'nearFrameId'), CLOCKS):
+        session, index = previous[field].rsplit(':', 1)
+        new_session, new_index = row[field].rsplit(':', 1)
+        _require(session and session == new_session and index.isdecimal() and new_index.isdecimal()
+                 and int(index) < int(new_index)
+                 and previous[clock]['sourceLatest'] < row[clock]['sourceEarliest'],
+                 'reused_frame_or_changed_session')
+    _require(previous['decidedAt'] < row['decidedAt'], 'decision_order_changed')
+
+
+def _held(row):
+    near = row['near']
+    _require(near['nearClosingVisibilityGate']['passed'] is True
+             and near['state'][2] <= near['objectVisibleWidthPx']+POLICY['maximumCloseGapAboveObjectWidthPx'],
+             'postclose_visibility_or_gap')
+
+
+def _window(stage, baseline, pairs, after, before_open):
+    _require(stage in STAGES and isinstance(pairs, list) and len(pairs) >= 2, 'two_new_pairs_required')
+    base = _check_pair(baseline, baseline, 0)
+    _require(finite(after) and after > baseline['decidedAt'], 'invalid_stop_boundary')
+    prev = before_open if stage == 'release' else baseline
+    if stage == 'release':
+        _sequence(baseline, prev)
+        _check_pair(prev, baseline, baseline['decidedAt'])
+        _held(prev)
+        _require(prev['decidedAt'] < after, 'invalid_preopen_boundary')
+    objects = []
+    for row in pairs:
+        _sequence(prev, row)
+        objects.append(_check_pair(row, baseline, after, retreat=stage == 'retreat'))
+        if stage in ('close', 'lift', 'lower'):
+            _held(row)
+        prev = row
+    span = min(pairs[-1][k]['sourceEarliest'] for k in CLOCKS) - max(
+        pairs[0][k]['sourceLatest'] for k in CLOCKS)
+    metrics = dict(count=len(pairs), spanSeconds=span,
+                   risePx=[base['bottom']-o['bottom'] for o in objects])
+    if stage == 'lift':
+        _held(baseline)
+        start = baseline['near']['state']
+        _require(min(metrics['risePx']) >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
+        _require(all(math.dist(a['center'], b['center']) <= POLICY['maximumStableCenterDistancePx']
+                     for a, b in combinations(objects, 2)), 'unstable_lift')
+        for row in pairs:
+            state = row['near']['state']
+            _require(math.dist(start[:2], state[:2]) <= POLICY['maximumGripperRelativeDistancePx']
+                     and abs(start[2]-state[2]) <= POLICY['maximumRetentionGapChangePx'], 'object_slipped')
+    else:
+        stable = final_table_stability(base, objects)
+        _require(stable['accepted'], stable['evidence'].get('reason', 'unstable_table'))
+        if stage == 'close':
+            _require(all(r['near']['state'][2] < baseline['near']['state'][2] for r in pairs),
+                     'gap_did_not_decrease')
+        if stage == 'release':
+            for row in pairs:
+                opened = released_for_cycle(before_open, row, baseline, decision_at=row['decidedAt'])
+                _require(opened['accepted'], opened['evidence'].get('reason', 'release_unverified'))
+    if stage in ('lift', 'lower', 'retreat'):
+        _require(span >= POLICY['minimumSourceSeparationSeconds'], 'observation_span_too_short')
+        for a, b in zip(pairs, pairs[1:]):
+            _require(all(b[k]['sourceEarliest']-a[k]['sourceLatest'] <= AGE for k in CLOCKS),
+                     'observation_gap')
+    return metrics
+
+
+def assess_window(stage, baseline, pairs, *, after, before_open=None):
+    """정지 후 한 단계의 영상만 판정한다. 명령이나 이전 단계의 성공을 추론하지 않는다."""
+    try:
+        metrics = _window(stage, baseline, pairs, after, before_open)
+        return dict(accepted=True, stage=stage, metrics=metrics)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
+        return dict(accepted=False, stage=stage, reason=str(exc))
+
+
+def route_blockers(profiles, state):
+    """들기 전 현재 각도와 예정 목표에서 왕복·개방·이격의 명령 방향을 검사한다."""
+    angle = SequencePort._shoulder_angle(state)
+    shoulder = state['shoulderAngle']
+    catalog = Catalog(profiles)
+    blockers = []
+    for stage, label in zip(STAGES[1:], LABELS[1:]):
+        if label not in catalog.profiles:
+            blockers.append(stage + '_profile_missing')
+            if label.startswith('shoulder/'):
+                angle = None
+            continue
+        if angle is not None and label not in catalog.eligible_at(angle):
+            blockers.append(stage + '_pose_unsupported')
+        if label.startswith('shoulder/'):
+            angle = profiles[label]['command']['targetDegrees']
+            if not shoulder['manualDownBoundaryDeg'] + 4 < angle < shoulder['manualUpBoundaryDeg'] - 4:
+                blockers.append(stage + '_target_outside_feedback_range')
+    return blockers
+
+
+def _off(snapshot, boot, cursor, boundary):
+    state = snapshot['state']
+    BoundedActionHTTP.verify_off_cursor(state, boot, cursor, state='ARMED')
+    _require(finite(snapshot['at']) and snapshot['at'] >= boundary
+             and state['shoulderAngle']['active'] is False, 'unverified_stop_time_or_pose')
+    return SequencePort._shoulder_angle(state)
+
+
+def _votes(rows, stage, label, after, now, parent_id, bank):
+    _require(len(rows) >= 2 and VisualControl._independent(*rows[-2:]), 'two_independent_votes_required')
+    oldest = min(rows[-2][k]['sourceEarliest'] for k in CLOCKS)
+    _require(all(
+        usable(row, after, now, AGE, AGE) and row['decidedAt'] <= now
+        and row.get('candidateVerifiedOffAt', after) == after
+        and row.get('lastDissent', {}).get(label, 0) <= oldest
+        and row['stage'] == stage and row['bankSha256'] == bank
+        and (stage not in ('close', 'lift') or row.get('closeCommandId') == parent_id)
+        and row['previousCommandId'] == parent_id
+        and row['policyAction'] == row['modelAction'] == row['action'] == label
+        for row in rows[-2:]), 'fresh_agreeing_model_votes_required')
+
+
+def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ordinal, stopped):
+    label = LABELS[index]
+    cid = result['commandId']
+    a = result['action']
+    req = canonical_request(a['request'])
+    _require(cid not in used and result['executionState'] == 'known_terminal'
+             and result['actionLabel'] == label and result['dispatchAttempted'] is True
+             and result['automaticRetry'] is False and not result.get('replayed')
+             and not result.get('cancelAttempted')
+             and req == catalog.request(label, angle, boot, cid)
+             and result['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in rows[-2:]],
+             'unverified_or_repeated_action')
+    rec = checked_record(a['record'], req)
+    _require(ordinal is None or rec['ordinal'] == ordinal + 1, 'nonconsecutive_action_ordinal')
+    if index == 0:
+        verified_close_receipt(boot, result)
+    else:
+        _require(rec['state'] == 'completed', 'action_not_completed')
+    baseline = dict(bootId=boot, entries=[dict(sequence=cursor)], dropped=0)
+    writes = selected_outputs(a['outputLog'], rec, baseline)['entries']
+    last = writes[-1]['sequence']
+    bounds = a['outputSequenceBounds']
+    _require(writes == a['outputLog']['entries'] and bounds['first'] == cursor+1
+             and bounds['last'] == last and bounds['evidenceRef'] == 'host-journal:' + cid
+             and any(e['pwm'] for e in writes)
+             and all(0 <= e['pwm']*ACTIONS[label][1] <= (abs(req['pwm']) or 255) for e in writes),
+             'wrong_direction_or_output_interval')
+    start, end = a['startHostBounds'], a['outputOffHostBounds']
+    _require(clock and clock == start['clockId'] == end['clockId']
+             and all(finite(b[k]) for b in (start, end) for k in ('earliest', 'latest'))
+             and rows[-1]['decidedAt'] < start['earliest'] <= start['latest'] <= end['latest']
+             and start['earliest'] <= end['earliest'] <= end['latest']
+             and end['latest']-start['earliest']+.001 >= rec['elapsedMs']/1000,
+             'unverified_command_time')
+    feedback = result['motionFeedback']
+    _require(isinstance(feedback, list) and feedback and all(
+        'sideStop' not in f and f['decision'] == 'continue'
+        and f['acknowledged'] == start['latest'] and finite(f['at'])
+        and start['latest'] <= f['at'] <= end['latest']
+        and type(f['postAckPair']) is bool
+        and (not f['postAckPair'] or (f['modelAction'] == f['effectiveAction'] == label
+            and _between(f['frames'], rows[-1], stopped)
+            and f.get('activeCommandId', cid) == cid
+            and f.get('activeAcknowledgedAt', f['acknowledged']) == f['acknowledged']))
+        for f in feedback)
+        and all(a['at'] <= b['at'] for a, b in zip(feedback, feedback[1:]))
+        and any(f['postAckPair'] and f['at'] < start['earliest']+rec['elapsedMs']/1000
+                for f in feedback), 'motion_feedback_unverified')
+    used.add(cid)
+    return last, end['latest'], rec['ordinal']
+
+
+def replay_postclose(profiles, start, history):
+    """재생 전용. 모델이 제안한 다음 행동을 허용하거나 보류한다. 실제 전송은 없다.
+
+    start는 bootId, clockId, bankSha256, cursor, off, pairs(닫기 전 탁상 기준)를 포함한다.
+    history의 각 원소는 result(기존 양안 실행기), off, pairs, endOff를 가진다.
+    두 OFF 조회는 관측 전후의 {at, state}이다. 각 영상에 previousCommandId와
+    policyAction 및 실제 action을 기록한다. 결측 시 재사용 없이 보류한다.
+    """
+    out = dict(stage='close', action='hold', complete=False, controlEligible=False, checks=[])
+    try:
+        _require(isinstance(history, list) and len(history) <= len(STAGES), 'invalid_history')
+        catalog = Catalog(profiles)
+        boot, cursor, clock = start['bootId'], start['cursor'], start['clockId']
+        _require(type(cursor) is int and 0 <= cursor < 2**32 and re.fullmatch('[0-9a-f]{32}', boot)
+                 and isinstance(clock, str) and clock, 'invalid_start_epoch')
+        bank = start['bankSha256']
+        _require(re.fullmatch('[0-9a-f]{64}', bank), 'invalid_stage_bank')
+        angle = _off(start['off'], boot, cursor, 0)
+        current_state = start['off']['state']
+        boundary, rows = start['off']['at'], start['pairs']
+        table = rows[-1]
+        _sequence(rows[-2], table)
+        for row in rows[-2:]:
+            _check_pair(row, table, boundary)
+            _require(row['near']['nearClosingVisibilityGate']['passed'] is True, 'preclose_target_missing')
+        held = before_open = parent = ordinal = None
+        used = set()
+        ready_at = table['decidedAt']
+        for i, (stage, label) in enumerate(zip(STAGES, LABELS)):
+            out['stage'] = stage
+            if i <= 1:
+                blockers = route_blockers(profiles, current_state)
+                if blockers:
+                    return dict(out, reason='return_path_unavailable', blockers=blockers)
+            _require(label in catalog.eligible_at(angle), 'action_unavailable_at_pose')
+            if i == len(history):
+                _votes(rows, stage, label, boundary, ready_at, parent, bank)
+                return dict(out, action=label, reason='model_proposal_supported')
+            step = history[i]
+            result = step['result']
+            dispatch = result['action']['startHostBounds']['earliest']
+            _require(finite(dispatch) and ready_at <= dispatch, 'dispatch_before_observation')
+            _votes(rows, stage, label, boundary, dispatch, parent, bank)
+            cursor, end, ordinal = _receipt(result, catalog, i, angle, boot, cursor, rows,
+                                           used, clock, ordinal, step['pairs'][0])
+            parent = result['commandId']
+            first_angle = _off(step['off'], boot, cursor, end)
+            boundary = step['off']['at']
+            _sequence(rows[-1], step['pairs'][0])
+            rows = step['pairs']
+            angle = _off(step['endOff'], boot, cursor, rows[-1]['decidedAt'])
+            current_state = step['endOff']['state']
+            if label.startswith('shoulder/'):
+                target = profiles[label]['command']['targetDegrees']
+                _require(max(abs(v-target) for v in (first_angle, angle)) <= .5,
+                         'post_stop_target_unverified')
+            ready_at = step['endOff']['at']
+            _require(usable(rows[-1], boundary, ready_at, AGE, AGE), 'expired_at_final_off')
+            check = assess_window(stage, held if stage == 'lift' else table, rows,
+                                  after=boundary, before_open=before_open)
+            out['checks'].append(check)
+            _require(check['accepted'], check.get('reason'))
+            if stage == 'close':
+                held = rows[-1]
+            elif stage == 'lower':
+                before_open = rows[-1]
+        return dict(out, stage='done', complete=True, reason='visual_cycle_replayed')
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError, DeviceReadError) as exc:
+        return dict(out, reason=str(exc))
