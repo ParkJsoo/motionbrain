@@ -336,6 +336,8 @@ class VisualControl:
             if trace is not None:
                 trace.append(dict(at=now, acknowledged=acknowledged, decision=outcome, reason=reason,
                                   postAckPair=usable(sample, acknowledged, now, self.age, self.skew),
+                                  activeCommandId=(sample or {}).get('activeCommandId'),
+                                  activeAcknowledgedAt=(sample or {}).get('activeAcknowledgedAt'),
                                   frames=[(sample or {}).get(k) for k in ('frameId', 'nearFrameId')],
                                   modelAction=(sample or {}).get('policyAction',
                                       (sample or {}).get('modelAction', (sample or {}).get('action'))),
@@ -393,7 +395,7 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             return [[x['frameId'], x['nearFrameId']] for x in (pairs or ())]
 
         angle, _ = read_start_pose()
-        cid = uuid.uuid4().hex
+        cid = getattr(catalog, 'measurement_id', None) or uuid.uuid4().hex
         try:
             request = catalog.request(label, angle, boot, cid)
         except PoseRejected as exc:
