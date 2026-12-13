@@ -20,7 +20,7 @@ from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
 from learning.device_adapter import _object
-from learning.dual_view_capture import (capture, load_policy, publish_active_context, publish_candidates,
+from learning.dual_view_capture import (CaptureActivity, capture, load_policy, publish_candidates,
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, VisualControl, run_actions
 from learning.external_media import _mount_fd
@@ -383,17 +383,14 @@ def main(argv=None):
                                 publish_close_context(close_context, session, p['controllerBootId'], None)
                             if use_response and result['actionLabel'] == 'gripper/close':
                                 publish_close_context(close_context, session, p['controllerBootId'], result)
-                    def on_active(req, vote, at):
-                        if vote and vote['action'] == 'gripper/open':
-                            publish_close_context(close_context, session, p['controllerBootId'], None)
-                        publish_active_context(active_context, session, p['controllerBootId'], req, vote, at,
-                                               max_age=control.age if gripper_gate is not None else None)
+                    on_active = CaptureActivity(active_context, close_context, session, p['controllerBootId'],
+                                                gripper_gate, control) if use_response else None
                     side_stop = None
                     if p['external']['viewConfigurationId'] == 'wide-side-manual-20261121':
                         from learning.wide_side_stop import WideSideStop
                         side_stop = WideSideStop(root, p['external'], p['maxAge'])
                     outcome = run_actions(control, catalog, executor, p['controllerBootId'], pose, p['maxActions'],
-                                          record, on_active=on_active if use_response else None, sync_dispatch=sync_dispatch,
+                                          record, on_active=on_active, sync_dispatch=sync_dispatch,
                                           gripper_gate=gripper_gate, side_stop=side_stop,
                                           finish_after=('shoulder/up' if terminal_pick else
                                                         'elbow/up' if 'developmentPick' in p else None),

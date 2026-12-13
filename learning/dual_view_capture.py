@@ -1,4 +1,5 @@
 """Continuous acquisition in its own process, independent of motor HTTP latency."""
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -207,6 +208,57 @@ def publish_active_context(mailbox, session, boot, request, start_vote=None, ack
     _send_context(mailbox, context)
 
 
+class CaptureActivity:
+    """Publish a model action or a supervised capture window, never both."""
+    def __init__(self, mailbox, close_mailbox, session, boot, gate, control):
+        self.mailbox, self.close_mailbox = mailbox, close_mailbox
+        self.session, self.boot = session, boot
+        self.gate, self.control = gate, control
+
+    def __call__(self, req, vote, at):
+        if vote and vote['action'] == 'gripper/open':
+            publish_close_context(self.close_mailbox, self.session, self.boot, None)
+        publish_active_context(self.mailbox, self.session, self.boot, req, vote, at,
+                               max_age=self.control.age if self.gate is not None else None)
+
+    @contextmanager
+    def supervised_shoulder(self, request):
+        """Bind the first running ACK to the admitted clocks without relabelling the observer."""
+        expected = canonical_request(request)
+        if (expected['bootId'] != self.boot or expected['kind'] != 'shoulder' or self.gate is None
+                or _read_context(self.mailbox, self.session, self.boot) is not None):
+            raise ValueError('supervised_alignment_unavailable')
+        acknowledged = None
+
+        def align(req, vote, ack):
+            nonlocal acknowledged
+            if canonical_request(req) != expected or not finite(ack):
+                raise ValueError('supervised_ack_mismatch')
+            if acknowledged is not None:
+                if ack != acknowledged:
+                    raise ValueError('supervised_ack_changed')
+                return
+            if (not self.gate.paused.is_set() or not isinstance(vote, dict)
+                    or not finite(vote.get('decidedAt')) or not vote['decidedAt'] <= ack <= self.control.clock()
+                    or not usable(vote, 0, vote['decidedAt'], self.control.age, self.control.skew)
+                    or vote.get('activeCommandId') or vote.get('fault')
+                    or vote.get('action') not in ACTIONS or vote['action'] != vote.get('modelAction')):
+                raise ValueError('supervised_admission_invalid')
+            deadline = min(vote[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.control.age
+            _send_context(self.mailbox, dict(session=self.session, boot=self.boot, commandId=req['commandId'],
+                          supervisedMotor=expected['motor'], after=ack, firstPairDeadline=deadline))
+            acknowledged = ack
+            self.gate.resume()
+
+        try:
+            yield align
+        finally:
+            try:
+                _send_context(self.mailbox, None)
+            finally:
+                self.gate.resume()
+
+
 def publish_close_context(mailbox, session, boot, result):
     """Keep evidence of commanded closure separate from visual contact evidence."""
     if result is None:
@@ -245,6 +297,7 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
                   require_candidates=False):
     close_ready = close is not None and earliest > close['after']
     active_ready = active is not None and earliest > active['after']
+    supervised = active is not None and 'supervisedMotor' in active
     if require_candidates and (candidates is None or earliest <= candidates['after']):
         vote = dict(action='hold', reason='await_pair_after_candidate_readback', viewVotes=['hold', 'hold'], features={})
     elif close is not None and not close_ready:
@@ -252,9 +305,14 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
     else:
         # The OFF pose only describes admission. During motion keep the
         # unrestricted model's ability to change its vote and request a stop.
-        kwargs = {'eligible': candidates['labels']} if candidates is not None and active is None else {}
+        # A supervised action is only a timing boundary. Keep the OFF observer
+        # and its candidates unchanged so its dissent still stops the trial.
+        kwargs = {'eligible': candidates['labels']} if candidates is not None and (active is None or supervised) else {}
         vote = policy.predict(side, near, close_receipt=close['receipt'] if close_ready else None,
-                              active_action=active['action'] if active_ready and not measure else None, **kwargs)
+                              active_action=active['action'] if active_ready and not measure and not supervised else None,
+                              **kwargs)
+    if supervised and active_ready:
+        vote['supervisedMotor'] = active['supervisedMotor']
     vote.update(activeCommandId=active['commandId'] if active_ready else None,
                 activeAcknowledgedAt=active['after'] if active_ready else None,
                 closeCommandId=close['receipt']['commandId'] if close_ready else None)
@@ -317,6 +375,15 @@ def _side_for_gripper(camera, stopping, boundary, deadline, *, clock=time.monoto
         if stopping.wait(min(.005,max(0.,deadline-clock()))):
             return frame
         camera.check()
+
+
+def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *, clock=time.monotonic):
+    # A fast post-ACK gripper GET can beat side ingress. Never wait beyond
+    # the original admission deadline or one side interval.
+    boundary = active['after'] if active and near_start > active['after'] else None
+    deadline = (min(until, clock()+1/fps, near_start+max_age, active.get('firstPairDeadline', boundary))
+                if boundary is not None else 0.)
+    return _side_for_gripper(camera, stopping, boundary, deadline, clock=clock)
 
 
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
@@ -385,15 +452,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 previous_capture_us = gripper.previous_capture_us
                 binding = gripper._bindings[item['frame']['frameId']]
                 near = gripper_image(gripper.store.root/binding['folder'], binding)
-                # A fast post-ACK gripper GET can beat the side recorder's
-                # ingress. Retain this single pair for at most one side interval.
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
-                boundary = active['after'] if active and item['sourceEarliest'] > active['after'] else None
-                side_deadline = (min(until,time.monotonic()+1/fps,item['sourceEarliest']+plan['maxAge'],
-                                     active.get('firstPairDeadline',boundary))
-                                 if boundary is not None else 0.)
-                frame = _side_for_gripper(camera, stopping, boundary, side_deadline)
+                frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'])
                 if frame['frameIndex'] <= previous:
                     continue
                 previous = frame['frameIndex']
@@ -401,7 +462,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if 'responsePolicy' in plan:
                     earliest = min(frame['sourceEarliest'], item['sourceEarliest'])
                     boot = plan['controllerBootId']
-                    active = _read_context(active_mailbox, session, boot)
+                    # A terminal reply can clear the slot while the side frame
+                    # arrives. Keep the supervised binding used for this wait.
+                    if active is None or 'supervisedMotor' not in active:
+                        active = _read_context(active_mailbox, session, boot)
                     close = _read_context(context_mailbox, session, boot)
                     candidates = _read_context(candidate_mailbox, session, boot)
                     vote = response_vote(policy, side, near, earliest, active, close,
