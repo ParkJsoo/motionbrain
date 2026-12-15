@@ -122,24 +122,38 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
 
-    def test_forced_capture_overrides_action_success_and_releases_executor(self):
-        self.child.is_alive.side_effect = [False, True, False]
+    def execute_with_outcome(self, outcome):
         digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
         handler = signal.getsignal(signal.SIGTERM)
         with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
                 patch.object(runner, 'Catalog', return_value=Mock(profiles={'test': {}})), \
                 patch.object(runner, 'BoundedActionHTTP') as transport, \
                 patch.object(runner, 'IdlePose'), patch.object(runner, 'BoundedActionExecutor') as executor, \
-                patch.object(runner, 'run_actions', return_value='action_budget'):
+                patch.object(runner, 'run_actions', return_value=outcome):
             transport.return_value.reader.capability.return_value = dict(
                 bootId='0' * 32, enabled=True, active=False, profile='dual_view_timer_v1')
             exitcode = runner.main(['--plan', str(self.plan), '--execute', '--confirm-plan-sha256', digest])
-        self.assertEqual(exitcode, 1)
         self.assertEqual(self.ctx.RawValue.return_value.value, 1)
-        self.child.terminate.assert_called_once_with()
         executor.return_value.close.assert_called_once_with()
         self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+        return exitcode
+
+    def test_forced_capture_overrides_action_success_and_releases_executor(self):
+        self.child.is_alive.side_effect = [False, True, False]
+        self.assertEqual(self.execute_with_outcome('action_budget'), 1)
+        self.child.terminate.assert_called_once_with()
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'capture_terminated')
+
+    def test_cancelled_lift_keeps_off_capture_but_exits_unsuccessfully(self):
+        self.child.is_alive.side_effect = [False, False]
+        self.assertEqual(self.execute_with_outcome('lift_cancelled'), 1)
+        self.assertEqual(self.child.join.call_args_list, [call(timeout=3), call(timeout=10)])
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'lift_cancelled')
+
+    def test_completed_lift_keeps_off_capture(self):
+        self.child.is_alive.side_effect = [False, False]
+        self.assertEqual(self.execute_with_outcome('observe_after_lift'), 0)
+        self.assertEqual(self.child.join.call_args_list, [call(timeout=3), call(timeout=10)])
 
 
 if __name__ == '__main__':

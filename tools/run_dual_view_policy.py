@@ -445,7 +445,7 @@ def main(argv=None):
                                           recover_cancel_reads=recover_cancel_reads, overlap_pose_with_capture=overlap_pose)
                 if measurement_status is not None and outcome in ('action_budget', 'device_stopped'):
                     outcome = measurement_status
-            if outcome == 'observe_after_lift':
+            if outcome in ('observe_after_lift', 'lift_cancelled'):
                 # Retain fresh OFF observations for scoring without issuing further commands.
                 child.join(timeout=3)
             viewer_failed = ((viewer is not None and viewer.poll() is not None)

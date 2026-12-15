@@ -603,8 +603,11 @@ class DualViewTest(unittest.TestCase):
 
     def test_changes_cancel_all_ten_running_commands_with_driver_off_proof(self):
         self.assertEqual(len(ACTIONS), 10)
-        for label, (motor, sign) in ACTIONS.items():
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+        cases = [(label, None) for label in ACTIONS]
+        cases.extend((label, label) for label in ('shoulder/up', 'elbow/up'))
+        for label, finish_after in cases:
+            motor, sign = ACTIONS[label]
+            with self.subTest(label=label, finish_after=finish_after), tempfile.TemporaryDirectory() as tmp:
                 clock = FakeClock()
                 port = VisualPort(clock)
                 port.running_reads = 4
@@ -621,10 +624,12 @@ class DualViewTest(unittest.TestCase):
                 log = []
                 try:
                     outcome = run_actions(control, catalog, core, 'a'*32,
-                                          lambda: (210, clock.monotonic()), 1, log.append, sleep=clock.sleep)
+                                          lambda: (210, clock.monotonic()), 2 if finish_after else 1,
+                                          log.append, sleep=clock.sleep, finish_after=finish_after)
                 finally:
                     core.close()
-                self.assertEqual(outcome, 'action_budget', log)
+                self.assertEqual(outcome, 'lift_cancelled' if finish_after else 'action_budget', log)
+                self.assertEqual(len(port.posts), 1)
                 self.assertEqual([r['motor'] for r in port.cancels], [motor])
                 self.assertTrue(log[0]['cancelConfirmed'])
                 self.assertEqual(log[0]['motionFeedback'][-1]['reason'], 'visual_choice_changed')

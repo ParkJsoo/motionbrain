@@ -547,5 +547,5 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         if terminal['state'] != 'completed' and not result.get('cancelConfirmed'):
             return 'device_stopped'
         if label == finish_after:
-            return 'observe_after_lift'
+            return 'lift_cancelled' if result.get('cancelConfirmed') else 'observe_after_lift'
     return 'action_budget'
