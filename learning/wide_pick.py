@@ -24,10 +24,12 @@ class WidePickDevelopment:
         self.proposer = proposer
         self.near = NearGripperTipObserver(policy_version=3)
 
-    def predict(self, side, near, *, close_receipt=None, active_action=None):
+    def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None):
         proposal = self.proposer.predict(side, near)
         action = proposal['action']
         vote = dict(action='hold', phaseProposal=proposal, reason='geometry_unavailable', features={})
+        if eligible is not None and action not in eligible:
+            return dict(vote, reason='development_pick_action_ineligible')
         if self.height and close_receipt is None:
             vote['wristHeightProposal'] = self.height.predict(side)
         try:

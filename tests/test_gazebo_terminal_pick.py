@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -15,6 +15,7 @@ from learning.gazebo_action_port import GazeboActionPort, GazeboPolicyObserver, 
 from learning.gazebo_transport import GazeboWorld
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from learning.relative_response_policy import RelativeResponsePolicy
+from learning.wide_pick import WidePickDevelopment, WIDE_SIDE_VIEW
 from tests.test_gazebo_action_port import SteppedWorld
 from tests.test_relative_response_policy import artifact, features
 from tools.run_gazebo_policy import main, policy_run, prepare_policy_plan
@@ -64,6 +65,25 @@ class TerminalCameraWorld(SteppedWorld):
         if self.close_off is not None:
             f.update(sx=0, sy=54, ny=6, gap=60, leftMargin=0, rightMargin=0)
         return f
+
+
+class ApproachCameraWorld(TerminalCameraWorld):
+    """정지한 뒤에만 다음 단계의 관측으로 바꾸고 지정한 축에서 한 번만 판독을 실패시킨다."""
+    def __init__(self, *, unreadable=None):
+        super().__init__()
+        self.unreadable = unreadable
+        self.approached = False
+
+    def velocity(self, joint, value):
+        super().velocity(joint, value)
+        if joint == JOINTS[3] and value == 0:
+            self.approached = True
+
+    def features(self):
+        if self.unreadable and self.speeds[JOINTS[self.unreadable]]:
+            self.unreadable = None
+            raise ValueError('missing_landmarks')
+        return super().features() if self.approached else features()
 
 
 class GazeboTerminalPickTest(unittest.TestCase):
@@ -119,8 +139,168 @@ class GazeboTerminalPickTest(unittest.TestCase):
         with patch.object(RelativeResponsePolicy, 'observe', side_effect=lambda side, near: world.features()), \
                 patch('tools.run_gazebo_policy.GazeboActionPort', side_effect=make_port), \
                 patch.object(GazeboPolicyObserver, 'observe', new=observe):
-            result = policy_run(world, plan or self.plan, output, standard_motor_coefficients(), 2, 2)
+            plan = plan or self.plan
+            result = policy_run(world, plan, output, standard_motor_coefficients(), 2, plan['maxActions'])
         return result, ports[0]
+
+    def ordinary_plan(self):
+        plan = copy.deepcopy(self.plan)
+        plan.update(terminalPickVerification=False, maxActions=4)
+        elbow = dict(self.approach, motor=3, pwm=95, durationMs=550)
+        plan['profiles']['elbow/down'] = dict(command=elbow)
+        path = Path(plan['responsePolicy']['artifact'])
+        model = json.loads(path.read_bytes())
+        model['responses']['elbow/down'].update(command=elbow, delta=[0, 50, 0, 14, 0], progressChannels=[1, 3])
+        raw = json.dumps(model).encode()
+        path.write_bytes(raw)
+        plan['responsePolicy']['sha256'] = hashlib.sha256(raw).hexdigest()
+        return plan
+
+    def test_ordinary_approach_uses_bound_close_and_stops_after_one_lift(self):
+        for wrong, outcome, expected in (
+            (False, 'observe_after_lift', [3, 1, 4]),
+            (True, 'terminal_pick_context_mismatch', [3, 1]),
+        ):
+            with self.subTest(wrong=wrong):
+                result, port = self.run_policy(ApproachCameraWorld(), plan=self.ordinary_plan(), wrong_close_id=wrong)
+                (self.root/'run').rename(self.root/outcome)
+                self.assertEqual(outcome, result['outcome'])
+                self.assertEqual(expected, [a['action']['request']['motor'] for a in result['actions']])
+                self.assertEqual(len(expected), port.submit_count)
+                self.assertFalse(result['completedAutonomousPick'])
+                decisions = {v['frameId']: v for v in result['decisions']}
+                for before, after in zip(result['actions'], result['actions'][1:]):
+                    off = before['action']['outputOffHostBounds']['latest']
+                    self.assertEqual(2, len(after['admissionPairs']))
+                    for side, near in after['admissionPairs']:
+                        vote = decisions[side]
+                        self.assertEqual(near, vote['nearFrameId'])
+                        self.assertGreaterEqual(vote['candidateVerifiedOffAt'], off)
+                        for key in ('extClock', 'nearClock'):
+                            self.assertGreater(vote[key]['sourceEarliest'], off)
+
+    def test_completed_record_does_not_override_absent_reversed_or_excess_drive(self):
+        original = GazeboActionPort.outputs
+        for motor, pwm, count in ((3, 0, 1), (3, -95, 1), (3, 255, 1), (1, 0, 2), (4, 0, 3), (4, -95, 3)):
+            def changed(port):
+                log = original(port)
+                for entry in log['entries']:
+                    if entry['motor'] == motor and entry['pwm']:
+                        entry['pwm'] = pwm
+                return log
+
+            with self.subTest(motor=motor, pwm=pwm), patch.object(GazeboActionPort, 'outputs', changed):
+                result, port = self.run_policy(ApproachCameraWorld(), plan=self.ordinary_plan())
+                (self.root/'run').rename(self.root/f'motor-{motor}-{pwm}')
+                self.assertEqual('terminal_pick_close_unverified' if motor == 1 else 'action_output_unverified',
+                                 result['outcome'])
+                self.assertEqual(count, port.submit_count)
+                self.assertEqual('completed', result['actions'][-1]['action']['record']['state'])
+                self.assertEqual('unverified_action_drive', result['actions'][-1]['transitionOutputError'])
+
+    def test_zero_shoulder_output_does_not_complete_terminal_lift(self):
+        original = GazeboActionPort.outputs
+        def changed(port):
+            log = original(port)
+            for e in log['entries']:
+                if e['motor'] == 4:
+                    e['pwm'] = 0
+            return log
+        with patch.object(GazeboActionPort, 'outputs', changed):
+            result, port = self.run_policy(TerminalCameraWorld())
+        self.assertEqual(2, port.submit_count)
+        self.assertEqual('action_output_unverified', result['outcome'])
+
+    def test_confirmed_cancel_after_deadline_does_not_enter_close(self):
+        world = ApproachCameraWorld()
+        original_cancel = GazeboActionPort.cancel
+        def delayed(port, request):
+            # Simulate a delayed callback without the normal deadline tick.
+            world.now += 1.
+            return original_cancel(port, request)
+        world.features = lambda: (features(sy=-40, ny=12) if world.speeds[JOINTS[3]]
+                                  else ApproachCameraWorld.features(world))
+        with patch.object(GazeboActionPort, 'cancel', delayed):
+            result, port = self.run_policy(world, plan=self.ordinary_plan())
+        self.assertEqual('action_output_unverified', result['outcome'])
+        self.assertEqual(1, port.submit_count)
+        action, = result['actions']
+        self.assertTrue(action['cancelConfirmed'])
+        self.assertGreater(action['action']['record']['overrunMs'], 0)
+        self.assertEqual('action_cutoff_late', action['transitionOutputError'])
+
+    def test_single_camera_failure_ends_ordinary_episode_without_retry_or_later_stage(self):
+        for motor, outcome, count in ((3, 'action_cancelled', 1), (1, 'terminal_pick_close_unverified', 2),
+                                     (4, 'lift_cancelled', 3)):
+            with self.subTest(motor=motor):
+                world = ApproachCameraWorld(unreadable=motor)
+                result, port = self.run_policy(world, plan=self.ordinary_plan())
+                (self.root/'run').rename(self.root/outcome)
+                self.assertEqual(outcome, result['outcome'])
+                self.assertEqual(count, port.submit_count)
+                last = result['actions'][-1]
+                self.assertEqual(motor, last['action']['request']['motor'])
+                self.assertTrue(last['cancelConfirmed'])
+                self.assertEqual('two_view_landmarks_unavailable', last['motionFeedback'][-1]['modelReason'])
+                self.assertEqual(0, world.speeds[JOINTS[motor]])
+
+    def test_cancelled_approach_is_not_submitted_under_a_new_id(self):
+        world = TerminalCameraWorld()
+        plan = self.ordinary_plan()
+        world.features = lambda: features(sy=-40, ny=12) if world.speeds[JOINTS[3]] else features()
+        result, port = self.run_policy(world, plan=plan)
+        self.assertEqual('cancelled_action_reselected', result['outcome'])
+        self.assertTrue(result['actions'][0]['cancelConfirmed'])
+        self.assertEqual('elbow/down', result['decisions'][-1]['action'])
+        self.assertEqual(1, port.submit_count)
+
+    def test_development_pick_preserves_the_registered_elbow_lift(self):
+        plan = self.ordinary_plan()
+        plan['developmentPick'] = 'pink-prism-pick-and-lift-v1'
+        del plan['profiles']['shoulder/up']
+        plan['profiles']['elbow/up'] = dict(command=dict(self.approach, motor=3))
+        plan.update(external=dict(viewConfigurationId=WIDE_SIDE_VIEW),
+                    scene=dict(physicalView=WIDE_SIDE_VIEW, object='pink-prism'))
+        world = TerminalCameraWorld()
+        proposal = Mock(labels=['gripper/close', 'elbow/down', 'shoulder/down', 'elbow/up'])
+        proposal.predict.side_effect = lambda *_: dict(
+            action='elbow/up' if world.close_off is not None else 'gripper/close')
+        policy = WidePickDevelopment(proposal, plan)
+        near = dict(state=[0, 0, 49], nearClosingVisibilityGate=dict(passed=True),
+                    components=dict(left=dict(bbox=[0,0,10,25]), right=dict(bbox=[40,0,10,25])),
+                    object=dict(bbox=[11,10,28,20]))
+        with patch('tools.run_gazebo_policy.load_policy', return_value=policy), \
+                patch('learning.wide_pick.observe_open_side', return_value=dict(box=[20,40,40,100], sideOffsetPx=[0,12])), \
+                patch.object(policy.near, 'observe', return_value=near):
+            result, port = self.run_policy(world, plan=plan)
+        self.assertEqual('observe_after_lift', result['outcome'])
+        self.assertEqual(['gripper/close', 'elbow/up'], [a['actionLabel'] for a in result['actions']])
+        self.assertEqual(2, port.submit_count)
+
+    def test_only_intentional_held_stop_permits_rechecking_after_cancelled_close(self):
+        for fault, reason in (('alignment', 'close_stop_alignment_or_direction_changed'),
+                              ('movement', 'close_stop_object_moved'), ('held', 'close_stop_held_geometry_observed')):
+            with self.subTest(fault=fault):
+                world = TerminalCameraWorld()
+                def observe():
+                    f = TerminalCameraWorld.features(world)
+                    if world.speeds[JOINTS[1]]:
+                        if fault == 'alignment':
+                            f.update(nx=9)
+                        elif fault == 'movement':
+                            f.update(sideBox=[10, 0, 60, 180])
+                        else:
+                            f.update(sx=0, sy=54, ny=6, gap=60, leftMargin=0, rightMargin=0)
+                    return f
+                world.features = observe
+                result, port = self.run_policy(world)
+                (self.root/'run').rename(self.root/fault)
+                close = result['actions'][0]
+                self.assertTrue(close['cancelConfirmed'])
+                self.assertEqual(reason, close['motionFeedback'][-1]['modelReason'])
+                self.assertEqual(2 if fault == 'held' else 1, port.submit_count)
+                self.assertEqual('observe_after_lift' if fault == 'held' else 'terminal_pick_close_unverified',
+                                 result['outcome'])
 
     def test_explicit_mode_uses_actual_policy_close_receipt_and_two_new_pairs_before_lift(self):
         world = TerminalCameraWorld(readback_ms=1)

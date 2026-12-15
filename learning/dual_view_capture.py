@@ -150,7 +150,7 @@ def load_policy(plan):
     return DualViewPolicy(examples, plan['maxViewRmse'])
 
 
-def effective_vote(vote, last_dissent, max_age, max_skew):
+def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None):
     """Preserve dissent even when a slower controller skips intermediate packets."""
     vote['modelAction'] = vote['action']
     if not usable(vote, 0, vote['decidedAt'], max_age, max_skew):
@@ -160,6 +160,14 @@ def effective_vote(vote, last_dissent, max_age, max_skew):
         if label != vote['action']:
             last_dissent[label] = max(earliest, last_dissent.get(label, 0.))
     vote['lastDissent'] = last_dissent.copy()
+    if stops is not None:
+        # A later model vote must not hide an intervening loss of observation.
+        intentional = (vote.get('activeCommandId') and vote['modelAction'] == 'hold'
+                       and vote.get('reason') in ('learned_step_observed', 'close_stop_held_geometry_observed')
+                       and usable(vote, 0, vote['decidedAt'], max_age, max_skew))
+        if vote['action'] == 'hold' and not intentional:
+            stops['unsafe'] = max(stops.get('unsafe', 0.), earliest)
+        vote['lastUnsafeHold'] = stops.get('unsafe', 0.)
 
 
 def _send_context(mailbox, value):
@@ -262,7 +270,8 @@ class CaptureActivity:
 def publish_close_context(mailbox, session, boot, result):
     """Keep evidence of commanded closure separate from visual contact evidence."""
     # Let run_actions report a lost or late cancel without publishing a close vote.
-    if result is None or (result.get('cancelAttempted') is True and result.get('cancelConfirmed') is False):
+    if (result is None or result.get('closeTransitionBlocked')
+            or (result.get('cancelAttempted') is True and result.get('cancelConfirmed') is False)):
         _send_context(mailbox, None)
         return
     receipt = verified_close_receipt(boot, result)
@@ -440,7 +449,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         camera.wait_ready()
         previous = -1
         block = 0
-        last_dissent = {}
+        last_dissent, stops = {}, {}
         close_dissent = 0.
         previous_pair = None
         previous_capture_us = None
@@ -516,7 +525,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if 'poweredElbowMeasurement' in plan:
                     from learning.powered_elbow_measurement import guard_vote
                     guard_vote(vote)
-                effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'])
+                effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
                 if 'phaseProposal' in vote:
                     vote['phaseProposal']['fresh'] = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                 vote['previousPair'] = previous_pair

@@ -109,6 +109,15 @@ class DemonstrationBindingTest(unittest.TestCase):
         self.assertEqual(stale['modelAction'],'wrist/up')
         self.assertEqual(stale['lastDissent']['wrist/up'],1.3)
 
+    def test_missed_unsafe_hold_survives_a_later_held_vote(self):
+        stops, dissent = {}, {}
+        for t, reason in ((1., 'two_view_landmarks_unavailable'), (1.2, 'close_stop_held_geometry_observed')):
+            clock = dict(sourceEarliest=t, sourceLatest=t, availableAt=t)
+            row = dict(action='hold', reason=reason, decidedAt=t+.02, activeCommandId='close',
+                       extClock=clock, nearClock=clock)
+            effective_vote(row, dissent, .5, .3, stops=stops)
+            self.assertEqual(1., row['lastUnsafeHold'])
+
     def test_four_and_eight_fps_use_the_corresponding_recording_budget(self):
         self.assertEqual(side_sample_fps({}), 4)
         for invalid in (0, 5, True, '8', 8.0):

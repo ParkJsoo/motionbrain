@@ -8,7 +8,7 @@ from learning.approach_replay import replay_approach, replay_commands
 from learning.artifacts import _decode_json
 from learning.dual_view_capture import load_policy
 from learning.action_execution import finite
-from learning.dual_view_policy import Catalog, usable
+from learning.dual_view_policy import Catalog, intentional_stop, transition_output, usable
 from learning.supervised_collection import identifier, plan_digest
 
 SLOTS = tuple(f'{i:02d}' for i in range(1, 11))
@@ -63,6 +63,10 @@ def _end(commands, budget, end, writes):
             reason = final['controllerReason']
         elif len(commands) == budget:
             _require(outcome == 'action_budget', 'budget_outcome_changed')
+        elif final and final.get('cancelAllowsReassessment') is False:
+            _require(outcome == 'action_cancelled', 'cancel_stop_hidden')
+        elif outcome == 'cancelled_action_reselected':
+            _require(any(c.get('cancelAllowsReassessment') for c in commands), 'no_prior_visual_cancel')
         else:
             _require(outcome in HOLD, 'unverified_session_end')
         if 'ownedNonzeroEvents' in end:
@@ -98,16 +102,21 @@ def policy_and_catalog(p, execution_profiles):
     return load_policy(p), Catalog(execution_profiles(p))
 
 
-def _hold_candidate(plan, policy, rows, after):
+def _stop_candidate(plan, policy, rows, after, *, cancelled=None):
     # The host's exact read is not logged for a hold. Require at least one
     # compatible, published decision under a new stationary boundary.
     for row in rows:
         boundary = row.get('candidateVerifiedOffAt')
         if (not finite(boundary) or boundary <= after or row.get('activeCommandId')
                 or row.get('closeCommandId') or row.get('fault') or row.get('supervisedMotor')
-                or row['action'] in plan['profiles'] or row['action'] != row['modelAction']
+                or row['action'] != row['modelAction']
                 or 'eligibleActions' not in row
                 or not usable(row, boundary, row['decidedAt'], plan['maxAge'], plan['maxSkew'])):
+            continue
+        if cancelled is not None:
+            if row['action'] not in cancelled or row['action'] not in row['eligibleActions']:
+                continue
+        elif row['action'] in plan['profiles']:
             continue
         if row.get('features'):
             vote = policy.decide(row['features'], eligible=row['eligibleActions'])
@@ -116,7 +125,7 @@ def _hold_candidate(plan, policy, rows, after):
         elif row['action'] != 'hold':
             continue
         return [row['frameId'],row['nearFrameId']]
-    raise ValueError('no_stationary_hold_candidate')
+    raise ValueError('no_stationary_hold_candidate' if cancelled is None else 'no_cancelled_action_candidate')
 
 
 def audit_session(live, execution_profiles):
@@ -134,10 +143,22 @@ def audit_session(live, execution_profiles):
     policy, catalog = policy_and_catalog(p, execution_profiles)
     replay = replay_approach(p, policy, rows, session=root.name)
     commands = replay_commands(p, policy, catalog, rows, replay, actions)
+    tracked = any('lastUnsafeHold' in row for row in rows)
     for command, action in zip(commands, actions):
         _require(command['actionLabel'] in catalog.profiles, 'unregistered_action')
         _require(type(action.get('dispatchAttempted')) is bool and identifier(command['commandId'])
                  and isinstance(command['reason'], str) and command['reason'].strip(), 'missing_dispatch_status')
+        # Never count a disputed driver trace as verified output in a trial.
+        _require('transitionOutputError' not in action, 'unverified_transition_output')
+        if tracked and command['executionState'] == 'known_terminal' and command['cancelConfirmed']:
+            command['cancelAllowsReassessment'] = intentional_stop(
+                action, command['actionLabel'], command['lastPoll'], active_context=True)
+        if ('transitionOffSequence' in action or tracked and
+                (command.get('controllerState') == 'completed' or command.get('cancelAllowsReassessment'))):
+            cursor = action.get('transitionOffSequence')
+            _require(type(cursor) is int and cursor >= 0 and command['executionState'] == 'known_terminal',
+                     'unverified_transition_cursor')
+            transition_output(action, command['actionLabel'], action['action']['request'], cursor, None)
         if command['executionState'] != 'known_terminal':
             attempted, confirmed = (action.get(k, False) for k in ('cancelAttempted', 'cancelConfirmed'))
             _require(type(attempted) is type(confirmed) is bool and (not confirmed or attempted)
@@ -148,7 +169,10 @@ def audit_session(live, execution_profiles):
     writes = sum(e['pwm'] != 0 for a in actions if 'action' in a for e in a['action']['outputLog']['entries'])
     stop = _end(commands, p['maxActions'], end, writes)
     if stop['outcome'] == 'hold_or_uncommissioned':
-        stop['possibleHoldFrames'] = _hold_candidate(p, policy, rows, commands[-1]['off'] if commands else 0)
+        stop['possibleHoldFrames'] = _stop_candidate(p, policy, rows, commands[-1]['off'] if commands else 0)
+    elif stop['outcome'] == 'cancelled_action_reselected':
+        cancelled = {c['actionLabel'] for c in commands if c.get('cancelAllowsReassessment')}
+        stop['possibleReselectionFrames'] = _stop_candidate(p, policy, rows, commands[-1]['off'], cancelled=cancelled)
     for c in commands:
         c['hostReportedCancelConfirmed'] = c['cancelConfirmed']
         c['cancelConfirmed'] = (c['cancelConfirmed'] and c.get('controllerState') == 'cancelled'

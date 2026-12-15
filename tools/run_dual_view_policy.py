@@ -400,6 +400,8 @@ def main(argv=None):
                         nonlocal measurement_status
                         log.write(json.dumps(result)+'\n')
                         log.flush()
+                        if 'transitionOutputError' in result:
+                            return
                         if result['executionState'] == 'known_terminal':
                             pose.cursor = result['action']['outputSequenceBounds']['last']
                             if args.measure_powered_elbow:

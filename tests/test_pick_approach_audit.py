@@ -135,6 +135,79 @@ class AccountingTests(unittest.TestCase):
         self.assertTrue(s['firstCancellation']['confirmed'])
         self.assertEqual(s['terminal']['outcome'],'action_budget')
 
+    def test_new_cancel_must_end_on_expiry_even_with_budget_left(self):
+        self.plan['maxActions'] = 4
+        self.rows, self.event = self.fixture.recording(expired=True, track_stops=True)
+        self.event['action']['record'].update(state='cancelled', reason='cancelled')
+        self.event['cancelConfirmed'] = True
+        self.end.update(outcome='action_cancelled', exitCode=1)
+        self.save()
+        report = self.check()
+        self.assertFalse(report['commands'][0]['cancelAllowsReassessment'])
+        self.assertEqual('action_cancelled', report['terminal']['outcome'])
+        for other in ('fresh_pair_timeout', 'cancelled_action_reselected', 'action_budget'):
+            self.end.update(outcome=other)
+            self.save()
+            with self.assertRaisesRegex(ValueError, 'cancel_stop_hidden'):
+                self.check()
+
+    def test_reselected_cancel_requires_matching_post_off_model_vote(self):
+        self.plan['maxActions'] = 4
+        self.rows, self.event = self.fixture.recording(change=True, track_stops=True)
+        self.event['action']['record'].update(state='cancelled', reason='cancelled')
+        self.event['cancelConfirmed'] = True
+        self.end.update(outcome='cancelled_action_reselected', exitCode=1)
+        action = self.event['action']
+        drive, off = action['outputLog']['entries']
+        action['outputLog']['entries'] = [drive] + [dict(off, motor=m, sequence=m+1) for m in range(1,6)]
+        action['outputSequenceBounds']['last'] = self.end['finalCursor'] = 6
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'unverified_transition_cursor'):
+            self.check()
+        self.event['transitionOffSequence'] = 0
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'no_cancelled_action_candidate'):
+            self.check()
+        clock = dict(sourceEarliest=2.4, sourceLatest=2.45, availableAt=2.5)
+        vote = self.fixture.policy.decide(recording.features(), eligible=[self.fixture.label])
+        vote.update(frameId='side:5', nearFrameId='near:5', extClock=clock, nearClock=clock,
+                    decidedAt=2.55, previousPair=self.rows[-1], eligibleActions=[self.fixture.label],
+                    activeCommandId=None, closeCommandId=None, candidateVerifiedOffAt=2.3)
+        recording.effective_vote(vote, self.rows[-1]['lastDissent'].copy(), .69, .69, stops={})
+        self.rows.append(vote)
+        self.save()
+        report = self.check()
+        self.assertTrue(report['commands'][0]['cancelAllowsReassessment'])
+        self.assertEqual(['side:5','near:5'], report['terminal']['possibleReselectionFrames'])
+        self.assertEqual(1, report['terminal']['dispatched'])
+        vote['candidateVerifiedOffAt'] = 2.1
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'no_cancelled_action_candidate'):
+            self.check()
+        vote['candidateVerifiedOffAt'] = 2.3
+        for row in self.rows:
+            del row['lastUnsafeHold']
+        for poll in self.event['motionFeedback']:
+            del poll['unsafeHoldSinceAdmission']
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'recorded_feedback_changed'):
+            self.check()
+
+    def test_disputed_or_incomplete_live_stop_is_not_verified_output(self):
+        self.rows, self.event = self.fixture.recording(track_stops=True)
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'unverified_transition_cursor'):
+            self.check()
+        self.event['transitionOutputError'] = 'unverified_action_drive'
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'unverified_transition_output'):
+            self.check()
+        del self.event['transitionOutputError']
+        self.event['transitionOffSequence'] = 0
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'unverified_five_axis_stop'):
+            self.check()
+
     def test_multi_action_supervisor_can_stop_after_one_action(self):
         self.plan['maxActions']=4
         self.end=dict(submitted=1,finalCursor=2,outcome='hold_or_uncommissioned',

@@ -34,6 +34,12 @@ class DevelopmentPickTest(unittest.TestCase):
         self.assertEqual(self.vote('elbow/up')['action'],'hold')
         self.assertEqual(self.vote('gripper/close',close_receipt={})['action'],'hold')
 
+    def test_off_candidates_can_veto_but_never_replace_the_proposal(self):
+        self.assertEqual(self.vote('gripper/close', eligible=['gripper/close'])['action'], 'gripper/close')
+        for allowed in ([], ['elbow/down']):
+            vote = self.vote('gripper/close', eligible=allowed)
+            self.assertEqual((vote['action'], vote['reason']), ('hold', 'development_pick_action_ineligible'))
+
 
     def test_verified_close_requires_narrow_visible_grasp_for_lift(self):
         receipt = dict(action=dict(record=dict(state='completed')))
