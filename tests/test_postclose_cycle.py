@@ -154,6 +154,46 @@ class PostcloseTests(unittest.TestCase):
         self.steps[0]['endOff']['state']['shoulderAngle']['angleDeg'] = 229.92
         self.assertIn('lift_pose_unsupported', self.run_history(1)['blockers'])
 
+    def test_first_rejected_pair_distinguishes_visibility_from_excess_gap(self):
+        for gap, offset, reason in ((62, 0, 'postclose_gap_too_wide'),
+                                    (60, 60, 'postclose_visibility_failed'),
+                                    (80, 60, 'postclose_visibility_failed')):
+            with self.subTest(gap=gap, offset=offset):
+                row = self.steps[0]['pairs'][1]
+                row['near'] = near(gap, offset, version=3)
+                row['nearSha256'] = row['near']['imageSha256']
+                result = self.run_history(1)
+                self.assertEqual((result['stage'], result['action'], result['reason']), ('close', 'hold', reason))
+                failure = result['checks'][-1]['failedPair']
+                self.assertEqual(failure['frames'], [row['frameId'], row['nearFrameId']])
+                if offset:
+                    self.assertNotIn('gapAboveVisibleWidthPx', failure)
+                else:
+                    self.assertEqual(failure['gapAboveVisibleWidthPx'], 22.)
+                    self.assertEqual(failure['limitPx'], 20.)
+
+    def test_gap_equal_to_limit_is_allowed_but_later_excess_stops_each_stage(self):
+        self.assertEqual(self.run_history(1)['action'], 'shoulder/up')
+        for i in (1, 2):
+            with self.subTest(stage=cycle.STAGES[i]):
+                original = self.steps[i]['pairs'][5]
+                measurement = near(80, version=3)
+                self.steps[i]['pairs'][5] = dict(original, near=measurement, nearSha256=measurement['imageSha256'])
+                result = self.run_history(i + 1)
+                self.steps[i]['pairs'][5] = original
+                self.assertEqual(result['reason'], 'postclose_gap_too_wide')
+                self.assertEqual(result['action'], 'hold')
+                self.assertEqual(result['stage'], cycle.STAGES[i])
+
+    def test_lift_checks_closed_baseline_before_later_pairs(self):
+        baseline = self.steps[0]['pairs'][-1]
+        rows = self.steps[1]['pairs']
+        for row, measurement in ((baseline, near(60, 60, version=3)), (rows[3], near(80, version=3))):
+            row.update(near=measurement, nearSha256=measurement['imageSha256'])
+        result = cycle.assess_window('lift', baseline, rows, after=self.steps[1]['off']['at'])
+        self.assertEqual(result['reason'], 'postclose_visibility_failed')
+        self.assertEqual(result['failedPair'], dict(frames=[baseline['frameId'], baseline['nearFrameId']]))
+
     def test_intermediate_slip_drift_gap_and_occlusion(self):
         for i in (1,2,4):
             for edit in ('drift', 'gap', 'missing'):

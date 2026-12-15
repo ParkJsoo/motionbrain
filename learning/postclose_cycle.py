@@ -140,17 +140,28 @@ def _sequence(previous, row):
     _require(previous['decidedAt'] < row['decidedAt'], 'decision_order_changed')
 
 
+class _HoldRejected(ValueError):
+    def __init__(self, reason, row, **metrics):
+        super().__init__(reason)
+        self.pair = dict(frames=[row['frameId'], row['nearFrameId']], **metrics)
+
+
 def _held(row):
     near = row['near']
-    _require(near['nearClosingVisibilityGate']['passed'] is True
-             and near['state'][2] <= near['objectVisibleWidthPx']+POLICY['maximumCloseGapAboveObjectWidthPx'],
-             'postclose_visibility_or_gap')
+    if near['nearClosingVisibilityGate']['passed'] is not True:
+        raise _HoldRejected('postclose_visibility_failed', row)
+    gap, width = near['state'][2], near['objectVisibleWidthPx']
+    limit = POLICY['maximumCloseGapAboveObjectWidthPx']
+    if not gap <= width + limit:
+        raise _HoldRejected('postclose_gap_too_wide', row, gapAboveVisibleWidthPx=gap-width, limitPx=limit)
 
 
 def _window(stage, baseline, pairs, after, before_open):
     _require(stage in STAGES and isinstance(pairs, list) and len(pairs) >= 2, 'two_new_pairs_required')
     base = _check_pair(baseline, baseline, 0)
     _require(finite(after) and after > baseline['decidedAt'], 'invalid_stop_boundary')
+    if stage == 'lift':
+        _held(baseline)
     prev = before_open if stage == 'release' else baseline
     if stage == 'release':
         _sequence(baseline, prev)
@@ -169,7 +180,6 @@ def _window(stage, baseline, pairs, after, before_open):
     metrics = dict(count=len(pairs), spanSeconds=span,
                    risePx=[base['bottom']-o['bottom'] for o in objects])
     if stage == 'lift':
-        _held(baseline)
         start = baseline['near']['state']
         _require(min(metrics['risePx']) >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
         _require(all(math.dist(a['center'], b['center']) <= POLICY['maximumStableCenterDistancePx']
@@ -201,6 +211,8 @@ def assess_window(stage, baseline, pairs, *, after, before_open=None):
     try:
         metrics = _window(stage, baseline, pairs, after, before_open)
         return dict(accepted=True, stage=stage, metrics=metrics)
+    except _HoldRejected as exc:
+        return dict(accepted=False, stage=stage, reason=str(exc), failedPair=exc.pair)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return dict(accepted=False, stage=stage, reason=str(exc))
 
