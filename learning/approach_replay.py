@@ -1,7 +1,7 @@
 """저장한 두 카메라의 정지 특징으로 접근 시작과 구동 중 후보 선택을 비교한다.
 
 두 관측 각각에서 이동량을 0으로 두어 후보 제한의 영향만 본다.
-실제 명령 수신, 이동 후 영상, 전송 가능 여부는 판정하지 않는다.
+선택적으로 원래 명령과 호스트 판단·제어기 출력 기록을 대조한다. 실물 이동이나 전송 가능 여부는 판정하지 않는다.
 """
 from collections import Counter
 from itertools import pairwise
@@ -101,3 +101,173 @@ def replay_approach(plan, policy, rows, *, session, excluded=None):
     return dict(scope='offline_stationary_features_only', excludedFromStart=excluded,
                 observations=len(rows), compared=sum(counts.values()), disagreementCounts=counts,
                 skipped=skipped, windows=windows)
+
+
+def _receipt(plan, catalog, result, admitted, previous):
+    """Check the selected output slice. This cannot prove physical movement."""
+    from learning.action_execution import canonical_request, checked_record, finite, selected_outputs
+    from learning.dual_view_policy import ACTIONS
+    from learning.runner import KNOWN_TERMINAL
+
+    cid, label = result['commandId'], result['actionLabel']
+    action = result['action']
+    request = canonical_request(action['request'])
+    pose = result['startPoseChecks'][-1]
+    boot = plan['controllerBootId']
+    if (result['dispatchAttempted'] is not True or request != catalog.request(label, pose['shoulderDeg'], boot, cid)
+            or admitted['eligibleActions'] != catalog.eligible_at(pose['shoulderDeg'])
+            or result['offConfirmedAt'] != admitted['candidateVerifiedOffAt']):
+        raise ValueError('unverified_dispatch')
+    rec = checked_record(action['record'], request)
+    bounds = action['outputSequenceBounds']
+    if (rec['state'] not in KNOWN_TERMINAL or type(bounds['first']) is not int or bounds['first'] < 1
+            or type(bounds['last']) is not int or bounds['evidenceRef'] != 'host-journal:' + cid):
+        raise ValueError('unverified_terminal')
+    start, end = action['startHostBounds'], action['outputOffHostBounds']
+    if (not start['clockId'] or start['clockId'] != end['clockId'] or not finite(pose['offConfirmedAt'])
+            or not all(finite(b[k]) for b in (start, end) for k in ('earliest', 'latest'))
+            or not admitted['decidedAt'] <= start['earliest'] <= start['latest'] <= end['latest']
+            or not result['offConfirmedAt'] <= pose['offConfirmedAt'] <= start['earliest']
+            or not start['earliest'] <= end['earliest'] <= end['latest']
+            or end['latest']-start['earliest']+.001 < rec['elapsedMs']/1000):
+        raise ValueError('unverified_command_time')
+    if previous and (previous['ordinal']+1 != rec['ordinal'] or previous['last']+1 != bounds['first']
+                     or previous['clockId'] != start['clockId'] or previous['off'] >= result['offConfirmedAt']):
+        raise ValueError('discontinuous_command_history')
+    baseline = dict(bootId=boot, entries=[dict(sequence=bounds['first']-1)], dropped=0)
+    writes = selected_outputs(action['outputLog'], rec, baseline)['entries']
+    if (writes != action['outputLog']['entries'] or writes[-1]['sequence'] != bounds['last']
+            or any(not 0 <= e['pwm']*ACTIONS[label][1] <= (abs(request['pwm']) or 255) for e in writes)):
+        raise ValueError('unverified_command_output')
+    return dict(ordinal=rec['ordinal'], first=bounds['first'], last=bounds['last'], clockId=start['clockId'],
+                off=end['latest'], nonzeroOutput=any(e['pwm'] for e in writes), controllerState=rec['state'],
+                controllerReason=rec['reason'])
+
+
+def _feedback(plan, result, admitted, pairs):
+    """Replay the actual polling times, including repeated reads of the same pair."""
+    from learning.action_execution import finite
+
+    action, label = result['action'], result['actionLabel']
+    start = action['startHostBounds']
+    now, sample = start['earliest'], admitted
+    control = VisualControl(lambda: sample, plan['maxAge'], plan['maxSkew'], clock=lambda: now,
+                            dispatch_reserve=plan.get('minDispatchVisualReserve', 0.))
+    if not control.admission(admitted, result['offConfirmedAt']):
+        raise ValueError('expired_admission')
+    control.require_dispatch_reserve(admitted, now)
+    trace = []
+    poll = control.feedback(label, result['offConfirmedAt'], trace)
+    observed = set()
+    first = None
+    for saved in result['motionFeedback']:
+        frames = tuple(saved['frames'])
+        row = pairs.get(frames)
+        if (not row or not finite(saved['at']) or not max(now, start['latest']) <= saved['at']
+                or saved['at'] > action['outputOffHostBounds']['latest']
+                or not sample['decidedAt'] <= row['decidedAt'] <= saved['at']
+                or trace and (saved['at'] <= now or trace[-1]['decision'] == 'cancel')):
+            raise ValueError('unverified_feedback_time_or_pair')
+        now, sample = saved['at'], row
+        poll(action['request'], start['latest'])
+        vote = trace[-1]
+        # Earlier recordings did not copy the active context into each poll.
+        if (type(saved['postAckPair']) is not bool or any(saved[k] != v for k, v in vote.items()
+                if k not in ('activeCommandId', 'activeAcknowledgedAt') or k in saved)
+                or vote['postAckPair'] and (row['activeCommandId'] != result['commandId']
+                                            or row['activeAcknowledgedAt'] != start['latest'])):
+            raise ValueError('recorded_feedback_changed')
+        if vote['postAckPair']:
+            observed.add(frames)
+            if first is None:
+                first = vote
+    attempted = result.get('cancelAttempted', False)
+    confirmed = result.get('cancelConfirmed', False)
+    if result.get('gripperReleaseAfterAckAt') is not None:
+        release = result['gripperReleaseAfterAckAt']
+        if not trace or not finite(release) or not start['latest'] <= release <= trace[0]['at']:
+            raise ValueError('unverified_feedback_release')
+    if (type(result['observedRunningPairs']) is not int or len(observed) != result['observedRunningPairs']
+            or type(confirmed) is not bool
+            or attempted is not bool(trace and trace[-1]['decision'] == 'cancel')
+            or confirmed and (not attempted or action['record']['state'] != 'cancelled'
+                              or action['record']['reason'] != 'cancelled')):
+        raise ValueError('inconsistent_feedback_outcome')
+    if attempted:
+        cancel = result.get('cancelHostBounds')
+        off = action['outputOffHostBounds']['latest']
+        if (not cancel or cancel['clockId'] != start['clockId'] or not finite(cancel['earliest'])
+                or not finite(cancel['latest']) or not now <= cancel['earliest'] <= cancel['latest'] == off):
+            raise ValueError('unverified_cancel_time')
+    elif 'cancelHostBounds' in result:
+        raise ValueError('unexpected_cancel_time')
+    return dict(firstPostAck=first, lastPoll=trace[-1] if trace else None, polls=len(trace),
+                observedPairs=len(observed), cancelAttempted=attempted, cancelConfirmed=confirmed)
+
+
+def replay_commands(plan, policy, catalog, rows, report, actions):
+    """One entry per logged command, never per window or independent trial."""
+    from learning.dual_view_capture import effective_vote
+
+    if report['excludedFromStart'] is not None:
+        raise ValueError('counterfactual_command_link')
+    if type(plan['maxActions']) is not int or not 0 <= len(actions) <= plan['maxActions']:
+        raise ValueError('command_budget_exceeded')
+    pairs = {(r['frameId'], r['nearFrameId']): r for r in rows}
+    windows = {tuple(w['frames'][-1]): w for w in report['windows']}
+    commands, active, dissent = [], {}, {}
+    previous = None
+    unresolved = None
+    for i, result in enumerate(actions):
+        cid, label = result['commandId'], result['actionLabel']
+        state = result['executionState']
+        if (not cid or cid in active or result['automaticRetry'] is not False or result.get('replayed')
+                or result.get('recoveredAfterReadError')
+                or label not in OPEN_START_ACTIONS):
+            raise ValueError('unsupported_or_repeated_command')
+        item = dict(commandId=cid, actionLabel=label, executionState=state, reason=result['reason'])
+        commands.append(item)
+        if state != 'known_terminal':
+            if (state not in ('not_sent', 'outcome_unknown') or i+1 != len(actions)
+                    or 'action' in result or state == 'not_sent' and result['dispatchAttempted'] is not False):
+                raise ValueError('unverified_command_history')
+            if state == 'outcome_unknown' and result['dispatchAttempted'] is True:
+                unresolved = cid
+            item.update(dispatchAttempted=result['dispatchAttempted'], feedbackVerified=False)
+            break
+        frames = result['admissionPairs']
+        if len(frames) != 2 or not result['startPoseChecks']:
+            raise ValueError('unmatched_admission')
+        key = tuple(frames[-1])
+        window = windows.get(key)
+        if not window or frames != window['frames'] or window.get('start') != label:
+            raise ValueError('unmatched_admission')
+        admitted = pairs[key]
+        previous = _receipt(plan, catalog, result, admitted, previous)
+        feedback = _feedback(plan, result, admitted, pairs)
+        item.update(previous, **feedback, admissionPairs=frames, disagreements=window['disagreements'])
+        if (i+1 < len(actions) and not feedback['cancelConfirmed']
+                and (feedback['cancelAttempted'] or previous['controllerState'] != 'completed')):
+            raise ValueError('continued_after_stop')
+        active[cid] = dict(ack=result['action']['startHostBounds']['latest'], polls=feedback['polls'],
+                           action=dict(label=label, startFeatures=admitted['features']))
+    for row in rows:
+        cid = row.get('activeCommandId')
+        ack = row.get('activeAcknowledgedAt')
+        if ((cid is None) != (ack is None) or cid is not None
+                and min(row[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) <= ack):
+            raise ValueError('invalid_active_capture_time')
+        if cid is not None and cid != unresolved:
+            if cid not in active or not active[cid]['polls'] or ack != active[cid]['ack']:
+                raise ValueError('unmatched_active_observation')
+            if row.get('features'):
+                vote = policy.decide(row['features'], active_action=active[cid]['action'])
+                if vote['action'] != row['modelAction'] or vote['reason'] != row['reason']:
+                    raise ValueError('recorded_active_choice_changed')
+            elif row['modelAction'] != 'hold':
+                raise ValueError('missing_active_features')
+        check = dict(row, action=row['modelAction'])
+        effective_vote(check, dissent, plan['maxAge'], plan['maxSkew'])
+        if check['action'] != row['action'] or dissent != row['lastDissent']:
+            raise ValueError('recorded_dissent_changed')
+    return commands

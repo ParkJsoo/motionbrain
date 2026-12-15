@@ -157,6 +157,8 @@ def main(argv=None):
     modes.add_argument('--execute', action='store_true')
     modes.add_argument('--replay-approach', action='store_true',
                        help='compare stationary approach votes in decisions.jsonl next to the saved plan, offline')
+    modes.add_argument('--replay-commands', action='store_true',
+                       help='also reconcile recorded approach commands with feedback and output logs, offline')
     parser.add_argument('--replay-exclude', help='omit one approach candidate from the offline start comparison only')
     parser.add_argument('--allow-observation-stop', action='store_true',
                         help='allow an empty stop-observation file in this capture directory to finish --observe')
@@ -185,8 +187,8 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
-    if args.replay_approach:
-        from learning.approach_replay import replay_approach
+    if args.replay_approach or args.replay_commands:
+        from learning.approach_replay import replay_approach, replay_commands
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
                 or p.get('terminalPickVerification') or 'developmentPick' in p
                 or any(key.endswith('Measurement') for key in p)
@@ -195,8 +197,15 @@ def main(argv=None):
             parser.error('replay requires an ordinary pose-aware response plan')
         root = args.plan.resolve().parent
         decisions = (root/'decisions.jsonl').read_bytes()
-        report = replay_approach(p, load_policy(p), [_decode_json(line) for line in decisions.splitlines()],
-                                 session=root.name, excluded=args.replay_exclude)
+        rows = [_decode_json(line) for line in decisions.splitlines()]
+        policy = load_policy(p)
+        report = replay_approach(p, policy, rows, session=root.name, excluded=args.replay_exclude)
+        if args.replay_commands:
+            actions = (root/'actions.jsonl').read_bytes()
+            commands = replay_commands(p, policy, Catalog(execution_profiles(p)), rows, report,
+                                       [_decode_json(line) for line in actions.splitlines()])
+            report.update(scope='offline_recorded_approach', commands=commands,
+                          actionsSha256=hashlib.sha256(actions).hexdigest())
         report.update(planSha256=digest, decisionsSha256=hashlib.sha256(decisions).hexdigest())
         print(json.dumps(report, allow_nan=False))
         return 0
