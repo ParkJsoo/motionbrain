@@ -12,8 +12,9 @@ from numbers import Real
 
 import numpy as np
 
+from learning.open_side_approach import LEGACY_SIDE_VIEW
 from learning.preclose_timing import _classification
-from learning.relative_response_policy import normalized
+from learning.relative_response_policy import normalized, optical_profile
 from learning.stationary_pick_policy import CLOSE
 
 
@@ -33,6 +34,17 @@ def _checked(values, size):
     return tuple(map(float, values))
 
 
+def _profile_measured(features):
+    # 정규화 벡터가 있어도 턱끝의 세 밝기별 깊이 측정은 실패할 수 있다.
+    depths = features.get('distalDepth')
+    if not isinstance(depths, (list, tuple)) or len(depths) != 3:
+        return False
+    values = [*depths, features.get('nearTop'), features.get('objectWidth'), features.get('objectHeight')]
+    if 'shallowColorCoreHeight' in features:
+        values.append(features['shallowColorCoreHeight'])
+    return all(isinstance(v, Real) and not isinstance(v, bool) and isfinite(v) for v in values)
+
+
 def observe(policy, side, near, *, eligible):
     """고정한 기존 정책과 후보가 같은 사전 영상·행동 목록·관측을 공유한다."""
     if tuple(eligible) != MENU or not set(MENU).issubset(policy.labels):
@@ -40,8 +52,17 @@ def observe(policy, side, near, *, eligible):
     vote = policy.predict(side, near, eligible=list(MENU))
     if vote['action'] not in (*MENU, 'hold'):
         raise ValueError('unexpected_baseline_action')
+    features = vote['features']
+    vector = geometry(features)
+    # 같은 관측의 원시 픽셀값으로만 확인한다. 프로필 일치와 시연 목표 거리,
+    # 후보 제한 등의 후속 정책 조건은 별개다.
+    match = None
+    if (features is not None and policy.view_id == policy.calibrated_view == LEGACY_SIDE_VIEW
+            and _profile_measured(features)):
+        profile = optical_profile(features, use_shallow_color_core=policy.check_shallow_color_core)
+        match = any(goal['profile'] == profile for goal in policy.goals)
     return dict(baseline=_classification(vote['action']), baselineAction=vote['action'],
-                baselineReason=vote['reason'], vector=geometry(vote['features']))
+                baselineReason=vote['reason'], vector=vector, baselineProfileMatch=match)
 
 
 def geometry(features):
@@ -91,12 +112,23 @@ class Example:
     truth: str
     vector: tuple | None
     baseline: str
+    baseline_profile_match: bool | None = None
+
+    @classmethod
+    def from_observation(cls, group, truth, observation):
+        """원시 특징 판정이 없는 과거 벡터는 프로필 미확인으로 보존한다."""
+        return cls(group, truth, observation['vector'], observation['baseline'],
+                   observation.get('baselineProfileMatch'))
 
     def __post_init__(self):
         if self.truth not in TRUTHS or self.baseline not in CHOICES:
             raise ValueError('unknown_label')
         if self.vector is None and self.baseline != 'hold':
             raise ValueError('missing_observation')
+        if self.baseline_profile_match is not None and (
+                type(self.baseline_profile_match) is not bool or self.vector is None
+                or (not self.baseline_profile_match and self.baseline == 'close')):
+            raise ValueError('invalid_baseline_profile_match')
         if self.vector is not None:
             object.__setattr__(self, 'vector', _checked(self.vector, 5))
 
@@ -170,6 +202,24 @@ def leave_one_group_out(rows, *, eligible):
                                      for i in indices], constant
 
 
+def _profile_breakdown(rows):
+    """전체 라벨별 분모에서 기존 정책의 광학 프로필과 행동을 분리한다."""
+    table = {t: dict(total=0, observationFailure=0, unverified=0, outsideProfile=0,
+                     matched=dict.fromkeys(CHOICES, 0)) for t in TRUTHS}
+    for row in rows:
+        counts = table[row.truth]
+        counts['total'] += 1
+        if row.vector is None:
+            counts['observationFailure'] += 1
+        elif row.baseline_profile_match is None:
+            counts['unverified'] += 1
+        elif not row.baseline_profile_match:
+            counts['outsideProfile'] += 1
+        else:
+            counts['matched'][row.baseline] += 1
+    return table
+
+
 def compare(rows, proposals):
     """결측·미시작은 호출자가 별도로 보존한다. 분모 0은 계산하지 않는다."""
     if len(rows) != len(proposals) or any(p not in CHOICES for p in proposals):
@@ -191,7 +241,9 @@ def compare(rows, proposals):
 
     baseline = [r.baseline for r in rows]
     changes = Counter(zip(baseline, proposals))
-    return dict(baseline=tally(baseline), candidate=tally(proposals),
+    baseline_metrics = tally(baseline)
+    baseline_metrics['opticalProfileByTruth'] = _profile_breakdown(rows)
+    return dict(baseline=baseline_metrics, candidate=tally(proposals),
                 readable=rate(sum(r.vector is not None for r in rows), len(rows)),
                 changed=rate(sum(n for (a, b), n in changes.items() if a != b), len(rows)),
                 transitions={a: {b: changes[a, b] for b in CHOICES} for a in CHOICES})
