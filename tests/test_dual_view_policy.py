@@ -700,13 +700,17 @@ class DualViewTest(unittest.TestCase):
                     except ValueError as exc:
                         return dict(executionState='not_sent', commandId=cid, reason=str(exc))
                     submitted.append(req['motor'])
-                    output = {'entries': [dict(actionOrdinal=1, motor=1, pwm=-30),
-                                          dict(actionOrdinal=1, motor=1, pwm=0)]} if valid_trace else {'entries': []}
+                    entries = [dict(actionOrdinal=1, motor=1, pwm=-30, atMs=1010),
+                               dict(actionOrdinal=1, motor=1, pwm=0, atMs=1500)] if valid_trace else []
+                    output = dict(bootId=req['bootId'], evidence='driver_write', dropped=0, entries=entries)
+                    rec = {k: v for k, v in req.items() if k != 'pwm'}
+                    rec.update(requestedPwm=req['pwm'], ordinal=1, outputOff=True, targetReached=not closing,
+                               startedAtMs=1000, endedAtMs=1501 if closing else 1500,
+                               elapsedMs=501 if closing else 500, overrunMs=int(closing),
+                               state='timed_out' if closing else 'completed',
+                               reason='deadline_exceeded' if closing else 'target_reached')
                     return dict(executionState='known_terminal', commandId=cid, action=dict(
-                        request=req, outputLog=output, record=dict(
-                            commandId=cid, bootId=req['bootId'], motor=req['motor'], ordinal=1, outputOff=True,
-                            state='timed_out' if closing else 'completed',
-                            reason='deadline_exceeded' if closing else 'target_reached')))
+                        request=req, outputLog=output, record=rec, outputOffHostBounds=dict(latest=3.)))
 
                 executor = Mock(confirm=confirm)
                 status = run_actions(VisualControl(latest,.69,.69,clock=clock.monotonic), catalog,
@@ -716,6 +720,45 @@ class DualViewTest(unittest.TestCase):
                 self.assertEqual(submitted, commands)
                 if swapped:
                     self.assertEqual(logged[-1]['reason'], 'terminal_pick_context_changed')
+
+    def test_recovered_defensive_cancel_cannot_advance_from_close(self):
+        clock = FakeClock()
+        port = VisualPort(clock)
+        port.allow_rolled_history = True
+        port.preflight = lambda r: dict(port.log(r['bootId'], []), verifiedOffSequence=0)
+        port.verify_armed_off = Mock()
+        port.lookup = Mock(side_effect=lambda _: dict(port.last_record))
+        def fail_lookup(_):
+            from concurrent.futures import Future
+            failed = Future()
+            failed.set_exception(OSError('lookup interrupted'))
+            return failed
+
+        labels = ('gripper/close', 'shoulder/up')
+        catalog = Catalog({label: dict(command=command(*ACTIONS[label])) for label in labels})
+        log = []
+        def latest():
+            label = labels[1] if log else labels[0]
+            bound = log[0]['commandId'] if log else None
+            stamp = clock.monotonic()
+            first = dict(pair(label, stamp-.01, 1), closeCommandId=bound)
+            return dict(pair(label, stamp-.005, 2), closeCommandId=bound, previousPair=first)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            core = BoundedActionExecutor(Path(tmp)/'commands.db', port, catalog, clock=clock)
+            try:
+                status = run_actions(VisualControl(latest, .69, .69, clock=clock.monotonic), catalog, core,
+                                     'a'*32, lambda: (210, clock.monotonic()), 2, log.append, sleep=clock.sleep,
+                                     finish_after='shoulder/up', terminal_pick=True, recover_cancel_reads=True,
+                                     lookup_worker=LookupWorkerFixture(fail_lookup))
+            finally:
+                core.close()
+        self.assertTrue(log[0]['recoveredAfterReadError'] and log[0]['cancelConfirmed'])
+        self.assertEqual(log[0]['failedReadStage'], 'action_lookup')
+        self.assertEqual([r['decision'] for r in log[0]['motionFeedback']], ['continue'])
+        self.assertEqual(status, 'terminal_pick_close_unverified')
+        self.assertEqual([r['motor'] for r in port.posts], [1])
+        self.assertEqual(len(port.cancels), 1)
 
     def test_finish_after_first_lift(self):
         clock = FakeClock()

@@ -84,18 +84,12 @@ def normalized(f):
 
 
 def closed_by_controller(receipt):
-    if not isinstance(receipt, dict) or receipt.get('executionState') != 'known_terminal':
+    from learning.dual_view_capture import verified_close_receipt
+    try:
+        verified_close_receipt(receipt['action']['request']['bootId'], receipt)
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, OverflowError):
         return False
-    action = receipt.get('action') or {}
-    req, rec = action.get('request', {}), action.get('record', {})
-    writes = [e.get('pwm') for e in action.get('outputLog', {}).get('entries', [])
-              if e.get('actionOrdinal') == rec.get('ordinal') and e.get('motor') == 1]
-    return (req.get('kind') == 'pulse' and req.get('motor') == rec.get('motor') == 1
-            and req.get('commandId') and req['commandId'] == rec.get('commandId')
-            and req.get('bootId') and req['bootId'] == rec.get('bootId')
-            and rec.get('outputOff') is True and rec.get('state') in ('completed', 'timed_out', 'cancelled')
-            and req.get('pwm', 0) < 0 and len(writes) > 1 and all(type(v) is int and v <= 0 for v in writes)
-            and min(writes) < 0 and writes[-1] == 0)
+    return True
 
 
 class RelativeResponsePolicy:

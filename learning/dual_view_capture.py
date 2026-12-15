@@ -261,12 +261,30 @@ class CaptureActivity:
 
 def publish_close_context(mailbox, session, boot, result):
     """Keep evidence of commanded closure separate from visual contact evidence."""
-    if result is None:
+    # Let run_actions report a lost or late cancel without publishing a close vote.
+    if result is None or (result.get('cancelAttempted') is True and result.get('cancelConfirmed') is False):
         _send_context(mailbox, None)
         return
     receipt = verified_close_receipt(boot, result)
     after = receipt['action']['outputOffHostBounds']['latest']
     _send_context(mailbox, dict(session=session, boot=boot, after=after, receipt=receipt))
+
+
+def _close_terminal_supported(result, record):
+    """닫기 출력 증거로 쓸 수 있는 종료인지 확인한다. 파지 여부는 별도 판정한다."""
+    if result.get('commandId') != record.get('commandId') or result.get('replayed'):
+        return False
+    # A failed lookup triggers a defensive cancel even if the policy voted to continue.
+    if result.get('recoveredAfterReadError') or 'failedReadStage' in result:
+        if result.get('failedReadStage') != 'terminal_outputs' or result.get('recoveredAfterReadError') is not True:
+            return False
+        if record.get('state') != 'cancelled' or not result.get('cancelHostBounds'):
+            return False
+    if record.get('state') == 'cancelled':
+        return (record.get('reason') == 'cancelled' and result.get('cancelAttempted') is True
+                and result.get('cancelConfirmed') is True)
+    return (record.get('state') in ('completed', 'timed_out')
+            and result.get('cancelAttempted', False) is False and result.get('cancelConfirmed', False) is False)
 
 
 def verified_close_receipt(boot, result):
@@ -280,16 +298,17 @@ def verified_close_receipt(boot, result):
             or req['pwm'] >= 0 or not finite(after) or after <= 0 or not rec['outputOff']
             or log['bootId'] != boot or log['evidence'] != 'driver_write' or log['dropped'] != 0
             or not entries or entries[-1]['pwm'] != 0 or not any(e['pwm'] < 0 for e in entries)
-            or any(e['actionOrdinal'] != rec['ordinal'] or not req['pwm'] <= e['pwm'] <= 0 for e in entries)
-            or not (rec['state'] == 'completed' or
-                    (rec['state'] == 'cancelled' and result.get('cancelConfirmed') is True) or
-                    rec['state'] == 'timed_out')):
+            or any(e['actionOrdinal'] != rec['ordinal'] or type(e['pwm']) is not int
+                   or not req['pwm'] <= e['pwm'] <= 0 for e in entries)
+            or not _close_terminal_supported(result, rec)):
         raise ValueError('close_context_unproven')
     final_power = max(i for i, e in enumerate(entries) if e['pwm'] < 0)
     if (entries[final_power + 1]['atMs'] - rec['startedAtMs']) % 2**32 > req['durationMs'] + 1:
         raise ValueError('close_driver_deadline_exceeded')
     receipt = dict(executionState='known_terminal', commandId=req['commandId'],
                    action=dict(request=req, record=rec, outputLog=log, outputOffHostBounds=a['outputOffHostBounds']))
+    if rec['state'] == 'cancelled':
+        receipt.update(cancelAttempted=result['cancelAttempted'], cancelConfirmed=result['cancelConfirmed'])
     return receipt
 
 

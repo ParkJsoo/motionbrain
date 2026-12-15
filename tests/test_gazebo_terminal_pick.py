@@ -153,6 +153,28 @@ class GazeboTerminalPickTest(unittest.TestCase):
         self.assertEqual('terminal_pick_context_mismatch', result['outcome'])
         self.assertEqual(1, port.submit_count)
 
+    def test_interrupted_close_cannot_dispatch_lift_even_with_fresh_images(self):
+        original = GazeboActionPort._finish
+        for cause in ('state_changed', 'operator_override', 'cancelled'):
+            def interrupt_close(port, state, reason, *, reached=False):
+                if port.active['motor'] == 1:
+                    state, reason = 'cancelled', cause
+                return original(port, state, reason, reached=reached)
+
+            with self.subTest(cause=cause), patch.object(GazeboActionPort, '_finish', new=interrupt_close):
+                result, port = self.run_policy(TerminalCameraWorld())
+                (self.root/'run').rename(self.root/cause)
+                self.assertEqual('terminal_pick_close_unverified', result['outcome'])
+                self.assertEqual(1, port.submit_count)
+                self.assertEqual(cause, result['actions'][0]['action']['record']['reason'])
+                self.assertFalse(any(e['motor'] == 4 for e in port.entries))
+
+    def test_late_close_zero_cannot_dispatch_lift(self):
+        result, port = self.run_policy(TerminalCameraWorld(readback_ms=2))
+        self.assertEqual(result['actions'][0]['action']['record']['elapsedMs'], 202)
+        self.assertEqual(result['outcome'], 'terminal_pick_close_unverified')
+        self.assertEqual(port.submit_count, 1)
+
     def test_lift_target_below_current_shoulder_is_not_replaced_or_executed(self):
         world = TerminalCameraWorld()
         world.angles[JOINTS[4]] = .1  # Above the plan's 181 degree lift target.

@@ -540,7 +540,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             from learning.relative_response_policy import closed_by_controller
             # The timer reaching the end of a pulse proves output, not grip.
             # The next vote must use this receipt and fresh images after OFF.
-            if not closed_by_controller(result):
+            if (result.get('commandId') != cid or result['action'].get('request') != request
+                    or not closed_by_controller(result)):
                 return 'terminal_pick_close_unverified'
             close_id = result['commandId']
             continue
