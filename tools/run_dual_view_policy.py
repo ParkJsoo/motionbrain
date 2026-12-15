@@ -155,6 +155,9 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--observe', action='store_true')
     modes.add_argument('--execute', action='store_true')
+    modes.add_argument('--replay-approach', action='store_true',
+                       help='compare stationary approach votes in decisions.jsonl next to the saved plan, offline')
+    parser.add_argument('--replay-exclude', help='omit one approach candidate from the offline start comparison only')
     parser.add_argument('--allow-observation-stop', action='store_true',
                         help='allow an empty stop-observation file in this capture directory to finish --observe')
     parser.add_argument('--confirm-plan-sha256')
@@ -171,6 +174,8 @@ def main(argv=None):
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
     parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
+    if args.replay_exclude is not None and not args.replay_approach:
+        parser.error('--replay-exclude requires --replay-approach')
     if args.allow_observation_stop and not args.observe:
         parser.error('--allow-observation-stop requires --observe')
     if args.part_overlay and not args.rerun_url:
@@ -180,6 +185,21 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if args.replay_approach:
+        from learning.approach_replay import replay_approach
+        if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
+                or p.get('terminalPickVerification') or 'developmentPick' in p
+                or any(key.endswith('Measurement') for key in p)
+                or args.measure_shoulder_entry or args.measure_powered_elbow
+                or args.measure_wrist_response or args.measure_elbow_response):
+            parser.error('replay requires an ordinary pose-aware response plan')
+        root = args.plan.resolve().parent
+        decisions = (root/'decisions.jsonl').read_bytes()
+        report = replay_approach(p, load_policy(p), [_decode_json(line) for line in decisions.splitlines()],
+                                 session=root.name, excluded=args.replay_exclude)
+        report.update(planSha256=digest, decisionsSha256=hashlib.sha256(decisions).hexdigest())
+        print(json.dumps(report, allow_nan=False))
+        return 0
     if args.measure_shoulder_entry != ('shoulderEntryMeasurement' in p):
         raise ValueError('shoulder_entry_measurement_requires_explicit_mode_and_plan')
     if (args.measure_wrist_response != ('wristResponseMeasurement' in p)
