@@ -123,20 +123,34 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
 
     def execute_with_outcome(self, outcome):
+        plan = json.loads(self.plan.read_bytes())
+        pulse = dict(kind='pulse', motor=2, pwm=-120, durationMs=800, targetDegrees=0, percent=0)
+        plan['profiles'] = {'wrist/down': dict(command=pulse),
+                            'gripper/close': dict(command=dict(pulse, motor=1, pwm=-95, durationMs=200))}
+        self.plan.write_text(json.dumps(plan))
         digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
         handler = signal.getsignal(signal.SIGTERM)
         with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
-                patch.object(runner, 'Catalog', return_value=Mock(profiles={'test': {}})), \
                 patch.object(runner, 'BoundedActionHTTP') as transport, \
                 patch.object(runner, 'IdlePose'), patch.object(runner, 'BoundedActionExecutor') as executor, \
-                patch.object(runner, 'run_actions', return_value=outcome):
+                patch.object(runner, 'run_actions', return_value=outcome) as run:
             transport.return_value.reader.capability.return_value = dict(
                 bootId='0' * 32, enabled=True, active=False, profile='dual_view_timer_v1')
             exitcode = runner.main(['--plan', str(self.plan), '--execute', '--confirm-plan-sha256', digest])
+        catalog = run.call_args.args[1]
+        self.assertIs(catalog, executor.call_args.args[2])
+        with self.assertRaisesRegex(runner.PoseRejected, 'return_path_unavailable'):
+            catalog.request('gripper/close', 200, plan['controllerBootId'], 'check')
         self.assertEqual(self.ctx.RawValue.return_value.value, 1)
         executor.return_value.close.assert_called_once_with()
         self.assertIs(signal.getsignal(signal.SIGTERM), handler)
         return exitcode
+
+    def test_blocked_close_exits_unsuccessfully_without_lift_wait(self):
+        self.child.is_alive.side_effect = [False, False]
+        self.assertEqual(self.execute_with_outcome('return_path_unavailable'), 1)
+        self.assertEqual(self.child.join.call_args_list, [call(timeout=10)])
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'return_path_unavailable')
 
     def test_forced_capture_overrides_action_success_and_releases_executor(self):
         self.child.is_alive.side_effect = [False, True, False]
