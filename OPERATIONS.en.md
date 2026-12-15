@@ -18,6 +18,20 @@ The host renews an action only when fresh observations support the same choice. 
 
 After a completed lower, the host can select one optional `lower_correction` before release. A single START runs the demonstrated M4 down waveform locally, with ten driver writes over a nominal 554 ms and peak absolute PWM 50. The firmware stops automatically. A step delayed by 15 ms faults the trial. The independent timer checks deadlines every 5 ms. The host checks the output journal and fresh images from both cameras before evaluating release. Following simulated output tests, physical trial 3 recorded the correction and its stop. In trial 5 the object returned to the table reference in the image during the regular lower, so no correction ran. [Physical results and termination criteria (Korean)](docs/whole-arm-cycle.md)
 
+## M3 elbow stop deadline
+
+The controller measures elapsed time from command start through the stop routine for all five axes. All times below use the controller clock. First zero is the first zero write to the M3 driver. Each row represents one separate development trial.
+
+| Date | Profile and motor supply | Deadline | First zero | End time | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| 2026-12-13 | `dual_view_timer_v1` · connected | 550 ms | 551 ms | 552 ms | Timed out |
+| 2026-12-13 | Same profile, shorter command · connected | 540 ms | 541 ms | 548 ms | Timed out |
+| 2026-12-15 | `m3_stop_window_v1` · physically disconnected | 550 ms | 540 ms | 544 ms | Completed |
+
+The [bench build](platformio.ini) requires a disconnected motor supply. It starts stopping M3 at 540 ms and checks that all five axes are off by 550 ms. In the last trial the controller logged zero on all five axes at 543 ms and recorded no further writes for three seconds after completion. Both the motor supply and firmware changed, so these trials cannot establish an improvement under power. Electrical cutoff and physical joint stopping were not independently measured.
+
+Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases with a simulated clock](tests/test_m3_stop_window.py). This test runs without connecting to the device.
+
 ## Choose an entry point
 
 | Task | Guide |
