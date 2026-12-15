@@ -209,7 +209,8 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions, *, pre
         actions.append(dict(result, simulation=True))
         with (output / 'actions.jsonl').open('a') as stream:
             stream.write(json.dumps(actions[-1], allow_nan=False) + '\n')
-        if result.get('actionLabel') == 'gripper/close' and result['executionState'] == 'known_terminal':
+        if (result.get('actionLabel') == 'gripper/close' and result['executionState'] == 'known_terminal'
+                and not result.get('closeTransitionBlocked')):
             close = dict(after=result['action']['outputOffHostBounds']['latest'], receipt=result)
 
     # The executor's wait calls also collect fresh active-motion observations.
@@ -223,7 +224,8 @@ def policy_run(world, plan, output, coefficients, decisions, max_actions, *, pre
             outcome = run_actions(control, catalog, executor, port.boot, off_pose, max_actions,
                                   record, sleep=sleep, on_active=on_active, on_off_pose=on_off_pose,
                                   terminal_pick=terminal_pick,
-                                  finish_after='shoulder/up' if terminal_pick else None)
+                                  finish_after=('shoulder/up' if terminal_pick else
+                                                'elbow/up' if 'developmentPick' in plan else None))
             if actions and actions[-1]['executionState'] == 'known_terminal':
                 boundary = world.monotonic()
                 on_off_pose(catalog.eligible_at(port.shoulder_angle()), boundary)

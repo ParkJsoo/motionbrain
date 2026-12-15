@@ -28,7 +28,7 @@ class RecordedCommandsTest(unittest.TestCase):
                          profiles={self.label: dict(command=self.command)}, poseAwareCandidates=True)
         self.catalog = Catalog(self.plan['profiles'])
 
-    def recording(self, *, change=False, expired=False):
+    def recording(self, *, change=False, expired=False, track_stops=False):
         req = self.catalog.request(self.label, 200, self.plan['controllerBootId'], 'cmd')
         port = FakePort(FakeClock())
         port.submit(req)
@@ -37,6 +37,7 @@ class RecordedCommandsTest(unittest.TestCase):
                       outputOffHostBounds=dict(clockId='host', earliest=1.28, latest=2.2),
                       outputSequenceBounds=dict(first=1, last=2, evidenceRef='host-journal:cmd'))
         rows, trace, dissent = [], [], {}
+        stops = {} if track_stops else None
         for i, t in enumerate((1., 1.2) if expired else (1., 1.2, 1.4, 1.6)):
             clock = dict(sourceEarliest=t, sourceLatest=t+.01, availableAt=t+.02)
             active = dict(label=self.label, startFeatures=features()) if i >= 2 else None
@@ -46,7 +47,7 @@ class RecordedCommandsTest(unittest.TestCase):
                         activeCommandId='cmd' if active else None, activeAcknowledgedAt=1.3 if active else None,
                         decidedAt=t+.04, previousPair=rows[-1] if rows else None, closeCommandId=None,
                         candidateVerifiedOffAt=.5, eligibleActions=[self.label])
-            effective_vote(vote, dissent, .69, .69)
+            effective_vote(vote, dissent, .69, .69, stops=stops)
             rows.append(vote)
         now, sample = 1.28, rows[1]
         poll = VisualControl(lambda: sample, .69, .69, clock=lambda: now).feedback(self.label, .5, trace)
@@ -87,6 +88,29 @@ class RecordedCommandsTest(unittest.TestCase):
         self.assertIsNone(item['firstPostAck'])
         self.assertTrue(item['cancelConfirmed'])
         self.assertEqual(item['lastPoll']['reason'], 'observation_expired_or_camera_stopped')
+
+    def test_recalculate_hold_history_before_accepting_a_recorded_cancel(self):
+        rows, result = self.recording(change=True, track_stops=True)
+        self.assertFalse(result['motionFeedback'][-1]['unsafeHoldSinceAdmission'])
+        self.replay(rows, result)
+        rows[0]['lastUnsafeHold'] = 1.
+        with self.assertRaisesRegex(ValueError, 'recorded_hold_changed'):
+            self.replay(rows, result)
+        for row in rows:
+            del row['lastUnsafeHold']
+        with self.assertRaisesRegex(ValueError, 'recorded_feedback_changed'):
+            self.replay(rows, result)
+
+    def test_reject_continuation_after_expiry_and_resubmission_after_a_learned_step(self):
+        for expired, reason in ((True, 'continued_after_stop'), (False, 'cancelled_action_reselected')):
+            with self.subTest(expired=expired):
+                rows, result = self.recording(change=not expired, expired=expired, track_stops=True)
+                result['action']['record'].update(state='cancelled', reason='cancelled')
+                result['cancelConfirmed'] = True
+                next_action = dict(commandId='new', executionState='outcome_unknown', actionLabel=self.label,
+                                   dispatchAttempted=True, reason='lost', automaticRetry=False)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.replay(rows, result, next_action)
 
     def test_reject_unlinked_or_changed_evidence(self):
         for mutate in (

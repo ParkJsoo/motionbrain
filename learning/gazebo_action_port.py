@@ -182,6 +182,7 @@ class GazeboPolicyObserver:
         self.max_skew = max_skew
         self.previous = None
         self.last_dissent = {}
+        self.stops = {}
         self.last_source = {}
 
     def observe(self, side, near, *, now, active=None, close=None, candidates=None):
@@ -200,7 +201,7 @@ class GazeboPolicyObserver:
                     nearClock=dict(sourceEarliest=near['sourceAt'], sourceLatest=near['sourceAt'],
                                    availableAt=near['availableAt']),
                     simulation=True, previousPair=self.previous)
-        effective_vote(vote, self.last_dissent, self.max_age, self.max_skew)
+        effective_vote(vote, self.last_dissent, self.max_age, self.max_skew, stops=self.stops)
         self.previous = {k: vote.get(k) for k in ('action', 'extClock', 'nearClock', 'frameId', 'nearFrameId',
                           'activeCommandId', 'closeCommandId', 'candidateVerifiedOffAt',
                           'nearObservationMode', 'sideObservationMode')}

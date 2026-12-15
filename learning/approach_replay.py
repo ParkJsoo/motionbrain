@@ -6,7 +6,7 @@
 from collections import Counter
 from itertools import pairwise
 
-from learning.dual_view_policy import DispatchObservationExpired, VisualControl, usable
+from learning.dual_view_policy import DispatchObservationExpired, VisualControl, intentional_stop, usable
 from learning.relative_response_policy import OPEN_START_ACTIONS
 
 
@@ -172,7 +172,8 @@ def _feedback(plan, result, admitted, pairs):
         poll(action['request'], start['latest'])
         vote = trace[-1]
         # Earlier recordings did not copy the active context into each poll.
-        if (type(saved['postAckPair']) is not bool or any(saved[k] != v for k, v in vote.items()
+        if (saved.get('unsafeHoldSinceAdmission') is not vote.get('unsafeHoldSinceAdmission')
+                or type(saved['postAckPair']) is not bool or any(saved[k] != v for k, v in vote.items()
                 if k not in ('activeCommandId', 'activeAcknowledgedAt') or k in saved)
                 or vote['postAckPair'] and (row['activeCommandId'] != result['commandId']
                                             or row['activeAcknowledgedAt'] != start['latest'])):
@@ -216,11 +217,15 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
     pairs = {(r['frameId'], r['nearFrameId']): r for r in rows}
     windows = {tuple(w['frames'][-1]): w for w in report['windows']}
     commands, active, dissent = [], {}, {}
+    stops = {} if any('lastUnsafeHold' in row for row in rows) else None
+    cancelled = set()
     previous = None
     unresolved = None
     for i, result in enumerate(actions):
         cid, label = result['commandId'], result['actionLabel']
         state = result['executionState']
+        if label in cancelled:
+            raise ValueError('cancelled_action_reselected')
         if (not cid or cid in active or result['automaticRetry'] is not False or result.get('replayed')
                 or result.get('recoveredAfterReadError')
                 or label not in OPEN_START_ACTIONS):
@@ -246,6 +251,10 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
         previous = _receipt(plan, catalog, result, admitted, previous)
         feedback = _feedback(plan, result, admitted, pairs)
         item.update(previous, **feedback, admissionPairs=frames, disagreements=window['disagreements'])
+        if stops is not None and feedback['cancelConfirmed']:
+            if i+1 < len(actions) and not intentional_stop(result, label, feedback['lastPoll'], active_context=True):
+                raise ValueError('continued_after_stop')
+            cancelled.add(label)
         if (i+1 < len(actions) and not feedback['cancelConfirmed']
                 and (feedback['cancelAttempted'] or previous['controllerState'] != 'completed')):
             raise ValueError('continued_after_stop')
@@ -267,7 +276,10 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
             elif row['modelAction'] != 'hold':
                 raise ValueError('missing_active_features')
         check = dict(row, action=row['modelAction'])
-        effective_vote(check, dissent, plan['maxAge'], plan['maxSkew'])
+        effective_vote(check, dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
+        if stops is not None and (type(row.get('lastUnsafeHold')) not in (float, int)
+                                  or check['lastUnsafeHold'] != row['lastUnsafeHold']):
+            raise ValueError('recorded_hold_changed')
         if check['action'] != row['action'] or dissent != row['lastDissent']:
             raise ValueError('recorded_dissent_changed')
     return commands
