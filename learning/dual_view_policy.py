@@ -372,6 +372,67 @@ def intentional_stop(result, label, last, *, active_context):
             or active_context and action == 'hold' and last['modelReason'] == 'learned_step_observed')
 
 
+def shoulder_drive_limit(request, evidence):
+    """Match MotorControl::percentToSpeed on the verified HTTP preflight."""
+    if (not isinstance(evidence, dict) or evidence.get('verified') is not True
+            or evidence.get('schemaVersion') != 'motionbrain.m4_preflight.v1'
+            or evidence.get('request') != request):
+        raise ValueError('shoulder_drive_limit_unverified')
+    try:
+        receipt = evidence['fullStatusReceipt']
+        speed = receipt['json']['shoulderAngle']['motorDefaultSpeed']
+        if (receipt['status'] == 200 and type(speed) is int and 1 <= speed <= 255
+                and speed * request['percent'] >= 100):
+            return speed * request['percent'] // 100
+    except (KeyError, TypeError):
+        pass
+    raise ValueError('shoulder_drive_limit_unverified')
+
+
+def transition_output(result, label, request, cursor, previous):
+    """Check the executor's selected driver writes before consuming a visual action."""
+    action = result['action']
+    rec = action['record']
+    writes = action['outputLog']['entries']
+    start, end = action['startHostBounds'], action['outputOffHostBounds']
+    bounds = action['outputSequenceBounds']
+    if (result['commandId'] != request['commandId'] or action['request'] != request or result.get('replayed')
+            or not start['clockId'] or start['clockId'] != end['clockId']
+            or not start['latest'] <= end['latest'] or not finite(end['latest'])
+            or bounds['first'] != writes[0]['sequence'] or bounds['last'] != writes[-1]['sequence']
+            or previous and (previous['clock'] != start['clockId'] or previous['last']+1 != bounds['first']
+                             or previous['ordinal']+1 != rec['ordinal'])):
+        raise ValueError('discontinuous_action_output')
+    motor, sign = ACTIONS[label]
+    limit = abs(request['pwm'])
+    if motor == 4:
+        limit = (shoulder_drive_limit(request, result.get('m4PreflightEvidence')) if cursor is not None
+                 else round(255 * request['percent'] / 100))
+    driven = [e for e in writes if e['pwm']]
+    if (not driven or any(e['motor'] != motor or not 0 < sign * e['pwm'] <= limit
+                          or (e['atMs'] - rec['startedAtMs']) % 2**32 >= request['durationMs'] for e in driven)
+            or request['kind'] == 'pulse' and writes[:len(driven)] != driven
+            or writes[-1]['pwm'] != 0):
+        raise ValueError('unverified_action_drive')
+    # The HTTP IdlePose has a verified five-axis cursor. A simulation port
+    # can attest only to the outputs actually emitted by that port.
+    if cursor is not None and (bounds['first'] != cursor+1 or len(writes) < 6
+            or [e['motor'] for e in writes[-5:]] != [1, 2, 3, 4, 5]
+            or any(e['reason'] != 'forced_off' or e['pwm'] for e in writes[-5:])):
+        raise ValueError('unverified_five_axis_stop')
+    last_drive = max(i for i, e in enumerate(writes) if e['pwm'])
+    first_zero = next((e for e in writes[last_drive+1:] if e['motor'] == motor), None)
+    # Only the dedicated close contract considers a timed-out pulse. The
+    # caller still checks the close receipt and forbids ordinary timeouts.
+    close_timeout = label == 'gripper/close' and rec['state'] == 'timed_out'
+    if (not first_zero or (first_zero['atMs'] - rec['startedAtMs']) % 2**32 >
+            request['durationMs'] + int(close_timeout)):
+        raise ValueError('action_cutoff_late')
+    if rec['overrunMs'] and not close_timeout:
+        raise ValueError('action_stop_late')
+    return dict(clock=start['clockId'], last=bounds['last'], ordinal=rec['ordinal'], off=end['latest'])
+
+
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
                 lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
@@ -380,8 +441,11 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     close_id = None
     lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
     cancelled = set()
+    previous = None
     for index in range(max_actions):
         starting_angle, boundary = off_pose()
+        if previous and (not finite(boundary) or boundary < previous['off']):
+            return 'stale_off_confirmation'
         candidate_menu = None
         if on_off_pose is not None:
             candidate_menu = catalog.eligible_at(starting_angle)
@@ -443,6 +507,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
 
         def guard(req):
             nonlocal feedback, admission, final_boundary, candidate_menu
+            if req['kind'] == 'shoulder' and getattr(off_pose, 'cursor', None) is not None:
+                shoulder_drive_limit(req, getattr(executor.port, 'm4_preflight_evidence', None))
             def verify_pose():
                 angle, proved_at = read_start_pose()
                 if catalog.request(label, angle, boot, cid) != req:
@@ -560,10 +626,20 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         known = result['executionState'] == 'known_terminal'
         intentional = known and confirmed and intentional_stop(
             result, label, trace[-1] if trace else None, active_context=on_active is not None)
+        if known and (result['action']['record']['state'] == 'completed' or intentional
+                      or closing and terminal_pick and result['action']['record']['state'] == 'timed_out'):
+            cursor = getattr(off_pose, 'cursor', None)
+            if cursor is not None:
+                gate_timing['transitionOffSequence'] = cursor
+            try:
+                previous = transition_output(result, label, request, cursor, previous)
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                gate_timing['transitionOutputError'] = str(exc) if isinstance(exc, ValueError) else 'missing_evidence'
         if known and closing:
             from learning.relative_response_policy import closed_by_controller
             if (result.get('commandId') != cid or result['action'].get('request') != request
                     or not closed_by_controller(result) or confirmed and not intentional
+                    or 'transitionOutputError' in gate_timing
                     or not terminal_pick and result['action']['record']['state'] == 'timed_out'
                     or any('sideStop' in row for row in trace)):
                 gate_timing['closeTransitionBlocked'] = True
@@ -578,6 +654,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             return 'unowned_or_late_cancel'
         if any('sideStop' in row for row in trace):
             return 'side_stop'
+        if 'transitionOutputError' in gate_timing and not closing:
+            return 'action_output_unverified'
         if closing:
             # The timer reaching the end of a pulse proves output, not grip.
             # The next vote must use this receipt and fresh images after OFF.

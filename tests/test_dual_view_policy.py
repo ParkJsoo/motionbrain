@@ -9,7 +9,7 @@ from PIL import Image
 
 from learning.action_execution import BoundedActionExecutor
 from learning.dual_view_policy import (ACTIONS, Catalog, DualViewPolicy, GripperDispatchGate,
-                                       PoseRejected, VisualControl, run_actions, thumbnail, usable)
+                                       PoseRejected, VisualControl, run_actions, thumbnail, transition_output, usable)
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from unittest.mock import Mock
 
@@ -33,6 +33,79 @@ class VisualPort(FakePort):
 
 
 class DualViewTest(unittest.TestCase):
+    def test_real_shoulder_requires_its_own_default_speed_before_submit_and_after_stop(self):
+        for speed, pwm, expected in ((None, 75, 'not_sent'), (True, 75, 'not_sent'),
+                                     (100, 76, 'action_output_unverified'), (101, 75, 'observe_after_lift'),
+                                     (101, 76, 'action_output_unverified')):
+            with self.subTest(speed=speed, pwm=pwm), tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                class ShoulderPort(VisualPort):
+                    def preflight(self, request):
+                        status = dict(shoulderAngle=dict(motorDefaultSpeed=speed))
+                        self.m4_preflight_evidence = dict(verified=True, request=request,
+                            schemaVersion='motionbrain.m4_preflight.v1', fullStatusReceipt=dict(status=200, json=status))
+                        return super().preflight(request)
+                    def lookup(self, request):
+                        return dict(super().lookup(request), reason='target_reached', targetReached=True)
+                    def outputs(self):
+                        log = super().outputs()
+                        drive, off = log['entries']
+                        log['entries'] = [dict(drive, pwm=pwm)] + [dict(off, sequence=i+1, motor=i) for i in range(1,6)]
+                        return log
+
+                port = ShoulderPort(clock)
+                label = 'shoulder/up'
+                catalog = Catalog({label:dict(command=command(*ACTIONS[label]))})
+                pose = Mock(cursor=0, side_effect=lambda:(210, clock.monotonic()))
+                def latest():
+                    t = clock.monotonic()
+                    return dict(pair(label, t, 2), previousPair=pair(label, t-.01, 1))
+                core = BoundedActionExecutor(Path(tmp)/'commands.db', port, catalog, clock=clock)
+                rows = []
+                try:
+                    outcome = run_actions(VisualControl(latest,.5,.4,clock=clock.monotonic), catalog, core,
+                                          'a'*32, pose, 1, rows.append, sleep=clock.sleep, finish_after=label)
+                finally:
+                    core.close()
+                self.assertEqual(outcome, expected)
+                self.assertEqual(len(port.posts), int(expected != 'not_sent'))
+                if port.posts:
+                    self.assertEqual(0, rows[0]['transitionOffSequence'])
+
+    def test_transition_checks_idle_cursor_five_stops_and_controller_continuity(self):
+        req = dict(command(3, 1), commandId='next', bootId='a'*32)
+        previous = dict(last=15, ordinal=2, clock='host', off=1.)
+        for fault in (None, 'missing_stop', 'wrong_reason', 'cursor', 'ordinal', 'clock', 'deadline',
+                      'restart', 'late_zero', 'late_end'):
+            with self.subTest(fault=fault):
+                entries = [dict(motor=3, sequence=16+i, pwm=pwm, atMs=1000+i, reason='driver_write')
+                           for i, pwm in enumerate((10, 20, 30))]
+                entries.extend(dict(motor=m, sequence=18+m, pwm=0, atMs=1500, reason='forced_off')
+                               for m in range(1, 6))
+                if fault == 'missing_stop':
+                    entries[-1]['motor'] = 4
+                if fault == 'wrong_reason':
+                    entries[-1]['reason'] = 'driver_write'
+                if fault == 'deadline':
+                    entries[2]['atMs'] = 1500
+                if fault == 'restart':
+                    entries[1]['pwm'] = 0
+                if fault == 'late_zero':
+                    for e in entries[-3:]:
+                        e['atMs'] += 1
+                result = dict(commandId='next', action=dict(request=req, outputLog=dict(entries=entries),
+                    record=dict(ordinal=4 if fault == 'ordinal' else 3, startedAtMs=1000,
+                                state='cancelled', overrunMs=int(fault in ('late_end','late_zero'))),
+                    startHostBounds=dict(clockId='host', latest=1.2),
+                    outputOffHostBounds=dict(clockId='other' if fault == 'clock' else 'host', latest=1.8),
+                    outputSequenceBounds=dict(first=16, last=23)))
+                args = result, 'elbow/down', req, 16 if fault == 'cursor' else 15, previous
+                if fault:
+                    with self.assertRaises(ValueError):
+                        transition_output(*args)
+                else:
+                    self.assertEqual(transition_output(*args), dict(last=23, ordinal=3, clock='host', off=1.8))
+
     def test_feedback_expires_while_waiting_for_new_pair(self):
         label = 'wrist/down'
         now = [1.5]
@@ -700,17 +773,23 @@ class DualViewTest(unittest.TestCase):
                     except ValueError as exc:
                         return dict(executionState='not_sent', commandId=cid, reason=str(exc))
                     submitted.append(req['motor'])
-                    entries = [dict(actionOrdinal=1, motor=1, pwm=-30, atMs=1010),
-                               dict(actionOrdinal=1, motor=1, pwm=0, atMs=1500)] if valid_trace else []
+                    ordinal, first = (1, 1) if closing else (2, 3)
+                    entries = [dict(actionOrdinal=ordinal, motor=req['motor'], pwm=-30 if closing else 95,
+                                    atMs=1010, sequence=first),
+                               dict(actionOrdinal=ordinal, motor=req['motor'], pwm=0, atMs=1500,
+                                    sequence=first+1)] if valid_trace else []
                     output = dict(bootId=req['bootId'], evidence='driver_write', dropped=0, entries=entries)
                     rec = {k: v for k, v in req.items() if k != 'pwm'}
-                    rec.update(requestedPwm=req['pwm'], ordinal=1, outputOff=True, targetReached=not closing,
+                    rec.update(requestedPwm=req['pwm'], ordinal=ordinal, outputOff=True, targetReached=not closing,
                                startedAtMs=1000, endedAtMs=1501 if closing else 1500,
                                elapsedMs=501 if closing else 500, overrunMs=int(closing),
                                state='timed_out' if closing else 'completed',
                                reason='deadline_exceeded' if closing else 'target_reached')
                     return dict(executionState='known_terminal', commandId=cid, action=dict(
-                        request=req, outputLog=output, record=rec, outputOffHostBounds=dict(latest=3.)))
+                        request=req, outputLog=output, record=rec,
+                        startHostBounds=dict(clockId='test', latest=clock.monotonic()),
+                        outputOffHostBounds=dict(clockId='test', latest=clock.monotonic()),
+                        outputSequenceBounds=dict(first=first, last=first+1)))
 
                 executor = Mock(confirm=confirm)
                 status = run_actions(VisualControl(latest,.69,.69,clock=clock.monotonic), catalog,
@@ -799,10 +878,22 @@ class DualViewTest(unittest.TestCase):
                 clock = FakeClock()
 
                 class SwitchingPort(VisualPort):
+                    def preflight(self, request):
+                        return self.outputs() if self.posts else super().preflight(request)
+
                     def submit(self, request):
                         self.running_reads = 2
                         self.reads = 0
-                        return super().submit(request)
+                        ack = super().submit(request)
+                        ack['record']['ordinal'] = self.last_record['ordinal'] = len(self.posts)
+                        self.first_sequence = 2*len(self.posts)-1
+                        return ack
+
+                    def outputs(self):
+                        output = super().outputs()
+                        for e in output['entries']:
+                            e['actionOrdinal'] = len(self.posts)
+                        return output
 
                     def cancel(self, request):
                         return dict(super().cancel(request), cancelApplied=owned)

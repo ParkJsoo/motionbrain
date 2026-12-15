@@ -179,6 +179,56 @@ class GazeboTerminalPickTest(unittest.TestCase):
                         for key in ('extClock', 'nearClock'):
                             self.assertGreater(vote[key]['sourceEarliest'], off)
 
+    def test_completed_record_does_not_override_absent_reversed_or_excess_drive(self):
+        original = GazeboActionPort.outputs
+        for motor, pwm, count in ((3, 0, 1), (3, -95, 1), (3, 255, 1), (1, 0, 2), (4, 0, 3), (4, -95, 3)):
+            def changed(port):
+                log = original(port)
+                for entry in log['entries']:
+                    if entry['motor'] == motor and entry['pwm']:
+                        entry['pwm'] = pwm
+                return log
+
+            with self.subTest(motor=motor, pwm=pwm), patch.object(GazeboActionPort, 'outputs', changed):
+                result, port = self.run_policy(ApproachCameraWorld(), plan=self.ordinary_plan())
+                (self.root/'run').rename(self.root/f'motor-{motor}-{pwm}')
+                self.assertEqual('terminal_pick_close_unverified' if motor == 1 else 'action_output_unverified',
+                                 result['outcome'])
+                self.assertEqual(count, port.submit_count)
+                self.assertEqual('completed', result['actions'][-1]['action']['record']['state'])
+                self.assertEqual('unverified_action_drive', result['actions'][-1]['transitionOutputError'])
+
+    def test_zero_shoulder_output_does_not_complete_terminal_lift(self):
+        original = GazeboActionPort.outputs
+        def changed(port):
+            log = original(port)
+            for e in log['entries']:
+                if e['motor'] == 4:
+                    e['pwm'] = 0
+            return log
+        with patch.object(GazeboActionPort, 'outputs', changed):
+            result, port = self.run_policy(TerminalCameraWorld())
+        self.assertEqual(2, port.submit_count)
+        self.assertEqual('action_output_unverified', result['outcome'])
+
+    def test_confirmed_cancel_after_deadline_does_not_enter_close(self):
+        world = ApproachCameraWorld()
+        original_cancel = GazeboActionPort.cancel
+        def delayed(port, request):
+            # Simulate a delayed callback without the normal deadline tick.
+            world.now += 1.
+            return original_cancel(port, request)
+        world.features = lambda: (features(sy=-40, ny=12) if world.speeds[JOINTS[3]]
+                                  else ApproachCameraWorld.features(world))
+        with patch.object(GazeboActionPort, 'cancel', delayed):
+            result, port = self.run_policy(world, plan=self.ordinary_plan())
+        self.assertEqual('action_output_unverified', result['outcome'])
+        self.assertEqual(1, port.submit_count)
+        action, = result['actions']
+        self.assertTrue(action['cancelConfirmed'])
+        self.assertGreater(action['action']['record']['overrunMs'], 0)
+        self.assertEqual('action_cutoff_late', action['transitionOutputError'])
+
     def test_single_camera_failure_ends_ordinary_episode_without_retry_or_later_stage(self):
         for motor, outcome, count in ((3, 'action_cancelled', 1), (1, 'terminal_pick_close_unverified', 2),
                                      (4, 'lift_cancelled', 3)):
