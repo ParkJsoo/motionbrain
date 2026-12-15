@@ -64,6 +64,14 @@ class NativeServiceFixture:
 
 
 class BoundedServiceNativeTest(NativeServiceFixture, unittest.TestCase):
+    def test_pending_stop_keeps_ownership_at_each_pulse_deadline(self):
+        for motor in (1, 2, 3, 5):
+            with self.subTest(motor=motor):
+                _, record, _ = self.run_case(f"dual-{motor}-stop-at-deadline", enabled="dual")
+                self.assertEqual((record["state"], record["reason"]), ("cancelled", "operator_override"))
+                self.assertEqual(record["elapsedMs"], 100)
+                self.assertTrue(record["outputOff"])
+
     def test_dual_timer_cuts_pwm_without_control_loop_and_owns_stop_reason(self):
         for motor in range(1, 6):
             for cause in ("deadline", "stalled", "manual", "cancel"):

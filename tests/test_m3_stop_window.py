@@ -58,6 +58,24 @@ class M3WindowTest(NativeServiceFixture, unittest.TestCase):
                 first_off = next(e for e in entries if not e['pwm'])
                 self.assertEqual((first_off['motor'], first_off['atMs'] - rec['startedAtMs']), (3, 540))
 
+    def test_ordinary_pulse_cannot_complete_through_stop_or_safety_change(self):
+        for case, end, state, reason in (
+                ('normal', 550, 'completed', 'duration_elapsed'),
+                ('light', 550, 'completed', 'duration_elapsed'),
+                ('cost', 551, 'timed_out', 'deadline_exceeded'),
+                ('stop', 550, 'cancelled', 'operator_override'),
+                ('late-stop', 551, 'cancelled', 'operator_override'),
+                ('manual', 550, 'cancelled', 'operator_override'),
+                ('fault', 550, 'cancelled', 'state_changed')):
+            with self.subTest(case=case):
+                _, rec, ring = self.sample('edge-' + case, 'dual')
+                self.assertEqual((rec['state'], rec['reason'], rec['elapsedMs']), (state, reason, end))
+                entries = selected_output_window(ring, rec, 5, 0)['entries']
+                stops = [e for e in entries if not e['pwm']]
+                self.assertEqual([e['motor'] for e in stops], [3, 1, 2, 3, 4, 5])
+                self.assertEqual(stops[0]['atMs'] - rec['startedAtMs'], 550)
+                self.assertEqual(entries[-6:], stops)
+
     def test_no_success_after_intervention_or_lost_stop(self):
         for case in ('cancel','pending','manual','deadman','fault','stall','unknown'):
             with self.subTest(case=case):

@@ -4,7 +4,7 @@
 #include "control/wrist_stage_trace.h"
 #include <esp_system.h>
 #include "control/command.h"
-#if MOTIONBRAIN_WRIST_FINISH_PROBE || MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "control/command_bus.h"
 extern CommandBus commandBus;
 #endif
@@ -180,17 +180,19 @@ bool cancelTarget(const bounded::Record& target) {
   return target.state == bounded::State::Cancelled && target.reason == bounded::Reason::Cancelled && target.outputOff;
 }
 #endif
-#if MOTIONBRAIN_WRIST_FINISH_PROBE
-static bool wristDue(uint32_t now) {
+#if MOTIONBRAIN_DUAL_VIEW_TIMER && !MOTIONBRAIN_M3_STOP_WINDOW
+static bool pulseDue(uint32_t now) {
   if (!active()) return false;
   const auto* r = core->registry().at(core->activeOrdinal() - 1);
-  return r && r->state == bounded::State::Running &&
+  return r && r->state == bounded::State::Running && r->request.kind == bounded::Kind::Pulse &&
          now - r->startedAtMs >= r->request.durationMs;
 }
+#endif
 
+#if MOTIONBRAIN_WRIST_FINISH_PROBE
 void finishWristIfDue() {
   // 메인 루프 전용. 만료 전에는 제어 생존 시간도 갱신하지 않는다.
-  if (wristDue(millis())) tick();
+  if (pulseDue(millis())) tick();
 }
 #endif
 void tick() {
@@ -206,10 +208,11 @@ void tick() {
     core->cancel(millis(), bounded::Reason::OperatorOverride);
   else
     core->tick(millis());
-#elif MOTIONBRAIN_WRIST_FINISH_PROBE
+#elif MOTIONBRAIN_DUAL_VIEW_TIMER
   const uint32_t now = millis();
-  // 추가 확인 지점과 기존 tick 모두에서 이미 알려진 개입·차단을 정상 종료로 기록하지 않는다.
-  const bool due = wristDue(now);
+  // 펄스 기한과 겹친 개입·차단을 정상 종료로 기록하지 않는다.
+  // 정지 후 실제 시각과 초과 시간은 기존 finish()에서 그대로 계산한다.
+  const bool due = pulseDue(now);
   if (due && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
     core->cancel(now, bounded::Reason::OperatorOverride);
   else if (due && !port.allowed())

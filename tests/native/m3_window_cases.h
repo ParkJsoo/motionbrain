@@ -39,6 +39,26 @@ static void m3WindowCase(const char* scenario) {
   if (is("cancel")) {
     nowMs = start + cutoff - 1;
     assert(BoundedActions::cancelTarget(*a.record));
+  } else if (!strncmp(scenario, "edge-", 5)) {
+    nowMs = start + cutoff;
+    if (is("edge-fault")) safetyGate.allowed = false;
+    if (is("edge-manual")) teleopAdapter.active = true;
+    if (is("edge-stop") || is("edge-light") || is("edge-late-stop")) {
+      Command command;
+      command.type = is("edge-light") ? CommandType::LIGHT_ON : CommandType::STOP;
+      assert(commandBus.enqueue(command));
+    }
+    if (is("edge-cost")) m3PostStopDelay = 1;
+    if (is("edge-late-stop")) {
+      timer.callback(nullptr);
+      ++nowMs;
+    }
+    // HTTP 취소 확인 중에도 이미 도달한 기한과 기존 개입이 우선한다.
+    assert(!BoundedActions::cancelTarget(*a.record));
+    const auto stopped = writes;
+    timer.callback(nullptr);
+    motorControl.update();
+    assert(writes == stopped && !duties[2]);
   } else if (is("service") || is("service-late") || is("service-manual")) {
     // 차단 경계에서는 타이머 콜백보다 제어 루프의 기한 검사가 먼저 실행된다.
     nowMs = start + cutoff - 1;

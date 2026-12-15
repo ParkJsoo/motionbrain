@@ -292,6 +292,8 @@ static void wristTimer(uint32_t duration, bool late, bool stalled) {
 static void dual(uint8_t motor, const char* cause) {
   auto r = request("dual");
   r.motor=motor;
+  const bool stopAtDeadline = !strcmp(cause,"stop-at-deadline");
+  if (stopAtDeadline && motor == 1) r.pwm = -25;
   if (motor==4) { r.kind=bounded::Kind::Shoulder; r.pwm=0; r.percent=75; r.targetDegrees=45; }
   const bool stalled=!strcmp(cause,"stalled");
   if (stalled) r.durationMs=500;
@@ -301,7 +303,14 @@ static void dual(uint8_t motor, const char* cause) {
   // Driver output, no renewal of the bounded executor's control lease.
   motorControl.update();
   assert(duties[motor-1]>0);
-  if (!strcmp(cause,"manual") || !strcmp(cause,"cancel")) {
+  if (stopAtDeadline) {
+    nowMs = r.durationMs;
+    Command stop;
+    stop.type = CommandType::STOP;
+    assert(commandBus.enqueue(stop));
+    BoundedActions::tick();
+    assert(!duties[motor-1] && commandBus.hasPendingControlCommand());
+  } else if (!strcmp(cause,"manual") || !strcmp(cause,"cancel")) {
     if (!strcmp(cause,"manual")) BoundedActions::beforeLegacyCommand(CommandType::STOP);
     else assert(BoundedActions::cancelTarget(*accepted.record));
   } else {

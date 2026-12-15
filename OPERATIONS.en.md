@@ -32,6 +32,8 @@ The [bench build](platformio.ini) requires a disconnected motor supply. It start
 
 Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases with a simulated clock](tests/test_m3_stop_window.py). This test runs without connecting to the device.
 
+At a pulse deadline, the ordinary dual-view timer records pending control commands or manual intervention as `cancelled/operator_override` and loss of motion clearance as `cancelled/state_changed`. Cancellations retain the actual end time and any overrun. A pending light command alone leaves the outcome unchanged. This change was verified with a simulated clock. The hardware results above predate the change.
+
 ## Choose an entry point
 
 | Task | Guide |

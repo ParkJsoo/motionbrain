@@ -32,6 +32,8 @@
 
 `python3 -m unittest tests.test_m3_stop_window`로 [가상 시계의 경계 조건](tests/test_m3_stop_window.py)을 검사한다. 이 검사는 장치에 연결하지 않는다.
 
+일반 양안 타이머에서 펄스 기한에 이미 대기 중인 제어 명령이나 수동 개입은 `cancelled/operator_override`, 구동 허용 해제는 `cancelled/state_changed`로 기록한다. 취소된 경우에도 실제 종료 시각과 기한 초과량을 남긴다. 조명 명령만 대기하면 기존 판정을 유지한다. 이 변경은 가상 시계에서 검증했으며 위 실물 기록은 변경 전 결과다.
+
 ## 목적별 시작점
 
 | 하려는 일 | 안내 |

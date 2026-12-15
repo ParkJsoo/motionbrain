@@ -63,7 +63,8 @@ class WristFinishProbeTest(WristProbeFixture, unittest.TestCase):
                     self.assertEqual(old, new)
                     self.assertEqual(new['terminalMs'], 549)
                 if case == 'regular-fault':
-                    self.assertEqual(old['terminal'], 'completed')
+                    self.assertEqual((old['terminal'], old['reason'], old['validPulse']),
+                                     ('cancelled', 'state_changed', False))
 
     def test_stop_first_recognized_after_checkpoint_is_still_honored(self):
         for v, state in zip(self.variants, ('cancelled', 'completed')):
