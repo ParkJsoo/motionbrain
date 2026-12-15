@@ -53,18 +53,22 @@ class PostcloseProposer:
         for stage, action in zip(STAGES, LABELS):
             mask = stages == ('held_lift' if stage == 'lift' else stage)
             _require(set(labels[mask]) == {action, 'advance'}, 'incomplete_stage_bank')
-            self.stages[stage] = images[mask], labels[mask]
+            self.stages[stage] = images[mask], labels[mask], np.flatnonzero(mask)
 
     def vote(self, stage, side, near, *, view_id, configuration_sha256):
         _require(view_id == LEGACY_SIDE_VIEW and self.configuration == configuration_sha256
                  and side.size == (1920, 1080) and near.size == (320, 240), 'stage_view_mismatch')
-        images, labels = self.stages[stage]
+        images, labels, source_rows = self.stages[stage]
         query = np.concatenate([thumbnail(image).ravel() for image in (side, near)])
         distances = np.mean((images-query)**2, axis=1)
-        closest = set(labels[distances == distances.min()])
+        best = distances.min()
+        matches = distances == best
+        closest = set(labels[matches])
         proposal = str(next(iter(closest))) if len(closest) == 1 else 'ambiguous'
         label = proposal if proposal in ACTIONS else 'hold'
-        return dict(stage=stage, bankSha256=self.sha256, nearestMse=float(distances.min()),
+        # Keep original zero-based bank indices, including every tied source.
+        return dict(stage=stage, bankSha256=self.sha256, nearestMse=float(best),
+                    nearestBankRows=source_rows[matches].tolist(),
                     proposal=proposal, action=label, modelAction=label, policyAction=label)
 
 
@@ -77,12 +81,15 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
     x, y, w, h = box
     obj = dict(bbox=list(box), center=[x+w/2, y+h/2], bottom=y+h, upright=h >= 2*w)
     row = {k: sample[k] for k in (*CLOCKS, 'frameId', 'nearFrameId', 'decidedAt')}
-    for key in ('stage', 'bankSha256', 'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId',
+    for key in ('stage', 'bankSha256', 'proposal', 'nearestMse',
+                'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId',
                 'candidateVerifiedOffAt', 'eligibleActions',
                 'nearObservationMode', 'sideObservationMode', 'lastDissent', 'previousCommandId',
                 'policyAction', 'modelAction', 'action'):
         if key in sample:
             row[key] = sample[key]
+    if 'nearestBankRows' in sample:
+        row['nearestBankRows'] = list(sample['nearestBankRows'])
     _require(isinstance(near_jpeg, bytes) and near_jpeg.startswith(b'\xff\xd8')
              and near_jpeg.endswith(b'\xff\xd9'), 'near_source_missing')
     row.update(schema=SCHEMA, viewId=view_id, referenceHeight=reference_height,
@@ -271,7 +278,7 @@ def _votes(rows, label, after, now, eligible):
         and row.get('eligibleActions') == eligible
         and isinstance(row.get('lastDissent'), dict) and finite(row['lastDissent'].get(label, 0))
         and 0 <= row['lastDissent'].get(label, 0) <= oldest
-        and row['policyAction'] == row['modelAction'] == row['action'] == label
+        and row.get('proposal', label) == row['policyAction'] == row['modelAction'] == row['action'] == label
         for row in rows[-2:]), 'fresh_agreeing_model_votes_required')
 
 

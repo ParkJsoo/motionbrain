@@ -120,12 +120,46 @@ class PostcloseTests(unittest.TestCase):
                                  Image.new('RGB',(320,240),color), view_id=cycle.LEGACY_SIDE_VIEW,
                                  configuration_sha256=config)
 
-        self.assertEqual(vote('black')['action'], 'shoulder/down')
-        self.assertEqual(vote('white')['action'], 'hold')
+        move, stop = vote('black'), vote('white')
+        self.assertEqual((move['action'], move['nearestBankRows']), ('shoulder/down', [4]))
+        self.assertEqual((stop['proposal'], stop['action'], stop['nearestBankRows']), ('advance', 'hold', [5]))
         with self.assertRaises(ValueError):
             vote('black','b'*64)
         with self.assertRaises(ValueError):
             cycle.PostcloseProposer(raw, 'd'*64, 'a'*64)
+
+    def test_bank_source_indices_cover_all_ties_even_on_conflicting_labels(self):
+        stages = ['approach', *cycle.STAGES, 'lower', 'lower', *cycle.STAGES]
+        phases = ['held_lift' if s == 'lift' else s for s in stages]
+        labels = ['wrist/down', *cycle.LABELS, 'shoulder/down', 'advance', *(['advance'] * 5)]
+        images = np.ones((len(labels), 4608), dtype=np.float32)
+        images[[0, 3, 6]] = 0.
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                if conflict:
+                    images[7] = 0.
+                data = io.BytesIO()
+                np.savez(data, stages=phases, labels=labels, features=images)
+                raw = data.getvalue()
+                sha = hashlib.sha256(raw).hexdigest()
+                proposer = cycle.PostcloseProposer(raw, sha, 'a'*64)
+                vote = proposer.vote('lower', Image.new('RGB', (1920, 1080)), Image.new('RGB', (320, 240)),
+                                     view_id=cycle.LEGACY_SIDE_VIEW, configuration_sha256='a'*64)
+                self.assertEqual((vote['bankSha256'], vote['nearestMse']), (sha, 0.))
+                self.assertEqual(vote['nearestBankRows'], [3, 6, 7] if conflict else [3, 6])
+                self.assertEqual(vote['proposal'], 'ambiguous' if conflict else 'shoulder/down')
+                self.assertEqual(vote['action'], 'hold' if conflict else 'shoulder/down')
+
+    def test_replay_cannot_substitute_motion_for_an_explicit_stage_end(self):
+        row = self.steps[2]['pairs'][-2]
+        row['proposal'] = 'gripper/open'
+        self.assertEqual(self.run_history(3)['action'], 'gripper/open')
+        for proposal in ('advance', 'ambiguous', 'shoulder/down', None):
+            with self.subTest(proposal=proposal):
+                row['proposal'] = proposal
+                result = self.run_history()
+                self.assertEqual((result['stage'], result['action'], result['complete']),
+                                 ('release', 'hold', False))
 
     def test_every_prefix_and_final_hold(self):
         for i, label in enumerate(cycle.LABELS):
@@ -201,8 +235,12 @@ class PostcloseTests(unittest.TestCase):
             cv2.rectangle(image,(x-5,20),(x+5,95),(30,30,30),-1)
         cv2.rectangle(image,(140,80),(179,120),(100,20,240),-1)
         raw = cv2.imencode('.jpg',image)[1].tobytes()
-        sample_row = dict(self.steps[0]['pairs'][0], fault=True)
+        sample_row = dict(self.steps[0]['pairs'][0], fault=True, proposal='ambiguous',
+                          nearestMse=.005, nearestBankRows=[9, 16])
         pair = cycle.prism_pair(rgb,raw,180,cycle.LEGACY_SIDE_VIEW,sample_row)
+        sample_row['nearestBankRows'].clear()
+        self.assertEqual((pair['proposal'], pair['nearestMse'], pair['nearestBankRows']),
+                         ('ambiguous', .005, [9, 16]))
         self.assertTrue(pair['fault'])
         self.assertEqual(pair['nearSha256'],hashlib.sha256(raw).hexdigest())
         self.assertEqual(pair['external']['object']['bottom'],830)
