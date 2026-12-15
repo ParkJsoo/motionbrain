@@ -79,6 +79,28 @@ python3 tools/run_dual_view_policy.py --plan "$SESSION/plan.json" --replay-comma
 
 일반 접근에 한정한다. 마지막 미전송·결과 불명은 원래 사유를 남기고 종료 상태를 추정하지 않는다. 읽기 오류 후 복구한 취소, 별도 측면 감시 중단이나 다른 단계가 섞인 실행은 이 대조의 지원 범위 밖이다. 로그에 없는 동작이나 개별 조회의 임의 삭제를 모두 알아낼 수는 없다. 수집 당시 별도 보관한 원본 해시와 출력된 계획·판단·명령 파일의 SHA-256을 대조한다. 원본 영상의 검출 정확도, 실제 이동량과 집기 성공은 이 기록만으로 확인할 수 없다.
 
+### 접근 세션과 평가 회차의 대조
+
+[접근 원장 대조 도구](../tools/audit_pick_approaches.py)는 감독 실행 폴더의 `end.json`과 단일 `capture/<세션 ID>/` 안의 `plan.json`, `decisions.jsonl`, `actions.jsonl`을 함께 읽는다. 기존 접근 재생에 더해 종료 사유, 전송 건수 또는 마지막 명령, 출력 순번과 취소 여부를 대조한다. 입력은 로컬에 보관하고 장치에 연결하지 않는다.
+
+```bash
+python3 tools/audit_pick_approaches.py --live "$LIVE_A" --live "$LIVE_B"
+python3 tools/audit_pick_approaches.py --policy-plan "$PLAN"
+python3 tools/audit_pick_approaches.py --registration "$REGISTRATION" \
+  --registration-sha256 "$SAVED_SHA256" --attempts "$ATTEMPTS"
+```
+
+2026년 12월 10일의 개발 세션 5개에서 132쌍과 명령 8건을 대조했다. 제어기 종료는 완료 2건·취소 5건·시간 초과 1건이었다. 감독 실행은 횟수 한도 3개·취소 미확인 1개·장치 중단 1개였다. 한 세션에서 명령 4건이 모두 취소됐어도 한도까지 실행해 종료 코드는 0이었다. 호스트가 방어 취소 후 정지를 보고해도 제어기 취소 적용을 확인하지 못했다면 `firstCancellation.confirmed`는 거짓이다. 보류의 경우 로그에서 가능한 정지 영상 쌍을 찾을 수 있을 뿐, 호스트가 마지막에 실제로 읽은 쌍은 확정할 수 없다.
+
+고정 평가의 접근 부분을 대조하려면 다음 JSON 입력을 사용한다.
+
+1. 촬영 전 `--policy-plan`으로 접근 정책과 실행 설정의 `policySha256`을 계산한다. 명령 예산·카메라 구도·유선 여부는 포함하고, 연결 주소와 부팅 ID·저장 경로·회차 표식은 제외한다.
+2. 등록 파일에는 이 해시와 지원 조건·성공 기준 파일의 `conditionsSha256`, `criteriaSha256`, 개발 그룹 배열 `development`, 회차 배열 `slots`를 넣는다. 각 그룹에는 `placementId`, `originEpisodeId`, `splitGroupId`가 필요하다. 각 회차는 여기에 `trialId`를 더해 `01`부터 `10`까지 순서대로 등록한다. 같은 배치의 파생 자료는 한 그룹으로 묶고 개발 그룹과 겹치지 않게 한다. 같은 원 에피소드는 두 번 세지 않는다.
+3. 등록 파일 원본의 SHA-256을 따로 보존한다. 촬영 계획의 `pickTrial`에는 해당 회차 네 필드와 `registrationSha256`, 1부터 시작하는 정수 `sessionIndex`를 넣는다. 과거 계획에 회차를 사후 부여하지 않는다.
+4. 시도 목록은 `01`부터 순서대로 배열로 남긴다. `trialId`와 `status`를 기록한다. `observed`에는 개입 여부 `intervention`과 순서대로 나열한 `sessions`가 필요하다. 각 세션은 감독 폴더 경로 `live`와 `--live` 결과의 `evidence`에서 확인한 `sourceSha256`을 담는다. `not_started`와 `missing`에는 사유 `reason`을 넣는다. 아직 기록하지 않은 뒷 회차는 `pending`으로 남는다.
+
+첫 접근 종료 뒤 추가 세션은 같은 회차에 보존한다. 검증한 비영 출력이 있는 회차와 출력 불명 회차는 겹칠 수 있다. 개입 신고가 없어도 제어기에서 `operator_override`가 확인된 회차는 `unreportedOverrides`에 남는다. 이 도구는 입력한 식별자와 해시를 대조한다. 등록 시각, 빠진 자료의 존재, 원본 영상의 파생 관계, 실제 개입 유무, 물체의 최종 상태는 별도 확인이 필요하다. 접근 기록만으로 전체 주기 성공과 평가 완료를 입증할 수 없어 `fullCycleSuccesses`는 `null`, `evaluationComplete`는 `false`다.
+
 ### 닫기 뒤 들기를 보류한 이유
 
 [고정 구도 재생](../learning/postclose_cycle.py)의 `assess_window`는 집게 위 카메라에서 물체가 양턱 사이에 보이고 양쪽 턱과 세로로 충분히 겹치는지 먼저 검사한다. 이 조건에 미달하면 `postclose_visibility_failed`로 보류한다. 통과한 경우 턱 간격이 물체의 가시폭보다 20px 넘게 넓으면 `postclose_gap_too_wide`로 보류한다. 두 경우 모두 `failedPair.frames`에 처음 실패한 외부·집게 영상 ID를 남기고 간격 초과일 때만 폭 차이와 한도를 기록한다.
