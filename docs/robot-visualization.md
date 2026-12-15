@@ -81,6 +81,12 @@ docker compose -f tools/visualization/compose.yaml \
 추가한다. 이 옵션은 새 장치 요청이나 구동 명령 없이 저장 기록을 읽는다.
 `FRESH`는 원본 관측의 시간 예산 내 표시이며, 수집 종료·지연 뒤에는
 `STALE`로 바뀐다. 호스트 부팅·수집 세션이 다른 기록은 live로 추종하지 않는다.
+마지막 명령의 제어기 종료 상태와 호스트 취소 확인은 따로 표시한다.
+취소를 요청한 뒤 제어기가 이미 완료된 동작을 보고하면 `completed`와
+`unconfirmed`가 함께 나타난다. 취소 시도 기록이 없으면 `not_recorded`,
+해당 필드가 없는 이전 스냅샷은 `unavailable`이다. 같은 값은
+`/motionbrain/policy_trace_status`의 `commandId`, `controllerState`,
+`hostCancelStatus`로 확인할 수 있다. 진단 수준은 표시 자료의 유효 상태를 나타낸다.
 화면의 팔 모델 자세는 여전히 표시용 가정이며, 관측 좌표를 실제 3D 위치나
 mm 단위 여유로 환산하지 않는다.
 

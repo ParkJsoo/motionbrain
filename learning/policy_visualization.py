@@ -104,9 +104,14 @@ class PolicyTrace:
         from learning.runner import KNOWN_TERMINAL
 
         command_id = result['commandId']
+        attempted = result.get('cancelAttempted', False)
+        confirmed = result.get('cancelConfirmed', False)
+        if type(attempted) is not bool or type(confirmed) is not bool or (confirmed and not attempted):
+            raise ValueError('invalid_cancel_flags')
         summary = dict(commandId=command_id, label=result.get('actionLabel'),
                        executionState=result['executionState'], reason=result.get('reason'),
                        dispatchAttempted=result.get('dispatchAttempted'),
+                       hostCancelStatus='unconfirmed' if attempted else 'not_recorded',
                        outcomeStatus='unverified', beforeCount=0, afterCount=0)
         action = result.get('action')
         if result['executionState'] != 'known_terminal' or not isinstance(action, dict):
@@ -117,6 +122,10 @@ class PolicyTrace:
         record = checked_record(action['record'], request)
         if record['state'] not in KNOWN_TERMINAL or record['outputOff'] is not True:
             raise ValueError('action_off_not_verified')
+        # A fallback cancel can report OFF even when the original outcome is
+        # unknown. Only a matching terminal cancellation confirms this request.
+        if confirmed and record['state'] == record['reason'] == 'cancelled':
+            summary['hostCancelStatus'] = 'confirmed'
         registered = self.plan['profiles'][result['actionLabel']]['command']
         if any(request[key] != value for key, value in registered.items()):
             raise ValueError('action_profile_mismatch')

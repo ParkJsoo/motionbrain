@@ -31,6 +31,7 @@ class PolicyTracePublisher(Node):
         details = []
         state = 'unavailable'
         snapshot = {}
+        command_status = {}
         try:
             snapshot = json.loads(self.path.read_bytes())
             state = display_state(snapshot, time.time())
@@ -49,8 +50,12 @@ class PolicyTracePublisher(Node):
                 details.append('Observation expired')
             if snapshot['commands']:
                 action = snapshot['commands'][-1]
+                command_status = dict(commandId=action['commandId'],
+                                      controllerState=action.get('terminal', {}).get('state', 'unknown'),
+                                      hostCancelStatus=action.get('hostCancelStatus', 'unavailable'))
                 details.extend([f'RECORDED {action["label"]}  {action["commandId"]}',
-                                f'{action["executionState"]}  {action.get("terminal", {}).get("state", "unknown")}',
+                                f'{action["executionState"]}  controller {command_status["controllerState"]}',
+                                f'Host cancel {command_status["hostCancelStatus"]}',
                                 f'Outcome {action["outcomeStatus"]}  pairs {action["beforeCount"]}/{action["afterCount"]}'])
                 for key, label in [('predictedDelta', 'Predicted change'), ('measuredDelta', 'Measured change'),
                                    ('absoluteError', 'Absolute error')]:
@@ -60,6 +65,7 @@ class PolicyTracePublisher(Node):
             details.append('Robot model pose is illustrative; full live joint pose is unmeasured')
         except (OSError, ValueError, KeyError, TypeError) as exc:
             state = 'unavailable'
+            command_status = {}
             details = ['UNAVAILABLE', type(exc).__name__ + ': ' + str(exc)]
         stamp = self.get_clock().now().to_msg()
         clear = Marker()
@@ -94,6 +100,7 @@ class PolicyTracePublisher(Node):
         diagnostic.message = state
         diagnostic.values = [KeyValue(key=key, value=str(snapshot.get(key))) for key in
                              ('mode', 'sessionId', 'planSha256', 'modelSha256', 'sourceNow', 'observationAgeSeconds')]
+        diagnostic.values.extend(KeyValue(key=key, value=str(value)) for key, value in command_status.items())
         self.diagnostics.publish(DiagnosticArray(header=marker.header, status=[diagnostic]))
 
 

@@ -54,6 +54,32 @@ class PolicyVisualizationTest(unittest.TestCase):
         self.assertEqual(6., command['measuredDelta']['sy'])
         self.assertEqual(0., command['absoluteError']['sy'])
 
+    def test_controller_completion_does_not_confirm_a_late_host_cancel(self):
+        self.assertEqual('not_recorded', self.snapshot()['commands'][0]['hostCancelStatus'])
+        self.result.update(cancelAttempted=True, cancelConfirmed=False)
+        self.result['action']['record'].update(state='completed', reason='duration_elapsed',
+                                               endedAtMs=650, elapsedMs=550, overrunMs=0)
+        self.write()
+        command = self.snapshot()['commands'][0]
+        self.assertEqual('completed', command['terminal']['state'])
+        self.assertEqual('unconfirmed', command['hostCancelStatus'])
+        self.assertEqual('observed_after_off', command['outcomeStatus'])
+
+    def test_host_cancel_requires_both_confirmation_and_matching_terminal(self):
+        self.result.update(cancelAttempted=True, cancelConfirmed=True)
+        for reason, expected in [('operator_override', 'unconfirmed'), ('cancelled', 'confirmed')]:
+            self.result['action']['record'].update(state='cancelled', reason=reason)
+            self.write()
+            self.assertEqual(expected, self.snapshot()['commands'][0]['hostCancelStatus'])
+        self.result.update(executionState='outcome_unknown', action=None)
+        self.write()
+        self.assertEqual('unconfirmed', self.snapshot()['commands'][0]['hostCancelStatus'])
+        for attempted in (False, 1):
+            self.result.update(cancelAttempted=attempted)
+            self.write()
+            with self.assertRaisesRegex(ValueError, 'invalid_cancel_flags'):
+                self.snapshot()
+
     def test_delayed_or_reused_post_off_observation_cannot_complete_outcome(self):
         self.decisions[-1]['nearFrameId'] = self.decisions[-2]['nearFrameId']
         self.write()
