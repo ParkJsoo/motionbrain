@@ -385,6 +385,54 @@ class AccountingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'unregistered_action'):
             self.check()
 
+    def test_partial_host_feedback_does_not_resolve_an_unknown_trial(self):
+        del self.event['action']
+        self.event.update(executionState='outcome_unknown', reason='TransientDeviceReadError',
+                          cancelAttempted=True, cancelConfirmed=True)
+        self.end.update(outcome='outcome_unknown', executionState='outcome_unknown', exitCode=1,
+                        cancelAttempted=True, cancelConfirmed=True)
+        self.save()
+        batch = self.batch(self.attempt())
+        session, = batch['evidence']
+        self.assertEqual(session['commands'][0]['hostFeedback']['observedPairs'], 2)
+        self.assertTrue(session['firstCancellation']['hostReportedConfirmed'])
+        self.assertFalse(session['firstCancellation']['confirmed'])
+        self.assertEqual(session['firstCancellation']['reason'], 'TransientDeviceReadError')
+        self.assertEqual(batch['statusCounts'], {'observed': 1, 'pending': 9})
+        self.assertEqual((batch['trialsWithUnknownOutput'], batch['trialsWithOutput']), (1, 0))
+        self.assertIsNone(batch['trials'][0]['nonzeroOutput'])
+        self.assertEqual(batch['trials'][0]['firstStop']['reason'], 'TransientDeviceReadError')
+        self.assertFalse(batch['evaluationComplete'])
+
+    def test_camera_stop_preserves_previous_polls_and_separates_cancel_from_read_error(self):
+        self.rows, self.event = self.fixture.recording(track_stops=True)
+        action = self.event.pop('action')
+        now, sample = 1.28, self.rows[1]
+        trace = []
+        poll = runner.VisualControl(lambda: sample, .69, .69, clock=lambda: now).feedback(
+            self.fixture.label, .5, trace)
+        for now, sample in ((1.31, self.rows[1]), (1.5, self.rows[2]), (1.55, self.rows[2]),
+                            (1.7, dict(fault=True, action='hold'))):
+            poll(action['request'], 1.3)
+        self.event.update(executionState='outcome_unknown', reason='TimeoutError', motionFeedback=trace,
+                          observedRunningPairs=1, cancelAttempted=True, cancelConfirmed=False)
+        self.end.update(outcome='outcome_unknown', executionState='outcome_unknown', exitCode=1,
+                        cancelAttempted=True, cancelConfirmed=False)
+        self.save()
+        batch = self.batch(self.attempt())
+        session, = batch['evidence']
+        votes = session['commands'][0]['hostFeedback']
+        self.assertEqual((votes['polls'], votes['observedPairs']), (4, 1))
+        self.assertEqual(votes['lastPoll']['frames'], [None, None])
+        self.assertEqual(session['firstCancellation']['reason'], 'observation_expired_or_camera_stopped')
+        self.assertEqual(batch['trials'][0]['firstStop']['reason'], 'TimeoutError')
+        self.assertEqual(batch['trialsWithUnknownOutput'], 1)
+        for change in (dict(frames=['side:3', None]), dict(decision='continue'), dict(postAckPair=True)):
+            self.event['motionFeedback'] = [*trace[:-1], dict(trace[-1], **change)]
+            self.save()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check()
+
     def test_reject_end_mismatch_or_changed_source(self):
         original = deepcopy(self.end)
         for edit in (dict(outcome='device_stopped'),dict(commandId='other'),dict(ownedNonzeroEvents=True),

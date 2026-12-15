@@ -159,11 +159,116 @@ class RecordedCommandsTest(unittest.TestCase):
     def test_unknown_after_ack_does_not_infer_a_terminal_state(self):
         rows, result = self.recording()
         del result['action']
-        result.update(executionState='outcome_unknown', reason='TimeoutError')
+        # A defensive cancellation after the last poll may itself have a reply.
+        self.plan['ackAlignedGripperCapture'] = True
+        result.update(executionState='outcome_unknown', reason='TimeoutError',
+                      cancelAttempted=True, cancelConfirmed=True, gripperPauseConfirmedAt=1.27,
+                      alignedPoseAdmissions=[result['admissionPairs']],
+                      gripperReleaseAfterAckAt=1.305)
         item, = self.replay(rows, result)
         self.assertFalse(item['feedbackVerified'])
+        for key in ('controllerState', 'firstPostAck', 'nonzeroOutput', 'off', 'cancelConfirmed'):
+            self.assertNotIn(key, item)
+        votes = item['hostFeedback']
+        self.assertEqual(votes['admissionPairs'], result['admissionPairs'])
+        self.assertEqual((votes['polls'], votes['observedPairs']), (4, 2))
+        self.assertEqual(votes['firstPostAck'], result['motionFeedback'][1])
+        self.assertEqual(votes['lastPoll']['decision'], 'continue')
+        self.assertNotIn('cancelConfirmed', votes)
+
+    def test_unknown_replays_only_observed_polls_including_expiry(self):
+        rows, result = self.recording(expired=True, track_stops=True)
+        del result['action']
+        result.update(executionState='outcome_unknown', reason='TimeoutError')
+        item, = self.replay(rows, result)
+        votes = item['hostFeedback']
+        self.assertEqual((votes['polls'], votes['observedPairs']), (1, 0))
+        self.assertIsNone(votes['firstPostAck'])
+        self.assertEqual(votes['lastPoll']['decision'], 'cancel')
+        for edit in (dict(cancelAttempted=False), dict(cancelHostBounds=dict(clockId='host',earliest=1.,latest=1.1)),
+                     dict(cancelHostBounds=dict(clockId='host',earliest=2.,latest=1.9))):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                self.replay(rows, dict(result, **edit))
+
+    def test_host_only_rejects_a_cancel_reply_for_another_command(self):
+        rows, result = self.recording()
+        reply = result.pop('action')['record']
+        result.update(executionState='outcome_unknown', reason='TimeoutError',
+                      cancelAttempted=True, cancelConfirmed=True, cancelRecord=reply)
+        item, = self.replay(rows, result)
         self.assertNotIn('controllerState', item)
-        self.assertNotIn('firstPostAck', item)
+        reply['commandId'] = 'foreign'
+        with self.assertRaisesRegex(ValueError, 'action_record_mismatch'):
+            self.replay(rows, result)
+
+    def test_host_only_requires_consistent_aligned_capture_and_overlapping_pose(self):
+        self.plan.update(ackAlignedGripperCapture=True, overlapPoseWithCapture=True, minDispatchVisualReserve=.4)
+        rows, result = self.recording()
+        del result['action']
+        result['startPoseChecks'][-1].update(queryStartedAt=1.23)
+        result.update(executionState='outcome_unknown', reason='TimeoutError', gripperPausedAt=1.25,
+                      gripperPauseConfirmedAt=1.28, gripperReleaseAfterAckAt=1.305,
+                      alignedPoseAdmissions=[result['admissionPairs']], dispatchVisualRemainingMs=620.)
+        item, = self.replay(rows, result)
+        self.assertEqual(item['hostFeedback']['polls'], 4)
+        for key in ('gripperPausedAt', 'gripperPauseConfirmedAt', 'gripperReleaseAfterAckAt',
+                    'dispatchVisualRemainingMs', 'alignedPoseAdmissions'):
+            missing = result.copy()
+            del missing[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.replay(rows, missing)
+        for edit in (dict(gripperPausedAt=1.23), dict(gripperPausedAt=1.27), dict(gripperPauseConfirmedAt=1.31),
+                     dict(gripperReleaseAfterAckAt=1.32), dict(alignedPoseAdmissions=[result['admissionPairs'][::-1]]),
+                     dict(dispatchVisualRemainingMs=0.), dict(dispatchVisualRemainingMs=650.),
+                     dict(dispatchVisualRemainingMs=590.)):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                self.replay(rows, dict(result, **edit))
+        result['startPoseChecks'][-1].update(queryStartedAt=1.31)
+        with self.assertRaisesRegex(ValueError, 'unverified_pose_overlap'):
+            self.replay(rows, result)
+
+    def test_host_feedback_cannot_start_with_an_expired_paused_frame(self):
+        self.plan['ackAlignedGripperCapture'] = True
+        rows, result = self.recording(expired=True)
+        del result['action']
+        result.update(executionState='outcome_unknown', reason='TimeoutError',
+                      gripperPauseConfirmedAt=1.895, gripperReleaseAfterAckAt=1.8995,
+                      alignedPoseAdmissions=[result['admissionPairs']])
+        result['motionFeedback'][0]['acknowledged'] = 1.899
+        with self.assertRaisesRegex(ValueError, 'unverified_aligned_admission'):
+            self.replay(rows, result)
+
+    def test_unresolved_command_cannot_hide_changed_admission_feedback_or_model_choice(self):
+        for mutate in (
+                lambda r, a: a.update(dispatchAttempted=False),
+                lambda r, a: a.update(executionState='not_sent', dispatchAttempted=False),
+                lambda r, a: a.update(observedRunningPairs=28),
+                lambda r, a: a.update(motionFeedback=[]),
+                lambda r, a: a['admissionPairs'].reverse(),
+                lambda r, a: a.update(offConfirmedAt=.4),
+                lambda r, a: a.update(gripperPauseConfirmedAt=1.31),
+                lambda r, a: a.update(gripperReleaseAfterAckAt=1.32),
+                lambda r, a: a['motionFeedback'][-1].update(decision='cancel'),
+                lambda r, a: a['motionFeedback'][0].update(acknowledged=1.1),
+                lambda r, a: a['motionFeedback'][1].update(acknowledged=1.31),
+                lambda r, a: a['motionFeedback'][-1].update(at=1.49),
+                lambda r, a: r[-1].update(features=features(sy=-40, ny=12)),
+        ):
+            rows, result = self.recording(track_stops=True)
+            del result['action']
+            result.update(executionState='outcome_unknown', reason='TimeoutError')
+            mutate(rows, result)
+            with self.subTest(line=mutate.__code__.co_firstlineno), self.assertRaises(ValueError):
+                self.replay(rows, result)
+
+    def test_unknown_does_not_attach_an_unpolled_foreign_capture(self):
+        rows, result = self.recording()
+        del result['action']
+        result.update(executionState='outcome_unknown', reason='TimeoutError', observedRunningPairs=1)
+        result['motionFeedback'].pop()
+        rows[-1]['activeAcknowledgedAt'] = 1.31
+        with self.assertRaisesRegex(ValueError, 'unmatched_active'):
+            self.replay(rows, result)
 
     def test_active_capture_must_start_after_ack_even_if_never_polled(self):
         for change in (dict(activeAcknowledgedAt=None), dict(activeCommandId=None),

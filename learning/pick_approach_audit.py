@@ -179,13 +179,16 @@ def audit_session(live, execution_profiles):
                                 and c.get('controllerReason') == 'cancelled')
     cancels = [c for c in commands if c.get('cancelAttempted')]
     first = cancels[0] if cancels else None
+    if first:
+        last = first.get('lastPoll') or first.get('hostFeedback', {}).get('lastPoll') or {}
+        cancel_reason = last['reason'] if last.get('decision') == 'cancel' else first['reason']
     unknown = any(c['executionState']=='outcome_unknown' for c in commands)
     return dict(sessionId=root.name, bootId=p['controllerBootId'], policySha256=policy_digest(p),
                 pickTrial=p.get('pickTrial'),
                 sourceSha256=plan_digest(hashes), inputs=hashes, terminal=stop, commands=commands,
                 firstCancellation=None if not first else dict(commandId=first['commandId'],
                     hostReportedConfirmed=first['hostReportedCancelConfirmed'], confirmed=first['cancelConfirmed'],
-                    reason=(first.get('lastPoll') or {}).get('reason',first['reason'])),
+                    reason=cancel_reason),
                 frameIds=[[v['frameId'],v['nearFrameId']] for v in rows],
                 verifiedNonzeroWrites=writes, outputUnknown=unknown)
 
