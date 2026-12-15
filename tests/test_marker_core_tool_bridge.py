@@ -10,7 +10,15 @@ import cv2
 import numpy as np
 
 from learning import marker_core_tool_bridge as bridge,marker_virtual_observer as marker,m3_direct_tool_response as direct
+from learning.artifacts import _read
 from tests import test_m3_direct_tool_response as direct_fixture
+
+
+def private_bytes(root, relative):
+    # 외장으로 옮긴 원본은 명세가 고정된 external_media_reads 안에서만 읽는다.
+    if not relative.startswith('.local/'):
+        raise ValueError('private_source_required')
+    return _read(root/'.local', relative.removeprefix('.local/'))
 
 
 class CoreBridgeTests(unittest.TestCase):
@@ -198,28 +206,33 @@ class CoreBridgeTests(unittest.TestCase):
     def test_real_dark_mode_source_audit_and_regrasp_frame_when_available(self):
         root=Path(__file__).resolve().parents[1];audit_path=root/'.local/current-entry-20261118/marker-dark-bridge-01/source-audit.json';frame=root/'.local/current-entry-20261118/manual-regrasp-after-readonly-01/current-external-2.png'
         if not audit_path.exists() or not frame.exists():self.skipTest('private dark bridge evidence unavailable')
-        raw=(root/'.local/current-entry-20261117/m3-down-source-audit-01/direct-tool-model-03/frozen-direct-M3-tool-response.json').read_bytes();seed=(root/'.local/current-entry-20261114/L-pose-marker-virtual-observer-20261115-01/reference.png').read_bytes()
-        p=bridge.CoreBridgeProjector(raw,seed,pair_policy='unique_dark_support_v1');strict=bridge.CoreBridgeProjector(raw,seed);audit=json.loads(audit_path.read_bytes());bridge.validate_audit(p,audit);sources={}
+        raw=private_bytes(root,'.local/current-entry-20261117/m3-down-source-audit-01/direct-tool-model-03/frozen-direct-M3-tool-response.json');seed=private_bytes(root,'.local/current-entry-20261114/L-pose-marker-virtual-observer-20261115-01/reference.png')
+        p=bridge.CoreBridgeProjector(raw,seed,pair_policy='unique_dark_support_v1');strict=bridge.CoreBridgeProjector(raw,seed);audit=json.loads(private_bytes(root,audit_path.relative_to(root).as_posix()));bridge.validate_audit(p,audit);sources={}
         for ref in audit['sourceReadPaths']:
-            path=root/ref['path'];self.assertTrue(path.resolve().is_relative_to(root));sources.setdefault(ref['sessionId'],{})[ref['phase']]=path.read_bytes()
+            data=private_bytes(root,ref['path'])
+            self.assertEqual(hashlib.sha256(data).hexdigest(),ref['imageSha256'])
+            sources.setdefault(ref['sessionId'],{})[ref['phase']]=data
         rebuilt=bridge.audit_sources(p,[dict(sessionId=s,**phases) for s,phases in sources.items()]);self.assertEqual(rebuilt['sources'],audit['sources'])
-        with self.assertRaisesRegex(ValueError,'marker_pair_missing_or_ambiguous'):strict.observe(frame.read_bytes(),191.77)
-        value=p.observe(frame.read_bytes(),191.77);bridge.observation(p,value);np.testing.assert_allclose(value['state'][:2],[719.9554496507244,601.4897549974909],atol=1e-8,rtol=0.)
+        frame_raw=private_bytes(root,frame.relative_to(root).as_posix())
+        with self.assertRaisesRegex(ValueError,'marker_pair_missing_or_ambiguous'):strict.observe(frame_raw,191.77)
+        value=p.observe(frame_raw,191.77);bridge.observation(p,value);np.testing.assert_allclose(value['state'][:2],[719.9554496507244,601.4897549974909],atol=1e-8,rtol=0.)
         self.assertEqual(value['quality']['pairSelection']['distanceEligiblePairs'],2);self.assertAlmostEqual(value['blackOccupancyFraction'],.7461728395061729)
     def test_real_six_sources_and_four_current_frames_when_available(self):
         root=Path(__file__).resolve().parents[1];audit_path=root/'.local/current-entry-20261118/marker-core-bridge-01/source-audit.json'
         if not audit_path.exists():self.skipTest('private source audit unavailable')
-        raw=(root/'.local/current-entry-20261117/m3-down-source-audit-01/direct-tool-model-03/frozen-direct-M3-tool-response.json').read_bytes()
-        seed=(root/'.local/current-entry-20261114/L-pose-marker-virtual-observer-20261115-01/reference.png').read_bytes();p=bridge.CoreBridgeProjector(raw,seed)
-        audit=json.loads(audit_path.read_bytes());bridge.validate_audit(p,audit);raws={}
+        raw=private_bytes(root,'.local/current-entry-20261117/m3-down-source-audit-01/direct-tool-model-03/frozen-direct-M3-tool-response.json')
+        seed=private_bytes(root,'.local/current-entry-20261114/L-pose-marker-virtual-observer-20261115-01/reference.png');p=bridge.CoreBridgeProjector(raw,seed)
+        audit=json.loads(private_bytes(root,audit_path.relative_to(root).as_posix()));bridge.validate_audit(p,audit);raws={}
         for ref in audit['sourceReadPaths']:
-            path=root/ref['path'];self.assertTrue(path.resolve().is_relative_to(root));data=path.read_bytes();self.assertEqual(hashlib.sha256(data).hexdigest(),ref['imageSha256']);raws.setdefault(ref['sessionId'],{})[ref['phase']]=data
+            data=private_bytes(root,ref['path'])
+            self.assertEqual(hashlib.sha256(data).hexdigest(),ref['imageSha256'])
+            raws.setdefault(ref['sessionId'],{})[ref['phase']]=data
         rebuilt=bridge.audit_sources(p,[dict(sessionId=s,**phases) for s,phases in raws.items()]);self.assertEqual(rebuilt['sources'],audit['sources'])
         for source in rebuilt['sources']:
             self.assertEqual(source['originalDelta'],source['newDelta'])
             for phase in ('before','after'):self.assertEqual(source['phases'][phase]['originalState'],source['phases'][phase]['newState'])
         for name in ('marker-readonly-01/current-external-1.png','marker-readonly-01/current-external-2.png','lower-model-11/physical-01/before-external.png','lower-model-10/physical-01/after-external.png'):
-            value=p.observe((root/'.local/current-entry-20261118'/name).read_bytes(),191.77);bridge.observation(p,value)
+            value=p.observe(private_bytes(root,'.local/current-entry-20261118/'+name),191.77);bridge.observation(p,value)
             self.assertEqual(value['quality']['eligiblePairs'],1)
             if name.startswith('lower-model-10'):self.assertEqual(value['quality']['tealValidation']['mode'],'original_strict_solidity')
             else:self.assertEqual(value['quality']['tealValidation']['mode'],'core_quality_original_geometry');self.assertLess(value['markerPair']['teal']['solidity'],.7)
