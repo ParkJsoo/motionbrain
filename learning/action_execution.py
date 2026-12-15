@@ -81,6 +81,18 @@ class ActionLimits:
 
 
 M3_WINDOW_PROFILE = "m3_stop_window_v1"
+M3_APPROACH_PROFILE = "m3_approach_v1"
+M3_APPROACH_PREFIX = "m3-approach-"
+
+
+def m3_approach_request(request):
+    """One approach measurement ID, tied to this controller boot."""
+    if not request['commandId'].startswith(M3_APPROACH_PREFIX):
+        return False
+    if (request['commandId'] != M3_APPROACH_PREFIX + request['bootId']
+            or (request['kind'], request['motor'], request['pwm'], request['durationMs']) != ('pulse', 3, 95, 550)):
+        raise ValueError('invalid_m3_approach_request')
+    return True
 
 
 def m3_window_request(request):
@@ -110,7 +122,8 @@ def checked_record(record, request):
     if not isinstance(record.get("reason"), str):
         raise ValueError("invalid_action_reason")
     bench = m3_window_request(request)
-    if bench and record["ordinal"] != 1:
+    approach = m3_approach_request(request)
+    if (bench or approach) and record["ordinal"] != 1:
         raise ValueError("unexpected_m3_window_ordinal")
     if record["state"] in KNOWN_TERMINAL:
         if (record["outputOff"] is not True
@@ -118,8 +131,9 @@ def checked_record(record, request):
                 or record["overrunMs"] != max(0, record["elapsedMs"]-request["durationMs"])):
             raise ValueError("invalid_action_terminal")
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
-        if state == "completed" and bench:
-            valid = reason == "m3_stop_window" and 540 <= elapsed <= 550 and not reached
+        if state == "completed" and (bench or approach):
+            expected = "m3_approach_window" if approach else "m3_stop_window"
+            valid = reason == expected and 540 <= elapsed <= 550 and not reached
         elif state == "completed":
             valid = record["overrunMs"] == 0 and (
                 (request["kind"] == "pulse" and reason == "duration_elapsed" and elapsed == request["durationMs"] and not reached)
@@ -154,6 +168,17 @@ def output_snapshot_cursor(log):
     return dropped + len(entries)
 
 
+def m3_initial_off(log, boot):
+    """Check the immutable prefix of the full boot log, before and after dispatch."""
+    entries = log['entries'][:5]
+    return (log.get('bootId') == boot and log.get('clockDomain') == 'controller_boot_millis'
+            and log.get('evidence') == 'driver_write' and log['dropped'] == 0 and len(entries) == 5
+            and all(all(type(e.get(k)) is int for k in ('motor', 'pwm', 'actionOrdinal', 'atMs'))
+                    and e['sequence'] == e['motor'] == i and e['actionOrdinal'] == e['pwm'] == 0
+                    and e.get('reason') == 'forced_off' and 0 <= e['atMs'] < 2**32
+                    for i, e in enumerate(entries, 1)))
+
+
 def selected_outputs(log, record, baseline, *, allow_rolled_history=False):
     if (not isinstance(log, dict) or log.get("bootId") != record["bootId"]
             or log.get("clockDomain") != "controller_boot_millis" or log.get("evidence") != "driver_write"
@@ -168,6 +193,9 @@ def selected_outputs(log, record, baseline, *, allow_rolled_history=False):
         off_cursor = baseline.get("verifiedOffSequence")
         if type(off_cursor) is not int or off_cursor != baseline_last:
             raise ValueError("output_window_unverified")
+        if (record.get('commandId', '').startswith(M3_APPROACH_PREFIX)
+                and baseline['entries'] != log['entries'][:5]):
+            raise ValueError('m3_approach_boot_history_changed')
         return selected_output_window(log, record, off_cursor, baseline["dropped"])
     elif baseline["dropped"] or log["dropped"]:
         raise ValueError("output_log_unverified")
@@ -211,7 +239,14 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
-    if record.get('commandId', '').startswith('m3-window-'):
+    if record.get('commandId', '').startswith(M3_APPROACH_PREFIX):
+        if (baseline_last != 5 or log['dropped'] or entries[-1]['sequence'] != log['entries'][-1]['sequence']
+                or (terminal_cursor is not None or log['entries'][0]['sequence'] != 6)
+                and not m3_initial_off(log, record['bootId'])
+                or record['state'] == 'completed' and len(entries) != 16):
+            raise ValueError('unverified_m3_approach_interval')
+        _check_m3_window_outputs(record, entries)
+    elif record.get('commandId', '').startswith('m3-window-'):
         _check_m3_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:

@@ -7,7 +7,26 @@ static void m3WindowCase(const char* scenario) {
   r.motor = 3;
   r.pwm = 95;
   r.durationMs = 550;
-#if MOTIONBRAIN_M3_STOP_WINDOW
+  auto approach = r;
+  strcpy(approach.commandId, "m3-approach-");
+  strcat(approach.commandId, r.bootId);
+#if MOTIONBRAIN_M3_APPROACH
+  assert(BoundedActions::submit(r).code == bounded::SubmitCode::Invalid);
+  r = approach;
+  auto wrongBoot = r;
+  wrongBoot.commandId[12] = r.bootId[0] == '0' ? '1' : '0';
+  assert(BoundedActions::submit(wrongBoot).code == bounded::SubmitCode::Invalid);
+  if (is("used")) {
+    motorControl.hardStopAll();
+    const unsigned before = writes;
+    assert(BoundedActions::submit(r).code == bounded::SubmitCode::Busy);
+    assert(writes == before && !BoundedActions::active());
+    return;
+  }
+#else
+  assert(BoundedActions::submit(approach).code == bounded::SubmitCode::Invalid);
+#endif
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_APPROACH
   for (int i = 0; i < 5; i++) {
     auto bad = r;
     if (i == 0) bad.motor = 2;
@@ -29,9 +48,9 @@ static void m3WindowCase(const char* scenario) {
     nowMs = start + step;
     timer.callback(nullptr);
     BoundedActions::tick();
-    motorControl.update();
+    if (!is("short-ramp") || step != 530) motorControl.update();
   }
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_APPROACH
   const unsigned cutoff = 540;
 #else
   const unsigned cutoff = 550;
@@ -93,7 +112,10 @@ static void m3WindowCase(const char* scenario) {
     else m3PostStopDelay = 1;
     BoundedActions::tick();
   }
-  if (is("unknown")) {
+  if (is("short-ramp")) {
+    assert(BoundedActions::active() && a.record->outputOff);
+    assert(a.record->state == bounded::State::OutcomeUnknown);
+  } else if (is("unknown")) {
     assert(BoundedActions::active() && !a.record->outputOff);
     shoulderAngleController.active = false;
     BoundedActions::tick();
@@ -103,6 +125,9 @@ static void m3WindowCase(const char* scenario) {
   }
   const auto saved = writes;
   assert(BoundedActions::submit(r).code == bounded::SubmitCode::Duplicate);
+  auto conflict = r;
+  conflict.pwm = -95;
+  assert(BoundedActions::submit(conflict).code == bounded::SubmitCode::Conflict);
 #if MOTIONBRAIN_M3_STOP_WINDOW
   r.commandId[10] = 'f';
   assert(BoundedActions::submit(r).code == bounded::SubmitCode::SafetyBlocked);

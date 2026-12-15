@@ -33,9 +33,10 @@ class NativeServiceFixture:
             binary = Path(cls.temp.name) / (str(enabled) if enabled else "default")
             flags = ["-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1"] if enabled else []
             if enabled == "m2": flags += ["-DMOTIONBRAIN_M2_VISUAL_PILOT=1"]
-            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace", "m3_window")
+            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace", "m3_window", "m3_approach")
             if dual_timer: flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
             if enabled == "m3_window": flags += ["-DMOTIONBRAIN_M3_STOP_WINDOW=1"]
+            if enabled == "m3_approach": flags += ["-DMOTIONBRAIN_M3_APPROACH=1"]
             if enabled == "wrist_probe": flags += ["-DMOTIONBRAIN_WRIST_RAMP_PROBE=1"]
             if enabled in ("wrist_finish", "wrist_trace"): flags += ["-DMOTIONBRAIN_WRIST_FINISH_PROBE=1"]
             if enabled == "wrist_trace": flags += ["-DMOTIONBRAIN_WRIST_STAGE_TRACE=1"]

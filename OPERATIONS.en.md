@@ -34,6 +34,12 @@ Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases
 
 At a pulse deadline, the ordinary dual-view timer records pending control commands or manual intervention as `cancelled/operator_override` and loss of motion clearance as `cancelled/state_changed`. Cancellations retain the actual end time and any overrun. A pending light command alone leaves the outcome unchanged. This change was verified with a simulated clock. The hardware results above predate the change.
 
+### Single-command M3 approach candidate
+
+`pio run -e esp32dev_m3_approach` builds an opt-in firmware variant. Its `m3_approach_v1` bounded action checks the five initial OFF writes and accepts one elbow-down request bound to the current boot. The cutoff is scheduled for 540 ms. The first actual zero write, the stop on all five axes and the output trace check must finish within 550 ms. A nonzero write at or after 540 ms, an incomplete ten-step ramp or missing stop writes prevent successful completion. This profile rejects command IDs and completion reasons from ordinary pulses and the disconnected bench test.
+
+With a simulated clock and the first zero write at 541 ms, completion at 550 ms passed and completion at 551 ms timed out. Powered behavior, electrical cutoff and physical displacement remain unverified. Earlier powered failures retain their original outcomes and logs. These measurements are excluded from ordinary training and fixed-policy evaluation.
+
 ## Choose an entry point
 
 | Task | Guide |

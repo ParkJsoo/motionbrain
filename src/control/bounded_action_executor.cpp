@@ -27,6 +27,14 @@ Executor::Executor(Port& port, const char* bootId)
 bool Executor::validRequest(const Request& r) {
   if (!validId(r.bootId, sizeof(r.bootId)) || !validId(r.commandId, sizeof(r.commandId)) ||
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
+  constexpr char prefix[] = "m3-approach-";
+#if MOTIONBRAIN_M3_APPROACH
+  if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 || r.durationMs != M3_DEADLINE_MS ||
+      strncmp(r.commandId, prefix, sizeof(prefix)-1) || strlen(r.bootId) != 32 ||
+      strspn(r.bootId, "0123456789abcdef") != 32 || strcmp(r.commandId + sizeof(prefix)-1, r.bootId)) return false;
+#else
+  if (!strncmp(r.commandId, prefix, sizeof(prefix)-1)) return false;
+#endif
 #if MOTIONBRAIN_M3_STOP_WINDOW
   if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 ||
       r.durationMs != M3_DEADLINE_MS || strlen(r.commandId) != 42 ||
@@ -53,7 +61,7 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   Record* existing = registry_.find(request.commandId);
   if (existing) return {samePayload(existing->request, request) ? SubmitCode::Duplicate : SubmitCode::Conflict, existing};
   if (!validRequest(request)) return {SubmitCode::Invalid, nullptr};
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_APPROACH
   // A duplicate stays read-only. No second submission in this boot.
   if (registry_.count()) return {SubmitCode::SafetyBlocked, nullptr};
 #endif
@@ -71,6 +79,11 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
   if (!active_) return;
   Record& record = *active_;
   port_.stop(record.request, reason);
+#if MOTIONBRAIN_M3_APPROACH
+  // Include the trace check in the deadline. A short or missing ramp cannot
+  // become a successful measurement just because we eventually observed OFF.
+  const bool verified = state != State::Completed || port_.approachOutputVerified(record.startedAtMs);
+#endif
   record.endedAtMs = port_.afterStopTime(now);
   record.elapsedMs = record.endedAtMs - record.startedAtMs;
   record.overrunMs = record.elapsedMs > record.request.durationMs ? record.elapsedMs - record.request.durationMs : 0;
@@ -80,6 +93,12 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
     state = State::TimedOut;
     reason = Reason::DeadlineExceeded;
   }
+#if MOTIONBRAIN_M3_APPROACH
+  if (state == State::Completed && !verified) {
+    state = State::OutcomeUnknown;
+    reason = Reason::OutputUnconfirmed;
+  }
+#endif
   record.reason = reason;
   record.state = record.outputOff ? state : State::OutcomeUnknown;
   // Unconfirmed stop latches the boot closed even if a retry later confirms off.
@@ -97,12 +116,16 @@ void Executor::tick(uint32_t now) {
     return;
   }
   active_->elapsedMs = now - active_->startedAtMs;
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_APPROACH
   // Never backdate the terminal timestamp to the PWM cutoff. finish() still
   // charges the entire synchronous stop against the original 550 ms limit.
   if (active_->elapsedMs >= M3_CUTOFF_MS) {
     if (!port_.allowed()) finish(now, State::Failed, Reason::SafetyBlocked);
+#if MOTIONBRAIN_M3_APPROACH
+    else finish(now, State::Completed, Reason::ApproachWindow);
+#else
     else finish(now, State::Completed, Reason::StopWindow);
+#endif
     return;
   }
 #endif
@@ -162,6 +185,7 @@ const char* toString(Reason value) {
   switch (value) {
     case Reason::None: return "none";
     case Reason::StopWindow: return "m3_stop_window";
+    case Reason::ApproachWindow: return "m3_approach_window";
     case Reason::DurationElapsed: return "duration_elapsed";
     case Reason::DeadlineExceeded: return "deadline_exceeded";
     case Reason::TargetReached: return "target_reached";

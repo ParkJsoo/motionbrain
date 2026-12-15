@@ -1,10 +1,10 @@
-"""모터 전원 분리용 M3 프로필과 일반 펄스 계약을 가상 시계로 비교한다."""
+"""모터 전원 분리용 M3, 단발 접근과 일반 펄스 계약을 가상 시계로 비교한다."""
 from copy import deepcopy
 import unittest
 from unittest.mock import Mock
 
-from learning.action_execution import (M3_WINDOW_PROFILE, checked_record,
-                                       selected_output_window)
+from learning.action_execution import (M3_APPROACH_PROFILE, M3_WINDOW_PROFILE, checked_record,
+                                       selected_output_window, selected_outputs)
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from tests.test_action_port import status
@@ -17,11 +17,12 @@ def request(rec):
 
 
 class M3WindowTest(NativeServiceFixture, unittest.TestCase):
-    variants = ('dual', 'm3_window')
+    variants = ('dual', 'm3_window', 'm3_approach')
 
     def sample(self, case='normal', variant='m3_window'):
         cap, raw, ring = self.run_case('m3-' + case, variant)
-        self.assertEqual(cap['profile'], M3_WINDOW_PROFILE if variant == 'm3_window' else 'dual_view_timer_v1')
+        self.assertEqual(cap['profile'], {'dual': 'dual_view_timer_v1', 'm3_window': M3_WINDOW_PROFILE,
+                                          'm3_approach': M3_APPROACH_PROFILE}[variant])
         rec = checked_record(raw, request(raw))
         return cap, rec, ring
 
@@ -111,8 +112,84 @@ class M3WindowTest(NativeServiceFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 selected_output_window(changed, rec, 5, 0)
 
+    def test_approach_cutoff_and_full_stop_include_all_writes(self):
+        for case, first_zero, terminal in (('normal', 541, 542), ('wrap', 541, 542), ('service', 540, 550),
+                                           ('cost-9', 541, 550), ('cost-10', 541, 551), ('service-late', 540, 551),
+                                           ('blocked', 541, 553), ('late', 551, 552)):
+            with self.subTest(case=case):
+                cap, rec, ring = self.sample(case, 'm3_approach')
+                self.assertEqual((cap['recordCount'], cap['recordCapacity']), (1, 1))
+                self.assertEqual(rec['commandId'], 'm3-approach-' + rec['bootId'])
+                self.assertEqual(rec['elapsedMs'], terminal)
+                self.assertEqual((rec['state'], rec['reason']), ('completed', 'm3_approach_window')
+                                 if terminal <= 550 else ('timed_out', 'deadline_exceeded'))
+                writes = selected_output_window(ring, rec, 5, 0)['entries']
+                self.assertEqual([w['pwm'] for w in writes], list(range(10, 100, 10)) + [95] + [0]*6)
+                self.assertEqual((writes[10]['atMs']-rec['startedAtMs']) % 2**32, first_zero)
+
+    def test_approach_blocks_intervention_incomplete_ramp_and_reuse(self):
+        self.assertEqual(self.run_case('m3-used', 'm3_approach'), [])
+        for case, expected in (('cancel', 'cancelled'), ('stall', 'cancelled'), ('edge-stop', 'cancelled'),
+                               ('edge-late-stop', 'cancelled'), ('service-manual', 'cancelled'),
+                               ('deadman', 'cancelled'), ('fault', 'failed'), ('unknown', 'outcome_unknown'),
+                               ('short-ramp', 'outcome_unknown')):
+            with self.subTest(case=case):
+                cap, rec, ring = self.sample(case, 'm3_approach')
+                self.assertEqual(rec['state'], expected)
+                self.assertEqual(cap['active'], expected == 'outcome_unknown')
+                if expected != 'outcome_unknown':
+                    selected_output_window(ring, rec, 5, 0)
+                if case == 'cancel':
+                    self.assertEqual(rec['elapsedMs'], 539)
+                if case == 'service-manual':
+                    self.assertEqual((rec['reason'], rec['overrunMs']), ('operator_override', 1))
+
+    def test_approach_rejects_wrong_epoch_reason_and_partial_or_late_trace(self):
+        _, rec, ring = self.sample(variant='m3_approach')
+        for edits in (dict(commandId='ordinary'), dict(commandId='m3-window-' + rec['bootId']),
+                      dict(commandId='m3-approach-' + 'b'*32), dict(reason='m3_stop_window'), dict(ordinal=2)):
+            changed = dict(rec, **edits)
+            with self.assertRaises(ValueError):
+                checked_record(changed, request(changed))
+        for fault in ('short', 'after', 'late', 'missing', 'reversed'):
+            entries = deepcopy(ring['entries'])
+            if fault == 'short':
+                del entries[14]
+                for e in entries[14:]:
+                    e['sequence'] -= 1
+            elif fault == 'after':
+                entries.append(dict(entries[-1], sequence=22, actionOrdinal=0))
+            elif fault == 'late':
+                entries[14]['atMs'] = rec['startedAtMs']+540
+            elif fault == 'missing':
+                entries.pop()
+            else:
+                entries[7]['pwm'] = -30
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                selected_output_window(dict(ring, entries=entries), rec, 5, 0)
+
     def test_explicit_profile_and_fresh_boot_required(self):
-        cap, rec, ring = self.sample()
+        for variant in ('m3_window', 'm3_approach'):
+            with self.subTest(variant=variant):
+                self.check_profile(variant)
+
+    def test_approach_full_log_must_retain_exact_initial_off(self):
+        _, rec, ring = self.sample(variant='m3_approach')
+        before = dict(ring, entries=ring['entries'][:5], verifiedOffSequence=5)
+        self.assertEqual(len(selected_outputs(ring, rec, before, allow_rolled_history=True)['entries']), 16)
+        for edit in (dict(pwm=90), dict(motor=5), dict(actionOrdinal=99), dict(reason='driver_write'),
+                     dict(atMs=None), dict(pwm=False)):
+            changed = deepcopy(ring)
+            changed['entries'][0].update(edit)
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                selected_output_window(changed, rec, 5, 0)
+        changed = deepcopy(ring)
+        changed['entries'][0]['atMs'] += 1
+        with self.assertRaises(ValueError):
+            selected_outputs(changed, rec, before, allow_rolled_history=True)
+
+    def check_profile(self, variant):
+        cap, rec, ring = self.sample(variant=variant)
         r = request(rec)
         p = BoundedActionHTTP('http://offline.invalid', writes_enabled=True,
                               token_provider=lambda:'fixture', allow_rolled_history=True)
@@ -126,10 +203,21 @@ class M3WindowTest(NativeServiceFixture, unittest.TestCase):
         p.transport.get = Mock(return_value=({'status':200,'json':st},None))
         with self.assertRaises(DeviceReadError):
             p.preflight(r)
-        p.required_profile = M3_WINDOW_PROFILE
+        p.required_profile = cap['profile']
         self.assertEqual(p.preflight(r)['verifiedOffSequence'], 5)
+        saved = p.reader.outputs.return_value
+        for edit in (dict(bootId='f'*32 if r['bootId'] != 'f'*32 else 'a'*32),
+                     dict(entries=[dict(saved['entries'][0], pwm=1), *saved['entries'][1:]])):
+            p.reader.outputs.return_value = dict(saved, **edit)
+            with self.assertRaises(DeviceReadError):
+                p.preflight(r)
+            self.assertIsNone(p._prepared)
+        p.reader.outputs.return_value = saved
         with self.assertRaises(DeviceReadError):
             p.preflight(dict(r,commandId='ordinary'))
+        other = 'm3-window-' if variant == 'm3_approach' else 'm3-approach-'
+        with self.assertRaises(DeviceReadError):
+            p.preflight(dict(r,commandId=other+r['bootId']))
         p.reader.capability.return_value = cap
         with self.assertRaises(DeviceReadError):
             p.preflight(r)

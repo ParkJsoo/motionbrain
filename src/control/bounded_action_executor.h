@@ -5,8 +5,11 @@
 
 namespace bounded {
 
-#if MOTIONBRAIN_M3_STOP_WINDOW
-// Only the isolated M3 bench build uses an earlier PWM deadline.
+#if MOTIONBRAIN_M3_STOP_WINDOW && MOTIONBRAIN_M3_APPROACH
+#error "The isolated bench and approach profiles are mutually exclusive"
+#endif
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_APPROACH
+// Only the two opt-in, single-command builds have a separate cutoff.
 constexpr uint32_t M3_CUTOFF_MS = 540;
 constexpr uint32_t M3_DEADLINE_MS = 550;
 #endif
@@ -22,6 +25,9 @@ public:
   virtual bool start(const Request& request) = 0;
   virtual void stop(const Request& request, Reason reason) = 0;
   virtual bool outputIsOff(const Request& request) const = 0;
+#if MOTIONBRAIN_M3_APPROACH
+  virtual bool approachOutputVerified(uint32_t startMs) const = 0;
+#endif
   virtual ShoulderResult shoulderResult() const = 0;
   // Production adapters return millis() here to include synchronous stop latency.
   virtual uint32_t afterStopTime(uint32_t decisionNow) const { return decisionNow; }
