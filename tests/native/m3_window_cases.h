@@ -39,6 +39,20 @@ static void m3WindowCase(const char* scenario) {
   if (is("cancel")) {
     nowMs = start + cutoff - 1;
     assert(BoundedActions::cancelTarget(*a.record));
+  } else if (is("service") || is("service-late") || is("service-manual")) {
+    // 차단 경계에서는 타이머 콜백보다 제어 루프의 기한 검사가 먼저 실행된다.
+    nowMs = start + cutoff - 1;
+    BoundedActions::tick();
+    assert(BoundedActions::active() && duties[2] == 95);
+    nowMs = start + cutoff;
+    if (is("service-manual")) teleopAdapter.active = true;
+    m3PostStopDelay = is("service") ? 10 : 11;
+    BoundedActions::tick();
+    assert(!BoundedActions::active() && !duties[2]);
+    const auto stopped = writes;
+    timer.callback(nullptr);
+    motorControl.update();
+    assert(writes == stopped && !duties[2]);
   } else {
     if (is("pending")) {
       Command stop;

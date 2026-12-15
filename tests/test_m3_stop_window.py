@@ -46,6 +46,18 @@ class M3WindowTest(NativeServiceFixture, unittest.TestCase):
                 self.assertEqual(rec['overrunMs'], max(0, end-550))
                 selected_output_window(ring, rec, 5, 0)
 
+    def test_service_first_at_cutoff_preserves_deadline_and_manual_override(self):
+        for case, end, state, reason in (
+                ('service', 550, 'completed', 'm3_stop_window'),
+                ('service-late', 551, 'timed_out', 'deadline_exceeded'),
+                ('service-manual', 551, 'cancelled', 'operator_override')):
+            with self.subTest(case=case):
+                _, rec, ring = self.sample(case)
+                self.assertEqual((rec['state'], rec['reason'], rec['elapsedMs']), (state, reason, end))
+                entries = selected_output_window(ring, rec, 5, 0)['entries']
+                first_off = next(e for e in entries if not e['pwm'])
+                self.assertEqual((first_off['motor'], first_off['atMs'] - rec['startedAtMs']), (3, 540))
+
     def test_no_success_after_intervention_or_lost_stop(self):
         for case in ('cancel','pending','manual','deadman','fault','stall','unknown'):
             with self.subTest(case=case):
