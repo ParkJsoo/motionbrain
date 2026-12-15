@@ -158,6 +158,8 @@ class DispatchObservationExpired(ValueError):
 
 
 class VisualControl:
+    retain_feedback_clocks = False
+
     def __init__(self, latest, max_age, max_skew, *, clock=time.monotonic, dispatch_reserve=0.):
         if not all(finite(x) and 0 < x <= .69 for x in (max_age, max_skew)):
             raise ValueError('invalid_visual_time_budget')
@@ -343,6 +345,8 @@ class VisualControl:
                                       (sample or {}).get('modelAction', (sample or {}).get('action'))),
                                   effectiveAction=(sample or {}).get('action'),
                                   modelReason=(sample or {}).get('reason')))
+                if self.retain_feedback_clocks and trace[-1]['postAckPair']:
+                    trace[-1].update({k: sample[k].copy() for k in ('extClock', 'nearClock')})
             return outcome
         return check
 

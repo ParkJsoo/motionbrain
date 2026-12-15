@@ -40,6 +40,10 @@ At a pulse deadline, the ordinary dual-view timer records pending control comman
 
 With a simulated clock and the first zero write at 541 ms, completion at 550 ms passed and completion at 551 ms timed out. Powered behavior, electrical cutoff and physical displacement remain unverified. Earlier powered failures retain their original outcomes and logs. These measurements are excluded from ordinary training and fixed-policy evaluation.
 
+Use `python3 tools/run_dual_view_policy.py --plan PLAN.json --measure-m3-approach` for a plan-only check. The `m3ApproachMeasurement` entry must match `APPROACH` in the [measurement settings](learning/powered_elbow_measurement.py). This mode requires a wired gripper camera, external camera sampling at 8 fps, a 20-second session and at most one action. It rejects the older 540 ms trial plan. The model must select elbow down on two consecutive fresh pairs from the ordinary approach candidates. A different choice prevents dispatch.
+
+In addition to normal completion, at least one pair must have both source intervals and its feedback read inside the nonzero output interval. This accounts for the submission round trip and 1 ms controller clock resolution. Logging zero late cannot extend the observation window past 540 ms. Four fresh pairs must arrive within 3 seconds after confirmed OFF with the output cursor unchanged. `m3-approach.json` reports agreement between software output and observations. Timeouts, cancellations and unknown outcomes stop the run without resubmission. Run `python3 -m unittest tests.test_m3_approach_measurement` to check the [boundary cases](tests/test_m3_approach_measurement.py) without a device.
+
 ## Choose an entry point
 
 | Task | Guide |

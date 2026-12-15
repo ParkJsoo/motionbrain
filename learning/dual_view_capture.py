@@ -513,7 +513,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if short_measurement:
                     from learning.wrist_response_measurement import measurement_vote
                     measurement_vote(vote, policy, plan['profiles'], elbow=short_measurement == 'elbow')
-                if 'poweredElbowMeasurement' in plan:
+                if 'poweredElbowMeasurement' in plan or 'm3ApproachMeasurement' in plan:
                     from learning.powered_elbow_measurement import guard_vote
                     guard_vote(vote)
                 effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'])

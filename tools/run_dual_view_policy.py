@@ -165,9 +165,11 @@ def main(argv=None):
     parser.add_argument('--confirm-plan-sha256')
     parser.add_argument('--measure-shoulder-entry', action='store_true',
                         help='use the separately gated single shoulder calibration step')
-    parser.add_argument('--measure-powered-elbow', action='store_true',
-                        help='one wired, monitored 540 ms elbow response on dual_view_timer_v1')
     response_modes = parser.add_mutually_exclusive_group()
+    response_modes.add_argument('--measure-powered-elbow', action='store_true',
+                                help='one wired, monitored 540 ms elbow response on dual_view_timer_v1')
+    response_modes.add_argument('--measure-m3-approach', action='store_true',
+                                help='one model-selected response on the separate m3_approach_v1 build')
     response_modes.add_argument('--measure-elbow-response', action='store_true',
                                 help='use one separately gated short elbow calibration step')
     response_modes.add_argument('--measure-wrist-response', action='store_true',
@@ -187,12 +189,17 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    measure_m3 = args.measure_powered_elbow or args.measure_m3_approach
+    if (args.measure_m3_approach != ('m3ApproachMeasurement' in p)
+            or args.measure_powered_elbow != ('poweredElbowMeasurement' in p)
+            or measure_m3 and args.measure_shoulder_entry):
+        raise ValueError('powered_elbow_requires_explicit_mode_and_plan')
     if args.replay_approach or args.replay_commands:
         from learning.approach_replay import replay_approach, replay_commands
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
                 or p.get('terminalPickVerification') or 'developmentPick' in p
                 or any(key.endswith('Measurement') for key in p)
-                or args.measure_shoulder_entry or args.measure_powered_elbow
+                or args.measure_shoulder_entry or measure_m3
                 or args.measure_wrist_response or args.measure_elbow_response):
             parser.error('replay requires an ordinary pose-aware response plan')
         root = args.plan.resolve().parent
@@ -279,11 +286,12 @@ def main(argv=None):
     if dispatch_reserve and not ack_aligned_capture:
         raise ValueError('dispatch_visual_reserve_requires_ack_alignment')
     policy = load_policy(p)
-    if args.measure_powered_elbow != ('poweredElbowMeasurement' in p):
-        raise ValueError('powered_elbow_requires_explicit_mode_and_plan')
-    if args.measure_powered_elbow:
+    required_profile = 'dual_view_timer_v1'
+    if measure_m3:
         from learning import powered_elbow_measurement as powered
-        catalog = powered.PoweredElbowCatalog(p, profiles)
+        catalog = powered.PoweredElbowCatalog(p, profiles, approach=args.measure_m3_approach)
+        required_profile = catalog.required_profile
+        m3_status = 'm3_approach' if catalog.approach else 'powered_elbow'
     else:
         catalog = Catalog(profiles)
     verified(Path(p['helper']), p['helperSha256'])
@@ -303,9 +311,10 @@ def main(argv=None):
             lock.release()
         return json.loads(data) if data else None
 
-    control_type = powered.PoweredElbowControl if args.measure_powered_elbow else VisualControl
+    control_type = powered.PoweredElbowControl if measure_m3 else VisualControl
     control = control_type(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
+                          requiredProfile=required_profile,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,
                           asyncFeedbackIntervalMs=20 if fast_feedback else None,
@@ -348,12 +357,12 @@ def main(argv=None):
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
-                                     writes_enabled=True, required_profile='dual_view_timer_v1', timeout=.6,
+                                     writes_enabled=True, required_profile=required_profile, timeout=.6,
                                      total_deadline=True, allow_rolled_history=True)
             with port._deadline():
                 capability = port.reader.capability()
             if (capability['bootId'] != p['controllerBootId'] or not capability['enabled']
-                    or capability['active'] or capability.get('profile') != 'dual_view_timer_v1'):
+                    or capability['active'] or capability.get('profile') != required_profile):
                 raise ValueError('dual_view_timer_owner_unavailable')
             pose = IdlePose(port, p['controllerBootId'], shoulder_entry=args.measure_shoulder_entry,
                             boundary_margin=boundary_margin)
@@ -366,7 +375,7 @@ def main(argv=None):
         trace_viewer = None
         previous = signal.signal(signal.SIGTERM, interrupt)
         try:
-            if args.execute and args.measure_powered_elbow:
+            if args.execute and measure_m3:
                 catalog.check_entry(pose.cursor, executor.journal)
             if args.rerun_url:
                 viewer_log = (root/'display.jsonl').open('x')
@@ -402,12 +411,12 @@ def main(argv=None):
                         log.flush()
                         if result['executionState'] == 'known_terminal':
                             pose.cursor = result['action']['outputSequenceBounds']['last']
-                            if args.measure_powered_elbow:
+                            if measure_m3:
                                 observed = powered.observe_result(control, pose, result, on_off_pose, catalog)
-                                with (root/'powered-elbow.json').open('x') as evidence:
+                                with (root/('m3-approach.json' if catalog.approach else 'powered-elbow.json')).open('x') as evidence:
                                     json.dump(observed, evidence, allow_nan=False)
-                                measurement_status = ('powered_elbow_verified' if observed['complete'] and observed['timing']['normal']
-                                                      else 'powered_elbow_incomplete')
+                                verified_measurement = observed['complete'] and observed['timing']['normal']
+                                measurement_status = m3_status + ('_verified' if verified_measurement else '_incomplete')
                             if args.measure_shoulder_entry:
                                 with (root/'shoulder-entry-measurement.json').open('x') as evidence:
                                     try:
@@ -466,8 +475,8 @@ def main(argv=None):
         elif capture_failure is not None:
             outcome = capture_failure
         print(outcome, flush=True)
-        if args.execute and args.measure_powered_elbow:
-            return int(viewer_failed or outcome != 'powered_elbow_verified')
+        if args.execute and measure_m3:
+            return int(viewer_failed or outcome != m3_status + '_verified')
         return int(viewer_failed or
                    (args.execute and args.measure_shoulder_entry and outcome != 'measured_in_close_range') or
                    (args.execute and short_joint and outcome != short_measured) or
