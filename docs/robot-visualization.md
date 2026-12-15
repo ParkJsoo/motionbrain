@@ -140,7 +140,9 @@ docker compose -f tools/visualization/compose.gazebo-policy.yaml run --rm policy
   --plan /workspace/.local/gazebo-policy/terminal-plan.json --max-actions 2
 ```
 
-기존 실행기가 닫기 명령 ID에 결합된 OFF 영수증과 OFF 뒤의 서로 다른 신선한 양안 관측 두 쌍을 확인해야 들기를 허용한다. 종료 불명확·OFF 미확인·다른 닫기 ID·이전 또는 만료 영상은 들기를 차단한다. HTTP 전용 플래그 대신 Gazebo의 관절 읽기와 카메라 원본 시각을 사용한다. 일반 접근의 `timed_out` 중단은 유지하며, 전용 닫기에서 확인된 시간 제한 영수증을 사용하는 의미도 기존 실행기와 같다.
+이 절의 닫기·들기 전이는 Gazebo에서 검증할 수 있다. [두 카메라 실물 실행기](relative-action-selection.md)는 현재 내려놓기·해제를 지원하지 않아 닫기 제출 전에 `return_path_unavailable`로 중단한다. 전용 닫기·들기 계획에도 같은 제한이 적용된다.
+
+공통 실행기가 닫기 명령 ID에 결합된 OFF 영수증과 OFF 뒤의 서로 다른 신선한 양안 관측 두 쌍을 확인해야 들기를 허용한다. 종료 불명확·OFF 미확인·다른 닫기 ID·이전 또는 만료 영상은 들기를 차단한다. HTTP 전용 플래그 대신 Gazebo의 관절 읽기와 카메라 원본 시각을 사용한다. 일반 접근의 `timed_out` 중단은 유지하며, 전용 닫기에서 확인된 시간 제한 영수증을 사용하는 의미도 기존 실행기와 같다.
 
 양안 반응 정책에서 닫기를 취소한 뒤 들기를 재검토하려면 같은 명령의 수신 확인 이후 유효한 양안 관측에서 `close_stop_held_geometry_observed`가 나오고 호스트와 제어기가 취소 적용을 확인해야 한다. 도중에 영상 판독 실패·정렬 이탈·물체 이동 등으로 보류한 이력이 있으면 이후 보유 형상이 보여도 진행하지 않는다. 수동 개입(`operator_override`), 제어 차단(`state_changed`), 취소 미확인, 동작 조회 실패로 인한 방어 취소도 전이를 차단한다. 영상 판단으로 취소한 뒤 출력 기록만 다시 읽어 확인한 경우는 구분한다.
 

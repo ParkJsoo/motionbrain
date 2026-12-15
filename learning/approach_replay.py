@@ -206,6 +206,45 @@ def _feedback(plan, result, admitted, pairs):
                 observedPairs=len(observed), cancelAttempted=attempted, cancelConfirmed=confirmed)
 
 
+def _blocked_close(plan, catalog, result, pairs, windows, previous):
+    """A rejected close has two model votes and one final pose, but no executor receipt."""
+    from learning.action_execution import SCHEMA, finite
+
+    frames = result['admissionPairs']
+    checks = result['startPoseChecks']
+    boundary = result['offConfirmedAt']
+    if (set(result) != {'schemaVersion', 'commandId', 'executionState', 'reason', 'dispatchAttempted',
+                        'automaticRetry', 'physicalArrivalVerified', 'trainingEligible', 'observedRunningPairs',
+                        'motionFeedback', 'actionLabel', 'offConfirmedAt', 'admissionPairs', 'shoulderRangeDeg',
+                        'candidateShoulderDeg', 'startPoseChecks'}
+            or result['schemaVersion'] != SCHEMA or result['physicalArrivalVerified'] is not False
+            or result['trainingEligible'] is not False or result['motionFeedback'] != []
+            or type(result['observedRunningPairs']) is not int or result['observedRunningPairs'] != 0
+            or len(checks) != 1 or len(frames) != 2 or not finite(boundary)
+            or previous and previous['off'] >= boundary):
+        raise ValueError('unverified_close_rejection')
+    window = windows.get(tuple(frames[-1]))
+    if (not window or window['frames'] != frames or window.get('skipped') != 'not_approach'
+            or window.get('action') != 'gripper/close'):
+        raise ValueError('unmatched_close_admission')
+    first, last = (pairs[tuple(pair)] for pair in frames)
+    pose = checks[0]
+    angle, proved = pose['shoulderDeg'], pose['offConfirmedAt']
+    _, lo, hi = catalog.profiles['gripper/close']
+    control = VisualControl(lambda: last, plan['maxAge'], plan['maxSkew'], clock=lambda: last['decidedAt'])
+    query = pose.get('queryStartedAt', proved)
+    if (first.get('fault') or last.get('fault') or not finite(proved) or not finite(query)
+            or ('queryStartedAt' in pose) != plan.get('overlapPoseWithCapture', False)
+            or not last['decidedAt'] <= query <= proved
+            or not control.admission(dict(last, previousPair=first), boundary, candidate_boundary=boundary)
+            or last['eligibleActions'] != catalog.eligible_at(result['candidateShoulderDeg'])
+            or result['shoulderRangeDeg'] != ([lo, hi] if lo is not None else None)):
+        raise ValueError('unverified_close_pose_or_votes')
+    # The ordinary replay catalog checks the pose and identity without submitting a command.
+    catalog.request('gripper/close', angle, plan['controllerBootId'], result['commandId'])
+    return frames
+
+
 def replay_commands(plan, policy, catalog, rows, report, actions):
     """One entry per logged command, never per window or independent trial."""
     from learning.dual_view_capture import effective_vote
@@ -232,9 +271,11 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
             raise ValueError('continued_after_stop')
         if label in cancelled:
             raise ValueError('cancelled_action_reselected')
+        blocked = result['reason'] == 'return_path_unavailable'
         if (not cid or cid in active or result['automaticRetry'] is not False or result.get('replayed')
                 or result.get('recoveredAfterReadError')
-                or label not in OPEN_START_ACTIONS):
+                or blocked and (label != 'gripper/close' or state != 'not_sent')
+                or not blocked and label not in OPEN_START_ACTIONS):
             raise ValueError('unsupported_or_repeated_command')
         item = dict(commandId=cid, actionLabel=label, executionState=state, reason=result['reason'])
         commands.append(item)
@@ -244,6 +285,8 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
                 raise ValueError('unverified_command_history')
             if state == 'outcome_unknown' and result['dispatchAttempted'] is True:
                 unresolved = cid
+            if blocked:
+                item['admissionPairs'] = _blocked_close(plan, catalog, result, pairs, windows, previous)
             item.update(dispatchAttempted=result['dispatchAttempted'], feedbackVerified=False)
             break
         frames = result['admissionPairs']

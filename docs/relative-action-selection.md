@@ -123,6 +123,8 @@ python3 tools/audit_pick_approaches.py --registration "$REGISTRATION" \
 
 [후반부 재생](../learning/postclose_cycle.py)의 `replay_postclose`는 각 동작의 관측을 직전 명령과 정지 조회에 연결하고, 최초 정지·마지막 정지·제출 직전의 자세별 후보를 대조한다. 출력은 시작 순번에 이어지는 비영 구동과 5축 정지, 어깨의 경우 해당 요청에서 확인한 기본 속도까지 검사한다. 도중에 보류했거나 명령 ID·후보·시각 근거가 빠지면 다음 단계를 보류한다. `assess_window`는 영상 구간만 판정하며, 두 함수 모두 장치를 구동하지 않는다.
 
+[두 카메라 실물 실행기](../tools/run_dual_view_policy.py)는 들기 뒤 하중을 받친 채 내려놓고 해제하는 절차를 지원하지 않는다. 따라서 닫기를 모델의 비교 후보로 유지하되 사전 점검에서 `executionBlocked`로 표시한다. 닫기가 선택되고 제출 자세 검사까지 통과하면 명령 제안 전에 `return_path_unavailable`로 종료한다. 개방이나 하강 명령을 목록에 추가해도 이 제한은 유지된다. 일반 접근 기록을 재생할 때 두 영상 쌍·자세·미전송 근거가 일치해야 이 중단을 인정한다. 이전 접근 출력은 보존하고 닫기 제출은 0건으로 센다.
+
 ## 집게 위 카메라 자료의 연결
 
 외부 카메라로 전체 팔·물체 배치를 확인하면서, 양 턱이 구별되는 집게 위 카메라의 상태로 별도 모델을 만들 수 있다. 두 카메라 좌표를 합산하거나 동일 프레임으로 취급하지 않는다. 매니페스트 기록에 `observationCamera=gripper`, `gripperObservationRoot`(저장소 기준 상대 경로)를 추가하면 [결합기](../learning/gripper_camera_dataset.py)가 원래 외부 영상·출력 감사를 유지한 채 ESP32-CAM의 사전·사후 주석 프레임을 연결한다.

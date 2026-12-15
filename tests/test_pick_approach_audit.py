@@ -7,11 +7,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from learning import pick_approach_audit as audit
+from learning.dual_view_policy import PoseRejected
 from tests import test_approach_commands as recording
-from tools import audit_pick_approaches as cli
+from tools import audit_pick_approaches as cli, run_dual_view_policy as runner
 
 
 def encoded(value):
@@ -65,6 +66,111 @@ class AccountingTests(unittest.TestCase):
 
     def batch(self, *attempts):
         return audit.audit_ten(self.raw,self.sha,list(attempts),cli.execution_profiles)
+
+    def blocked_close(self, *, overlap=False):
+        close = 'gripper/close'
+        self.plan['overlapPoseWithCapture'] = overlap
+        self.plan['ackAlignedGripperCapture'] = overlap
+        command = dict(self.fixture.command, motor=1, pwm=-95, durationMs=200)
+        lift = dict(command, motor=4, kind='shoulder', pwm=0, targetDegrees=220, percent=75)
+        for label, request in ((close, command), ('shoulder/up', lift)):
+            self.plan['profiles'][label] = dict(command=request)
+            self.fixture.data['responses'][label]['command'] = request
+        model = Path(self.plan['responsePolicy']['artifact'])
+        model.write_bytes(encoded(self.fixture.data))
+        self.plan['responsePolicy']['sha256'] = digest(model.read_bytes())
+        self.registration['policySha256'] = audit.policy_digest(self.plan)
+        self.bind()
+        catalog = runner.LiveApproachCatalog(cli.execution_profiles(json.loads(encoded(self.plan))))
+        menu = catalog.eligible_at(219.99)
+        self.assertEqual(menu, [close, 'shoulder/up', self.fixture.label])
+        boot = self.plan['controllerBootId']
+        self.assertEqual(catalog.request(self.fixture.label, 200, boot, 'w')['motor'], 2)
+        with self.assertRaisesRegex(PoseRejected, 'return_path_unavailable'):
+            catalog.validate(dict(command, bootId=boot, commandId='close'))
+        policy = audit.load_policy(self.plan)
+        features = dict(recording.features(sx=6, sy=32, ny=18), distalDepth=[55]*3, sideBox=[0,0,60,180])
+        self.rows = self.rows[:2]
+        dissent, stops = {}, {}
+        for row in self.rows:
+            row.update(policy.decide(features, eligible=menu), eligibleActions=menu)
+            recording.effective_vote(row, dissent, .69, .69, stops=stops)
+            self.assertEqual(row['action'], close)
+        control = runner.VisualControl(lambda: self.rows[-1], .69, .69, clock=lambda: 1.25)
+        executor, publish, events = Mock(), Mock(), []
+        # A small change at the shoulder target removes lift only at the final pose.
+        poses = iter([(219.99, .5), (220.01, 1.26)])
+        outcome = runner.run_actions(control, catalog, executor, boot, poses.__next__,
+                                     1, events.append, on_off_pose=publish, sleep=self.fail,
+                                     overlap_pose_with_capture=overlap)
+        publish.assert_called_once_with(menu, .5)
+        self.assertEqual(executor.mock_calls, [])
+        self.assertEqual(outcome, 'return_path_unavailable')
+        self.event, = events
+        self.end = dict(commandId=self.event['commandId'], actionLabel=close, executionState='not_sent',
+                        outcome=outcome, exitCode=1, ownedNonzeroEvents=0, submitted=0)
+        self.save()
+
+    def test_blocked_close_is_a_stop_with_no_submission_or_output(self):
+        self.blocked_close()
+        report = self.batch(self.attempt())
+        self.assertEqual((report['trialCount'], report['trialsWithOutput'], report['trialsWithUnknownOutput']),
+                         (10, 0, 0))
+        stop = report['trials'][0]['firstStop']
+        self.assertEqual((stop['reason'], stop['dispatched']), ('return_path_unavailable', 0))
+        self.assertIsNone(report['fullCycleSuccesses'])
+        with redirect_stdout(io.StringIO()) as out:
+            runner.main(['--plan', str(self.root/'plan.json'), '--replay-commands'])
+        item, = json.loads(out.getvalue())['commands']
+        self.assertIs(item['dispatchAttempted'], False)
+        self.assertEqual(item['admissionPairs'], self.event['admissionPairs'])
+
+    def test_live_preflight_does_not_advertise_close_or_suppress_open(self):
+        self.blocked_close()
+        self.plan.update(seconds=10, helper=str(__file__), helperSha256=digest(Path(__file__).read_bytes()))
+        self.save()
+        with patch.object(runner, 'capture_parent', side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, runner.main(['--plan', str(self.root/'plan.json')]))
+        info = json.loads(out.getvalue())
+        self.assertEqual(info['executionBlocked'], {'gripper/close':'return_path_unavailable'})
+        self.assertEqual(info['commissioned'], ['shoulder/up', self.fixture.label])
+        profiles = self.plan['profiles']
+        profiles['gripper/open'] = dict(command=dict(profiles['gripper/close']['command'], pwm=95))
+        catalog = runner.LiveApproachCatalog(profiles)
+        self.assertEqual(95, catalog.request('gripper/open', 200, self.plan['controllerBootId'], 'open')['pwm'])
+        with self.assertRaisesRegex(PoseRejected, 'return_path_unavailable'):
+            catalog.request('gripper/close', 200, self.plan['controllerBootId'], 'closed')
+
+    def test_blocked_close_must_match_vote_pose_no_dispatch_and_final_outcome(self):
+        self.blocked_close()
+        original = self.event
+        for changes in (dict(actionLabel=self.fixture.label), dict(reason='outside_demonstrated_start_pose'),
+                        dict(dispatchAttempted=True), dict(executionState='known_terminal'), dict(action={}),
+                        dict(admissionPairs=original['admissionPairs'][::-1]), dict(offConfirmedAt=.4),
+                        dict(candidateShoulderDeg=220.01),
+                        dict(startPoseChecks=[dict(shoulderDeg=200, offConfirmedAt=1.1)]),
+                        dict(motionFeedback=[{}]), dict(cancelAttempted=True), dict(trainingEligible=True)):
+            self.event = dict(original, **changes)
+            self.save()
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.check()
+        self.event = original
+        self.end['outcome'] = 'not_sent'
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'host_outcome_changed'):
+            self.check()
+
+    def test_blocked_close_pose_query_follows_decision_and_precedes_reply(self):
+        self.blocked_close(overlap=True)
+        self.assertEqual(self.check()['terminal']['dispatched'], 0)
+        pose, = self.event['startPoseChecks']
+        for bad in (1.23, 1.27, None, False):
+            pose['queryStartedAt'] = bad
+            if bad is None:
+                del pose['queryStartedAt']
+            self.save()
+            with self.subTest(query=bad), self.assertRaisesRegex(ValueError, 'unverified_close_pose_or_votes'):
+                self.check()
 
     def test_cli_original_and_registered(self):
         with patch('tools.run_dual_view_policy.BoundedActionHTTP',side_effect=AssertionError), \

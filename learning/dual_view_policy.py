@@ -497,7 +497,7 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
                         automaticRetry=False, physicalArrivalVerified=False, trainingEligible=False,
                         observedRunningPairs=0, motionFeedback=[], actionLabel=label, offConfirmedAt=boundary,
                         admissionPairs=pair_ids(admission), shoulderRangeDeg=[lo, hi] if lo is not None else None,
-                        startPoseChecks=pose_checks))
+                        candidateShoulderDeg=starting_angle, startPoseChecks=pose_checks))
             return str(exc)
         executor.propose(request)
         feedback = None

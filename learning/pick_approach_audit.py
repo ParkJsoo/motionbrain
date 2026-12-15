@@ -43,10 +43,10 @@ def _end(commands, budget, end, writes):
     outcome = end['outcome']
     reason = outcome
     if final and final['executionState'] != 'known_terminal':
-        _require(outcome == final['executionState'] or
+        _require(outcome == final['executionState'] and final['reason'] != 'return_path_unavailable' or
                  final['executionState'] == 'not_sent' and outcome == final['reason']
                  and outcome in ('outside_demonstrated_start_pose','shoulder_target_direction_mismatch',
-                                 'invalid_measured_start_pose'), 'host_outcome_changed')
+                                 'invalid_measured_start_pose','return_path_unavailable'), 'host_outcome_changed')
         reason = final['reason']
         if final['executionState'] == 'not_sent':
             if len(commands) > 1:

@@ -22,10 +22,20 @@ from learning.artifacts import _decode_json
 from learning.device_adapter import _object
 from learning.dual_view_capture import (CaptureActivity, capture, load_policy, publish_candidates,
                                         publish_close_context, side_sample_fps, verified)
-from learning.dual_view_policy import Catalog, GripperDispatchGate, VisualControl, run_actions
+from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
+
+
+class LiveApproachCatalog(Catalog):
+    """Keep all model votes. The live runner stops at lift and cannot put a load down."""
+
+    def validate(self, request):
+        command = super().validate(request)
+        if command['motor'] == 1 and command['pwm'] < 0:
+            raise PoseRejected('return_path_unavailable')
+        return command
 
 
 class IdlePose:
@@ -285,7 +295,7 @@ def main(argv=None):
         from learning import powered_elbow_measurement as powered
         catalog = powered.PoweredElbowCatalog(p, profiles)
     else:
-        catalog = Catalog(profiles)
+        catalog = LiveApproachCatalog(profiles)
     verified(Path(p['helper']), p['helperSha256'])
     if (type(p['seconds']) is not int or not 2 <= p['seconds'] <= 120 or
             type(p['maxActions']) is not int or not 1 <= p['maxActions'] <= 32):
@@ -305,6 +315,7 @@ def main(argv=None):
 
     control_type = powered.PoweredElbowControl if args.measure_powered_elbow else VisualControl
     control = control_type(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
+    blocked = {'gripper/close': 'return_path_unavailable'} if 'gripper/close' in catalog.profiles else {}
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,
@@ -312,7 +323,8 @@ def main(argv=None):
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
                           demonstrated=sorted(set(policy.labels)),
-                          commissioned=sorted(catalog.profiles))), flush=True)
+                          commissioned=sorted(catalog.profiles.keys() - blocked.keys()),
+                          executionBlocked=blocked)), flush=True)
     if not (args.observe or args.execute):
         return 0
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
