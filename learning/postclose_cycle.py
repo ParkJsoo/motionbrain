@@ -16,7 +16,7 @@ from learning.action_execution import canonical_request, checked_record, finite,
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
-from learning.dual_view_policy import ACTIONS, Catalog, VisualControl, thumbnail, usable
+from learning.dual_view_policy import ACTIONS, Catalog, VisualControl, thumbnail, transition_output, usable
 from learning.limited_scene_cycle_assessment import POLICY, final_table_stability
 from learning.near_gripper_tip_observer import FRAGMENT_SCHEMA, NearGripperTipObserver, validate_observation
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
@@ -77,7 +77,8 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
     x, y, w, h = box
     obj = dict(bbox=list(box), center=[x+w/2, y+h/2], bottom=y+h, upright=h >= 2*w)
     row = {k: sample[k] for k in (*CLOCKS, 'frameId', 'nearFrameId', 'decidedAt')}
-    for key in ('stage', 'bankSha256', 'fault', 'activeCommandId', 'closeCommandId', 'candidateVerifiedOffAt',
+    for key in ('stage', 'bankSha256', 'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId',
+                'candidateVerifiedOffAt', 'eligibleActions',
                 'nearObservationMode', 'sideObservationMode', 'lastDissent', 'previousCommandId',
                 'policyAction', 'modelAction', 'action'):
         if key in sample:
@@ -246,16 +247,23 @@ def _off(snapshot, boot, cursor, boundary):
     return SequencePort._shoulder_angle(state)
 
 
-def _votes(rows, stage, label, after, now, parent_id, bank):
+def _stationary_context(rows, stage, after, parent_id, bank):
+    """모든 정지 관측을 직전 명령과 연결한다. 마지막 이격 관측에는 다음 투표가 없다."""
+    _require(all(row.get('activeCommandId') is None and row.get('activeAcknowledgedAt') is None
+                 and row.get('previousCommandId', '') == parent_id and row.get('stage') == stage
+                 and row.get('bankSha256') == bank and row.get('candidateVerifiedOffAt') == after
+                 and row.get('closeCommandId') == (parent_id if stage == 'lift' else None)
+                 for row in rows), 'unbound_stationary_observation')
+
+
+def _votes(rows, label, after, now, eligible):
     _require(len(rows) >= 2 and VisualControl._independent(*rows[-2:]), 'two_independent_votes_required')
     oldest = min(rows[-2][k]['sourceEarliest'] for k in CLOCKS)
     _require(all(
         usable(row, after, now, AGE, AGE) and row['decidedAt'] <= now
-        and row.get('candidateVerifiedOffAt', after) == after
-        and row.get('lastDissent', {}).get(label, 0) <= oldest
-        and row['stage'] == stage and row['bankSha256'] == bank
-        and (stage not in ('close', 'lift') or row.get('closeCommandId') == parent_id)
-        and row['previousCommandId'] == parent_id
+        and row.get('eligibleActions') == eligible
+        and isinstance(row.get('lastDissent'), dict) and finite(row['lastDissent'].get(label, 0))
+        and 0 <= row['lastDissent'].get(label, 0) <= oldest
         and row['policyAction'] == row['modelAction'] == row['action'] == label
         for row in rows[-2:]), 'fresh_agreeing_model_votes_required')
 
@@ -269,6 +277,9 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
              and result['actionLabel'] == label and result['dispatchAttempted'] is True
              and result['automaticRetry'] is False and not result.get('replayed')
              and not result.get('cancelAttempted')
+             and not result.get('cancelConfirmed') and not result.get('closeTransitionBlocked')
+             and 'transitionOutputError' not in result and type(result.get('transitionOffSequence')) is int
+             and result['transitionOffSequence'] == cursor
              and req == catalog.request(label, angle, boot, cid)
              and result['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in rows[-2:]],
              'unverified_or_repeated_action')
@@ -283,11 +294,15 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
     last = writes[-1]['sequence']
     bounds = a['outputSequenceBounds']
     _require(writes == a['outputLog']['entries'] and bounds['first'] == cursor+1
-             and bounds['last'] == last and bounds['evidenceRef'] == 'host-journal:' + cid
-             and any(e['pwm'] for e in writes)
-             and all(0 <= e['pwm']*ACTIONS[label][1] <= (abs(req['pwm']) or 255) for e in writes),
+             and bounds['last'] == last and bounds['evidenceRef'] == 'host-journal:' + cid,
              'wrong_direction_or_output_interval')
+    transition_output(result, label, req, cursor, None)
     start, end = a['startHostBounds'], a['outputOffHostBounds']
+    pose = result['startPoseChecks'][-1]
+    _require(finite(result['offConfirmedAt']) and result['offConfirmedAt'] == rows[-1]['candidateVerifiedOffAt']
+             and finite(pose['offConfirmedAt']) and result['offConfirmedAt'] <= pose['offConfirmedAt'] <= start['earliest']
+             and catalog.eligible_at(pose['shoulderDeg']) == rows[-1]['eligibleActions']
+             and catalog.request(label, pose['shoulderDeg'], boot, cid) == req, 'unverified_dispatch_pose')
     _require(clock and clock == start['clockId'] == end['clockId']
              and all(finite(b[k]) for b in (start, end) for k in ('earliest', 'latest'))
              and rows[-1]['decidedAt'] < start['earliest'] <= start['latest'] <= end['latest']
@@ -300,10 +315,10 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
         and f['acknowledged'] == start['latest'] and finite(f['at'])
         and start['latest'] <= f['at'] <= end['latest']
         and type(f['postAckPair']) is bool
+        and f.get('unsafeHoldSinceAdmission') is False
         and (not f['postAckPair'] or (f['modelAction'] == f['effectiveAction'] == label
             and _between(f['frames'], rows[-1], stopped)
-            and f.get('activeCommandId', cid) == cid
-            and f.get('activeAcknowledgedAt', f['acknowledged']) == f['acknowledged']))
+            and f.get('activeCommandId') == cid and f.get('activeAcknowledgedAt') == f['acknowledged']))
         for f in feedback)
         and all(a['at'] <= b['at'] for a, b in zip(feedback, feedback[1:]))
         and any(f['postAckPair'] and f['at'] < start['earliest']+rec['elapsedMs']/1000
@@ -329,7 +344,7 @@ def replay_postclose(profiles, start, history):
                  and isinstance(clock, str) and clock, 'invalid_start_epoch')
         bank = start['bankSha256']
         _require(re.fullmatch('[0-9a-f]{64}', bank), 'invalid_stage_bank')
-        angle = _off(start['off'], boot, cursor, 0)
+        first_angle = angle = _off(start['off'], boot, cursor, 0)
         current_state = start['off']['state']
         boundary, rows = start['off']['at'], start['pairs']
         table = rows[-1]
@@ -337,7 +352,8 @@ def replay_postclose(profiles, start, history):
         for row in rows[-2:]:
             _check_pair(row, table, boundary)
             _require(row['near']['nearClosingVisibilityGate']['passed'] is True, 'preclose_target_missing')
-        held = before_open = parent = ordinal = None
+        _stationary_context(rows[-2:], 'close', boundary, None, bank)
+        held = before_open = ordinal = None
         used = set()
         ready_at = table['decidedAt']
         for i, (stage, label) in enumerate(zip(STAGES, LABELS)):
@@ -346,22 +362,24 @@ def replay_postclose(profiles, start, history):
                 blockers = route_blockers(profiles, current_state)
                 if blockers:
                     return dict(out, reason='return_path_unavailable', blockers=blockers)
-            _require(label in catalog.eligible_at(angle), 'action_unavailable_at_pose')
+            eligible = catalog.eligible_at(angle)
+            _require(eligible == catalog.eligible_at(first_angle), 'pose_candidate_menu_changed')
+            _require(label in eligible, 'action_unavailable_at_pose')
             if i == len(history):
-                _votes(rows, stage, label, boundary, ready_at, parent, bank)
+                _votes(rows, label, boundary, ready_at, eligible)
                 return dict(out, action=label, reason='model_proposal_supported')
             step = history[i]
             result = step['result']
             dispatch = result['action']['startHostBounds']['earliest']
             _require(finite(dispatch) and ready_at <= dispatch, 'dispatch_before_observation')
-            _votes(rows, stage, label, boundary, dispatch, parent, bank)
+            _votes(rows, label, boundary, dispatch, eligible)
             cursor, end, ordinal = _receipt(result, catalog, i, angle, boot, cursor, rows,
                                            used, clock, ordinal, step['pairs'][0])
-            parent = result['commandId']
             first_angle = _off(step['off'], boot, cursor, end)
             boundary = step['off']['at']
             _sequence(rows[-1], step['pairs'][0])
             rows = step['pairs']
+            _stationary_context(rows, (STAGES+('done',))[i+1], boundary, result['commandId'], bank)
             angle = _off(step['endOff'], boot, cursor, rows[-1]['decidedAt'])
             current_state = step['endOff']['state']
             if label.startswith('shoulder/'):

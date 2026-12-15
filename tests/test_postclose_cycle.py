@@ -42,9 +42,11 @@ def sample(t, gap, rise, label, parent):
 
 
 def episode():
+    catalog = cycle.Catalog(PROFILES)
     rows = [sample(t, 100, 0, cycle.LABELS[0], None) for t in (1., 1.2)]
     for r in rows:
-        r.update(stage="close", bankSha256="e"*64)
+        r.update(stage="close", bankSha256="e"*64, candidateVerifiedOffAt=.8,
+                 eligibleActions=catalog.eligible_at(200), lastDissent={})
     start = dict(bankSha256="e"*64, bootId=BOOT, cursor=5, clockId='host', pairs=rows, off=off(.8, 5, 200))
     steps = []
     for i, label in enumerate(cycle.LABELS):
@@ -55,31 +57,41 @@ def episode():
                    elapsedMs=500, overrunMs=0, state='completed', targetReached=m==4, outputOff=True,
                    reason='target_reached' if m==4 else 'duration_elapsed')
         del rec['pwm']
-        cursor = 5+2*i
-        entries = [dict(sequence=cursor+1+j, atMs=10000*i+offset, motor=m, pwm=pwm,
-                        actionOrdinal=i+1, reason='driver_write')
-                   for j, (offset, pwm) in enumerate([(20, 10*sign), (500, 0)])]
+        cursor = 5+6*i
+        entries = [dict(sequence=cursor+1, atMs=10000*i+20, motor=m, pwm=10*sign,
+                        actionOrdinal=i+1, reason='driver_write')]
+        entries.extend(dict(sequence=cursor+1+j, atMs=10000*i+500, motor=j, pwm=0,
+                            actionOrdinal=i+1, reason='forced_off') for j in range(1,6))
         log = dict(bootId=BOOT, dropped=0, clockDomain='controller_boot_millis',
                    evidence='driver_write', entries=entries)
         t = rows[-1]['decidedAt']+.05
-        action = dict(request=req, record=rec, outputLog=log, outputSequenceBounds=dict(first=cursor+1, last=cursor+2,
+        action = dict(request=req, record=rec, outputLog=log, outputSequenceBounds=dict(first=cursor+1, last=cursor+6,
                                                                                   evidenceRef='host-journal:'+cid),
                       startHostBounds=dict(clockId='host', earliest=t, latest=t+.01),
                       outputOffHostBounds=dict(clockId='host', earliest=t, latest=t+.55))
         result = dict(commandId=cid, actionLabel=label, executionState='known_terminal', dispatchAttempted=True,
+                      transitionOffSequence=cursor,
+                      offConfirmedAt=rows[-1]['candidateVerifiedOffAt'],
+                      startPoseChecks=[dict(shoulderDeg=(200,200,220,200,200)[i], offConfirmedAt=t-.01)],
                       motionFeedback=[dict(at=t+.25, acknowledged=t+.01, decision='continue',
+                                           activeCommandId=cid, activeAcknowledgedAt=t+.01, unsafeHoldSinceAdmission=False,
                                            frames=[f'side:{round(t*100)+20}',f'cam:{round(t*100)+20}'],
                                            postAckPair=True, modelAction=label, effectiveAction=label)],
                       automaticRetry=False, action=action, admissionPairs=[[r['frameId'],r['nearFrameId']] for r in rows[-2:]])
+        if m == 4:
+            result['m4PreflightEvidence'] = dict(schemaVersion='motionbrain.m4_preflight.v1',
+                verified=True, request=req.copy(), fullStatusReceipt=dict(status=200,
+                json=dict(shoulderAngle=dict(motorDefaultSpeed=100))))
         following = (cycle.LABELS+('hold',))[i+1]
         rows = [sample(t+.7+j*.25, 100 if i>=3 else 60, 30 if i==1 else 0, following, cid)
                 for j in range(2 if i in (0,3) else 14)]
+        angle = (200,220,200,200,220)[i]
         for r in rows:
             r.update(stage=(cycle.STAGES+('done',))[i+1], bankSha256='e'*64,
+                     candidateVerifiedOffAt=t+.6, eligibleActions=catalog.eligible_at(angle), lastDissent={},
                      closeCommandId=cid if i == 0 else None)
-        angle = (200,220,200,200,220)[i]
-        steps.append(dict(result=result, pairs=rows, off=off(t+.6, cursor+2, angle),
-                          endOff=off(rows[-1]['decidedAt']+.01, cursor+2, angle)))
+        steps.append(dict(result=result, pairs=rows, off=off(t+.6, cursor+6, angle),
+                          endOff=off(rows[-1]['decidedAt']+.01, cursor+6, angle)))
     return start, steps
 
 
@@ -125,6 +137,62 @@ class PostcloseTests(unittest.TestCase):
         self.assertEqual(r['action'], 'hold')
         self.assertFalse(r['controlEligible'])
 
+    def test_lower_cannot_advance_on_incomplete_or_over_limit_output(self):
+        for fault, expected in (
+                ('over_limit', 'unverified_action_drive'), ('missing_speed', 'shoulder_drive_limit_unverified'),
+                ('lost_axis', 'unverified_five_axis_stop'), ('blocked', 'unverified_or_repeated_action'),
+                ('missing_cursor', 'unverified_or_repeated_action'), ('mixed_cursor', 'unverified_or_repeated_action'),
+                ('missing_owner', 'motion_feedback_unverified'), ('missing_ack', 'motion_feedback_unverified'),
+                ('unsafe_hold', 'motion_feedback_unverified')):
+            with self.subTest(fault=fault):
+                start, steps = copy.deepcopy(self.source)
+                result = steps[2]['result']
+                writes = result['action']['outputLog']['entries']
+                feedback = result['motionFeedback'][0]
+                if fault == 'over_limit':
+                    writes[0]['pwm'] = -76
+                elif fault == 'missing_speed':
+                    del result['m4PreflightEvidence']
+                elif fault == 'lost_axis':
+                    writes[-1]['motor'] = 4
+                elif fault == 'blocked':
+                    result['transitionOutputError'] = 'action_stop_late'
+                elif fault == 'missing_cursor':
+                    del result['transitionOffSequence']
+                elif fault == 'mixed_cursor':
+                    result['transitionOffSequence'] += 1
+                elif fault == 'missing_owner':
+                    del feedback['activeCommandId']
+                elif fault == 'missing_ack':
+                    del feedback['activeAcknowledgedAt']
+                else:
+                    feedback['unsafeHoldSinceAdmission'] = True
+                verdict = cycle.replay_postclose(PROFILES, start, steps)
+                self.assertEqual(('lower', 'hold', expected), (verdict['stage'], verdict['action'], verdict['reason']))
+                self.assertFalse(verdict['complete'])
+
+    def test_no_lift_after_blocked_close_or_unbound_stationary_vote(self):
+        for key in ('closeTransitionBlocked', 'candidateVerifiedOffAt', 'lastDissent', 'eligibleActions'):
+            with self.subTest(key=key):
+                start, steps = copy.deepcopy(self.source)
+                if key == 'closeTransitionBlocked':
+                    steps[0]['result'][key] = True
+                else:
+                    del steps[0]['pairs'][0][key]
+                self.assertEqual('hold', cycle.replay_postclose(PROFILES, start, steps[:1])['action'])
+
+    def test_mid_window_and_final_retreat_must_belong_to_the_same_command(self):
+        for i in (1, 2, 4):
+            for key, value in [('previousCommandId','other'), ('bankSha256','0'*64),
+                               ('activeAcknowledgedAt',1.), ('candidateVerifiedOffAt',.8)]:
+                with self.subTest(i=i, key=key):
+                    start, steps = copy.deepcopy(self.source)
+                    steps[i]['pairs'][3][key] = value
+                    result = cycle.replay_postclose(PROFILES, start, steps)
+                    self.assertEqual(result['stage'], cycle.STAGES[i])
+                    self.assertEqual(result['reason'], 'unbound_stationary_observation')
+                    self.assertFalse(result['complete'])
+
     def test_observer_keeps_source_and_dissent(self):
         rgb = np.zeros((1080,1920,3), np.uint8)
         rgb[650:830,660:720] = (240,20,100)
@@ -153,6 +221,21 @@ class PostcloseTests(unittest.TestCase):
         self.assertIn('lower_profile_missing', cycle.replay_postclose(p, self.start, self.steps[:1])['blockers'])
         self.steps[0]['endOff']['state']['shoulderAngle']['angleDeg'] = 229.92
         self.assertIn('lift_pose_unsupported', self.run_history(1)['blockers'])
+
+    def test_changed_menu_between_off_checks_or_at_submit_invalidates_lift(self):
+        self.steps[0]['off']['state']['shoulderAngle']['angleDeg'] = 229.92
+        self.assertEqual(self.run_history(1)['reason'], 'pose_candidate_menu_changed')
+        for change in ('submission', 'previous_stop', 'future_check'):
+            with self.subTest(change=change):
+                start, steps = copy.deepcopy(self.source)
+                result = steps[1]['result']
+                if change == 'submission':
+                    result['startPoseChecks'][-1]['shoulderDeg'] = 229.92
+                elif change == 'previous_stop':
+                    result['offConfirmedAt'] = .8
+                else:
+                    result['startPoseChecks'][-1]['offConfirmedAt'] = result['action']['startHostBounds']['latest']
+                self.assertEqual(cycle.replay_postclose(PROFILES, start, steps)['reason'], 'unverified_dispatch_pose')
 
     def test_first_rejected_pair_distinguishes_visibility_from_excess_gap(self):
         for gap, offset, reason in ((62, 0, 'postclose_gap_too_wide'),
@@ -257,7 +340,13 @@ class PostcloseTests(unittest.TestCase):
 
     def test_real_executor_receipt_from_mock_port(self):
         clock = FakeClock()
-        port = FakePort(clock)
+        class FiveAxisPort(FakePort):
+            def outputs(self):
+                log = super().outputs()
+                drive, zero = log['entries']
+                log['entries'] = [drive] + [dict(zero, sequence=i+1, motor=i) for i in range(1,6)]
+                return log
+        port = FiveAxisPort(clock)
         self.start.update(cursor=0, clockId=port.host_clock_id, off=off(.8, 0, 200))
         step = self.steps[0]
         saved = step['result']
@@ -268,7 +357,8 @@ class PostcloseTests(unittest.TestCase):
 
         def feedback(request, ack):
             row = saved['motionFeedback'][0]
-            trace.append(dict(row, at=clock.now, acknowledged=ack, postAckPair=clock.now-ack >= .2))
+            trace.append(dict(row, at=clock.now, acknowledged=ack, activeAcknowledgedAt=ack,
+                              postAckPair=clock.now-ack >= .2))
             return 'continue'
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,9 +368,10 @@ class PostcloseTests(unittest.TestCase):
             result = executor.confirm(req['commandId'], confirmed_request=req,
                                       dispatch_guard=lambda _: None, motion_feedback=feedback)
             step['result'] = dict(result, actionLabel=saved['actionLabel'], motionFeedback=trace,
-                                  admissionPairs=saved['admissionPairs'])
+                                  admissionPairs=saved['admissionPairs'], transitionOffSequence=0,
+                                  offConfirmedAt=saved['offConfirmedAt'], startPoseChecks=saved['startPoseChecks'])
             for key in ('off','endOff'):
-                step[key]['state']['outputProof'].update(sequenceBefore=2, sequenceAfter=2)
+                step[key]['state']['outputProof'].update(sequenceBefore=6, sequenceAfter=6)
             verdict = self.run_history(1)
             self.assertEqual(verdict['action'], 'shoulder/up', (verdict, clock.now, result.get('reason')))
             result['action']['outputSequenceBounds']['evidenceRef'] = 'host-journal:wrong'
@@ -316,6 +407,22 @@ class PostcloseTests(unittest.TestCase):
         row['near'] = near(70, version=3)
         row['nearSha256'] = row['near']['imageSha256']
         self.assertEqual(self.run_history()['reason'], 'release_gap_did_not_increase')
+
+    def test_individually_fresh_release_images_can_expire_before_retreat(self):
+        step = self.steps[3]
+        first, second = step['pairs']
+        # Two independent release observations can both be valid at capture
+        # while the first is already too old when the second is available.
+        for key in cycle.CLOCKS:
+            for field in ('sourceEarliest', 'sourceLatest', 'availableAt'):
+                second[key][field] += .88
+        second['decidedAt'] += .88
+        step['endOff']['at'] += .88
+        self.assertGreater(second['decidedAt']-first['nearClock']['sourceEarliest'], cycle.AGE)
+        result = self.run_history(4)
+        self.assertTrue(result['checks'][-1]['accepted'])
+        self.assertEqual(('retreat', 'hold', 'fresh_agreeing_model_votes_required'),
+                         (result['stage'], result['action'], result['reason']))
 
     def test_reject_stale_dissent_wrong_epoch_or_session(self):
         row = self.steps[0]['pairs'][-1]
