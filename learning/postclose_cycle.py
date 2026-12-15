@@ -17,7 +17,7 @@ from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
 from learning.dual_view_policy import ACTIONS, Catalog, VisualControl, thumbnail, transition_output, usable
-from learning.limited_scene_cycle_assessment import POLICY, final_table_stability
+from learning.limited_scene_cycle_assessment import POLICY, _table, final_table_stability
 from learning.near_gripper_tip_observer import FRAGMENT_SCHEMA, NearGripperTipObserver, validate_observation
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
 from learning.pink_prism_height import pink_prism_box
@@ -166,9 +166,16 @@ def _window(stage, baseline, pairs, after, before_open):
     prev = before_open if stage == 'release' else baseline
     if stage == 'release':
         _sequence(baseline, prev)
-        _check_pair(prev, baseline, baseline['decidedAt'])
+        before = _check_pair(prev, baseline, baseline['decidedAt'])
         _held(prev)
         _require(prev['decidedAt'] < after, 'invalid_preopen_boundary')
+        # A drop while opening can also leave the object at its saved position.
+        try:
+            _table(base, before)
+        except ValueError as exc:
+            raise _HoldRejected('before_open_not_at_table', prev,
+                                bottomDeltaPx=before['bottom'] - base['bottom'],
+                                centerXDeltaPx=before['center'][0] - base['center'][0]) from exc
     objects = []
     for row in pairs:
         _sequence(prev, row)

@@ -302,8 +302,31 @@ class PostcloseTests(unittest.TestCase):
         self.assertEqual(self.run_history()['reason'], 'insufficient_lift')
 
     def test_still_high_cannot_open(self):
-        self.steps[2]['pairs'][3]['external'] = sample(1, 60, 13, 'hold', None)['external']
-        self.assertEqual(self.run_history(3)['reason'], 'object_not_at_saved_table_image_position')
+        for rise in (8, 13):
+            self.steps[2]['pairs'][3]['external'] = sample(1, 60, rise, 'hold', None)['external']
+            result = self.run_history(3)
+            self.assertEqual((result['stage'], result['action'], result['reason']),
+                             ('lower', 'hold', 'object_not_at_saved_table_image_position'))
+
+    def test_standalone_release_requires_table_position_before_opening(self):
+        table = self.start['pairs'][-1]
+        before = self.steps[2]['pairs'][-1]
+        release = self.steps[3]
+        for rise, dx, expected in ((6, 12, True), (-6, -12, True), (8, -2.5, False),
+                                   (-7, 0, False), (0, -13, False), (0, 13, False)):
+            with self.subTest(rise=rise, dx=dx):
+                before['external'] = sample(1, 60, rise, 'hold', None)['external']
+                obj = before['external']['object']
+                obj['center'][0] += dx
+                obj['bbox'][0] += dx
+                result = cycle.assess_window('release', table, release['pairs'],
+                                             after=release['off']['at'], before_open=before)
+                self.assertIs(result['accepted'], expected)
+                if not expected:
+                    self.assertEqual(result['reason'], 'before_open_not_at_table')
+                    self.assertEqual(result['failedPair'], dict(
+                        frames=[before['frameId'], before['nearFrameId']],
+                        bottomDeltaPx=-rise, centerXDeltaPx=dx))
 
     def test_close_timeout_contract_does_not_extend_to_lift(self):
         for i in (0,1):
