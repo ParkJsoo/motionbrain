@@ -217,7 +217,7 @@ def main(argv=None):
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
     if args.replay_approach or args.replay_commands:
-        from learning.approach_replay import replay_approach, replay_commands
+        from learning.approach_replay import replay_approach, replay_commands, observed_changes
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
                 or p.get('terminalPickVerification') or 'developmentPick' in p
                 or any(key.endswith('Measurement') for key in p)
@@ -234,6 +234,7 @@ def main(argv=None):
             commands = replay_commands(p, policy, Catalog(execution_profiles(p)), rows, report,
                                        [_decode_json(line) for line in actions.splitlines()])
             report.update(scope='offline_recorded_approach', commands=commands,
+                          observedChanges=observed_changes(p, rows, commands),
                           actionsSha256=hashlib.sha256(actions).hexdigest())
         report.update(planSha256=digest, decisionsSha256=hashlib.sha256(decisions).hexdigest())
         print(json.dumps(report, allow_nan=False))

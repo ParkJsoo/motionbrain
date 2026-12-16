@@ -422,3 +422,57 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
         if check['action'] != row['action'] or dissent != row['lastDissent']:
             raise ValueError('recorded_dissent_changed')
     return commands
+
+
+def observed_changes(plan, rows, commands):
+    """재생을 통과한 명령별 영상 변화 진단. 저장된 특징만 사용하며 학습과 구동에서 제외한다."""
+    from learning.action_execution import finite
+
+    keys = ('sx', 'sy', 'nx', 'ny', 'gap')
+    frames = {(r['frameId'], r['nearFrameId']): i for i, r in enumerate(rows)}
+    out = []
+    for i, cmd in enumerate(commands):
+        item = dict(commandId=cmd['commandId'], trainingEligible=False, controlEligible=False)
+        out.append(item)
+        if cmd.get('controllerState') != 'completed':
+            item['excluded'] = cmd.get('controllerState', cmd['executionState'])
+            continue
+        if cmd['cancelAttempted'] or not cmd['nonzeroOutput']:
+            item['excluded'] = 'cancel_attempted_or_no_output'
+            continue
+        start = frames[tuple(cmd['admissionPairs'][-1])]
+        before = rows[start]
+        limit = len(rows)
+        if i+1 < len(commands):
+            following = commands[i+1]
+            # The next admission predates dispatch, even when the receipt is missing.
+            admission = following.get('admissionPairs') or following.get('hostFeedback', {}).get('admissionPairs')
+            if admission:
+                limit = frames[tuple(admission[-1])] + 1
+            elif following['executionState'] != 'not_sent':
+                item['excluded'] = 'unknown_next_dispatch'
+                continue
+        item['excluded'] = 'missing_two_fresh_off_pairs'
+        for first, last in pairwise(rows[start+1:limit]):
+            boundary = first.get('candidateVerifiedOffAt')
+            if (not finite(boundary) or boundary <= cmd['off'] or boundary != last.get('candidateVerifiedOffAt')
+                    or first['decidedAt'] >= last['decidedAt'] or last['decidedAt'] > rows[limit-1]['decidedAt']
+                    or any(first[k]['sourceEarliest'] >= last[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+                    or any(_in_motion(r) or r.get('fault') or not r.get('features')
+                           or not usable(r, boundary, r['decidedAt'], plan['maxAge'], plan['maxSkew'])
+                           for r in (first, last))):
+                continue
+            samples = (before, first, last)
+            if any(not finite(r['features'].get(k)) for k in keys for r in samples):
+                item['excluded'] = 'invalid_features'
+                break
+            if any(before.get(k) != r.get(k) for k in ('nearObservationMode', 'sideObservationMode')
+                   for r in (first, last)):
+                item['excluded'] = 'observation_mode_changed'
+                break
+            del item['excluded']
+            item.update(frames=[[r['frameId'], r['nearFrameId']] for r in samples],
+                        featureDelta={k: last['features'][k]-before['features'][k] for k in keys},
+                        postPairDifference={k: last['features'][k]-first['features'][k] for k in keys})
+            break
+    return out

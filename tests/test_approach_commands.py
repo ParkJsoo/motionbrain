@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from learning.approach_replay import replay_approach, replay_commands
+from learning.approach_replay import replay_approach, replay_commands, observed_changes
 from learning.dual_view_capture import effective_vote
 from learning.dual_view_policy import Catalog, VisualControl
 from learning.relative_response_policy import RelativeResponsePolicy
@@ -67,6 +67,39 @@ class RecordedCommandsTest(unittest.TestCase):
     def replay(self, rows, *actions):
         report = replay_approach(self.plan, self.policy, rows, session='side')
         return replay_commands(self.plan, self.policy, self.catalog, rows, report, actions)
+
+    def test_observed_changes_require_two_off_pairs_before_next_command(self):
+        rows, result = self.recording()
+        commands = self.replay(rows, result)
+        for i, t in enumerate((2.4, 2.6), 4):
+            clock = dict(sourceEarliest=t, sourceLatest=t+.01, availableAt=t+.02)
+            rows.append(dict(rows[0], frameId=f'side:{i}', nearFrameId=f'near:{i}',
+                             extClock=clock, nearClock=clock, decidedAt=t+.03,
+                             candidateVerifiedOffAt=2.3, features=features(sx=i+2)))
+        def measure():
+            return observed_changes(self.plan, rows, commands)[0]
+        self.assertFalse(measure()['trainingEligible'])
+        self.assertEqual(measure()['featureDelta']['sx'], 3.)
+        self.assertEqual(measure()['postPairDifference']['sx'], 1.)
+        commands.append(dict(commandId='other', executionState='outcome_unknown',
+                             hostFeedback=dict(admissionPairs=[['side:4', 'near:4'], ['side:5', 'near:5']])))
+        self.assertIn('featureDelta', measure())
+        commands[-1]['hostFeedback']['admissionPairs'].pop()
+        self.assertIn('excluded', measure())
+        commands.pop()
+        original = rows[-1]['nearClock']
+        rows[-1]['nearClock'] = rows[-2]['nearClock']
+        self.assertIn('excluded', measure())
+        rows[-1]['nearClock'] = original
+        rows[-1]['candidateVerifiedOffAt'] = 2.31
+        self.assertIn('excluded', measure())
+        rows[-1]['candidateVerifiedOffAt'] = 2.3
+        rows[-1]['nearClock'] = dict(rows[-1]['nearClock'], sourceEarliest=2.29)
+        self.assertIn('excluded', measure())
+        commands[0]['cancelAttempted'] = True
+        self.assertEqual(measure()['excluded'], 'cancel_attempted_or_no_output')
+        commands[0]['controllerState'] = 'timed_out'
+        self.assertEqual(measure()['excluded'], 'timed_out')
 
     def test_host_cancel_and_controller_completion_are_separate(self):
         rows, result = self.recording(change=True)
