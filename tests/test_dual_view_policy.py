@@ -504,6 +504,53 @@ class DualViewTest(unittest.TestCase):
         self.assertEqual(log[0]['motionFeedback'][-1]['modelAction'],'hold')
         never_ready.result.assert_not_called()
 
+    def test_camera_loss_cancels_once_during_pending_lookup(self):
+        for lost in ('extClock', 'nearClock', 'fault'):
+            with self.subTest(lost=lost), tempfile.TemporaryDirectory() as tmp:
+                clock = FakeClock()
+                port = VisualPort(clock)
+                label = 'wrist/down'
+                catalog = Catalog({label: dict(command=command(*ACTIONS[label]), shoulderRangeDeg=[208, 212])})
+                active_at = []
+
+                def active(req, vote, ack):
+                    if req is not None:
+                        active_at.append(ack)
+
+                def latest():
+                    now = clock.monotonic()
+                    row = dict(pair(label, now, now), previousPair=pair(label, now-.01, now-.01))
+                    if active_at and now >= active_at[0]+.06:
+                        if lost == 'fault':
+                            return dict(fault=True, action='hold')
+                        # The other camera continues. Its clock cannot renew the missing view.
+                        row[lost] = pair(label, active_at[0]+.05, 1)[lost]
+                        row['frameId' if lost == 'extClock' else 'nearFrameId'] = 'last-good'
+                    return row
+
+                pending = Mock()
+                pending.done.return_value = False
+                control = VisualControl(latest, .25, .69, clock=clock.monotonic)
+                log = []
+                core = BoundedActionExecutor(Path(tmp)/'commands.db', port, catalog, clock=clock)
+                try:
+                    run_actions(control, catalog, core, 'a'*32, lambda: (210, clock.monotonic()),
+                                1, log.append, sleep=clock.sleep, on_active=active,
+                                lookup_worker=LookupWorkerFixture(lambda _: pending))
+                finally:
+                    core.close()
+                self.assertEqual(len(port.posts), 1)
+                self.assertEqual(port.posts, port.cancels)
+                self.assertTrue(log[0]['lookupOutstandingAtCancel'])
+                self.assertTrue(log[0]['cancelConfirmed'])
+                trace = log[0]['motionFeedback']
+                self.assertEqual(trace[-1]['reason'], 'observation_expired_or_camera_stopped')
+                elapsed = trace[-1]['at'] - active_at[0]
+                threshold = .06 if lost == 'fault' else .30
+                self.assertGreaterEqual(elapsed, threshold-1e-8)
+                self.assertLess(elapsed, threshold+.051)
+                pending.result.assert_not_called()
+
     def test_gripper_request_waits_for_release_and_stops_if_session_ends(self):
         for interrupted in (False, True):
             with self.subTest(interrupted=interrupted):
