@@ -40,9 +40,12 @@ class TimedHTTPHandler(urllib.request.HTTPHandler):
                         trace["connectedMonotonic"] = clock.monotonic()
                         return sock
                     except OSError as exc:
-                        last_error = exc
                         if sock is not None:
                             sock.close()
+                        # SIGALRM is a one-shot total deadline, including all resolved addresses.
+                        if isinstance(exc, TimeoutError) and exc.args == ('request_deadline',):
+                            raise
+                        last_error = exc
                     except BaseException:
                         if sock is not None:
                             sock.close()

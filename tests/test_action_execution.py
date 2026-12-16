@@ -466,8 +466,10 @@ class ActionExecutionTest(unittest.TestCase):
             worker.process = SimpleNamespace(is_alive=lambda:True)
             try:
                 first, second = request(), request('next')
-                _send(peer, [first['bootId'],first['commandId'],'transport_unavailable'])
+                _send(peer, [first['bootId'],first['commandId'],['deadline','headers',160510]])
                 result = confirm(first)
+                self.assertEqual(result['lookupFailure'],
+                                 dict(cause='deadline', stage='headers', elapsedUs=160510, poll=1))
                 self.assertTrue(result['recoveredAfterReadError'])
                 self.assertIsNone(worker.pending)
                 self.assertEqual(_receive(peer), first)

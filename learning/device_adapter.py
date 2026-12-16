@@ -43,7 +43,7 @@ class ReadOnlyHTTP:
     }
 
     def __init__(self, *, controller_url, camera_url, perception_url, timeout=4.0,
-                 clock=time, recorder=None, connection_timing=False):
+                 clock=time, recorder=None, connection_timing=False, action_timing=False):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30:
             raise ValueError("timeout must be in (0, 30] seconds")
         self.bases = {}
@@ -56,6 +56,7 @@ class ReadOnlyHTTP:
         if type(connection_timing) is not bool or (connection_timing and
                 urllib.parse.urlsplit(camera_url).scheme != "http"):
             raise ValueError("connection timing requires an HTTP camera origin and a boolean option")
+        self.action_timing = action_timing and urllib.parse.urlsplit(controller_url).scheme == "http"
         self.connection_timing = connection_timing
         self.timeout, self.clock, self.recorder = timeout, clock, recorder
         self.host_clock_id = uuid.uuid4().hex
@@ -63,7 +64,7 @@ class ReadOnlyHTTP:
         # build_opener also creates a default HTTPS context. Do it once, outside
         # measured requests, even though the diagnostic camera itself is HTTP.
         self.timed_opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                             _NoRedirect(), TimedHTTPHandler()) if connection_timing else None)
+                             _NoRedirect(), TimedHTTPHandler()) if connection_timing or self.action_timing else None)
         self.get_calls = 0
 
     def get(self, device, path, query=None):
@@ -86,7 +87,7 @@ class ReadOnlyHTTP:
         try:
             opener = self.opener
             request = urllib.request.Request(url, method="GET")
-            if self.connection_timing and device == "camera":
+            if (self.connection_timing and device == "camera") or (self.action_timing and path == "/actions"):
                 receipt["connectionTiming"] = {}
                 request.motionbrain_clock = self.clock
                 request.motionbrain_connection_timing = receipt["connectionTiming"]

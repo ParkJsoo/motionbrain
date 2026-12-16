@@ -12,6 +12,53 @@ from learning.device_adapter import DeviceReadError
 
 
 class ActionLookupWorkerTest(unittest.TestCase):
+    def test_transport_cause_is_bounded_and_identifies_last_completed_stage(self):
+        from urllib.error import URLError
+        from learning.action_lookup_worker import _failure
+        from learning.device_adapter import TransientDeviceReadError
+        for error, receipt, expected in (
+                (URLError(TimeoutError('request_deadline')),
+                 {'connectionTiming': {'requestSendCompletedMonotonic': 1}}, ['deadline', 'headers']),
+                (URLError(ConnectionRefusedError('sensitive')),
+                 {'connectionTiming': {'resolveCompletedMonotonic': 1}}, ['refused', 'connect']),
+                (ConnectionResetError('sensitive'), {'headersAvailableMonotonic': 1}, ['reset', 'body']),
+                (TimeoutError('timed out'), {}, ['timeout', 'unknown']),
+                (TimeoutError('timed out'), {'connectionTiming': {}}, ['timeout', 'setup']),
+                (TransientDeviceReadError('overrun'), {'bodyReadCompletedMonotonic': 1},
+                 ['over_budget', 'validate'])):
+            packet = _failure(error, [receipt], time.monotonic_ns())
+            self.assertEqual(packet[:2], expected)
+            self.assertGreaterEqual(packet[2], 0)
+            self.assertNotIn('sensitive', str(packet))
+
+    def test_expired_lookup_cannot_connect_to_a_second_address(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+        from learning.device_adapter import ReadOnlyHTTP
+        url = 'http://unused.invalid'
+        receipts = []
+        reader = ReadOnlyHTTP(controller_url=url, camera_url=url, perception_url=url,
+                              action_timing=True, recorder=receipts.append)
+        address = (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 80))
+        with patch('socket.getaddrinfo', return_value=[address, address]), patch('socket.socket') as factory:
+            sock = factory.return_value
+            sock.connect.side_effect = TimeoutError('request_deadline')
+            with self.assertRaises(URLError) as raised:
+                reader.get('controller', '/actions')
+            self.assertIsInstance(raised.exception.reason, TimeoutError)
+            sock.connect.assert_called_once()
+            sock.close.assert_called_once()
+            self.assertEqual(receipts[0]['connectionTiming']['addressAttempts'], 1)
+
+    def test_untrusted_diagnostics_are_not_transport_failures(self):
+        from learning.device_adapter import TransientDeviceReadError
+        for payload in (['other', 'headers', 1], ['reset', 'private', 1], ['reset', 'body', True]):
+            worker = Mock()
+            worker.channel.recv.return_value = json.dumps(['boot', 'cid', payload]).encode()
+            with self.assertRaises(DeviceReadError) as raised:
+                _Pending(worker, ('boot','cid')).result(0)
+            self.assertNotIsInstance(raised.exception, TransientDeviceReadError)
+
     def test_worker_warms_and_closes_without_network(self):
         worker = ActionLookupWorker('http://unused.invalid')
         with worker:

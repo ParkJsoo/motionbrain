@@ -293,7 +293,12 @@ class _ActionPolls:
     def read(self, port, request):
         if self.lookup is None:
             return port.lookup(request)
-        record = self.pending.result(timeout=0)
+        try:
+            record = self.pending.result(timeout=0)
+        except TransientDeviceReadError as exc:
+            if hasattr(exc, 'lookup_failure'):
+                exc.lookup_failure['poll'] = self.count
+            raise
         self.pending = None
         return record
 
@@ -548,6 +553,8 @@ class BoundedActionExecutor:
         evidence = attempt.evidence if attempted else {
             k: v for k, v in attempt.evidence.items() if k == 'm4PreflightEvidence'}
         result = self._result(cid, phase, type(exc).__name__, attempted, **evidence)
+        if attempt.read_stage == 'action_lookup' and hasattr(exc, 'lookup_failure'):
+            result['lookupFailure'] = exc.lookup_failure
         if attempt.visual_cancel:
             result.update(cancelAttempted=True, cancelConfirmed=False, **attempt.cancel_timing)
         result = self._save(cid, phase, result)
@@ -597,7 +604,7 @@ class BoundedActionExecutor:
                                  action=action, cancelAttempted=True, cancelConfirmed=True,
                                  recoveredAfterReadError=True, failedReadStage=stage,
                                  originalReadError=unknown['reason'],
-                                 **{k: unknown[k] for k in ('cancelHostBounds','lookupOutstandingAtCancel')
+                                 **{k: unknown[k] for k in ('cancelHostBounds','lookupOutstandingAtCancel','lookupFailure')
                                     if k in unknown})
         return self._save(cid, 'known_terminal', recovered)
 

@@ -5,6 +5,8 @@ from threading import Lock
 import json
 import select
 import socket
+import time
+from urllib.error import URLError
 from urllib.parse import urlsplit
 
 from learning.action_execution import canonical_request, checked_record
@@ -50,18 +52,50 @@ def _lookup(reader, request, timeout):
         return record
 
 
+_STAGES = ('unknown', 'setup', 'resolve', 'connect', 'send', 'headers', 'body', 'validate')
+_CAUSES = ('deadline', 'timeout', 'reset', 'refused', 'over_budget', 'os_error')
+
+
+def _failure(exc, receipts, start):
+    receipt = receipts[-1] if receipts else {}
+    trace = receipt.get('connectionTiming', {})
+    stage = 'setup' if 'connectionTiming' in receipt else 'unknown'
+    for key, phase in (('resolveStartedMonotonic', 'resolve'), ('resolveCompletedMonotonic', 'connect'),
+                       ('connectedMonotonic', 'send'), ('requestSendCompletedMonotonic', 'headers'),
+                       ('headersAvailableMonotonic', 'body'), ('bodyReadCompletedMonotonic', 'validate')):
+        if key in trace or key in receipt:
+            stage = phase
+    cause = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(cause, TimeoutError):
+        kind = 'deadline' if cause.args == ('request_deadline',) else 'timeout'
+    elif isinstance(cause, ConnectionResetError):
+        kind = 'reset'
+    elif isinstance(cause, ConnectionRefusedError):
+        kind = 'refused'
+    elif isinstance(cause, TransientDeviceReadError):
+        kind = 'over_budget'
+    else:
+        kind = 'os_error'
+    # Never send exception text, raw receipts or network addresses over IPC.
+    return [kind, stage, (time.monotonic_ns() - start) // 1000]
+
+
 def _serve(channel, origin, timeout):
     with channel:
+        receipts = []
         transport = ReadOnlyHTTP(controller_url=origin, camera_url=origin,
-                                 perception_url=origin, timeout=timeout)
+                                 perception_url=origin, timeout=timeout,
+                                 recorder=receipts.append, action_timing=True)
         reader = DeviceReadAdapter(transport)
         _send(channel, ['ready',_origin_key(transport.bases['controller'])])
         while True:
             request = canonical_request(_receive(channel))
+            receipts.clear()
+            start = time.monotonic_ns()
             try:
                 record = _lookup(reader, request, timeout)
-            except (TransientDeviceReadError, OSError):
-                record = 'transport_unavailable'
+            except (TransientDeviceReadError, OSError) as exc:
+                record = _failure(exc, receipts, start)
             except Exception:
                 record = None
             _send(channel, [request['bootId'], request['commandId'], record])
@@ -81,6 +115,11 @@ class _Pending:
         if (boot, cid) != self.binding:
             raise DeviceReadError('lookup_worker_response_unverified')
         self.worker.pending = None
+        if (isinstance(record, list) and len(record) == 3 and record[0] in _CAUSES
+                and record[1] in _STAGES and type(record[2]) is int and record[2] >= 0):
+            error = TransientDeviceReadError('lookup_worker_transport_unavailable')
+            error.lookup_failure = dict(cause=record[0], stage=record[1], elapsedUs=record[2])
+            raise error
         if record == 'transport_unavailable':
             raise TransientDeviceReadError('lookup_worker_transport_unavailable')
         if not isinstance(record, dict):
