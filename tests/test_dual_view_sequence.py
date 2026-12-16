@@ -22,6 +22,38 @@ def request(rec):
 class SequenceTest(NativeServiceFixture, unittest.TestCase):
     variants = ('sequence',)
 
+    def test_wrist_setup_bound_to_boot_and_full_ramp(self):
+        _, wrapped, *_ = self.sample('wrist-before-io-wrap')
+        self.assertLess(wrapped['endedAtMs'], wrapped['startedAtMs'])
+        self.assertEqual(wrapped['elapsedMs'], 790)
+        cap, rec, log, _, other, _ = self.sample('wrist-before-io')
+        self.assertIs(cap['wristSetupWindow'], True)
+        self.assertEqual((rec['elapsedMs'], rec['reason']), (790, 'wrist_setup_window'))
+        self.assertEqual(other['elapsedMs'], 100)
+        self.assertEqual([e['pwm'] for e in log['entries'][-18:-6]], list(range(10, 121, 10)))
+        for i in (-18, -7, -6):
+            broken = deepcopy(log)
+            broken['entries'][i]['pwm'] += 1
+            with self.assertRaises(ValueError):
+                selected_output_window(broken, rec, 5, 0)
+        req = request(rec)
+        port = BoundedActionHTTP('http://unused.invalid', writes_enabled=True,
+                                 token_provider=lambda:'fixture', allow_rolled_history=True,
+                                 required_profile=SEQUENCE_PROFILE)
+        port.reader = Mock()
+        del cap['wristSetupWindow']
+        port.reader.capability.return_value = cap
+        with self.assertRaisesRegex(DeviceReadError, 'wrist_setup_unavailable'):
+            port.preflight(req)
+
+    def test_wrist_setup_faults(self):
+        for case, expected in (('cancel','cancelled'), ('late','timed_out'), ('stall','outcome_unknown'),
+                               ('unsafe','cancelled'), ('pending','cancelled')):
+            with self.subTest(case=case):
+                cap, rec, *_ = self.sample('wrist-'+case)
+                self.assertEqual(rec['state'], expected)
+                self.assertIs(cap['stopOverrun'], case == 'late')
+
     def test_due_before_io_finishes_before_a_15ms_loop_delay(self):
         cap, late, log = self.sample('after-io')
         self.assertTrue(cap['stopOverrun'])

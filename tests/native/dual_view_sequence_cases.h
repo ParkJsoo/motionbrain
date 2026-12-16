@@ -1,6 +1,8 @@
 // Actual service, registry, driver, and timer. Only the clock and peripherals are fake.
 static void sequenceCase(const char* scenario) {
   using namespace bounded;
+  const bool setup = !strncmp(scenario, "wrist-", 6);
+  if (setup) scenario += 6;
   const auto is = [scenario](const char* name) { return !strcmp(scenario, name); };
   nowMs = (is("wrap") || is("before-io-wrap")) ? UINT32_MAX - 200 : 1000;
   auto r = request("seq-m3-00000000000000000000000000000000");
@@ -16,6 +18,20 @@ static void sequenceCase(const char* scenario) {
     if (i == 4) strcpy(bad.commandId, "m3-approach-00000000000000000000000000000000");
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
+  if (setup) {
+    snprintf(r.commandId, sizeof(r.commandId), "seq-m2-%s", r.bootId);
+    r.motor = 2;
+    r.pwm = 120;
+    r.durationMs = 800;
+    for (int i = 0; i < 4; ++i) {
+      auto bad = r;
+      if (i == 0) bad.motor = 1;
+      if (i == 1) bad.pwm = -120;
+      if (i == 2) bad.durationMs++;
+      if (i == 3) bad.commandId[8] = 'z';
+      assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
+    }
+  }
   assert(writes == 5);
   const auto first = r;
   const unsigned rounds = is("capacity") ? 32 : 2;
@@ -24,7 +40,7 @@ static void sequenceCase(const char* scenario) {
       r = request("another-joint");
       r.motor = 2;
       r.pwm = -25;
-    } else {
+    } else if (!setup) {
       snprintf(r.commandId, sizeof(r.commandId), "seq-m3-%032x", i);
     }
     const auto start = nowMs;
@@ -32,7 +48,7 @@ static void sequenceCase(const char* scenario) {
     assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
     auto other = request("busy");
     assert(BoundedActions::submit(other).code == SubmitCode::Busy);
-    const unsigned cutoff = r.motor == 3 ? 540 : r.durationMs;
+    const unsigned cutoff = setup && !i ? 790 : r.motor == 3 ? 540 : r.durationMs;
     for (unsigned ms = 1; ms < cutoff; ++ms) {
       nowMs = start + ms;
       timer.callback(nullptr);

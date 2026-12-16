@@ -11,8 +11,16 @@ constexpr uint32_t M3_DEADLINE_MS = 550;
 #endif
 
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+constexpr uint32_t WRIST_CUTOFF_MS = 790;
+constexpr uint32_t WRIST_DEADLINE_MS = 800;
+inline bool wristSetup(const Request& r) {
+  return !strncmp(r.commandId, "seq-m2-", 7);
+}
 inline bool sequenceApproach(const Request& r) {
   return r.kind == Kind::Pulse && r.motor == 3 && r.pwm == 95 && r.durationMs == M3_DEADLINE_MS;
+}
+inline uint32_t sequenceCutoff(const Request& r) {
+  return wristSetup(r) ? WRIST_CUTOFF_MS : sequenceApproach(r) ? M3_CUTOFF_MS : 0;
 }
 #endif
 
@@ -28,7 +36,7 @@ public:
   virtual void stop(const Request& request, Reason reason) = 0;
   virtual bool outputIsOff(const Request& request) const = 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  virtual bool approachOutputVerified(uint32_t startMs) const = 0;
+  virtual bool windowOutputVerified(const Request& request, uint32_t startMs) const = 0;
 #endif
   virtual ShoulderResult shoulderResult() const = 0;
   // Production adapters return millis() here to include synchronous stop latency.

@@ -30,11 +30,14 @@ bool Executor::validRequest(const Request& r) {
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (!strncmp(r.commandId, "m3-window-", 10) || !strncmp(r.commandId, "m3-approach-", 12)) return false;
+  // One setup ID per boot, independent of the model's pulse IDs.
+  if (wristSetup(r) && (strlen(r.bootId) != 32 || strcmp(r.commandId+7, r.bootId) ||
+      r.kind != Kind::Pulse || r.motor != 2 || r.pwm != 120 || r.durationMs != WRIST_DEADLINE_MS)) return false;
   if (r.motor == 3 && r.pwm > 0 && !sequenceApproach(r)) return false;
   if (sequenceId != sequenceApproach(r) ||
       (sequenceId && (strlen(r.commandId) != 39 || strspn(r.commandId + 7, "0123456789abcdef") != 32))) return false;
 #else
-  if (sequenceId) return false;
+  if (sequenceId || !strncmp(r.commandId, "seq-m2-", 7)) return false;
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW
   if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 ||
@@ -86,8 +89,8 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
   Record& record = *active_;
   port_.stop(record.request, reason);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  const bool verified = state != State::Completed || !sequenceApproach(record.request) ||
-                        port_.approachOutputVerified(record.startedAtMs);
+  const bool verified = state != State::Completed || !sequenceCutoff(record.request) ||
+                        port_.windowOutputVerified(record.request, record.startedAtMs);
   record.outputOff = port_.outputIsOff(record.request);
 #endif
   record.endedAtMs = port_.afterStopTime(now);
@@ -127,13 +130,16 @@ void Executor::tick(uint32_t now) {
 #if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   // Never backdate the terminal timestamp to the PWM cutoff. finish() still
   // charges the entire synchronous stop against the original 550 ms limit.
-  if (active_->elapsedMs >= M3_CUTOFF_MS
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-      && sequenceApproach(active_->request)
+  const auto cutoff = sequenceCutoff(active_->request);
+  const auto reason = wristSetup(active_->request) ? Reason::WristSetup : Reason::StopWindow;
+#else
+  const auto cutoff = M3_CUTOFF_MS;
+  const auto reason = Reason::StopWindow;
 #endif
-  ) {
+  if (cutoff && active_->elapsedMs >= cutoff) {
     if (!port_.allowed()) finish(now, State::Failed, Reason::SafetyBlocked);
-    else finish(now, State::Completed, Reason::StopWindow);
+    else finish(now, State::Completed, reason);
     return;
   }
 #endif
@@ -193,6 +199,7 @@ const char* toString(State value) {
 const char* toString(Reason value) {
   switch (value) {
     case Reason::None: return "none";
+    case Reason::WristSetup: return "wrist_setup_window";
     case Reason::StopWindow: return "m3_stop_window";
     case Reason::DurationElapsed: return "duration_elapsed";
     case Reason::DeadlineExceeded: return "deadline_exceeded";

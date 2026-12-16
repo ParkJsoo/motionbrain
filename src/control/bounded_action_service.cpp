@@ -82,7 +82,8 @@ public:
 #elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     const auto& log = motorControl.outputLog();
     startCursor = log.at(log.count()-1)->sequence;
-    const uint32_t cutoff = bounded::sequenceApproach(request) ? bounded::M3_CUTOFF_MS : request.durationMs;
+    const auto early = bounded::sequenceCutoff(request);
+    const uint32_t cutoff = early ? early : request.durationMs;
 #else
     const uint32_t cutoff = request.durationMs;
 #endif
@@ -112,21 +113,24 @@ public:
 #endif
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  bool approachOutputVerified(uint32_t startMs) const override {
+  bool windowOutputVerified(const bounded::Request& request, uint32_t startMs) const override {
     const auto& log = motorControl.outputLog();
-    if (log.count() < 16) return false;
-    constexpr uint8_t stops[] = {3, 1, 2, 3, 4, 5};
+    const auto cutoff = bounded::sequenceCutoff(request);
+    const size_t ramp = bounded::wristSetup(request) ? 12 : 10;
+    const size_t count = ramp + 6;
+    if (log.count() < count) return false;
+    const uint8_t stops[] = {request.motor, 1, 2, 3, 4, 5};
     uint32_t previous = 0;
-    for (size_t i = 0; i < 16; ++i) {
-      const auto& e = *log.at(log.count()-16+i);
+    for (size_t i = 0; i < count; ++i) {
+      const auto& e = *log.at(log.count()-count+i);
       const uint32_t offset = e.atMs - startMs;
       if (e.actionOrdinal != owner->activeOrdinal() || e.sequence != startCursor+1+i || offset < previous) return false;
-      if (i < 10) {
-        const int expected = i == 9 ? 95 : 10 * (i+1);
-        if (e.reason != bounded::OutputReason::DriverWrite || e.motor != 3 ||
-            e.pwm != expected || offset >= bounded::M3_CUTOFF_MS) return false;
-      } else if (e.reason != bounded::OutputReason::ForcedOff || e.motor != stops[i-10] ||
-                 e.pwm || offset < bounded::M3_CUTOFF_MS || offset > bounded::M3_DEADLINE_MS) return false;
+      if (i < ramp) {
+        const int expected = i+1 == ramp ? request.pwm : 10 * (i+1);
+        if (e.reason != bounded::OutputReason::DriverWrite || e.motor != request.motor ||
+            e.pwm != expected || offset >= cutoff) return false;
+      } else if (e.reason != bounded::OutputReason::ForcedOff || e.motor != stops[i-ramp] ||
+                 e.pwm || offset < cutoff || offset > request.durationMs) return false;
       previous = offset;
     }
     return true;
@@ -239,8 +243,9 @@ void finishApproachIfDue() {
   // Main loop only. Do not renew the control lease before the cutoff.
   if (!active()) return;
   const auto* r = core->registry().at(core->activeOrdinal() - 1);
-  if (r && r->state == bounded::State::Running && bounded::sequenceApproach(r->request) &&
-      millis() - r->startedAtMs >= bounded::M3_CUTOFF_MS) tick();
+  if (!r || r->state != bounded::State::Running) return;
+  const auto cutoff = bounded::sequenceCutoff(r->request);
+  if (cutoff && millis() - r->startedAtMs >= cutoff) tick();
 }
 #endif
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
@@ -349,6 +354,7 @@ void appendStatusJson(String& json) {
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  json += ",\"wristSetupWindow\":true";
   json += ",\"stopOverrun\":";
   json += core && core->stopOverrun() ? "true" : "false";
 #endif

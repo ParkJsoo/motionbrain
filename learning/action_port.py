@@ -12,7 +12,7 @@ import urllib.request
 from contextlib import nullcontext
 
 from learning.action_execution import (M3_WINDOW_PROFILE, canonical_request, finite,
-                                       m3_window_request, output_snapshot_cursor, SEQUENCE_PROFILE, sequence_approach)
+                                       m3_window_request, output_snapshot_cursor, SEQUENCE_PROFILE, sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
 
@@ -66,6 +66,9 @@ class BoundedActionHTTP:
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
         sequence = sequence_approach(r)
+        wrist = wrist_setup(r)
+        if wrist and (capability.get('profile') != SEQUENCE_PROFILE or capability.get('wristSetupWindow') is not True):
+            raise DeviceReadError('wrist_setup_unavailable')
         if sequence or capability.get('profile') == SEQUENCE_PROFILE:
             if capability.get('stopOverrun') is not False:
                 raise DeviceReadError('sequence_stop_unverified')

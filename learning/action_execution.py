@@ -85,6 +85,15 @@ M3_WINDOW_PROFILE = "m3_stop_window_v1"
 SEQUENCE_PROFILE = "dual_view_sequence_v1"
 
 
+def wrist_setup(request):
+    if not request['commandId'].startswith('seq-m2-'):
+        return False
+    if (request['commandId'] != 'seq-m2-' + request['bootId']
+            or (request['kind'], request['motor'], request['pwm'], request['durationMs']) != ('pulse', 2, 120, 800)):
+        raise ValueError('invalid_wrist_setup')
+    return True
+
+
 def sequence_approach(request):
     cid = request['commandId']
     if not cid.startswith('seq-m3-'):
@@ -121,6 +130,7 @@ def checked_record(record, request):
         raise ValueError("invalid_action_state")
     if not isinstance(record.get("reason"), str):
         raise ValueError("invalid_action_reason")
+    wrist = wrist_setup(request)
     sequence = sequence_approach(request)
     bench = m3_window_request(request)
     if bench and record["ordinal"] != 1:
@@ -131,7 +141,9 @@ def checked_record(record, request):
                 or record["overrunMs"] != max(0, record["elapsedMs"]-request["durationMs"])):
             raise ValueError("invalid_action_terminal")
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
-        if state == "completed" and (bench or sequence):
+        if state == "completed" and wrist:
+            valid = reason == "wrist_setup_window" and 790 <= elapsed <= 800 and not reached
+        elif state == "completed" and (bench or sequence):
             valid = reason == "m3_stop_window" and 540 <= elapsed <= 550 and not reached
         elif state == "completed":
             valid = record["overrunMs"] == 0 and (
@@ -224,32 +236,34 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
-    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-')):
-        _check_m3_window_outputs(record, entries)
+    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-')):
+        _check_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
         window["historicalDropped"] = log["dropped"]
     return window
 
 
-def _check_m3_window_outputs(record, entries):
+def _check_window_outputs(record, entries):
     """Keep evidence of late cutoff, but never accept a reversed or incomplete stop."""
     zero = next(i for i, e in enumerate(entries) if not e['pwm'])
     drive, stops = entries[:zero], entries[zero:]
-    timer = [e['motor'] for e in stops] == [3, 1, 2, 3, 4, 5]
+    wrist = record['commandId'].startswith('seq-m2-')
+    motor, peak, limit, count = (2, 120, 790, 12) if wrist else (3, 95, 540, 10)
+    timer = [e['motor'] for e in stops] == [motor, 1, 2, 3, 4, 5]
     if (not timer and [e['motor'] for e in stops] != [1, 2, 3, 4, 5]
             or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
-            or any(e['motor'] != 3 or e['reason'] != 'driver_write'
-                   or e['pwm'] != min(10*i, 95) for i, e in enumerate(drive, 1))):
-        raise ValueError('unverified_m3_window_outputs')
-    if record['commandId'].startswith('seq-m3-') and record['state'] == 'completed' and len(drive) != 10:
+            or len(drive) > count or any(e['motor'] != motor or e['reason'] != 'driver_write'
+                   or e['pwm'] != min(10*i, peak) for i, e in enumerate(drive, 1))):
+        raise ValueError('unverified_wrist_outputs' if wrist else 'unverified_m3_window_outputs')
+    if record['commandId'].startswith(('seq-m3-', 'seq-m2-')) and record['state'] == 'completed' and len(drive) != count:
         raise ValueError('incomplete_sequence_approach')
     if record['state'] in ('completed', 'timed_out'):
         cutoff = (stops[0]['atMs']-record['startedAtMs']) % 2**32
-        if (not timer or not drive or cutoff < 540
-                or (drive[-1]['atMs']-record['startedAtMs']) % 2**32 >= 540
-                or record['state'] == 'completed' and cutoff > 550):
-            raise ValueError('unverified_m3_window_cutoff')
+        if (not timer or not drive or cutoff < limit
+                or (drive[-1]['atMs']-record['startedAtMs']) % 2**32 >= limit
+                or record['state'] == 'completed' and cutoff > limit+10):
+            raise ValueError('unverified_wrist_cutoff' if wrist else 'unverified_m3_window_cutoff')
 
 
 @dataclass
