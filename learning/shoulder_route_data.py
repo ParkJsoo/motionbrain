@@ -82,8 +82,8 @@ def stationary_pairs(before, after, readings, rows, *, session, camera_boot, max
     return dict(pairs=pairs, excluded=excluded, controlEligible=False, trainingEligible=False)
 
 
-def audit_leg(before, result, after):
-    """양안 정책과 동일하게 단방향 출력만 인정한다. 역방향 보정은 별도 검토 대상이다."""
+def _verified_output(before, result, after):
+    """단방향 구동과 정지 증거를 검증한다. 위치 정확도는 호출자가 별도로 판정한다."""
     start, end = snapshot(before), snapshot(after)
     action = result['action']
     req = canonical_request(action['request'])
@@ -108,11 +108,19 @@ def audit_leg(before, result, after):
             and rec['endedAtMs'] < after['state']['uptimeMs']-after['state']['shoulderAngle']['ageMs']
             and result['actionLabel'] == ('shoulder/down' if target < start else 'shoulder/up')
             and after['ring']['entries'] == before['ring']['entries'] + writes
-            and abs(end-target) <= .4 and abs(end-start) > .4
-            and (end-start)*(target-start) > 0 and any(e['pwm'] for e in writes),
+            and target != start and any(e['pwm'] for e in writes),
             'shoulder_motion_unverified')
     transition_output(result, result['actionLabel'], req, before['cursor'], None)
     return dict(start=start, end=end, target=target, commandId=req['commandId'])
+
+
+def audit_leg(before, result, after):
+    """기존 왕복 판정. 오차 학습 자료가 이 검사를 대신하지 않는다."""
+    leg = _verified_output(before, result, after)
+    start, end, target = leg['start'], leg['end'], leg['target']
+    require(abs(end-target) <= .4 and abs(end-start) > .4
+            and (end-start)*(target-start) > 0, 'shoulder_motion_unverified')
+    return leg
 
 
 def audit_roundtrip(outbound, inbound):
