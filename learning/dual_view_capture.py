@@ -405,12 +405,15 @@ def _side_for_gripper(camera, stopping, boundary, deadline, *, clock=time.monoto
         camera.check()
 
 
-def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *, clock=time.monotonic):
-    # A fast post-ACK gripper GET can beat side ingress. Never wait beyond
-    # the original admission deadline or one side interval.
+def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
+                  sequence=False, clock=time.monotonic):
+    # At 4 fps the next exposure plus transport can exceed one frame period.
+    # Keep the first post-ACK near image only within the original admission window.
     boundary = active['after'] if active and near_start > active['after'] else None
-    deadline = (min(until, clock()+1/fps, near_start+max_age, active.get('firstPairDeadline', boundary))
+    deadline = (min(until, near_start+max_age, active.get('firstPairDeadline', boundary))
                 if boundary is not None else 0.)
+    if boundary is not None and not (sequence and 'action' in active):
+        deadline = min(deadline, clock()+1/fps)
     return _side_for_gripper(camera, stopping, boundary, deadline, clock=clock)
 
 
@@ -482,7 +485,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 near = gripper_image(gripper.store.root/binding['folder'], binding)
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
-                frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'])
+                frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
+                                      sequence=plan.get('controllerProfile') == 'dual_view_sequence_v1')
                 if frame['frameIndex'] <= previous:
                     continue
                 previous = frame['frameIndex']

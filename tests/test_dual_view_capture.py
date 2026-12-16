@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
-from learning.dual_view_capture import _side_for_gripper, capture, effective_vote, load_policy, side_sample_fps
+from learning.dual_view_capture import _aligned_side, _side_for_gripper, capture, effective_vote, load_policy, side_sample_fps
 
 
 class DemonstrationBindingTest(unittest.TestCase):
@@ -29,6 +29,25 @@ class DemonstrationBindingTest(unittest.TestCase):
                 chosen = _side_for_gripper(camera,stop,10.,10.04,clock=lambda:now[0])
                 self.assertEqual(chosen, after if delivered else before)
                 self.assertLessEqual(now[0],10.04)
+
+    def test_sequence_waits_for_transported_side_within_original_deadline(self):
+        from contextlib import nullcontext
+        active = dict(after=10., firstPairDeadline=10.407, action=dict(label='elbow/down'))
+        for sequence, arrival, until, expected in (
+                (True, 10.375, 11., 'fresh'), (False, 10.375, 11., 'old'),
+                (True, 10.410, 11., 'old'), (True, 10.375, 10.30, 'old')):
+            with self.subTest(sequence=sequence, arrival=arrival, until=until):
+                now = [10.091]
+                camera = Mock(lock=nullcontext(), frames=[dict(sourceEarliest=9.983, frameId='old')])
+                def wait(seconds):
+                    now[0] += seconds
+                    if now[0] >= arrival:
+                        camera.frames.append(dict(sourceEarliest=10.25, frameId='fresh'))
+                    return False
+                chosen = _aligned_side(camera, Mock(wait=wait), active, 10.006, until, 4, .69,
+                                       sequence=sequence, clock=lambda: now[0])
+                self.assertEqual(chosen['frameId'], expected)
+                self.assertLessEqual(now[0], min(until, 10.407))
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
