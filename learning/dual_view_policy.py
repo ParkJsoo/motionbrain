@@ -1,6 +1,8 @@
 """Two-view visual imitation and bounded, single-owner action switching."""
 import time
 import uuid
+from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 import numpy as np
 from PIL import Image
@@ -433,244 +435,309 @@ def transition_output(result, label, request, cursor, previous):
     return dict(clock=start['clockId'], last=bounds['last'], ordinal=rec['ordinal'], off=end['latest'])
 
 
-def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
-                on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
-                lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
-                recover_cancel_reads=False, overlap_pose_with_capture=False):
-    """One owner at a time. Each dispatch needs two independent pairs after OFF."""
-    close_id = None
-    lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
-    cancelled = set()
-    previous = None
-    for index in range(max_actions):
-        starting_angle, boundary = off_pose()
+def _pair_ids(pairs):
+    return [[x['frameId'], x['nearFrameId']] for x in (pairs or ())]
+
+
+@dataclass
+class _VisualStep:
+    """One command's images and checks. A refresh replaces images, never the command."""
+    control: VisualControl
+    catalog: Catalog
+    off_pose: Callable
+    sleep: Callable
+    on_off_pose: Optional[Callable]
+    on_active: Optional[Callable]
+    gripper_gate: Optional[GripperDispatchGate]
+    side_stop: object
+    sync_dispatch: bool
+    overlap_pose_with_capture: bool
+    refresh_expired_dispatch: bool
+    terminal_pick: bool
+    close_id: Optional[str]
+
+    pose_checks: list = field(default_factory=list, init=False)
+    timing: dict = field(default_factory=dict, init=False)
+    trace: list = field(default_factory=list, init=False)
+    published: bool = field(default=False, init=False)
+    menu: Optional[list] = field(default=None, init=False)
+
+    def _publish_pose(self, angle, boundary):
+        self.boundary = boundary
+        if self.on_off_pose is not None:
+            self.menu = self.catalog.eligible_at(angle)
+            self.on_off_pose(self.menu, boundary)
+
+    def select(self, previous, cancelled, lift):
+        """Return a stop reason or retain two independent observations after OFF."""
+        self.starting_angle, boundary = self.off_pose()
         if previous and (not finite(boundary) or boundary < previous['off']):
             return 'stale_off_confirmation'
-        candidate_menu = None
-        if on_off_pose is not None:
-            candidate_menu = catalog.eligible_at(starting_angle)
-            on_off_pose(candidate_menu, boundary)
+        self._publish_pose(self.starting_angle, boundary)
+        control = self.control
         deadline = control.clock() + 3
         while control.clock() < deadline:
             sample = control.latest()
             if sample and sample.get('fault'):
                 return 'camera_stopped'
             if (usable(sample, boundary, control.clock(), control.age, control.skew)
-                    and (on_off_pose is None or sample.get('candidateVerifiedOffAt') == boundary)):
+                    and (self.on_off_pose is None or sample.get('candidateVerifiedOffAt') == boundary)):
                 label = sample['action']
-                if label not in catalog.profiles:
+                if label not in self.catalog.profiles:
                     return 'hold_or_uncommissioned'
                 if label in cancelled:
                     return 'cancelled_action_reselected'
-                if terminal_pick or close_id is not None:
-                    expected = 'gripper/close' if close_id is None else lift
-                    if label != expected or sample.get('closeCommandId') != close_id:
+                if self.terminal_pick or self.close_id is not None:
+                    expected = 'gripper/close' if self.close_id is None else lift
+                    if label != expected or sample.get('closeCommandId') != self.close_id:
                         return 'terminal_pick_context_mismatch'
                 admission = control.admission(sample, boundary)
                 if admission:
-                    break
-            sleep(.02)
-        else:
-            return 'fresh_pair_timeout'
-        _, lo, hi = catalog.profiles[label]
-        pose_checks = []
+                    self.label, self.admission = label, admission
+                    return None
+            self.sleep(.02)
+        return 'fresh_pair_timeout'
 
-        def read_start_pose():
-            if overlap_pose_with_capture:
-                query_started = control.clock()
-            angle, proved_at = off_pose()
-            pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
-            if overlap_pose_with_capture:
-                pose_checks[-1]['queryStartedAt'] = query_started
-            return angle, proved_at
+    def _read_pose(self):
+        if self.overlap_pose_with_capture:
+            started = self.control.clock()
+        angle, proved_at = self.off_pose()
+        self.pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
+        if self.overlap_pose_with_capture:
+            self.pose_checks[-1]['queryStartedAt'] = started
+        return angle, proved_at
 
-        def pair_ids(pairs):
-            return [[x['frameId'], x['nearFrameId']] for x in (pairs or ())]
-
-        angle, _ = read_start_pose()
-        cid = getattr(catalog, 'measurement_id', None) or uuid.uuid4().hex
+    def prepare(self, boot):
+        _, lo, hi = self.catalog.profiles[self.label]
+        self.shoulder_range = [lo, hi] if lo is not None else None
+        angle, _ = self._read_pose()
+        self.boot = boot
+        self.cid = getattr(self.catalog, 'measurement_id', None) or uuid.uuid4().hex
         try:
-            request = catalog.request(label, angle, boot, cid)
+            self.request = self.catalog.request(self.label, angle, boot, self.cid)
         except PoseRejected as exc:
-            record(dict(schemaVersion=ACTION_RESULT_SCHEMA, commandId=cid, executionState='not_sent',
-                        reason=str(exc), dispatchAttempted=False,
-                        automaticRetry=False, physicalArrivalVerified=False, trainingEligible=False,
-                        observedRunningPairs=0, motionFeedback=[], actionLabel=label, offConfirmedAt=boundary,
-                        admissionPairs=pair_ids(admission), shoulderRangeDeg=[lo, hi] if lo is not None else None,
-                        candidateShoulderDeg=starting_angle, startPoseChecks=pose_checks))
-            return str(exc)
-        executor.propose(request)
-        feedback = None
-        trace = []
-        gate_timing = {}
-        final_boundary = boundary
+            return dict(schemaVersion=ACTION_RESULT_SCHEMA, commandId=self.cid, executionState='not_sent',
+                        reason=str(exc), dispatchAttempted=False, automaticRetry=False,
+                        physicalArrivalVerified=False, trainingEligible=False, observedRunningPairs=0,
+                        motionFeedback=[], actionLabel=self.label, offConfirmedAt=self.boundary,
+                        admissionPairs=_pair_ids(self.admission), shoulderRangeDeg=self.shoulder_range,
+                        candidateShoulderDeg=self.starting_angle, startPoseChecks=self.pose_checks)
+        return None
 
-        def guard(req):
-            nonlocal feedback, admission, final_boundary, candidate_menu
-            if req['kind'] == 'shoulder' and getattr(off_pose, 'cursor', None) is not None:
-                shoulder_drive_limit(req, getattr(executor.port, 'm4_preflight_evidence', None))
-            def verify_pose():
-                angle, proved_at = read_start_pose()
-                if catalog.request(label, angle, boot, cid) != req:
-                    raise ValueError('pose_or_profile_changed')
-                return angle, proved_at
+    def _verify_pose(self, request, *, check_menu=True):
+        angle, proved_at = self._read_pose()
+        if self.catalog.request(self.label, angle, self.boot, self.cid) != request:
+            raise ValueError('pose_or_profile_changed')
+        if check_menu and self.menu is not None and self.menu != self.catalog.eligible_at(angle):
+            raise ValueError('pose_candidate_menu_changed')
+        return angle, proved_at
 
-            def verify_dispatch_pose():
-                angle, proved_at = verify_pose()
-                if candidate_menu is not None and candidate_menu != catalog.eligible_at(angle):
-                    raise ValueError('pose_candidate_menu_changed')
-                return angle, proved_at
+    def _remember_alignment(self, pairs):
+        self.timing.setdefault('alignedPoseAdmissions', []).append(_pair_ids(pairs))
 
-            def check_admission():
-                def remember_aligned_pose(pairs):
-                    gate_timing.setdefault('alignedPoseAdmissions', []).append(pair_ids(pairs))
+    def _side_admission(self, checked, candidate_boundary):
+        veto = self.side_stop.check(self.label, self.boundary, admission=True)
+        if veto:
+            self.trace.append(dict(sideStop=veto))
+            raise ValueError('side_stop_before_submit')
+        latest = self.control.latest()
+        if (not self.control.admission(latest, self.boundary, candidate_boundary=candidate_boundary)
+                or latest['action'] != self.label
+                or not self.side_stop.covers(latest['frameId'])
+                or latest['lastDissent'].get(self.label, 0) > min(
+                    checked[1][key]['sourceEarliest'] for key in ('extClock', 'nearClock'))):
+            raise ValueError('side_check_outlasted_admission')
+        return latest['previousPair'], latest
 
-                candidate_boundary = final_boundary if on_off_pose is not None else None
-                checked = control.dispatch_admission(label, final_boundary, verify_dispatch_pose,
-                    synchronize=sync_dispatch, gripper_gate=gripper_gate, sleep=sleep,
-                    before_aligned_pose=None if overlap_pose_with_capture else remember_aligned_pose,
-                    candidate_boundary=candidate_boundary, overlap_pose_with_capture=overlap_pose_with_capture)
-                if overlap_pose_with_capture:
-                    gate_timing['gripperPausedAt'] = gripper_gate.paused_at.value
-                    remember_aligned_pose(checked)
-                if side_stop:
-                    veto = side_stop.check(label, final_boundary, admission=True)
-                    if veto:
-                        trace.append(dict(sideStop=veto))
-                        raise ValueError('side_stop_before_submit')
-                    latest = control.latest()
-                    if (not control.admission(latest, final_boundary, candidate_boundary=candidate_boundary)
-                            or latest['action'] != label
-                            or not side_stop.covers(latest['frameId'])
-                            or latest['lastDissent'].get(label, 0) > min(
-                                checked[1][key]['sourceEarliest'] for key in ('extClock', 'nearClock'))):
-                        raise ValueError('side_check_outlasted_admission')
-                    checked = latest['previousPair'], latest
-                if (terminal_pick or close_id is not None) and any(
-                        pair.get('closeCommandId') != close_id for pair in checked):
-                    raise ValueError('terminal_pick_context_changed')
-                if control.dispatch_reserve:
-                    gate_timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(
-                        checked[1], control.clock())
-                return checked
-            try:
-                admission = check_admission()
-            except ValueError as exc:
-                if not refresh_expired_dispatch or not isinstance(exc,DispatchObservationExpired):
-                    gate_timing['finalAdmissionError'] = str(exc)
-                    raise
-                if gripper_gate is not None:
-                    gripper_gate.resume()
-                refresh = gate_timing['dispatchRefresh'] = {
-                    'expiredPairs': [[x[k] for k in ('frameId','nearFrameId')] for x in admission]}
-                admission = None
-                try:
-                    angle, final_boundary = verify_pose()
-                    if on_off_pose is not None:
-                        candidate_menu = catalog.eligible_at(angle)
-                        on_off_pose(candidate_menu, final_boundary)
-                    refresh['offConfirmedAt'] = final_boundary
-                    fresh = control.wait_for_fresh_admission(label, final_boundary, sleep=sleep,
-                        candidate_boundary=final_boundary if on_off_pose is not None else None)
-                    refresh['pairs'] = [[x[k] for k in ('frameId','nearFrameId')] for x in fresh]
-                    admission = check_admission()
-                except ValueError as retry_error:
-                    refresh['reason'] = str(retry_error)
-                    raise
-            if gripper_gate is not None:
-                gate_timing['gripperPauseConfirmedAt'] = control.clock()
-            feedback = control.feedback(label, final_boundary, trace, admitted_pair=admission[1])
+    def _check_admission(self, request):
+        candidate_boundary = self.boundary if self.on_off_pose is not None else None
+        checked = self.control.dispatch_admission(
+            self.label, self.boundary, lambda: self._verify_pose(request),
+            synchronize=self.sync_dispatch, gripper_gate=self.gripper_gate, sleep=self.sleep,
+            before_aligned_pose=None if self.overlap_pose_with_capture else self._remember_alignment,
+            candidate_boundary=candidate_boundary, overlap_pose_with_capture=self.overlap_pose_with_capture)
+        if self.overlap_pose_with_capture:
+            self.timing['gripperPausedAt'] = self.gripper_gate.paused_at.value
+            self._remember_alignment(checked)
+        if self.side_stop:
+            checked = self._side_admission(checked, candidate_boundary)
+        if (self.terminal_pick or self.close_id is not None) and any(
+                pair.get('closeCommandId') != self.close_id for pair in checked):
+            raise ValueError('terminal_pick_context_changed')
+        if self.control.dispatch_reserve:
+            self.timing['dispatchVisualRemainingMs'] = 1000 * self.control.require_dispatch_reserve(
+                checked[1], self.control.clock())
+        return checked
 
-        published = False
-        def during(req, ack):
-            nonlocal published
-            if on_active is not None and not published:
-                on_active(req, admission[1], ack)
-                published = True
-            if gripper_gate is not None and 'gripperReleaseAfterAckAt' not in gate_timing:
-                gate_timing['gripperReleaseAfterAckAt'] = control.clock()
-                gripper_gate.resume()
-            if side_stop:
-                veto = side_stop.check(label, ack)
-                if veto:
-                    trace.append(dict(sideStop=veto, at=control.clock(), acknowledged=ack))
-                    return 'cancel'
-            return feedback(req, ack)
+    def _refresh(self, request):
+        if self.gripper_gate is not None:
+            self.gripper_gate.resume()
+        refresh = self.timing['dispatchRefresh'] = dict(expiredPairs=_pair_ids(self.admission))
+        self.admission = None
         try:
-            result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard,
-                                      motion_feedback=during, lookup_worker=lookup_worker,
-                                      recover_cancel_reads=recover_cancel_reads)
+            self._publish_pose(*self._verify_pose(request, check_menu=False))
+            refresh['offConfirmedAt'] = self.boundary
+            fresh = self.control.wait_for_fresh_admission(
+                self.label, self.boundary, sleep=self.sleep,
+                candidate_boundary=self.boundary if self.on_off_pose is not None else None)
+            refresh['pairs'] = _pair_ids(fresh)
+            self.admission = self._check_admission(request)
+        except ValueError as exc:
+            refresh['reason'] = str(exc)
+            raise
+
+    def guard(self, executor, request):
+        if request['kind'] == 'shoulder' and getattr(self.off_pose, 'cursor', None) is not None:
+            shoulder_drive_limit(request, getattr(executor.port, 'm4_preflight_evidence', None))
+        try:
+            self.admission = self._check_admission(request)
+        except ValueError as exc:
+            if not self.refresh_expired_dispatch or not isinstance(exc, DispatchObservationExpired):
+                self.timing['finalAdmissionError'] = str(exc)
+                raise
+            self._refresh(request)
+        if self.gripper_gate is not None:
+            self.timing['gripperPauseConfirmedAt'] = self.control.clock()
+        self.feedback = self.control.feedback(
+            self.label, self.boundary, self.trace, admitted_pair=self.admission[1])
+
+    def during(self, request, ack):
+        if self.on_active is not None and not self.published:
+            self.on_active(request, self.admission[1], ack)
+            self.published = True
+        if self.gripper_gate is not None and 'gripperReleaseAfterAckAt' not in self.timing:
+            self.timing['gripperReleaseAfterAckAt'] = self.control.clock()
+            self.gripper_gate.resume()
+        if self.side_stop:
+            veto = self.side_stop.check(self.label, ack)
+            if veto:
+                self.trace.append(dict(sideStop=veto, at=self.control.clock(), acknowledged=ack))
+                return 'cancel'
+        return self.feedback(request, ack)
+
+    def execute(self, executor, lookup_worker, recover_cancel_reads):
+        executor.propose(self.request)
+        try:
+            return executor.confirm(
+                self.cid, confirmed_request=self.request, dispatch_guard=lambda req: self.guard(executor, req),
+                motion_feedback=self.during, lookup_worker=lookup_worker, recover_cancel_reads=recover_cancel_reads)
         finally:
-            if gripper_gate is not None:
-                gripper_gate.resume()
-            if published:
-                on_active(None, None, None)
-        if side_stop and result['executionState'] == 'known_terminal' and not any('sideStop' in r for r in trace):
-            # Drain observations through OFF. A late veto stops the episode without another device write.
-            ack = result['action']['startHostBounds']['latest']
-            off = result['action']['outputOffHostBounds']['latest']
-            until = control.clock() + control.age
-            while control.clock() < until:
-                veto = side_stop.check(label, ack)
-                if veto:
-                    trace.append(dict(sideStop=veto, terminalAlreadyObserved=True))
-                    break
-                if side_stop.last_source is not None and side_stop.last_source > off:
-                    break
-                sleep(.01)
-            else:
-                trace.append(dict(sideStop=dict(reason='side_frames_missing_at_off'), terminalAlreadyObserved=True))
-        unique_pairs = {tuple(row['frames']) for row in trace if row.get('postAckPair')}
-        closing = label == 'gripper/close' and (terminal_pick or on_active is not None)
-        confirmed = result.get('cancelConfirmed') is True
-        known = result['executionState'] == 'known_terminal'
-        intentional = known and confirmed and intentional_stop(
-            result, label, trace[-1] if trace else None, active_context=on_active is not None)
-        if known and (result['action']['record']['state'] == 'completed' or intentional
-                      or closing and terminal_pick and result['action']['record']['state'] == 'timed_out'):
-            cursor = getattr(off_pose, 'cursor', None)
-            if cursor is not None:
-                gate_timing['transitionOffSequence'] = cursor
-            try:
-                previous = transition_output(result, label, request, cursor, previous)
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                gate_timing['transitionOutputError'] = str(exc) if isinstance(exc, ValueError) else 'missing_evidence'
-        if known and closing:
-            from learning.relative_response_policy import closed_by_controller
-            if (result.get('commandId') != cid or result['action'].get('request') != request
-                    or not closed_by_controller(result) or confirmed and not intentional
-                    or 'transitionOutputError' in gate_timing
-                    or not terminal_pick and result['action']['record']['state'] == 'timed_out'
-                    or any('sideStop' in row for row in trace)):
-                gate_timing['closeTransitionBlocked'] = True
-        record(dict(result, observedRunningPairs=len(unique_pairs), motionFeedback=trace, actionLabel=label, offConfirmedAt=final_boundary,
-                    admissionPairs=pair_ids(admission), shoulderRangeDeg=[lo, hi] if lo is not None else None,
-                    startPoseChecks=pose_checks,
-                    **gate_timing))
-        if result['executionState'] != 'known_terminal':
-            return result['executionState']
-        terminal = result['action']['record']
-        if result.get('cancelAttempted') and not result.get('cancelConfirmed'):
-            return 'unowned_or_late_cancel'
-        if any('sideStop' in row for row in trace):
-            return 'side_stop'
-        if 'transitionOutputError' in gate_timing and not closing:
-            return 'action_output_unverified'
-        if closing:
-            # The timer reaching the end of a pulse proves output, not grip.
-            # The next vote must use this receipt and fresh images after OFF.
-            if not terminal_pick and terminal['state'] == 'timed_out':
-                return 'device_stopped'
-            if gate_timing.get('closeTransitionBlocked'):
-                return 'terminal_pick_close_unverified'
-            close_id = result['commandId']
-            continue
-        if terminal['state'] != 'completed' and not result.get('cancelConfirmed'):
+            if self.gripper_gate is not None:
+                self.gripper_gate.resume()
+            if self.published:
+                self.on_active(None, None, None)
+
+    def drain_side_frames(self, action):
+        """A late veto ends the episode without another device write."""
+        ack = action['startHostBounds']['latest']
+        off = action['outputOffHostBounds']['latest']
+        until = self.control.clock() + self.control.age
+        while self.control.clock() < until:
+            veto = self.side_stop.check(self.label, ack)
+            if veto:
+                self.trace.append(dict(sideStop=veto, terminalAlreadyObserved=True))
+                return
+            if self.side_stop.last_source is not None and self.side_stop.last_source > off:
+                return
+            self.sleep(.01)
+        self.trace.append(dict(sideStop=dict(reason='side_frames_missing_at_off'), terminalAlreadyObserved=True))
+
+    def evidence(self, result):
+        unique_pairs = {tuple(row['frames']) for row in self.trace if row.get('postAckPair')}
+        return dict(result, observedRunningPairs=len(unique_pairs), motionFeedback=self.trace,
+                    actionLabel=self.label, offConfirmedAt=self.boundary, admissionPairs=_pair_ids(self.admission),
+                    shoulderRangeDeg=self.shoulder_range, startPoseChecks=self.pose_checks, **self.timing)
+
+
+def _verify_transition(step, result, previous, closing, intentional):
+    """Validate actual output before publishing any evidence for a following step."""
+    terminal = result['action']['record']['state']
+    if terminal == 'completed' or intentional or closing and step.terminal_pick and terminal == 'timed_out':
+        cursor = getattr(step.off_pose, 'cursor', None)
+        if cursor is not None:
+            step.timing['transitionOffSequence'] = cursor
+        try:
+            previous = transition_output(result, step.label, step.request, cursor, previous)
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            step.timing['transitionOutputError'] = str(exc) if isinstance(exc, ValueError) else 'missing_evidence'
+    if closing:
+        from learning.relative_response_policy import closed_by_controller
+        if (result.get('commandId') != step.cid or result['action'].get('request') != step.request
+                or not closed_by_controller(result) or result.get('cancelConfirmed') is True and not intentional
+                or 'transitionOutputError' in step.timing
+                or not step.terminal_pick and terminal == 'timed_out'
+                or any('sideStop' in row for row in step.trace)):
+            step.timing['closeTransitionBlocked'] = True
+    return previous
+
+
+def _stop_reason(step, result, *, closing, intentional, finish_after, more_actions):
+    if result['executionState'] != 'known_terminal':
+        return result['executionState']
+    terminal = result['action']['record']
+    if result.get('cancelAttempted') and not result.get('cancelConfirmed'):
+        return 'unowned_or_late_cancel'
+    if any('sideStop' in row for row in step.trace):
+        return 'side_stop'
+    if 'transitionOutputError' in step.timing and not closing:
+        return 'action_output_unverified'
+    if closing:
+        if not step.terminal_pick and terminal['state'] == 'timed_out':
             return 'device_stopped'
-        if label == finish_after or close_id is not None:
-            return 'lift_cancelled' if result.get('cancelConfirmed') else 'observe_after_lift'
-        if confirmed and index + 1 < max_actions:
-            if not intentional:
-                return 'action_cancelled'
-            cancelled.add(label)
+        if step.timing.get('closeTransitionBlocked'):
+            return 'terminal_pick_close_unverified'
+        return None
+    if terminal['state'] != 'completed' and not result.get('cancelConfirmed'):
+        return 'device_stopped'
+    if step.label == finish_after or step.close_id is not None:
+        return 'lift_cancelled' if result.get('cancelConfirmed') else 'observe_after_lift'
+    if result.get('cancelConfirmed') is True and more_actions and not intentional:
+        return 'action_cancelled'
+    return None
+
+
+def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
+                on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
+                lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
+                recover_cancel_reads=False, overlap_pose_with_capture=False):
+    """One owner at a time. Only confirmed transitions carry over to the next step."""
+    close_id = None
+    lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
+    cancelled = set()
+    previous = None
+    for index in range(max_actions):
+        step = _VisualStep(
+            control, catalog, off_pose, sleep, on_off_pose=on_off_pose, on_active=on_active,
+            gripper_gate=gripper_gate, side_stop=side_stop, sync_dispatch=sync_dispatch,
+            overlap_pose_with_capture=overlap_pose_with_capture, refresh_expired_dispatch=refresh_expired_dispatch,
+            terminal_pick=terminal_pick, close_id=close_id)
+        reason = step.select(previous, cancelled, lift)
+        if reason is not None:
+            return reason
+        rejected = step.prepare(boot)
+        if rejected is not None:
+            reason = rejected['reason']
+            record(rejected)
+            return reason
+
+        result = step.execute(executor, lookup_worker, recover_cancel_reads)
+        closing = step.label == 'gripper/close' and (terminal_pick or on_active is not None)
+        intentional = False
+        if result['executionState'] == 'known_terminal':
+            if side_stop and not any('sideStop' in row for row in step.trace):
+                step.drain_side_frames(result['action'])
+            intentional = result.get('cancelConfirmed') is True and intentional_stop(
+                result, step.label, step.trace[-1] if step.trace else None, active_context=on_active is not None)
+            previous = _verify_transition(step, result, previous, closing, intentional)
+
+        record(step.evidence(result))
+        reason = _stop_reason(step, result, closing=closing, intentional=intentional,
+                              finish_after=finish_after, more_actions=index + 1 < max_actions)
+        if reason is not None:
+            return reason
+        if closing:
+            # A pulse does not prove grip. Require this close ID and fresh post-OFF images.
+            close_id = result['commandId']
+        elif intentional:
+            cancelled.add(step.label)
     return 'action_budget'

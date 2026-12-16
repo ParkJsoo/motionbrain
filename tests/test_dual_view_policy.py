@@ -922,6 +922,47 @@ class DualViewTest(unittest.TestCase):
                     self.assertTrue(log[1]['observedRunningPairs'])
                     self.assertGreater(log[1]['offConfirmedAt'], log[0]['offConfirmedAt'])
 
+    def test_lookup_failure_clears_active_command_and_stops_before_next_vote(self):
+        from learning.device_adapter import TransientDeviceReadError
+        clock = FakeClock()
+        port = VisualPort(clock)
+        label = 'elbow/down'
+        catalog = Catalog({label: dict(command=command(*ACTIONS[label]))})
+        events = []
+        rows = []
+
+        def latest():
+            now = clock.monotonic()
+            return dict(pair(label, now, 2), previousPair=pair(label, now-.01, 1))
+
+        def publish(req, sample, ack):
+            events.append('active' if req is not None else 'cleared')
+
+        def failed_read(*, timeout):
+            events.append('lookup')
+            raise TransientDeviceReadError('lookup_worker_transport_unavailable')
+
+        def record(row):
+            events.append('record')
+            rows.append(row)
+
+        worker = LookupWorkerFixture(lambda _: SimpleNamespace(done=lambda: True, result=failed_read))
+        control = VisualControl(latest, .69, .69, clock=clock.monotonic)
+        with tempfile.TemporaryDirectory() as tmp:
+            core = BoundedActionExecutor(Path(tmp)/'commands.db', port, catalog, clock=clock)
+            try:
+                outcome = run_actions(control, catalog, core, 'a'*32, lambda: (210, clock.monotonic()),
+                                      2, record, sleep=clock.sleep, on_active=publish, lookup_worker=worker)
+            finally:
+                core.close()
+        self.assertEqual(outcome, 'outcome_unknown')
+        self.assertEqual(events, ['active', 'lookup', 'cleared', 'record'])
+        self.assertEqual(len(port.posts), 1)
+        self.assertEqual(port.cancels, port.posts)
+        self.assertTrue(rows[0]['cancelConfirmed'])
+        self.assertEqual(rows[0]['reason'], 'TransientDeviceReadError')
+        self.assertEqual([v['decision'] for v in rows[0]['motionFeedback']], ['continue'])
+
     def test_lost_visual_cancel_is_never_retried(self):
         clock = FakeClock()
         class LostCancel(FakePort):
