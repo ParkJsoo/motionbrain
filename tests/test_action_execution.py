@@ -328,6 +328,47 @@ class ActionExecutionTest(unittest.TestCase):
         self.assertEqual(self.port.posts, [r])
         self.assertEqual(self.port.cancels, [r])
 
+    def test_failed_lookup_after_continue_preserves_unknown_on_confirmed_cancel(self):
+        from learning.device_adapter import TransientDeviceReadError
+        r = request()
+        events = []
+        def failed_read(*, timeout):
+            events.append('read')
+            raise TransientDeviceReadError('lookup_worker_transport_unavailable')
+        def cancel(req):
+            events.append('cancel')
+            self.assertTrue(self.core.result('first')['cancelAttempted'])
+            return dict(FakePort.cancel(self.port, req), cancelApplied=True)
+        self.port.cancel = cancel
+        self.core.propose(r)
+        worker = LookupWorkerFixture(lambda _: SimpleNamespace(done=lambda: True, result=failed_read))
+        result = self.core.confirm('first', confirmed_request=r, dispatch_guard=lambda _: None,
+                                   motion_feedback=lambda *_: events.append('continue') or 'continue',
+                                   lookup_worker=worker)
+        self.assertEqual(events, ['continue', 'read', 'cancel'])
+        self.assertEqual((result['executionState'], result['reason']), ('outcome_unknown', 'TransientDeviceReadError'))
+        self.assertTrue(result['cancelApplied'] and result['cancelConfirmed'])
+        self.assertEqual(result['cancelRecord']['state'], 'cancelled')
+        self.assertFalse(self.core.journal.readiness()['ready'])
+        self.assertEqual(self.core.cancel('first'), result)
+        self.assertEqual((self.port.posts, self.port.cancels), ([r], [r]))
+
+    def test_lost_visual_cancel_reply_is_never_sent_again(self):
+        r = request()
+        def lost_reply(req):
+            self.port.cancels.append(req)
+            raise TimeoutError()
+        self.port.cancel = lost_reply
+        self.core.propose(r)
+        result = self.core.confirm('first', confirmed_request=r, dispatch_guard=lambda _: None,
+                                   motion_feedback=lambda *_: 'cancel')
+        self.assertEqual((result['executionState'], result['reason']), ('outcome_unknown', 'TimeoutError'))
+        self.assertTrue(result['cancelAttempted'])
+        self.assertFalse(result['cancelConfirmed'])
+        self.assertFalse(result['lookupOutstandingAtCancel'])
+        self.assertEqual(self.core.cancel('first'), result)
+        self.assertEqual((self.port.posts, self.port.cancels), ([r], [r]))
+
     def test_cancel_read_recovery_verifies_the_original_action_without_another_write(self):
         from learning.device_adapter import DeviceReadError, TransientDeviceReadError
 

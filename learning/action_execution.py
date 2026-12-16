@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from learning.runner import _action_matches, KNOWN_TERMINAL
@@ -237,6 +238,74 @@ def _check_m3_window_outputs(record, entries):
             raise ValueError('unverified_m3_window_cutoff')
 
 
+@dataclass
+class _Dispatch:
+    """Evidence for one reservation, never shared between commands."""
+    request: dict
+    baseline: dict
+    evidence: dict
+    rolled_history: bool
+    started: float | None = None
+    identity: tuple | None = None
+    start_bounds: dict | None = None
+    read_stage: str | None = None
+    visual_cancel: bool = False
+    applied_cancel: dict | None = None
+    cancel_timing: dict = field(default_factory=dict)
+
+
+class _ActionPolls:
+    """Keep one GET in flight while allowing more frequent visual checks."""
+
+    def __init__(self, lookup):
+        self.lookup = lookup
+        self.pending = None
+        self.next_at = None
+        self.count = 0
+
+    def exhausted(self, maximum):
+        return self.pending is None and self.count >= maximum
+
+    def ready(self, executor, checked_at, deadline):
+        interval = executor.poll_interval
+        feedback = executor.async_feedback_interval
+        if self.lookup is None or feedback is None:
+            executor.clock.sleep(interval)
+        else:
+            if self.next_at is None:
+                self.next_at = executor._now() + interval
+            wake_at = min(self.next_at, checked_at + feedback, deadline)
+            executor.clock.sleep(max(0., wake_at - executor._now()))
+            if executor._now() < self.next_at:
+                if self.pending is None or not self.pending.done():
+                    return False
+                # Consume an early reply without creating another poll slot.
+                self.next_at += interval
+            else:
+                self.next_at = None
+        if self.pending is None:
+            self.count += 1
+            if self.lookup is None:
+                return True
+            self.pending = self.lookup.begin()
+        return self.pending.done()
+
+    def read(self, port, request):
+        if self.lookup is None:
+            return port.lookup(request)
+        record = self.pending.result(timeout=0)
+        self.pending = None
+        return record
+
+
+def _action_evidence(request, record, output, start, end):
+    entries = output['entries']
+    return dict(request=request, record=record, outputLog=output, startHostBounds=start,
+                outputOffHostBounds=end, outputSequenceBounds=dict(
+                    first=entries[0]['sequence'], last=entries[-1]['sequence'],
+                    evidenceRef='host-journal:' + request['commandId']))
+
+
 class BoundedActionExecutor:
     def __init__(self, journal_path, port, limits, *, clock=time, ttl_seconds=20, max_polls=20,
                  poll_interval=.05, async_feedback_interval=None):
@@ -329,6 +398,7 @@ class BoundedActionExecutor:
         with self.lock, ExitStack() as leases:
             if self.failed:
                 return self._result(cid, "outcome_unknown", "journal_unavailable")
+            row = None
             try:
                 row, error = self.journal.reserve(cid)
                 if error:
@@ -362,152 +432,141 @@ class BoundedActionExecutor:
                 baseline_evidence.update(self._m4_preflight_evidence(r))
                 fresh()
             except Exception as exc:
-                if 'row' not in locals() or row is None:
+                if row is None:
                     self.failed = True
                     return self._result(cid, "outcome_unknown", "journal_unavailable")
                 return self._save(cid, "not_sent", self._result(cid, "not_sent", type(exc).__name__,
                     **self._m4_preflight_evidence(row['request']['action'])))
-            started = None
-            visual_cancel = False
-            cancel_applied = False
-            cancel_timing = {}
-            identity = None
-            read_stage = None
+            attempt = _Dispatch(r, baseline, baseline_evidence, rolled_history)
             try:
-                # Crash after this write is conservatively unknown, even if the
-                # final observation gate later stops the call before transport.
-                self._save(cid, "dispatching", self._result(cid, "outcome_unknown", "dispatch_reserved", True,
-                                                           **baseline_evidence))
+                # Reserve before the last gate. A crash here must never replay the command.
+                self._save(cid, "dispatching", self._result(
+                    cid, "outcome_unknown", "dispatch_reserved", True, **baseline_evidence))
                 fresh()
                 dispatch_guard(copy.deepcopy(r))
                 if lookup is not None:
                     lookup.check_ready(self.port.transport.bases['controller'])
                 fresh()
-                started = self._now()
+                attempt.started = self._now()
                 ack = self.port.submit(r)
                 received = self._now()
-                if received < started:
-                    raise ValueError("clock_regressed")
-                if not isinstance(ack, dict) or ack.get("accepted") is not True or ack.get("code") not in ("accepted", "duplicate"):
-                    raise ValueError("acceptance_unverified")
-                # Duplicate at the first host send means an action may predate
-                # these bounds. Preserve unknown rather than fabricate timing.
-                if ack["code"] != "accepted":
-                    raise ValueError("unexpected_controller_duplicate")
-                record = checked_record(ack.get("record"), r)
-                identity = (record["ordinal"], record["startedAtMs"])
-                start_bounds = self._bounds(started, received, "submit_round_trip")
-                deadline = started + r["durationMs"]/1000 + 1.0
-                pending_lookup = None
-                next_lookup_at = None
-                lookup_count = 0
-                while True:
-                    if self.stop_requested.is_set():
-                        raise InterruptedError("operator_stop_requested")
-                    if record["state"] in KNOWN_TERMINAL:
-                        read_stage = 'terminal_outputs'
-                        output_log = self.port.outputs()
-                        read_stage = None
-                        outputs = selected_outputs(output_log, record, baseline, allow_rolled_history=rolled_history)
-                        action = {"request": r, "record": record, "outputLog": outputs,
-                            "startHostBounds": start_bounds,
-                            "outputOffHostBounds": self._bounds(started, received, "terminal_round_trip"),
-                            "outputSequenceBounds": {"first": outputs["entries"][0]["sequence"],
-                                "last": outputs["entries"][-1]["sequence"], "evidenceRef": "host-journal:"+cid}}
-                        result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
-                                              **self._m4_preflight_evidence(r))
-                        if visual_cancel:
-                            result.update(cancelAttempted=True, cancelConfirmed=cancel_applied and record['state'] == 'cancelled'
-                                          and record['reason'] == 'cancelled', **cancel_timing)
-                        return self._save(cid, "known_terminal", result)
-                    checked_at = self._now()
-                    if (record["state"] != "running" or checked_at >= deadline
-                            or (pending_lookup is None and lookup_count >= self.max_polls)):
-                        raise TimeoutError("terminal_not_confirmed")
-                    if motion_feedback is not None:
-                        decision = motion_feedback(copy.deepcopy(r), start_bounds['latest'])
-                        if decision not in ('continue', 'cancel'):
-                            raise ValueError('invalid_motion_feedback')
-                        if decision == 'cancel':
-                            # Reserve this write before transport. A lost response must not
-                            # cause a second cancel from the generic exception handler.
-                            visual_cancel = True
-                            self._save(cid, 'outcome_unknown', self._result(
-                                cid, 'outcome_unknown', 'visual_cancel_reserved', True,
-                                cancelAttempted=True, cancelConfirmed=False, **baseline_evidence))
-                            cancel_timing['lookupOutstandingAtCancel'] = pending_lookup is not None
-                            cancel_started = self._now()
-                            cancel_reply = self.port.cancel(r)
-                            received = self._now()
-                            cancel_timing['cancelHostBounds'] = self._bounds(cancel_started, received, "cancel_round_trip")
-                            cancel_applied = cancel_reply.get('cancelApplied') is True
-                            record = checked_record(cancel_reply, r)
-                            if (received < cancel_started or (record['ordinal'], record['startedAtMs']) != identity
-                                    or record['state'] not in KNOWN_TERMINAL):
-                                raise ValueError('visual_cancel_unverified')
-                            continue
-                    if lookup is not None and self.async_feedback_interval is not None:
-                        if next_lookup_at is None:
-                            next_lookup_at = self._now() + self.poll_interval
-                        # Extra visual checks leave the next controller lookup on its original schedule.
-                        wake_at = min(next_lookup_at, checked_at + self.async_feedback_interval, deadline)
-                        self.clock.sleep(max(0., wake_at - self._now()))
-                        if self._now() < next_lookup_at:
-                            if pending_lookup is None or not pending_lookup.done():
-                                continue
-                            # Read an available reply before another visual check. Its
-                            # original poll slot stays reserved, so this does not add a GET.
-                            next_lookup_at += self.poll_interval
-                        else:
-                            next_lookup_at = None
-                    else:
-                        self.clock.sleep(self.poll_interval)
-                    previous = received
-                    if lookup is None:
-                        lookup_count += 1
-                        read_stage = 'action_lookup'
-                        observed = self.port.lookup(r)
-                    else:
-                        if pending_lookup is None:
-                            lookup_count += 1
-                            pending_lookup = lookup.begin()
-                        if not pending_lookup.done():
-                            continue
-                        read_stage = 'action_lookup'
-                        observed = pending_lookup.result(timeout=0)
-                        pending_lookup = None
-                    read_stage = None
-                    record = checked_record(observed, r)
-                    if (record["ordinal"], record["startedAtMs"]) != identity:
-                        raise ValueError("action_identity_changed")
-                    received = self._now()
-                    if received < previous:
-                        raise ValueError("clock_regressed")
+                record = self._accept(attempt, ack, received)
+                return self._monitor(attempt, record, received, motion_feedback, lookup)
             except BaseException as exc:
                 if self.failed:
                     raise
-                attempted = started is not None
-                result = self._save(cid, "outcome_unknown" if attempted else "not_sent",
-                    self._result(cid, "outcome_unknown" if attempted else "not_sent", type(exc).__name__, attempted,
-                                 **({"cancelAttempted": True, "cancelConfirmed": False} if visual_cancel else {}),
-                                 **(baseline_evidence if attempted else {
-                                     k:v for k,v in baseline_evidence.items() if k == 'm4PreflightEvidence'}),
-                                 **cancel_timing))
-                if attempted:
-                    # One best-effort targeted cancel, durably reserved first.
-                    result = self.cancel(cid)
-                if (recover_cancel_reads is True and r['kind'] == 'pulse' and rolled_history and read_stage
-                        and identity is not None
-                        and isinstance(exc, (OSError, TransientDeviceReadError)) and not self.stop_requested.is_set()):
-                    cancelled = (record if visual_cancel and cancel_applied else
-                                 result.get('cancelRecord') if result.get('cancelApplied') else None)
-                    if cancelled is not None and (cancelled['state'], cancelled['reason']) == ('cancelled', 'cancelled'):
-                        result = self._recover_after_cancel_read(
-                            r, identity, cancelled, baseline, start_bounds,
-                            {**result, 'cancelRecord': cancelled, 'cancelConfirmed': True}, read_stage)
+                result = self._handle_failure(attempt, exc, recover_cancel_reads)
                 if not isinstance(exc, Exception):
                     raise
                 return result
+
+    def _accept(self, attempt, ack, received):
+        if received < attempt.started:
+            raise ValueError("clock_regressed")
+        if not isinstance(ack, dict) or ack.get("accepted") is not True or ack.get("code") not in ("accepted", "duplicate"):
+            raise ValueError("acceptance_unverified")
+        # An earlier action cannot be assigned this submission's time bounds.
+        if ack["code"] != "accepted":
+            raise ValueError("unexpected_controller_duplicate")
+        record = checked_record(ack.get("record"), attempt.request)
+        attempt.identity = (record["ordinal"], record["startedAtMs"])
+        attempt.start_bounds = self._bounds(attempt.started, received, "submit_round_trip")
+        return record
+
+    def _monitor(self, attempt, record, received, motion_feedback, lookup):
+        deadline = attempt.started + attempt.request["durationMs"]/1000 + 1.0
+        polls = _ActionPolls(lookup)
+        while True:
+            if self.stop_requested.is_set():
+                raise InterruptedError("operator_stop_requested")
+            if record["state"] in KNOWN_TERMINAL:
+                return self._finish(attempt, record, received)
+            checked_at = self._now()
+            if record["state"] != "running" or checked_at >= deadline or polls.exhausted(self.max_polls):
+                raise TimeoutError("terminal_not_confirmed")
+            if motion_feedback is not None:
+                decision = motion_feedback(copy.deepcopy(attempt.request), attempt.start_bounds['latest'])
+                if decision not in ('continue', 'cancel'):
+                    raise ValueError('invalid_motion_feedback')
+                if decision == 'cancel':
+                    record, received = self._visual_cancel(attempt, polls.pending is not None)
+                    continue
+
+            if not polls.ready(self, checked_at, deadline):
+                continue
+            attempt.read_stage = 'action_lookup'
+            observed = polls.read(self.port, attempt.request)
+            attempt.read_stage = None
+            record = checked_record(observed, attempt.request)
+            if (record["ordinal"], record["startedAtMs"]) != attempt.identity:
+                raise ValueError("action_identity_changed")
+            previous, received = received, self._now()
+            if received < previous:
+                raise ValueError("clock_regressed")
+
+    def _visual_cancel(self, attempt, outstanding):
+        # Reserve the single cancellation before I/O, including when its reply is lost.
+        attempt.visual_cancel = True
+        cid = attempt.request['commandId']
+        self._save(cid, 'outcome_unknown', self._result(
+            cid, 'outcome_unknown', 'visual_cancel_reserved', True,
+            cancelAttempted=True, cancelConfirmed=False, **attempt.evidence))
+        attempt.cancel_timing['lookupOutstandingAtCancel'] = outstanding
+        started = self._now()
+        reply = self.port.cancel(attempt.request)
+        received = self._now()
+        attempt.cancel_timing['cancelHostBounds'] = self._bounds(started, received, "cancel_round_trip")
+        record = checked_record(reply, attempt.request)
+        if (received < started or (record['ordinal'], record['startedAtMs']) != attempt.identity
+                or record['state'] not in KNOWN_TERMINAL):
+            raise ValueError('visual_cancel_unverified')
+        if reply.get('cancelApplied') is True:
+            attempt.applied_cancel = record
+        return record, received
+
+    def _finish(self, attempt, record, received):
+        attempt.read_stage = 'terminal_outputs'
+        log = self.port.outputs()
+        attempt.read_stage = None
+        output = selected_outputs(log, record, attempt.baseline, allow_rolled_history=attempt.rolled_history)
+        end = self._bounds(attempt.started, received, "terminal_round_trip")
+        action = _action_evidence(attempt.request, record, output, attempt.start_bounds, end)
+        cid = attempt.request['commandId']
+        result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
+                              **self._m4_preflight_evidence(attempt.request))
+        if attempt.visual_cancel:
+            confirmed = (attempt.applied_cancel is not None
+                         and record['state'] == record['reason'] == 'cancelled')
+            result.update(cancelAttempted=True, cancelConfirmed=confirmed, **attempt.cancel_timing)
+        return self._save(cid, "known_terminal", result)
+
+    def _handle_failure(self, attempt, exc, recover_cancel_reads):
+        request = attempt.request
+        cid = request['commandId']
+        attempted = attempt.started is not None
+        phase = "outcome_unknown" if attempted else "not_sent"
+        evidence = attempt.evidence if attempted else {
+            k: v for k, v in attempt.evidence.items() if k == 'm4PreflightEvidence'}
+        result = self._result(cid, phase, type(exc).__name__, attempted, **evidence)
+        if attempt.visual_cancel:
+            result.update(cancelAttempted=True, cancelConfirmed=False, **attempt.cancel_timing)
+        result = self._save(cid, phase, result)
+        if not attempted:
+            return result
+        if not attempt.visual_cancel:
+            result = self.cancel(cid)
+        if (recover_cancel_reads is not True or request['kind'] != 'pulse' or not attempt.rolled_history
+                or not attempt.read_stage or attempt.identity is None
+                or not isinstance(exc, (OSError, TransientDeviceReadError)) or self.stop_requested.is_set()):
+            return result
+        cancelled = attempt.applied_cancel
+        if result.get('cancelApplied'):
+            cancelled = result.get('cancelRecord')
+        if cancelled is None or (cancelled['state'], cancelled['reason']) != ('cancelled', 'cancelled'):
+            return result
+        return self._recover_after_cancel_read(
+            request, attempt.identity, cancelled, attempt.baseline, attempt.start_bounds,
+            {**result, 'cancelRecord': cancelled, 'cancelConfirmed': True}, attempt.read_stage)
 
     def _recover_after_cancel_read(self, request, identity, cancelled, baseline, start, unknown, stage):
         """One bounded read sequence for an already acknowledged and cancelled action."""
@@ -533,9 +592,7 @@ class BoundedActionExecutor:
         except Exception as exc:
             return self._save(cid, 'outcome_unknown', {**unknown, 'failedReadStage': stage,
                                                        'recoveryReadError': type(exc).__name__})
-        action = dict(request=request, record=record, outputLog=output, startHostBounds=start,
-                      outputOffHostBounds=end, outputSequenceBounds=dict(first=output['entries'][0]['sequence'],
-                      last=cursor, evidenceRef='host-journal:'+cid))
+        action = _action_evidence(request, record, output, start, end)
         recovered = self._result(cid, 'known_terminal', 'controller_output_off', True,
                                  action=action, cancelAttempted=True, cancelConfirmed=True,
                                  recoveredAfterReadError=True, failedReadStage=stage,
