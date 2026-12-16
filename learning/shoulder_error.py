@@ -31,7 +31,7 @@ def read_leg(folder):
     require(read('seal.json')['planSha256'] == hashes['plan.json'], 'plan_changed')
     for snap in (before, after):
         BoundedActionHTTP.verify_off_cursor(snap['state'], snap['cap']['bootId'], snap['cursor'], state='IDLE')
-    verified = _verified_output(before, result, after)
+    verified = _verified_output(before, result, after, allow_rolled=True)
     action = result['action']
     req = action['request']
     require(result['selectionRole'] == 'supervised_empty_m4_calibration'

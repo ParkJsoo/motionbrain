@@ -114,3 +114,40 @@ class RouteTest(unittest.TestCase):
         samples[1]['state']['motors']['M2']['enabled'] = True
         with self.assertRaisesRegex(ValueError,'idle_sensor'):
             run()
+
+
+class RollingEvidenceTest(unittest.TestCase):
+    def test_archive_across_wraps(self):
+        from learning.shoulder_route_data import _verified_output, snapshot
+        before = entry()
+        for i in range(32):
+            _, result, after = leg(before, 217. if i % 2 == 0 else 218.)
+            ring = after['ring']
+            if len(ring['entries']) > 128:
+                ring['entries'] = ring['entries'][-128:]
+                ring['dropped'] = after['cursor'] - 128
+                result['action']['outputLog'].update(dropped=0, historicalDropped=ring['dropped'])
+            _verified_output(before, result, after, allow_rolled=True)
+            before = after
+        with self.assertRaises(ValueError):
+            snapshot(after)
+        _, result, after = leg(before, 217.)
+        ring = after['ring']
+        ring['entries'] = ring['entries'][-128:]
+        ring['dropped'] += 7
+        log = result['action']['outputLog']
+        log.update(dropped=0, historicalDropped=ring['dropped'])
+        for problem in ('overwrite', 'gap', 'metadata', 'ordinal'):
+            damaged = copy.deepcopy((before, result, after))
+            first, row, last = damaged
+            if problem == 'overwrite':
+                last['ring']['entries'][0]['pwm'] = 99
+            elif problem == 'gap':
+                last['ring']['entries'].pop(0)
+                last['ring']['dropped'] += 1
+            elif problem == 'metadata':
+                row['action']['outputLog']['historicalDropped'] -= 1
+            else:
+                last['ring']['entries'][-1]['actionOrdinal'] -= 1
+            with self.assertRaises(ValueError):
+                _verified_output(*damaged, allow_rolled=True)

@@ -25,11 +25,17 @@ def idle_angle(state):
     return angle['angleDeg']
 
 
-def snapshot(data):
+OUTPUT_CAPACITY = 128  # AppliedOutputLog::CAPACITY
+
+
+def snapshot(data, *, allow_rolled=False):
     cap, ring = data['cap'], data['ring']
     require(ring['clockDomain'] == 'controller_boot_millis' and ring['evidence'] == 'driver_write'
             and cap['active'] is False and cap['enabled'] is True and cap.get('stopOverrun', False) is False
-            and ring['bootId'] == cap['bootId'] and ring['dropped'] == 0
+            and ring['bootId'] == cap['bootId'] and (ring['dropped'] == 0 or
+                 (allow_rolled and cap['profile'] == 'dual_view_sequence_v1'
+                  and len(ring['entries']) == OUTPUT_CAPACITY))
+            and len(ring['entries']) <= OUTPUT_CAPACITY
             and output_snapshot_cursor(ring) == data['cursor'], 'controller_snapshot')
     return idle_angle(data['state'])
 
@@ -82,9 +88,10 @@ def stationary_pairs(before, after, readings, rows, *, session, camera_boot, max
     return dict(pairs=pairs, excluded=excluded, controlEligible=False, trainingEligible=False)
 
 
-def _verified_output(before, result, after):
+def _verified_output(before, result, after, *, allow_rolled=False):
     """단방향 구동과 정지 증거를 검증한다. 위치 정확도는 호출자가 별도로 판정한다."""
-    start, end = snapshot(before), snapshot(after)
+    start = snapshot(before, allow_rolled=allow_rolled)
+    end = snapshot(after, allow_rolled=allow_rolled)
     action = result['action']
     req = canonical_request(action['request'])
     rec = checked_record(action['record'], req)
@@ -98,16 +105,20 @@ def _verified_output(before, result, after):
             and rec['state'] == 'completed' and rec['reason'] == 'target_reached'
             and rec['targetReached'] and rec['outputOff'] and rec['overrunMs'] == 0,
             'incomplete_shoulder_leg')
-    writes = selected_output_window(after['ring'], rec, before['cursor'], 0)['entries']
+    # 이전 원본에서 밀려난 만큼만 앞을 자른다. 이번 동작의 출력은 하나도 잃을 수 없다.
+    window = selected_output_window(after['ring'], rec, before['cursor'], before['ring']['dropped'])
+    writes = window['entries']
+    evicted = after['ring']['dropped'] - before['ring']['dropped']
+    retained = before['ring']['entries'][evicted:]
     target = req['targetDegrees']
     bounds = action['outputSequenceBounds']
-    require(action['outputLog'] == dict(after['ring'], entries=writes)
+    require(action['outputLog'] == window
             and bounds == dict(first=before['cursor']+1, last=after['cursor'],
                                evidenceRef='host-journal:'+req['commandId'])
             and before['state']['uptimeMs'] <= rec['startedAtMs'] <= rec['endedAtMs']
             and rec['endedAtMs'] < after['state']['uptimeMs']-after['state']['shoulderAngle']['ageMs']
             and result['actionLabel'] == ('shoulder/down' if target < start else 'shoulder/up')
-            and after['ring']['entries'] == before['ring']['entries'] + writes
+            and after['ring']['entries'] == retained + writes
             and target != start and any(e['pwm'] for e in writes),
             'shoulder_motion_unverified')
     transition_output(result, result['actionLabel'], req, before['cursor'], None)
