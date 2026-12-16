@@ -45,6 +45,23 @@ class SupervisedAlignmentTest(unittest.TestCase):
         return _aligned_side(camera, SimpleNamespace(wait=wait), self.read(), start,
                              until, 8, .69, clock=lambda: self.now)
 
+    def test_supervised_sequence_first_exposure_needs_transport_time(self):
+        active = dict(commandId='m4', supervisedMotor=4, after=0., firstPairDeadline=.356)
+        for arrival, sequence, expected in [(.228, True, 'new'), (.228, False, 'old'),
+                                             (.38, True, 'old')]:
+            now = [.088]
+            camera = SimpleNamespace(lock=nullcontext(), check=Mock(),
+                                     frames=[dict(frameId='old', sourceEarliest=-.011)])
+            def wait(seconds):
+                now[0] += seconds
+                if now[0] >= arrival:
+                    camera.frames.append(dict(frameId='new', sourceEarliest=.122))
+                return False
+            selected = _aligned_side(camera, SimpleNamespace(wait=wait), active, .001,
+                                     2., 8, .69, sequence=sequence, clock=lambda: now[0])
+            self.assertEqual(selected['frameId'], expected)
+            self.assertLessEqual(now[0], .356)
+
     def test_followup_waits_only_inside_previous_observation_window(self):
         # Seconds relative to running ACK. The first response is already
         # published when the second near image finishes at +0.472.

@@ -412,7 +412,10 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
     boundary = active['after'] if active and near_start > active['after'] else None
     deadline = (min(until, near_start+max_age, active.get('firstPairDeadline', boundary))
                 if boundary is not None else 0.)
-    if boundary is not None and not (sequence and 'action' in active):
+    # Supervised M4 also supplies the original admission expiry. At 8 fps
+    # transport alone can outlast one period, even with a timely exposure.
+    if boundary is not None and not (sequence and ('action' in active or
+            (active.get('supervisedMotor') == 4 and active.get('commandId')))):
         deadline = min(deadline, clock()+1/fps)
     # A second near image may arrive before the next side exposure. Reuse
     # neither image from the last vote. The feedback thread still expires
