@@ -89,6 +89,40 @@ class SequenceTest(NativeServiceFixture, unittest.TestCase):
             self.assertEqual([(e['motor'], e['pwm']) for e in writes[-5:]], [(i,0) for i in range(1,6)])
         return rows
 
+    def test_calibration_margin_never_reports_unreached_target_as_success(self):
+        for case in ('cal-normal', 'cal-wrap', 'cal-late', 'cal-reached', 'cal-ordinary'):
+            with self.subTest(case=case):
+                cap, rec, log = self.sample(case)
+                self.assertIs(cap['stopOverrun'], case == 'cal-late')
+                self.assertIs(rec['targetReached'], case == 'cal-reached')
+                self.assertEqual(rec['elapsedMs'], 2015 if case == 'cal-late' else 1850)
+                if case == 'cal-late':
+                    self.assertEqual(rec['overrunMs'], 15)
+                elif case == 'cal-reached':
+                    self.assertEqual(rec['state'], 'completed')
+                else:
+                    self.assertEqual(rec['state'], 'cancelled')
+
+    def test_cancel_one_ms_before_cutoff_preserves_five_axis_stop(self):
+        cap, rec, _ = self.sample('cal-boundary')
+        self.assertEqual(rec['state'], 'cancelled')
+        self.assertFalse(cap['stopOverrun'])
+        self.assertGreater(rec['elapsedMs'], 1850)
+
+    def test_calibration_requires_firmware_support(self):
+        cap, rec, _ = self.sample('cal-normal')
+        self.assertEqual(cap['shoulderCalibrationCutoffMs'], 1850)
+        port = BoundedActionHTTP('http://unused.invalid', writes_enabled=True,
+                                 token_provider=lambda: 'fixture', allow_rolled_history=True,
+                                 required_profile=SEQUENCE_PROFILE)
+        port.reader = Mock()
+        for old in (dict(cap, shoulderCalibrationCutoffMs=2000),
+                    {k:v for k,v in cap.items() if k != 'shoulderCalibrationCutoffMs'}):
+            port.reader.capability.return_value = old
+            with self.assertRaisesRegex(DeviceReadError, 'shoulder_calibration_unavailable'):
+                port.preflight(request(rec))
+        port.reader.outputs.assert_not_called()
+
     def test_new_command_only_after_stop_even_across_timer_wrap(self):
         for case in ('normal', 'wrap', 'service', 'cancel'):
             with self.subTest(case=case):

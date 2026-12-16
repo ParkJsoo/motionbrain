@@ -83,7 +83,8 @@ public:
     const auto& log = motorControl.outputLog();
     startCursor = log.at(log.count()-1)->sequence;
     const auto early = bounded::sequenceCutoff(request);
-    const uint32_t cutoff = early ? early : request.durationMs;
+    const auto calibration = bounded::shoulderCalibrationCutoff(request);
+    const uint32_t cutoff = calibration ? calibration : (early ? early : request.durationMs);
 #else
     const uint32_t cutoff = request.durationMs;
 #endif
@@ -108,8 +109,14 @@ public:
     }
     motorControl.hardStopAll();
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
-    if (!motorControl.hasPendingOutput() && !shoulderAngleController.isActive())
+    if (!motorControl.hasPendingOutput() && !shoulderAngleController.isActive()) {
       motorControl.releaseBoundedDeadline();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+      // 타이머의 M4 차단 기록이 정지 도중 끼어들어도 원본을 보존한다.
+      // 출력 정지 및 타이머 정리 후 다섯 축의 연속 영점 기록을 다시 확보한다.
+      if (bounded::shoulderCalibrationCutoff(request)) motorControl.hardStopAll();
+#endif
+    }
 #endif
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
@@ -245,7 +252,9 @@ void finishApproachIfDue() {
   const auto* r = core->registry().at(core->activeOrdinal() - 1);
   if (!r || r->state != bounded::State::Running) return;
   const auto cutoff = bounded::sequenceCutoff(r->request);
-  if (cutoff && millis() - r->startedAtMs >= cutoff) tick();
+  const auto calibration = bounded::shoulderCalibrationCutoff(r->request);
+  const auto elapsed = millis() - r->startedAtMs;
+  if ((cutoff && elapsed >= cutoff) || (calibration && elapsed >= calibration)) tick();
 }
 #endif
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
@@ -354,7 +363,7 @@ void appendStatusJson(String& json) {
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  json += ",\"wristSetupWindow\":true";
+  json += ",\"wristSetupWindow\":true,\"shoulderCalibrationCutoffMs\":1850";
   json += ",\"stopOverrun\":";
   json += core && core->stopOverrun() ? "true" : "false";
 #endif

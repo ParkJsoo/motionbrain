@@ -19,6 +19,11 @@ inline bool wristSetup(const Request& r) {
 inline bool sequenceApproach(const Request& r) {
   return r.kind == Kind::Pulse && r.motor == 3 && r.pwm == 95 && r.durationMs == M3_DEADLINE_MS;
 }
+// 무하중 2초 계측만 종료 처리에 150ms를 남긴다. 목표 도달로 간주하지 않는다.
+inline uint32_t shoulderCalibrationCutoff(const Request& r) {
+  return r.kind == Kind::Shoulder && r.motor == 4 && r.durationMs == 2000 &&
+         !strncmp(r.commandId, "cal-m4-", 7) ? 1850 : 0;
+}
 inline uint32_t sequenceCutoff(const Request& r) {
   return wristSetup(r) ? WRIST_CUTOFF_MS : sequenceApproach(r) ? M3_CUTOFF_MS : 0;
 }

@@ -67,6 +67,11 @@ class BoundedActionHTTP:
             raise DeviceReadError("controller_profile_mismatch")
         sequence = sequence_approach(r)
         wrist = wrist_setup(r)
+        if r['commandId'].startswith('cal-m4-') and (
+                r['kind'] != 'shoulder' or r['durationMs'] != 2000
+                or capability.get('profile') != SEQUENCE_PROFILE
+                or capability.get('shoulderCalibrationCutoffMs') != 1850):
+            raise DeviceReadError('shoulder_calibration_unavailable')
         if wrist and (capability.get('profile') != SEQUENCE_PROFILE or capability.get('wristSetupWindow') is not True):
             raise DeviceReadError('wrist_setup_unavailable')
         if sequence or capability.get('profile') == SEQUENCE_PROFILE:

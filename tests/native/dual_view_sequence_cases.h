@@ -5,6 +5,51 @@ static void sequenceCase(const char* scenario) {
   if (setup) scenario += 6;
   const auto is = [scenario](const char* name) { return !strcmp(scenario, name); };
   nowMs = (is("wrap") || is("before-io-wrap")) ? UINT32_MAX - 200 : 1000;
+  if (!strncmp(scenario, "cal-", 4)) {
+    if (is("cal-wrap")) nowMs = UINT32_MAX - 100;
+    const auto start = nowMs;
+    auto cal = request("cal-m4-sample");
+    cal.kind = Kind::Shoulder;
+    cal.motor = 4;
+    cal.percent = 75;
+    cal.targetDegrees = 45;
+    cal.pwm = 0;
+    assert(BoundedActions::submit(cal).code == SubmitCode::Invalid);
+    cal.durationMs = 2000;
+    if (is("cal-ordinary")) strcpy(cal.commandId, "ordinary");
+    const auto a = BoundedActions::submit(cal);
+    assert(a.code == SubmitCode::Accepted);
+    for (unsigned ms = 1; ms < 1850; ++ms) {
+      nowMs = start + ms;
+      BoundedActions::tick();
+      motorControl.update();
+      assert(BoundedActions::active());
+    }
+    if (is("cal-boundary")) {
+      offDelay = 1;
+      assert(BoundedActions::cancelTarget(*a.record));
+      assert(!BoundedActions::active() && a.record->outputOff);
+      dump(*a.record);
+      return;
+    }
+    if (is("cal-reached")) {
+      shoulderAngleController.active = false;
+      shoulderAngleController.reason = ShoulderAngleStopReason::TARGET_REACHED;
+    }
+    nowMs = start + 1850;
+    timer.callback(nullptr);
+    if (!is("cal-ordinary")) for (auto duty : duties) assert(!duty);
+    if (is("cal-late")) nowMs += 165;
+    BoundedActions::finishApproachIfDue();
+    if (is("cal-ordinary")) {
+      assert(BoundedActions::active());
+      assert(BoundedActions::cancelTarget(*a.record));
+    }
+    assert(!BoundedActions::active() && a.record->outputOff);
+    assert(BoundedActions::submit(cal).code == SubmitCode::Duplicate);
+    dump(*a.record);
+    return;
+  }
   auto r = request("seq-m3-00000000000000000000000000000000");
   r.motor = 3;
   r.pwm = 95;

@@ -29,6 +29,7 @@ bool Executor::validRequest(const Request& r) {
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  if (!strncmp(r.commandId, "cal-m4-", 7) && !shoulderCalibrationCutoff(r)) return false;
   if (!strncmp(r.commandId, "m3-window-", 10) || !strncmp(r.commandId, "m3-approach-", 12)) return false;
   // One setup ID per boot, independent of the model's pulse IDs.
   if (wristSetup(r) && (strlen(r.bootId) != 32 || strcmp(r.commandId+7, r.bootId) ||
@@ -37,7 +38,7 @@ bool Executor::validRequest(const Request& r) {
   if (sequenceId != sequenceApproach(r) ||
       (sequenceId && (strlen(r.commandId) != 39 || strspn(r.commandId + 7, "0123456789abcdef") != 32))) return false;
 #else
-  if (sequenceId || !strncmp(r.commandId, "seq-m2-", 7)) return false;
+  if (sequenceId || !strncmp(r.commandId, "seq-m2-", 7) || !strncmp(r.commandId, "cal-m4-", 7)) return false;
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW
   if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 ||
@@ -159,6 +160,11 @@ void Executor::tick(uint32_t now) {
     const ShoulderResult result = port_.shoulderResult();
     if (result == ShoulderResult::Reached) finish(now, State::Completed, Reason::TargetReached, true);
     else if (result == ShoulderResult::Failed) finish(now, State::Failed, Reason::ControllerFailed);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+    else if (shoulderCalibrationCutoff(active_->request) &&
+             active_->elapsedMs >= shoulderCalibrationCutoff(active_->request))
+      finish(now, State::Cancelled, Reason::Cancelled);
+#endif
   }
 }
 
