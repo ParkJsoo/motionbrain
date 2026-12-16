@@ -9,7 +9,7 @@ from learning.action_execution import finite
 from learning.gazebo_action_port import GazeboActionPort
 from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
-from learning.postclose_cycle import AGE, CLOCKS, LABELS, STAGES, _off, _require, _votes, replay_postclose, route_blockers
+from learning.postclose_cycle import AGE, CLOCKS, LABELS, STAGES, _check_table_pose, _off, _require, _votes, replay_postclose, route_blockers
 
 
 class CycleSimulationPort(GazeboActionPort):
@@ -46,10 +46,6 @@ class CycleSimulationPort(GazeboActionPort):
 def cycle_blockers(profiles, state, capability):
     """닫기 전 어깨 왕복 자세와 이번 부팅에 남은 명령 수를 함께 확인한다."""
     blockers = route_blockers(profiles, state)
-    if 'shoulder/down' in profiles:
-        table = state['shoulderAngle']['angleDeg']
-        if abs(profiles['shoulder/down']['command']['targetDegrees'] - table) > .5:
-            blockers.append('lower_target_not_at_table_pose')
     capacity, count = capability.get('recordCapacity'), capability.get('recordCount')
     if (type(capacity) is not int or type(count) is not int or not 0 <= count <= capacity
             or capacity - count < len(STAGES)):
@@ -100,11 +96,11 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         _require(len(executor.port.entries) == cursor, 'changed_output_cursor')
         snapshot = observer.off()
         measured = _off(snapshot, boot, cursor, max(ready['at'], rows[-1]['decidedAt']))
-        _require(abs(executor.port.shoulder_angle() - measured) <= .5, 'simulation_pose_mismatch')
+        actual = executor.port.shoulder_angle()
+        _require(abs(actual - measured) <= .5, 'simulation_pose_mismatch')
         _require(abs(angle - measured) <= .5, 'pose_changed_since_observation')
-        if stage in ('release', 'retreat'):
-            target = profiles['shoulder/down']['command']['targetDegrees']
-            _require(abs(measured - target) <= .5, 'table_pose_lost')
+        if stage != 'lower':
+            _check_table_pose(profiles, start, measured, actual)
         poses.append(dict(shoulderDeg=measured, offConfirmedAt=snapshot['at']))
         _require(catalog.request(label, measured, boot, cid) == req, 'pose_or_profile_changed')
         if stage == 'close':
@@ -220,7 +216,10 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             settled = deepcopy(observer.settle(stage, deepcopy(result)))
             _require(settled['endOff']['at'] <= executor.clock.monotonic(), 'future_stop_observation')
             measured = _off(settled['endOff'], start['bootId'], cursor, settled['off']['at'])
-            _require(abs(executor.port.shoulder_angle() - measured) <= .5, 'simulation_pose_mismatch')
+            actual = executor.port.shoulder_angle()
+            _require(abs(actual - measured) <= .5, 'simulation_pose_mismatch')
+            if stage in ('close', 'lower', 'release'):
+                _check_table_pose(profiles, start, measured, actual)
             history.append(dict(result=result, off=settled['off'], endOff=settled['endOff'], pairs=settled['pairs']))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError) as exc:
         return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)

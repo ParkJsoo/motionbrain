@@ -235,6 +235,7 @@ def assess_window(stage, baseline, pairs, *, after, before_open=None):
 def route_blockers(profiles, state):
     """들기 전 현재 각도와 예정 목표에서 왕복·개방·이격의 명령 방향을 검사한다."""
     angle = SequencePort._shoulder_angle(state)
+    table_angle = angle
     shoulder = state['shoulderAngle']
     catalog = Catalog(profiles)
     blockers = []
@@ -250,7 +251,17 @@ def route_blockers(profiles, state):
             angle = profiles[label]['command']['targetDegrees']
             if not shoulder['manualDownBoundaryDeg'] + 4 < angle < shoulder['manualUpBoundaryDeg'] - 4:
                 blockers.append(stage + '_target_outside_feedback_range')
+            if stage == 'lower' and abs(angle - table_angle) > .5:
+                blockers.append('lower_target_not_at_table_pose')
     return blockers
+
+
+def _check_table_pose(profiles, start, *angles):
+    # Limit total drift even if target rounding and stop error have the same sign.
+    initial = SequencePort._shoulder_angle(start['off']['state'])
+    target = profiles['shoulder/down']['command']['targetDegrees']
+    _require(all(abs(v-initial) <= .5 and abs(v-target) <= .5 for v in angles),
+             'table_pose_lost')
 
 
 def _off(snapshot, boot, cursor, boundary):
@@ -379,6 +390,8 @@ def replay_postclose(profiles, start, history):
             eligible = catalog.eligible_at(angle)
             _require(eligible == catalog.eligible_at(first_angle), 'pose_candidate_menu_changed')
             _require(label in eligible, 'action_unavailable_at_pose')
+            if stage != 'lower':
+                _check_table_pose(profiles, start, first_angle, angle)
             if i == len(history):
                 _votes(rows, label, boundary, ready_at, eligible)
                 return dict(out, action=label, reason='model_proposal_supported')
@@ -389,6 +402,10 @@ def replay_postclose(profiles, start, history):
             _votes(rows, label, boundary, dispatch, eligible)
             cursor, end, ordinal = _receipt(result, catalog, i, angle, boot, cursor, rows,
                                            used, clock, ordinal, step['pairs'][0])
+            submitted = result['startPoseChecks'][-1]['shoulderDeg']
+            if stage != 'lower':
+                _check_table_pose(profiles, start, submitted)
+            _require(abs(angle - submitted) <= .5, 'pose_changed_since_observation')
             first_angle = _off(step['off'], boot, cursor, end)
             boundary = step['off']['at']
             _sequence(rows[-1], step['pairs'][0])
@@ -400,6 +417,8 @@ def replay_postclose(profiles, start, history):
                 target = profiles[label]['command']['targetDegrees']
                 _require(max(abs(v-target) for v in (first_angle, angle)) <= .5,
                          'post_stop_target_unverified')
+            if stage in ('lower', 'release'):
+                _check_table_pose(profiles, start, first_angle, angle)
             ready_at = step['endOff']['at']
             _require(usable(rows[-1], boundary, ready_at, AGE, AGE), 'expired_at_final_off')
             check = assess_window(stage, held if stage == 'lift' else table, rows,

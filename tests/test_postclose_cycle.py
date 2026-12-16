@@ -374,6 +374,31 @@ class PostcloseTests(unittest.TestCase):
                 endedAtMs=i*10000+501, overrunMs=1, targetReached=False)
             self.assertEqual(self.run_history()['complete'], i==0)
 
+    def test_lower_target_must_match_preclose_pose_before_any_proposal(self):
+        profiles = copy.deepcopy(PROFILES)
+        profiles['shoulder/down']['command']['targetDegrees'] = 201
+        result = cycle.replay_postclose(profiles, self.start, [])
+        self.assertIn('lower_target_not_at_table_pose', result['blockers'])
+        self.assertEqual(result['action'], 'hold')
+
+    def test_table_and_target_tolerances_cannot_accumulate(self):
+        self.start['off']['state']['shoulderAngle']['angleDeg'] = 199.625
+        self.assertTrue(self.run_history()['complete'])
+        for i in (2, 3):
+            for k in ('off', 'endOff'):
+                with self.subTest(stage=i, sample=k):
+                    steps = copy.deepcopy(self.steps)
+                    steps[i][k]['state']['shoulderAngle']['angleDeg'] = 200.375
+                    result = cycle.replay_postclose(PROFILES, self.start, steps[:i+1])
+                    self.assertEqual(result['reason'], 'table_pose_lost')
+        self.start['off']['state']['shoulderAngle']['angleDeg'] = 200
+        self.steps[3]['result']['startPoseChecks'][-1]['shoulderDeg'] = 199.25
+        self.assertEqual(self.run_history()['reason'], 'table_pose_lost')
+
+    def test_lower_dispatch_rechecks_last_observed_pose(self):
+        self.steps[2]['result']['startPoseChecks'][-1]['shoulderDeg'] = 220.75
+        self.assertEqual(self.run_history()['reason'], 'pose_changed_since_observation')
+
     def test_invalid_lower_target_blocks_lift(self):
         profiles = copy.deepcopy(PROFILES)
         profiles['shoulder/down']['command']['targetDegrees'] = 100

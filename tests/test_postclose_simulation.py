@@ -244,6 +244,20 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual((self.port.submit_count, self.port.cancel_count), (1, 1))
 
+    def test_virtual_pose_must_return_even_when_observer_reports_target(self):
+        self.port.start['off']['state']['shoulderAngle']['angleDeg'] = 199.625
+        settle = self.port.settle
+
+        def shifted(stage, result):
+            window = settle(stage, result)
+            if stage == 'lower':
+                self.port.shoulder_zero += .375
+            return window
+
+        self.port.settle = shifted
+        self.assertEqual(self.cycle()['reason'], 'table_pose_lost')
+        self.assertEqual(self.port.submit_count, 3)
+
     def test_release_rechecks_table_pose(self):
         original = self.port.off
 
