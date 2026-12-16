@@ -9,7 +9,8 @@ from PIL import Image
 
 from learning.action_execution import BoundedActionExecutor
 from learning.dual_view_policy import (ACTIONS, Catalog, DualViewPolicy, GripperDispatchGate, _VisualStep,
-                                       PoseRejected, VisualControl, run_actions, thumbnail, transition_output, usable)
+                                       PoseRejected, VisualControl, run_actions,
+                                       thumbnail, transition_output, usable)
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from unittest.mock import Mock
 
@@ -33,6 +34,58 @@ class VisualPort(FakePort):
 
 
 class DualViewTest(unittest.TestCase):
+    def test_late_pose_requires_new_images_under_one_off_deadline(self):
+        for case in ('fresh', 'dissent', 'early_hold', 'timeout', 'transport'):
+            with self.subTest(case=case):
+                clock = FakeClock()
+                start = clock.monotonic()
+                gate = GripperDispatchGate(threading.Event(), threading.Event(), refreshing=threading.Event())
+                label = 'elbow/down'
+                def latest():
+                    n = int((clock.monotonic()-start)*5)
+                    if n < 2:
+                        return pair('hold',start-.1,0)
+                    def frame(i):
+                        return dict(pair(label,start+i*.2-.163,i),candidateVerifiedOffAt=start)
+                    row = dict(frame(n),previousPair=frame(n-1))
+                    if case == 'dissent' and n >= 3:
+                        row['lastDissent'][label] = start+.41
+                    if case == 'early_hold':
+                        row['lastDissent'][label] = start+.01
+                    return row
+                control = VisualControl(latest,.69,.69,clock=clock.monotonic,dispatch_reserve=.4)
+                step = _VisualStep(control,Mock(),Mock(),clock.sleep,Mock(),None,gate,None,
+                                   False,True,True,False,None)
+                step.admission = [pair(label,start-.2,0),pair(label,start-.1,1)]
+                step.label = label
+                step._verify_pose = Mock(return_value=(218.4,start))
+                def check(req):
+                    if case == 'transport':
+                        raise TimeoutError()
+                    gate.paused.set()
+                    row = latest()
+                    clock.sleep(.146 if not step.pose_checks or case == 'timeout' else .04)
+                    step.pose_checks.append(dict(offConfirmedAt=clock.monotonic()))
+                    control.require_dispatch_reserve(row,clock.monotonic())
+                    return row['previousPair'], row
+                step._check_admission = Mock(side_effect=check)
+                if case == 'fresh':
+                    step._refresh({})
+                    self.assertEqual(step._check_admission.call_count,2)
+                    self.assertGreater(step.admission[0]['extClock']['sourceEarliest'],
+                                       step.pose_checks[0]['offConfirmedAt'])
+                elif case == 'transport':
+                    with self.assertRaises(TimeoutError):
+                        step._refresh({})
+                    self.assertEqual(step._check_admission.call_count,1)
+                else:
+                    with self.assertRaisesRegex(ValueError,'model_choice_changed' if case != 'timeout'
+                                                else 'fresh_pair_timeout|insufficient_visual_time'):
+                        step._refresh({})
+                    self.assertIsNone(step.admission)
+                self.assertFalse(gate.refreshing.is_set())
+                self.assertLess(clock.monotonic()-start,3.16)
+
     def test_refresh_keeps_capture_open_for_reserve_without_losing_dissent(self):
         label = 'elbow/down'
         for case in ('fresh', 'dissent', 'changed', 'fault', 'timeout'):

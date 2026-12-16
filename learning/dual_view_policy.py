@@ -226,17 +226,19 @@ class VisualControl:
         if sample['action'] != label:
             raise ValueError('visual_start_changed')
 
-    def wait_for_fresh_admission(self, label, boundary, *, sleep, candidate_boundary=None):
+    def wait_for_fresh_admission(self, label, boundary, *, sleep, candidate_boundary=None,
+                                 deadline=None, waiting_since=None):
         """A reserved request can proceed only if two new pairs still select it."""
-        deadline = self.clock() + 3.
-        waiting_since = None
+        if deadline is None:
+            deadline = self.clock() + 3.
         while self.clock() < deadline:
             sample = self.latest()
             if sample and sample.get('fault'):
                 raise ValueError('camera_stopped_during_admission_refresh')
             if waiting_since is not None and sample and (
-                    sample.get('action') != label or sample.get('modelAction', label) != label
-                    or sample['lastDissent'].get(label, 0) > waiting_since):
+                    sample['lastDissent'].get(label, 0) > waiting_since
+                    or (min(sample[k]['sourceEarliest'] for k in ('extClock','nearClock')) > waiting_since
+                        and (sample.get('action') != label or sample.get('modelAction', label) != label))):
                 raise ValueError('model_choice_changed_during_admission_refresh')
             pairs = self.admission(sample, boundary, candidate_boundary=candidate_boundary)
             if pairs:
@@ -608,11 +610,31 @@ class _VisualStep:
             refresh['offConfirmedAt'] = self.boundary
             if refreshing is not None:
                 refreshing.set()
-            fresh = self.control.wait_for_fresh_admission(
-                self.label, self.boundary, sleep=self.sleep,
-                candidate_boundary=self.boundary if self.on_off_pose is not None else None)
-            refresh['pairs'] = _pair_ids(fresh)
-            checked = self._check_admission(request)
+            # Only the sequence gate can wait for another pair while the same
+            # proposal is reserved. Never enter this loop after a submission.
+            bounded = refreshing is not None and self.overlap_pose_with_capture is True
+            deadline = self.control.clock() + 3. if bounded else None
+            after, dissent_since = self.boundary, self.boundary if bounded else None
+            while True:
+                fresh = self.control.wait_for_fresh_admission(
+                    self.label, after, sleep=self.sleep, deadline=deadline, waiting_since=dissent_since,
+                    candidate_boundary=self.boundary if self.on_off_pose is not None else None)
+                refresh['pairs'] = _pair_ids(fresh)
+                before = len(self.pose_checks) if bounded else 0
+                try:
+                    checked = self._check_admission(request)
+                    break
+                except DispatchObservationExpired as exc:
+                    if (not bounded or str(exc) != 'insufficient_visual_time_before_submit'
+                            or len(self.pose_checks) <= before or not self.gripper_gate.paused.is_set()
+                            or self.control.clock() >= deadline):
+                        raise
+                    after = self.pose_checks[-1]['offConfirmedAt']
+                    refresh.setdefault('expiredAfterPose', []).append(
+                        dict(pairs=refresh['pairs'], offConfirmedAt=after))
+                    self.gripper_gate.resume()
+            if bounded and self.control.clock() >= deadline:
+                raise ValueError('fresh_pair_timeout_during_admission_refresh')
             # The mailbox may advance again between refresh and alignment.
             refreshed_at = min(fresh[1][k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
             if checked[1]['lastDissent'].get(self.label, 0) > refreshed_at:
