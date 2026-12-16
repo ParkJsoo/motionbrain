@@ -406,7 +406,7 @@ def _side_for_gripper(camera, stopping, boundary, deadline, *, clock=time.monoto
 
 
 def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
-                  sequence=False, clock=time.monotonic):
+                  sequence=False, previous_pair=None, clock=time.monotonic):
     # At 4 fps the next exposure plus transport can exceed one frame period.
     # Keep the first post-ACK near image only within the original admission window.
     boundary = active['after'] if active and near_start > active['after'] else None
@@ -414,6 +414,18 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
                 if boundary is not None else 0.)
     if boundary is not None and not (sequence and 'action' in active):
         deadline = min(deadline, clock()+1/fps)
+    # A second near image may arrive before the next side exposure. Reuse
+    # neither image from the last vote. The feedback thread still expires
+    # that vote on its original clocks even while this worker is waiting.
+    if (boundary is not None and sequence and active.get('supervisedMotor') == 4
+            and active.get('commandId') and previous_pair
+            and previous_pair.get('activeCommandId') == active['commandId']
+            and previous_pair.get('action') != 'hold'
+            and min(previous_pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) > boundary
+            and near_start > previous_pair['nearClock']['sourceLatest']):
+        expiry = min(previous_pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + max_age
+        boundary = previous_pair['extClock']['sourceLatest']
+        deadline = min(until, expiry, near_start+max_age, clock()+1/fps)
     return _side_for_gripper(camera, stopping, boundary, deadline, clock=clock)
 
 
@@ -486,7 +498,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
                 frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
-                                      sequence=plan.get('controllerProfile') == 'dual_view_sequence_v1')
+                                      sequence=plan.get('controllerProfile') == 'dual_view_sequence_v1',
+                                      previous_pair=previous_pair)
                 if frame['frameIndex'] <= previous:
                     continue
                 previous = frame['frameIndex']

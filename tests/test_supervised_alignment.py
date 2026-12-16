@@ -45,6 +45,30 @@ class SupervisedAlignmentTest(unittest.TestCase):
         return _aligned_side(camera, SimpleNamespace(wait=wait), self.read(), start,
                              until, 8, .69, clock=lambda: self.now)
 
+    def test_followup_waits_only_inside_previous_observation_window(self):
+        # Seconds relative to running ACK. The first response is already
+        # published when the second near image finishes at +0.472.
+        previous = dict(activeCommandId='m4', action='elbow/down',
+                        nearClock=dict(sourceEarliest=.006, sourceLatest=.169),
+                        extClock=dict(sourceEarliest=.220, sourceLatest=.221))
+        active = dict(commandId='m4', supervisedMotor=4, after=0., firstPairDeadline=.376)
+        for arrival, command, expected, limit in [
+                (.605, 'm4', 'new', .611), (.71, 'm4', 'old', .696),
+                (.605, 'other', 'old', .472)]:
+            now = [.472]
+            camera = SimpleNamespace(lock=nullcontext(), check=Mock(),
+                                     frames=[dict(frameId='old', sourceEarliest=.220)])
+            def wait(seconds):
+                now[0] += seconds
+                if now[0] >= arrival:
+                    camera.frames.append(dict(frameId='new', sourceEarliest=.486))
+                return False
+            selected = _aligned_side(camera, SimpleNamespace(wait=wait), active, .359,
+                                     2., 4, .69, sequence=True, clock=lambda: now[0],
+                                     previous_pair=dict(previous, activeCommandId=command))
+            self.assertEqual(selected['frameId'], expected)
+            self.assertLessEqual(now[0], limit)
+
     def test_publish_before_release_and_keep_observer_candidates(self):
         releases = []
         self.gate.resume.side_effect = lambda: releases.append(self.read())
