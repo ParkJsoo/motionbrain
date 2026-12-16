@@ -136,6 +136,9 @@ class _CaptureStop:
     def set(self):
         self._flag.value = 1
 
+    def clear(self):
+        self._flag.value = 0
+
     def is_set(self):
         return self._flag.value != 0
 
@@ -372,7 +375,10 @@ def main(argv=None):
         gripper_gate = None
         if args.execute and ack_aligned_capture:
             paused_at = ctx.RawValue('d', 0.) if overlap_pose else None
-            gripper_gate = GripperDispatchGate(ctx.Event(), ctx.Event(), paused_at=paused_at)
+            refreshing = _CaptureStop(ctx) if controller_profile == SEQUENCE_PROFILE and refresh_expired_dispatch else None
+            requested = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
+            paused = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
+            gripper_gate = GripperDispatchGate(requested, paused, paused_at=paused_at, refreshing=refreshing)
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,

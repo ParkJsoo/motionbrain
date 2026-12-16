@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from PIL import Image
 
 from learning.action_execution import BoundedActionExecutor
-from learning.dual_view_policy import (ACTIONS, Catalog, DualViewPolicy, GripperDispatchGate,
+from learning.dual_view_policy import (ACTIONS, Catalog, DualViewPolicy, GripperDispatchGate, _VisualStep,
                                        PoseRejected, VisualControl, run_actions, thumbnail, transition_output, usable)
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from unittest.mock import Mock
@@ -486,6 +486,61 @@ class DualViewTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'external_camera_lost'):
             gate.before_capture(threading.Event(),time.monotonic()+1.,check=check)
         self.assertFalse(gate.paused.is_set())
+
+    def test_off_refresh_allows_pause_before_next_get_and_clears_before_motion(self):
+        for fault in (False, True):
+            with self.subTest(fault=fault):
+                refresh = threading.Event()
+                requested = threading.Event()
+                gate = GripperDispatchGate(requested, threading.Event(), refreshing=refresh)
+                votes = [pair('elbow/down', 101., 7), pair('elbow/down', 101.1, 8)]
+                step = Mock(gripper_gate=gate, timing={}, admission=votes, on_off_pose=None,
+                            label='elbow/down', boundary=100.)
+                step._verify_pose.return_value = (218., 100.)
+                step._check_admission.return_value = votes
+                def on_poll(timeout):
+                    if timeout == .005:
+                        return False
+                    self.assertAlmostEqual(timeout, .002)
+                    gate.request_pause()
+                    return False
+                stop = threading.Event()
+                stop.wait = Mock(side_effect=on_poll)
+                def read_votes(*args, **kwargs):
+                    self.assertTrue(refresh.is_set())
+                    if fault:
+                        raise ValueError('camera_stopped')
+                    def check():
+                        if gate.paused.is_set():
+                            gate.resume()
+                    self.assertTrue(gate.before_capture(stop, 105., check=check, clock=lambda:101.2))
+                    stop.wait.assert_any_call(.002)
+                    return votes
+                step.control.wait_for_fresh_admission.side_effect = read_votes
+                if fault:
+                    with self.assertRaisesRegex(ValueError, 'camera_stopped'):
+                        _VisualStep._refresh(step, {})
+                else:
+                    _VisualStep._refresh(step, {})
+                    self.assertEqual(step.admission, votes)
+                self.assertFalse(refresh.is_set())
+                stop.wait.reset_mock()
+                self.assertTrue(gate.before_capture(stop, 105., check=lambda:None, clock=lambda:102.))
+                stop.wait.assert_not_called()
+
+    def test_off_refresh_without_pause_ends_at_budget_or_stop(self):
+        for stop_at in (.01, 1.):
+            clock = FakeClock()
+            start = clock.monotonic()
+            refresh = threading.Event()
+            refresh.set()
+            gate = GripperDispatchGate(threading.Event(), threading.Event(), refreshing=refresh)
+            stop = Mock()
+            stop.is_set.side_effect = lambda: round(clock.monotonic()-start, 9) >= stop_at
+            stop.wait.side_effect = lambda delay: clock.sleep(delay) or stop.is_set()
+            ok = gate.before_capture(stop, start+1, check=lambda:None, clock=clock.monotonic)
+            self.assertEqual(ok, stop_at > .025)
+            self.assertAlmostEqual(clock.monotonic()-start, min(stop_at,.025))
 
     def test_ack_alignment_holds_gripper_through_submit_and_releases_on_ack(self):
         for pause_available in (True, False):

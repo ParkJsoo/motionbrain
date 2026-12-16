@@ -113,9 +113,10 @@ class Catalog:
 class GripperDispatchGate:
     """Pause between GETs, then let the capture process request its next frame."""
 
-    def __init__(self, requested, paused, *, paused_at=None):
+    def __init__(self, requested, paused, *, paused_at=None, refreshing=None):
         self.requested, self.paused = requested, paused
         self.paused_at = paused_at
+        self.refreshing = refreshing
 
     def request_pause(self):
         if self.requested.is_set() or self.paused.is_set():
@@ -127,6 +128,15 @@ class GripperDispatchGate:
 
     def before_capture(self, stopping, until, *, check, clock=time.monotonic):
         check()
+        # During an OFF refresh the owner polls published votes every 20 ms.
+        # Give it one poll before starting another blocking camera request.
+        if self.refreshing is not None and self.refreshing.is_set() and not stopping.is_set():
+            deadline = min(until, clock() + .025)
+            while not self.requested.is_set():
+                left = deadline - clock()
+                if left <= 0 or stopping.wait(min(.002, left)):
+                    break
+            check()
         if self.requested.is_set():
             # Single capture writer. Publish the time between captures before the
             # event lets the dispatch owner read it.
@@ -587,13 +597,17 @@ class _VisualStep:
         return checked
 
     def _refresh(self, request):
+        refreshing = None
         if self.gripper_gate is not None:
             self.gripper_gate.resume()
+            refreshing = self.gripper_gate.refreshing
         refresh = self.timing['dispatchRefresh'] = dict(expiredPairs=_pair_ids(self.admission))
         self.admission = None
         try:
             self._publish_pose(*self._verify_pose(request, check_menu=False))
             refresh['offConfirmedAt'] = self.boundary
+            if refreshing is not None:
+                refreshing.set()
             fresh = self.control.wait_for_fresh_admission(
                 self.label, self.boundary, sleep=self.sleep,
                 candidate_boundary=self.boundary if self.on_off_pose is not None else None)
@@ -607,6 +621,9 @@ class _VisualStep:
         except ValueError as exc:
             refresh['reason'] = str(exc)
             raise
+        finally:
+            if refreshing is not None:
+                refreshing.clear()
 
     def guard(self, executor, request):
         if request['kind'] == 'shoulder' and getattr(self.off_pose, 'cursor', None) is not None:
