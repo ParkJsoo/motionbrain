@@ -259,6 +259,9 @@ static void m2Pilot() {
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "m3_window_cases.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#include "dual_view_sequence_cases.h"
+#endif
 #include "wrist_ramp_cases.h"
 #include "wrist_finish_cases.h"
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
@@ -337,6 +340,9 @@ int main(int argc, char** argv) {
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
     if (!strncmp(argv[1], "trace-", 6)) { wristTraceCase(argv[1]+6); return 0; }
+#endif
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+    if (!strncmp(argv[1], "sequence-", 9)) { sequenceCase(argv[1]+9); return 0; }
 #endif
     if (!strncmp(argv[1], "m3-", 3)) { m3WindowCase(argv[1]+3); return 0; }
     if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }

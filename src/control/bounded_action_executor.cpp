@@ -27,6 +27,15 @@ Executor::Executor(Port& port, const char* bootId)
 bool Executor::validRequest(const Request& r) {
   if (!validId(r.bootId, sizeof(r.bootId)) || !validId(r.commandId, sizeof(r.commandId)) ||
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
+  const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  if (!strncmp(r.commandId, "m3-window-", 10) || !strncmp(r.commandId, "m3-approach-", 12)) return false;
+  if (r.motor == 3 && r.pwm > 0 && !sequenceApproach(r)) return false;
+  if (sequenceId != sequenceApproach(r) ||
+      (sequenceId && (strlen(r.commandId) != 39 || strspn(r.commandId + 7, "0123456789abcdef") != 32))) return false;
+#else
+  if (sequenceId) return false;
+#endif
 #if MOTIONBRAIN_M3_STOP_WINDOW
   if (r.kind != Kind::Pulse || r.motor != 3 || r.pwm != 95 ||
       r.durationMs != M3_DEADLINE_MS || strlen(r.commandId) != 42 ||
@@ -57,6 +66,11 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   // A duplicate stays read-only. No second submission in this boot.
   if (registry_.count()) return {SubmitCode::SafetyBlocked, nullptr};
 #endif
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  // A late stop invalidates timing for this boot. Existing IDs remain readable.
+  if (stopOverrun())
+    return {SubmitCode::SafetyBlocked, nullptr};
+#endif
   if (active_ || !port_.idle()) return {SubmitCode::Busy, nullptr};
   if (!port_.allowed()) return {SubmitCode::SafetyBlocked, nullptr};
   // Reserve the ID before invoking any output-capable operation.
@@ -71,15 +85,28 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
   if (!active_) return;
   Record& record = *active_;
   port_.stop(record.request, reason);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  const bool verified = state != State::Completed || !sequenceApproach(record.request) ||
+                        port_.approachOutputVerified(record.startedAtMs);
+  record.outputOff = port_.outputIsOff(record.request);
+#endif
   record.endedAtMs = port_.afterStopTime(now);
   record.elapsedMs = record.endedAtMs - record.startedAtMs;
   record.overrunMs = record.elapsedMs > record.request.durationMs ? record.elapsedMs - record.request.durationMs : 0;
+#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   record.outputOff = port_.outputIsOff(record.request);
+#endif
   record.targetReached = targetReached;
   if (state == State::Completed && record.overrunMs > 0) {
     state = State::TimedOut;
     reason = Reason::DeadlineExceeded;
   }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  if (state == State::Completed && !verified) {
+    state = State::OutcomeUnknown;
+    reason = Reason::OutputUnconfirmed;
+  }
+#endif
   record.reason = reason;
   record.state = record.outputOff ? state : State::OutcomeUnknown;
   // Unconfirmed stop latches the boot closed even if a retry later confirms off.
@@ -97,10 +124,14 @@ void Executor::tick(uint32_t now) {
     return;
   }
   active_->elapsedMs = now - active_->startedAtMs;
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   // Never backdate the terminal timestamp to the PWM cutoff. finish() still
   // charges the entire synchronous stop against the original 550 ms limit.
-  if (active_->elapsedMs >= M3_CUTOFF_MS) {
+  if (active_->elapsedMs >= M3_CUTOFF_MS
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+      && sequenceApproach(active_->request)
+#endif
+  ) {
     if (!port_.allowed()) finish(now, State::Failed, Reason::SafetyBlocked);
     else finish(now, State::Completed, Reason::StopWindow);
     return;
@@ -128,6 +159,7 @@ void Executor::tick(uint32_t now) {
 void Executor::cancel(uint32_t now, Reason reason) {
   if (!active_) return;
   const bool unknown = active_->state == State::OutcomeUnknown;
+  if (unknown && active_->outputOff) return;
   finish(now, unknown ? State::OutcomeUnknown : State::Cancelled,
          unknown ? active_->reason : reason, unknown && active_->targetReached);
 }

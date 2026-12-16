@@ -32,6 +32,12 @@ The [bench build](platformio.ini) requires a disconnected motor supply. It start
 
 Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases with a simulated clock](tests/test_m3_stop_window.py). This test runs without connecting to the device.
 
+### Sequential approach with the dual-view model
+
+Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. Elbow descent uses PWM +95 for a 550 ms budget. The controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.
+
+The controller retains up to 32 command IDs per boot. Repeating the same ID and payload only returns the record. All five outputs must be off before the next command. A deadline overrun or unknown outcome blocks further actions for that boot. Failed commands are never retried automatically. Gripper closure remains blocked. [Simulated clock tests](tests/test_dual_view_sequence.py) cover software behavior. Electrical cutoff and physical joint stopping under power remain unverified.
+
 At a pulse deadline, the ordinary dual-view timer records pending control commands or manual intervention as `cancelled/operator_override` and loss of motion clearance as `cancelled/state_changed`. Cancellations retain the actual end time and any overrun. A pending light command alone leaves the outcome unchanged. This change was verified with a simulated clock. The hardware results above predate the change.
 
 ## Choose an entry point

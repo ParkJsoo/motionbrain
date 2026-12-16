@@ -15,7 +15,10 @@ enum class CommandType : uint8_t;
 #define MOTIONBRAIN_M2_VISUAL_PILOT 0
 #endif
 
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE && MOTIONBRAIN_M3_STOP_WINDOW
+#error "sequence and single-use bench profiles are incompatible"
+#endif
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 #if !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || !MOTIONBRAIN_DUAL_VIEW_TIMER || MOTIONBRAIN_M2_VISUAL_PILOT || MOTIONBRAIN_WRIST_RAMP_PROBE || MOTIONBRAIN_WRIST_FINISH_PROBE
 #error "M3 stop window requires its own dual-view timer profile"
 #endif

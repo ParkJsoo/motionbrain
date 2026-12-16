@@ -1,0 +1,118 @@
+"""실제 펌웨어 코어와 가상 시계로 연속 동작 및 호스트의 영수증 검사를 검증한다."""
+from copy import deepcopy
+from unittest.mock import Mock
+import unittest
+
+from learning.action_execution import SEQUENCE_PROFILE, checked_record, selected_output_window
+from learning.action_port import BoundedActionHTTP
+from learning.device_adapter import DeviceReadError
+from learning.dual_view_policy import PoseRejected, run_actions, VisualControl
+from tests.test_action_port import status
+from tests.test_bounded_service_native import NativeServiceFixture
+from tests.test_dual_view_policy import pair
+from tools.run_dual_view_policy import live_catalog
+
+
+def request(rec):
+    return {k:rec[k] for k in ('bootId','commandId','kind','motor','durationMs','targetDegrees','percent')} | {
+        'pwm':rec['requestedPwm']}
+
+
+class SequenceTest(NativeServiceFixture, unittest.TestCase):
+    variants = ('sequence',)
+
+    def sample(self, case):
+        rows = self.run_case('sequence-'+case, 'sequence')
+        for cap, raw, log in zip(rows[::3], rows[1::3], rows[2::3]):
+            self.assertEqual(cap['profile'], SEQUENCE_PROFILE)
+            self.assertEqual(cap['recordCapacity'], 32)
+            rec = checked_record(raw, request(raw))
+            if rec['state'] == 'outcome_unknown':
+                self.assertTrue(cap['active'])
+                continue
+            first = next(e['sequence'] for e in log['entries'] if e['actionOrdinal'] == rec['ordinal'])
+            writes = selected_output_window(log, rec, first-1, log['dropped'])['entries']
+            self.assertEqual([(e['motor'], e['pwm']) for e in writes[-5:]], [(i,0) for i in range(1,6)])
+        return rows
+
+    def test_new_command_only_after_stop_even_across_timer_wrap(self):
+        for case in ('normal', 'wrap', 'service', 'cancel'):
+            with self.subTest(case=case):
+                cap, first, _, last, second, _ = self.sample(case)
+                self.assertEqual(cap['bootId'], last['bootId'])
+                self.assertEqual((cap['recordCount'], last['recordCount']), (1,2))
+                self.assertEqual(first['state'], 'cancelled' if case == 'cancel' else 'completed')
+                self.assertEqual(first['elapsedMs'], 320 if case == 'cancel' else 540)
+                self.assertEqual((second['motor'],second['state'],second['elapsedMs']), (2,'completed',100))
+
+    def test_repeated_m3_after_log_rollover_and_no_eviction_of_ids(self):
+        _, _, _, cap, last, ring = self.sample('capacity')
+        self.assertEqual((cap['recordCount'], last['ordinal'], last['state']), (32,32,'completed'))
+        self.assertGreater(ring['dropped'], 0)
+
+    def test_no_next_write_after_missed_deadline_incomplete_ramp_or_pending_stop(self):
+        for case, expected in (('late','timed_out'), ('stall','outcome_unknown'),
+                               ('unsafe','cancelled'), ('pending','cancelled')):
+            with self.subTest(case=case):
+                cap, rec, _ = self.sample(case)
+                self.assertIs(cap['stopOverrun'], case == 'late')
+                self.assertEqual(rec['state'], expected)
+
+    def test_record_and_drive_bound_to_the_profile(self):
+        _, rec, ring, *_ = self.sample('normal')
+        wrong = dict(rec, commandId='plain')
+        with self.assertRaises(ValueError):
+            checked_record(wrong, request(wrong))
+        short = deepcopy(ring)
+        del short['entries'][14]
+        for i, e in enumerate(short['entries'], 1):
+            e['sequence'] = i
+        with self.assertRaisesRegex(ValueError, 'incomplete_sequence_approach'):
+            selected_output_window(short,rec,5,0)
+
+    def test_second_preflight_requires_matching_profile_and_cursor(self):
+        cap, _, ring, _, second, _ = self.sample('normal')
+        req = request(second)
+        p = BoundedActionHTTP('http://unused.invalid', writes_enabled=True,
+                              token_provider=lambda:'fixture', allow_rolled_history=True)
+        p.reader = Mock()
+        p.reader.capability.return_value = cap
+        p.reader.outputs.return_value = ring
+        p.reader.status.return_value = status()
+        proof = dict(schemaVersion='driver_cursor.v1',bootId=req['bootId'],stable=True,
+                     sequenceBefore=21,sequenceAfter=21)
+        st = dict(schemaVersion='collection.v1', state='ARMED', motorEnabled=False,
+                  motors=status()['motors'], outputProof=proof)
+        p.transport.get = Mock(return_value=({'status':200,'json':st},None))
+        with self.assertRaises(DeviceReadError):
+            p.preflight(req)
+        p.required_profile = SEQUENCE_PROFILE
+        self.assertEqual(p.preflight(req)['verifiedOffSequence'], 21)
+        p.reader.capability.return_value = dict(cap, stopOverrun=True)
+        with self.assertRaisesRegex(DeviceReadError, 'sequence_stop_unverified'):
+            p.preflight(req)
+        p.reader.capability.return_value = cap
+        proof['sequenceAfter'] = 22
+        with self.assertRaises(DeviceReadError):
+            p.preflight(req)
+
+    def test_model_dispatch_gets_unique_bound_id_and_preserves_close_guard(self):
+        plan = dict(controllerProfile=SEQUENCE_PROFILE, poseAwareCandidates=True,
+                    asyncActionLookup=True, responsePolicy={})
+        cmd = dict(kind='pulse', motor=3, pwm=95, durationMs=550, percent=0, targetDegrees=0)
+        profiles = {'elbow/down':dict(command=cmd),
+                    'gripper/close':dict(command=dict(cmd, motor=1, pwm=-80))}
+        catalog = live_catalog(plan, profiles)
+        with self.assertRaises(PoseRejected):
+            catalog.request('gripper/close',200,'a'*32,'blocked')
+        with self.assertRaises(ValueError):
+            live_catalog(dict(plan, m3ApproachMeasurement=True), profiles)
+        executor = Mock()
+        executor.confirm.return_value = dict(executionState='outcome_unknown')
+        def latest():
+            return dict(pair('elbow/down', 1., 2), previousPair=pair('elbow/down', .9, 1))
+        control = VisualControl(latest,.69,.69,clock=lambda:1.)
+        self.assertEqual(run_actions(control,catalog,executor,'a'*32,lambda:(200,.8),2,
+                                    lambda _:None), 'outcome_unknown')
+        executor.propose.assert_called_once()
+        self.assertRegex(executor.propose.call_args.args[0]['commandId'], r'^seq-m3-[0-9a-f]{32}$')

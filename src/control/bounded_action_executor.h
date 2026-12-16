@@ -5,10 +5,15 @@
 
 namespace bounded {
 
-#if MOTIONBRAIN_M3_STOP_WINDOW
-// Only the isolated M3 bench build uses an earlier PWM deadline.
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 constexpr uint32_t M3_CUTOFF_MS = 540;
 constexpr uint32_t M3_DEADLINE_MS = 550;
+#endif
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+inline bool sequenceApproach(const Request& r) {
+  return r.kind == Kind::Pulse && r.motor == 3 && r.pwm == 95 && r.durationMs == M3_DEADLINE_MS;
+}
 #endif
 
 // The adapter must make stop unconditional (including faults/disarmed state).
@@ -22,6 +27,9 @@ public:
   virtual bool start(const Request& request) = 0;
   virtual void stop(const Request& request, Reason reason) = 0;
   virtual bool outputIsOff(const Request& request) const = 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  virtual bool approachOutputVerified(uint32_t startMs) const = 0;
+#endif
   virtual ShoulderResult shoulderResult() const = 0;
   // Production adapters return millis() here to include synchronous stop latency.
   virtual uint32_t afterStopTime(uint32_t decisionNow) const { return decisionNow; }
@@ -38,6 +46,11 @@ public:
   bool active() const { return active_ != nullptr; }
   uint32_t activeOrdinal() const { return active_ ? active_->ordinal : 0; }
   const char* bootId() const { return bootId_; }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  bool stopOverrun() const {
+    return registry_.count() && registry_.at(registry_.count() - 1)->overrunMs;
+  }
+#endif
   const ActionRegistry& registry() const { return registry_; }
 private:
   Port& port_;

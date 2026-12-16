@@ -513,6 +513,8 @@ class _VisualStep:
         angle, _ = self._read_pose()
         self.boot = boot
         self.cid = getattr(self.catalog, 'measurement_id', None) or uuid.uuid4().hex
+        if self.label == 'elbow/down' and getattr(self.catalog, 'sequence_mode', False) is True:
+            self.cid = 'seq-m3-' + self.cid
         try:
             self.request = self.catalog.request(self.label, angle, boot, self.cid)
         except PoseRejected as exc:

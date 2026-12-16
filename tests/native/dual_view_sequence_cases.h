@@ -1,0 +1,90 @@
+// Actual service, registry, driver, and timer. Only the clock and peripherals are fake.
+static void sequenceCase(const char* scenario) {
+  using namespace bounded;
+  const auto is = [scenario](const char* name) { return !strcmp(scenario, name); };
+  nowMs = is("wrap") ? UINT32_MAX - 200 : 1000;
+  auto r = request("seq-m3-00000000000000000000000000000000");
+  r.motor = 3;
+  r.pwm = 95;
+  r.durationMs = 550;
+  for (int i = 0; i < 5; ++i) {
+    auto bad = r;
+    if (i == 0) bad.motor = 2;
+    if (i == 1) bad.pwm = 94;
+    if (i == 2) bad.durationMs++;
+    if (i == 3) strcpy(bad.commandId, "ordinary");
+    if (i == 4) strcpy(bad.commandId, "m3-approach-00000000000000000000000000000000");
+    assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
+  }
+  assert(writes == 5);
+  const auto first = r;
+  const unsigned rounds = is("capacity") ? 32 : 2;
+  for (unsigned i = 0; i < rounds; ++i) {
+    if (i == 1 && !is("capacity")) {
+      r = request("another-joint");
+      r.motor = 2;
+      r.pwm = -25;
+    } else {
+      snprintf(r.commandId, sizeof(r.commandId), "seq-m3-%032x", i);
+    }
+    const auto start = nowMs;
+    auto a = BoundedActions::submit(r);
+    assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
+    auto other = request("busy");
+    assert(BoundedActions::submit(other).code == SubmitCode::Busy);
+    const unsigned cutoff = r.motor == 3 ? 540 : r.durationMs;
+    for (unsigned ms = 1; ms < cutoff; ++ms) {
+      nowMs = start + ms;
+      timer.callback(nullptr);
+      BoundedActions::tick();
+      if (!is("stall") || ms < 120) motorControl.update();
+      if (is("cancel") && !i && ms == 320) break;
+    }
+    if (is("cancel") && !i) {
+      assert(BoundedActions::cancelTarget(*a.record));
+      assert(a.record->state == State::Cancelled);
+    } else {
+      nowMs = start + cutoff;
+      if (is("late")) m3PostStopDelay = 11;
+      if (is("unsafe")) safetyGate.allowed = false;
+      if (is("pending")) {
+        Command cmd;
+        cmd.type = CommandType::STOP;
+        assert(commandBus.enqueue(cmd));
+      }
+      if (!is("service")) timer.callback(nullptr);
+      BoundedActions::tick();
+    }
+    const auto stopped = writes;
+    timer.callback(nullptr);
+    motorControl.update();
+    assert(writes == stopped);
+    for (auto duty : duties) assert(!duty);
+    assert(BoundedActions::submit(first).code == SubmitCode::Duplicate && writes == stopped);
+    if (is("stall") || is("pending") || is("late") || is("unsafe")) {
+      assert(a.record->state != State::Completed);
+      if (is("stall")) {
+        assert(BoundedActions::active() && a.record->outputOff);
+        const auto ended = a.record->endedAtMs;
+        safetyGate.allowed = false;
+        for (int n = 0; n < 40; ++n) {
+          ++nowMs;
+          BoundedActions::tick();
+        }
+        assert(a.record->endedAtMs == ended && writes == stopped);
+      }
+      assert(BoundedActions::submit(other).code != SubmitCode::Accepted && writes == stopped);
+      dump(*a.record);
+      return;
+    }
+    assert(!BoundedActions::active() && a.record->outputOff);
+    assert(a.record->state == State::Completed || (is("cancel") && !i));
+    if (i == 0 || i+1 == rounds) dump(*a.record);
+    nowMs += 100;
+  }
+  if (is("capacity")) {
+    const auto before = writes;
+    assert(BoundedActions::submit(request("one-too-many")).code == SubmitCode::RegistryFull);
+    assert(writes == before);
+  }
+}

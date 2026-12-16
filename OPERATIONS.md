@@ -32,6 +32,12 @@
 
 `python3 -m unittest tests.test_m3_stop_window`로 [가상 시계의 경계 조건](tests/test_m3_stop_window.py)을 검사한다. 이 검사는 장치에 연결하지 않는다.
 
+### 양안 모델의 연속 접근 시험
+
+`pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 팔꿈치 하강은 PWM +95, 550ms로 고정한다. 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.
+
+같은 부팅에서 명령 ID를 최대 32개 보존한다. 같은 ID와 내용은 기록만 반환한다. 다음 명령을 받기 전에 5축 출력이 모두 꺼졌는지 확인한다. 기한 초과나 결과 불명은 해당 부팅의 후속 동작을 막는다. 실패한 명령은 자동 재전송하지 않는다. 집게 닫기는 계속 차단한다. [가상 시계 시험](tests/test_dual_view_sequence.py)으로 검증한 범위이며 통전 상태에서 전기적 차단과 관절 정지는 확인하지 않았다.
+
 일반 양안 타이머에서 펄스 기한에 이미 대기 중인 제어 명령이나 수동 개입은 `cancelled/operator_override`, 구동 허용 해제는 `cancelled/state_changed`로 기록한다. 취소된 경우에도 실제 종료 시각과 기한 초과량을 남긴다. 조명 명령만 대기하면 기존 판정을 유지한다. 이 변경은 가상 시계에서 검증했으며 위 실물 기록은 변경 전 결과다.
 
 ## 목적별 시작점

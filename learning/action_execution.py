@@ -82,6 +82,17 @@ class ActionLimits:
 
 
 M3_WINDOW_PROFILE = "m3_stop_window_v1"
+SEQUENCE_PROFILE = "dual_view_sequence_v1"
+
+
+def sequence_approach(request):
+    cid = request['commandId']
+    if not cid.startswith('seq-m3-'):
+        return False
+    if (not re.fullmatch(r'seq-m3-[0-9a-f]{32}', cid)
+            or (request['kind'], request['motor'], request['pwm'], request['durationMs']) != ('pulse', 3, 95, 550)):
+        raise ValueError('invalid_sequence_approach')
+    return True
 
 
 def m3_window_request(request):
@@ -110,6 +121,7 @@ def checked_record(record, request):
         raise ValueError("invalid_action_state")
     if not isinstance(record.get("reason"), str):
         raise ValueError("invalid_action_reason")
+    sequence = sequence_approach(request)
     bench = m3_window_request(request)
     if bench and record["ordinal"] != 1:
         raise ValueError("unexpected_m3_window_ordinal")
@@ -119,7 +131,7 @@ def checked_record(record, request):
                 or record["overrunMs"] != max(0, record["elapsedMs"]-request["durationMs"])):
             raise ValueError("invalid_action_terminal")
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
-        if state == "completed" and bench:
+        if state == "completed" and (bench or sequence):
             valid = reason == "m3_stop_window" and 540 <= elapsed <= 550 and not reached
         elif state == "completed":
             valid = record["overrunMs"] == 0 and (
@@ -212,7 +224,7 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
-    if record.get('commandId', '').startswith('m3-window-'):
+    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-')):
         _check_m3_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
@@ -230,6 +242,8 @@ def _check_m3_window_outputs(record, entries):
             or any(e['motor'] != 3 or e['reason'] != 'driver_write'
                    or e['pwm'] != min(10*i, 95) for i, e in enumerate(drive, 1))):
         raise ValueError('unverified_m3_window_outputs')
+    if record['commandId'].startswith('seq-m3-') and record['state'] == 'completed' and len(drive) != 10:
+        raise ValueError('incomplete_sequence_approach')
     if record['state'] in ('completed', 'timed_out'):
         cutoff = (stops[0]['atMs']-record['startedAtMs']) % 2**32
         if (not timer or not drive or cutoff < 540

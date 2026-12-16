@@ -43,8 +43,25 @@ public:
     CommandResult result;
     return safetyGate.allows(command, result);
   }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  uint32_t startCursor = 0;
+  bool fiveOff(uint32_t ordinal) const {
+    const auto& log = motorControl.outputLog();
+    if (log.count() < 5) return false;
+    for (size_t i = 0; i < 5; ++i) {
+      const auto& e = *log.at(log.count() - 5 + i);
+      if (e.actionOrdinal != ordinal || e.motor != i + 1 || e.pwm ||
+          e.reason != bounded::OutputReason::ForcedOff) return false;
+    }
+    return true;
+  }
+#endif
   bool idle() const override {
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+    const auto& log = motorControl.outputLog();
+    if (!log.count() || !fiveOff(log.at(log.count()-1)->actionOrdinal)) return false;
+#endif
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     if (commandBus.hasPendingControlCommand()) return false;
 #endif
     // Core checks existing IDs first. Only a new admission may revoke a finite
@@ -62,6 +79,10 @@ public:
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #if MOTIONBRAIN_M3_STOP_WINDOW
     const uint32_t cutoff = bounded::M3_CUTOFF_MS;
+#elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+    const auto& log = motorControl.outputLog();
+    startCursor = log.at(log.count()-1)->sequence;
+    const uint32_t cutoff = bounded::sequenceApproach(request) ? bounded::M3_CUTOFF_MS : request.durationMs;
 #else
     const uint32_t cutoff = request.durationMs;
 #endif
@@ -90,6 +111,27 @@ public:
       motorControl.releaseBoundedDeadline();
 #endif
   }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  bool approachOutputVerified(uint32_t startMs) const override {
+    const auto& log = motorControl.outputLog();
+    if (log.count() < 16) return false;
+    constexpr uint8_t stops[] = {3, 1, 2, 3, 4, 5};
+    uint32_t previous = 0;
+    for (size_t i = 0; i < 16; ++i) {
+      const auto& e = *log.at(log.count()-16+i);
+      const uint32_t offset = e.atMs - startMs;
+      if (e.actionOrdinal != owner->activeOrdinal() || e.sequence != startCursor+1+i || offset < previous) return false;
+      if (i < 10) {
+        const int expected = i == 9 ? 95 : 10 * (i+1);
+        if (e.reason != bounded::OutputReason::DriverWrite || e.motor != 3 ||
+            e.pwm != expected || offset >= bounded::M3_CUTOFF_MS) return false;
+      } else if (e.reason != bounded::OutputReason::ForcedOff || e.motor != stops[i-10] ||
+                 e.pwm || offset < bounded::M3_CUTOFF_MS || offset > bounded::M3_DEADLINE_MS) return false;
+      previous = offset;
+    }
+    return true;
+  }
+#endif
   uint32_t afterStopTime(uint32_t) const override {
     const uint32_t at = millis();
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
@@ -98,6 +140,9 @@ public:
     return at;
   }
   bool outputIsOff(const bounded::Request&) const override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+    if (!fiveOff(owner->activeOrdinal())) return false;
+#endif
     return !motorControl.hasPendingOutput() && !shoulderAngleController.isActive();
   }
   bounded::ShoulderResult shoulderResult() const override {
@@ -180,7 +225,7 @@ bool cancelTarget(const bounded::Record& target) {
   return target.state == bounded::State::Cancelled && target.reason == bounded::Reason::Cancelled && target.outputOff;
 }
 #endif
-#if MOTIONBRAIN_DUAL_VIEW_TIMER && !MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_DUAL_VIEW_TIMER && !MOTIONBRAIN_M3_STOP_WINDOW && !MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 static bool pulseDue(uint32_t now) {
   if (!active()) return false;
   const auto* r = core->registry().at(core->activeOrdinal() - 1);
@@ -203,9 +248,13 @@ void tick() {
   if (active() && !motorControl.serviceBoundedDeadline())
     core->cancel(millis(), bounded::Reason::StateChanged);
 #endif
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (active() && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
     core->cancel(millis(), bounded::Reason::OperatorOverride);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  else if (active() && !port.allowed())
+    core->cancel(millis(), bounded::Reason::StateChanged);
+#endif
   else
     core->tick(millis());
 #elif MOTIONBRAIN_DUAL_VIEW_TIMER
@@ -268,7 +317,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  json += "dual_view_sequence_v1";
+#elif MOTIONBRAIN_M3_STOP_WINDOW
   json += "m3_stop_window_v1";
 #elif MOTIONBRAIN_WRIST_STAGE_TRACE
   json += "wrist_stage_trace_v1";
@@ -288,6 +339,10 @@ void appendStatusJson(String& json) {
   json += active() ? "true" : "false";
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  json += ",\"stopOverrun\":";
+  json += core && core->stopOverrun() ? "true" : "false";
+#endif
 #if MOTIONBRAIN_M3_STOP_WINDOW
   json += ",\"recordCapacity\":1,\"clockDomain\":\"controller_boot_millis\"}";
 #else

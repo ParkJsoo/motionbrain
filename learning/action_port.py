@@ -12,7 +12,7 @@ import urllib.request
 from contextlib import nullcontext
 
 from learning.action_execution import (M3_WINDOW_PROFILE, canonical_request, finite,
-                                       m3_window_request, output_snapshot_cursor)
+                                       m3_window_request, output_snapshot_cursor, SEQUENCE_PROFILE, sequence_approach)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
 
@@ -65,6 +65,14 @@ class BoundedActionHTTP:
         capability = self.reader.capability()
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
+        sequence = sequence_approach(r)
+        if sequence or capability.get('profile') == SEQUENCE_PROFILE:
+            if capability.get('stopOverrun') is not False:
+                raise DeviceReadError('sequence_stop_unverified')
+            if (self.required_profile != SEQUENCE_PROFILE or not self.allow_rolled_history
+                    or sequence != (r['motor'] == 3 and r['pwm'] > 0)
+                    or r['commandId'].startswith(('m3-window-', 'm3-approach-'))):
+                raise DeviceReadError('sequence_profile_mismatch')
         bench = m3_window_request(r)
         if bench or capability.get("profile") == M3_WINDOW_PROFILE:
             if (not bench or self.required_profile != M3_WINDOW_PROFILE

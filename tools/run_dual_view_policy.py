@@ -15,7 +15,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from learning.action_execution import BoundedActionExecutor
+from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE
 from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -36,6 +36,22 @@ class LiveApproachCatalog(Catalog):
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
         return command
+
+
+def live_catalog(plan, profiles):
+    catalog = LiveApproachCatalog(profiles)
+    profile = plan.get('controllerProfile', 'dual_view_timer_v1')
+    if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE):
+        raise ValueError('unsupported_controller_profile')
+    if profile == SEQUENCE_PROFILE:
+        command = profiles.get('elbow/down', {}).get('command', {})
+        if ((command.get('pwm'), command.get('durationMs')) != (95, 550)
+                or plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
+                or plan.get('asyncActionLookup') is not True or 'developmentPick' in plan
+                or 'm3ApproachMeasurement' in plan):
+            raise ValueError('invalid_sequence_approach_plan')
+        catalog.sequence_mode = True
+    return catalog
 
 
 class IdlePose:
@@ -291,11 +307,15 @@ def main(argv=None):
     policy = load_policy(p)
     if args.measure_powered_elbow != ('poweredElbowMeasurement' in p):
         raise ValueError('powered_elbow_requires_explicit_mode_and_plan')
+    controller_profile = p.get('controllerProfile', 'dual_view_timer_v1')
+    if controller_profile != 'dual_view_timer_v1' and (
+            args.measure_powered_elbow or args.measure_shoulder_entry or short_joint):
+        raise ValueError('sequence_measurement_unsupported')
     if args.measure_powered_elbow:
         from learning import powered_elbow_measurement as powered
         catalog = powered.PoweredElbowCatalog(p, profiles)
     else:
-        catalog = LiveApproachCatalog(profiles)
+        catalog = live_catalog(p, profiles)
     verified(Path(p['helper']), p['helperSha256'])
     if (type(p['seconds']) is not int or not 2 <= p['seconds'] <= 120 or
             type(p['maxActions']) is not int or not 1 <= p['maxActions'] <= 32):
@@ -360,12 +380,12 @@ def main(argv=None):
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
-                                     writes_enabled=True, required_profile='dual_view_timer_v1', timeout=.6,
+                                     writes_enabled=True, required_profile=controller_profile, timeout=.6,
                                      total_deadline=True, allow_rolled_history=True)
             with port._deadline():
                 capability = port.reader.capability()
             if (capability['bootId'] != p['controllerBootId'] or not capability['enabled']
-                    or capability['active'] or capability.get('profile') != 'dual_view_timer_v1'):
+                    or capability['active'] or capability.get('profile') != controller_profile):
                 raise ValueError('dual_view_timer_owner_unavailable')
             pose = IdlePose(port, p['controllerBootId'], shoulder_entry=args.measure_shoulder_entry,
                             boundary_margin=boundary_margin)
