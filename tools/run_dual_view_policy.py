@@ -182,6 +182,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plan', type=Path, required=True)
     modes = parser.add_mutually_exclusive_group()
+    parser.add_argument('--live-observation', action='store_true',
+                        help='observe from validated memory while archiving both views asynchronously')
     modes.add_argument('--observe', action='store_true')
     modes.add_argument('--execute', action='store_true')
     modes.add_argument('--replay-approach', action='store_true',
@@ -205,6 +207,8 @@ def main(argv=None):
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
     parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
+    if args.live_observation and (not args.observe or args.rerun_url or args.rviz_trace):
+        parser.error('--live-observation requires --observe without file-based viewers')
     if args.replay_exclude is not None and not args.replay_approach:
         parser.error('--replay-exclude requires --replay-approach')
     if args.allow_observation_stop and not args.observe:
@@ -383,7 +387,7 @@ def main(argv=None):
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
-                                    'short_measurement':short_joint})
+                                    'short_measurement':short_joint, 'live_observation':args.live_observation})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],

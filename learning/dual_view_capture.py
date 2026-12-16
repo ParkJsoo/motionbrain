@@ -33,6 +33,13 @@ def verified(path, expected):
 
 def side_image(root, frame, config):
     metadata = json.loads(verified(root/frame['metadataFile'], frame['metadataSha256']))
+    _check_side(metadata, frame, config)
+    raw = verified(root/frame['imageFile'], frame['imageSha256'])
+    pixels = decode(raw, frame['rawByteLength'], frame['pixelSha256'])
+    return Image.frombytes('RGBA', (frame['width'], frame['height']), pixels, 'raw', 'BGRA')
+
+
+def _check_side(metadata, frame, config):
     for key in ('deviceUniqueId', 'viewConfigurationId', 'configurationSha256',
                 'width', 'height', 'videoRotationAngle', 'videoMirrored'):
         if metadata[key] != config[key]:
@@ -41,13 +48,13 @@ def side_image(root, frame, config):
             or metadata['pixelSha256'] != frame['pixelSha256']
             or metadata['sessionId'] != frame['frameId'].rsplit(':', 1)[0]):
         raise ValueError('external_frame_identity_changed')
-    raw = verified(root/frame['imageFile'], frame['imageSha256'])
-    pixels = decode(raw, frame['rawByteLength'], frame['pixelSha256'])
-    return Image.frombytes('RGBA', (frame['width'], frame['height']), pixels, 'raw', 'BGRA')
 
 
 def gripper_image(folder, binding):
-    raw = verified(folder/'esp32-frame.jpg', binding['imageSha256'])
+    return _jpeg(verified(folder/'esp32-frame.jpg', binding['imageSha256']))
+
+
+def _jpeg(raw):
     with Image.open(io.BytesIO(raw)) as image:
         if image.format != 'JPEG' or image.size != (320, 240):
             raise ValueError('gripper_view_changed')
@@ -397,7 +404,7 @@ def _side_for_gripper(camera, stopping, boundary, deadline, *, clock=time.monoto
     """Let a fresh gripper frame meet a pending post-ACK side frame once."""
     while True:
         with camera.lock:
-            frame = camera.frames[-1].copy()
+            frame = (camera.latest_frame if getattr(camera, 'stream_option', None) == '--live-stream' else camera.frames[-1]).copy()
         if boundary is None or frame['sourceEarliest'] > boundary or clock() >= deadline:
             return frame
         if stopping.wait(min(.005,max(0.,deadline-clock()))):
@@ -434,7 +441,9 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
 
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
-            short_measurement=None, on_decoded_side=None):
+            short_measurement=None, on_decoded_side=None, live_observation=False):
+    if live_observation and (gripper_gate is not None or shoulder_entry or short_measurement):
+        raise ValueError('live_stream_observation_only')
     if on_decoded_side is not None and (not allow_observation_stop or not callable(on_decoded_side)
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
@@ -459,12 +468,20 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         config = plan['external']
         helper = Path(plan['helper'])
         verified(helper, plan['helperSha256'])
-        camera = ActionRecorder(root/'external-stream', helper, dict(
+        recorder = ActionRecorder
+        if live_observation:
+            from learning.live_recorder import LiveRecorder
+            recorder = LiveRecorder
+            (root/'observation-only.json').write_text(json.dumps(dict(
+                livePipeVersion=1, trainingEligible=False, controlEligible=False)))
+        camera = recorder(root/'external-stream', helper, dict(
             deviceId=config['deviceUniqueId'], viewId=config['viewConfigurationId'], sessionId=session,
             maxFrames=frames, seconds=duration, sampleFps=fps, maxBytes=frames*(1920*1080*4+65536)))
         until = time.monotonic()+duration
         camera.start()
         camera.wait_ready()
+        if live_observation:
+            camera.watch(lambda: publish(dict(fault=True, action='hold')))
         previous = -1
         block = 0
         last_dissent, stops = {}, {}
@@ -485,7 +502,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     folder = root/('gripper' if block == 1 else f'gripper-{block:02d}')
                     gripper = GripperObservationSource(plan['gripperUrl'] if uart is None else None,
                         session, plan['gripperBootId'], plan['scene'], ArtifactStore(folder),
-                        timeout=2., max_captures=100, uart=uart)
+                        timeout=2., max_captures=100, uart=uart, **({'async_storage': True} if live_observation else {}))
                     # The directory rotates, but device time and the camera boot continue.
                     gripper.previous_capture_us = previous_capture_us
                     gripper.start(deadline=time.monotonic()+2.)
@@ -494,10 +511,13 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 elif not gripper_gate.before_capture(stopping, until, check=camera.check):
                     break
                 item = gripper.capture(deadline=time.monotonic()+2.)
-                gripper.verify(item)
                 previous_capture_us = gripper.previous_capture_us
-                binding = gripper._bindings[item['frame']['frameId']]
-                near = gripper_image(gripper.store.root/binding['folder'], binding)
+                if live_observation:
+                    near = _jpeg(gripper.live_image(item))
+                else:
+                    gripper.verify(item)
+                    binding = gripper._bindings[item['frame']['frameId']]
+                    near = gripper_image(gripper.store.root/binding['folder'], binding)
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
                 frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
@@ -506,7 +526,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if frame['frameIndex'] <= previous:
                     continue
                 previous = frame['frameIndex']
-                side = side_image(camera.root, frame, config)
+                if live_observation:
+                    _check_side(frame['metadata'], frame, config)
+                    side = Image.frombytes('RGBA', (frame['width'], frame['height']), frame['pixels'], 'raw', 'BGRA')
+                else:
+                    side = side_image(camera.root, frame, config)
                 if 'responsePolicy' in plan:
                     earliest = min(frame['sourceEarliest'], item['sourceEarliest'])
                     boot = plan['controllerBootId']
@@ -531,7 +555,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     extClock=dict(sourceEarliest=frame['sourceEarliest'], sourceLatest=frame['sourceLatest'],
                                   availableAt=frame['stdoutReadAt']),
                     nearClock=dict(sourceEarliest=item['sourceEarliest'], sourceLatest=item['sourceLatest'],
-                                   availableAt=item['persistedAt']), decidedAt=time.monotonic())
+                                   availableAt=item['validatedAt' if live_observation else 'persistedAt']), decidedAt=time.monotonic())
                 if shoulder_entry:
                     from learning.shoulder_entry_measurement import measurement_vote, supports_close
                     measurement_vote(vote)
@@ -557,9 +581,15 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                             previous_pair[key] = vote[key]
                 if candidate_mailbox is not None:
                     previous_pair['candidateVerifiedOffAt'] = vote.get('candidateVerifiedOffAt')
+                if live_observation:
+                    gripper.check_storage()
+                    with camera.lock:
+                        camera.check()
+                        publish(vote)
                 log.write(json.dumps(vote, allow_nan=False)+'\n')
                 log.flush()
-                publish(vote)
+                if not live_observation:
+                    publish(vote)
                 if on_decoded_side is not None:
                     # Do not expose the mutable decision or admission clocks to the observer.
                     on_decoded_side(side, dict(frameId=vote['frameId'], nearFrameId=vote['nearFrameId'],

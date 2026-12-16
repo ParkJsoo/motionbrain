@@ -5,9 +5,13 @@ identifies the device. Each capture requests one fresh frame.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future
 import copy
 import math
+import queue
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,7 +19,7 @@ import urllib.request
 
 from learning.artifacts import _read
 from learning.controller_latency import deadline as request_deadline
-from learning.gripper_camera_dataset import POLICY, read_frame
+from learning.gripper_camera_dataset import POLICY, _validate_frame, read_frame
 from learning.gripper_uart import TRANSPORT
 from learning.manual_collection_dataset import digest, require
 from learning.relative_action_learning import point_state, state_fields
@@ -39,8 +43,13 @@ class GripperObservationSource:
     provider of that scene. It is not obtained from a requested stage/model.
     session_id is the existing read_frame hostClockId/sessionId identity.
     """
+    _MAX_PENDING = 4
+    _DRAIN_SECONDS = 2.
+
     def __init__(self, url, session_id, expected_boot_id, scene_context, store, *,
-                 timeout=6., max_captures=24, clock=time, opener=None, uart=None):
+                 timeout=6., max_captures=24, clock=time, opener=None, uart=None,
+                 async_storage=False):
+        require(type(async_storage) is bool, 'camera_async_storage_flag')
         if uart is None:
             parsed = urllib.parse.urlsplit(url)
             require(parsed.scheme == 'http' and parsed.hostname and not parsed.username
@@ -67,6 +76,13 @@ class GripperObservationSource:
         self.started = self.closed = self.failed = False
         self.count, self.previous_capture_us = 0, None
         self._bindings = {}
+        # Reserve one slot for shutdown even when no writes are making progress.
+        self._jobs = queue.Queue(self._MAX_PENDING+1) if async_storage else None
+        self._writer = (threading.Thread(target=self._store_frames, daemon=True,
+                                         name='gripper-archive') if async_storage else None)
+        self._drain_timeout = False
+        self._pending = deque()
+        self._live = None
 
     def start(self, *, deadline):
         require(not self.started and not self.closed, 'camera_source_single_use')
@@ -83,25 +99,90 @@ class GripperObservationSource:
                                       observed=self.uart.identity, failedAt=self.clock.monotonic()))
                 raise
 
+        if self._writer is not None:
+            self._writer.start()
+
+    def _store_frames(self):
+        while True:
+            job = self._jobs.get()
+            try:
+                if job is None:
+                    return
+                result, args = job
+                try:
+                    self._archive(*args)
+                except BaseException as exc:
+                    result.set_exception(exc)
+                else:
+                    result.set_result(None)
+            finally:
+                self._jobs.task_done()
+
     def _scene(self):
         scene = self.scene_context() if callable(self.scene_context) else self.scene_context
         require(isinstance(scene, dict) and set(scene) == {'physicalView', 'object', 'poseRegime', 'landmarks'}
                 and all(isinstance(v, str) and v for v in scene.values()), 'actual_scene_context_required')
         return copy.deepcopy(scene)
 
+    def check_storage(self):
+        """Poll accepted writes in order. Keep a failed future until close."""
+        while self._pending and self._pending[0].done():
+            try:
+                self._pending[0].result()
+            except BaseException:
+                self.failed = True
+                raise
+            self._pending.popleft()
+        if self._drain_timeout:
+            raise TimeoutError('gripper_storage_drain_timeout')
+
+    def live_image(self, item):
+        """Return the most recent validated JPEG, without claiming durability."""
+        self.check()
+        require(self._live is not None and self._live[0] == item, 'live_gripper_record_changed')
+        return self._live[1]
+
+    def _persist(self, folder, body, metadata):
+        name = folder + '/esp32-frame'
+        image = self.store._write(name+'.jpg', body)
+        metadata.update(sha256=image['sha256'], persistedAt=self.clock.monotonic())
+        self.store.write_json(name+'.json', metadata)
+
+    def _bind(self, folder, record, metadata):
+        binding = dict(folder=folder, record=copy.deepcopy(record),
+            metadataSha256=digest(_read(self.store.root, folder+'/esp32-frame.json')),
+            imageSha256=metadata['sha256'])
+        self.store.write_json(folder+'/source-binding.json', binding)
+        self._bindings[record['frame']['frameId']] = binding
+
+    def _archive(self, folder, body, metadata, record):
+        self._persist(folder, body, metadata)
+        frame, checked, boot = read_frame(self.store.root/folder, 'frame', self.session_id)
+        require(checked == metadata and boot == self.boot
+                and all(frame[k] == v for k, v in record['frame'].items()),
+                'gripper_storage_mismatch')
+        record['persistedAt'] = metadata['persistedAt']
+        self._bind(folder, record, metadata)
+
     def capture(self, *, deadline):
         require(self.started and not self.closed and not self.failed, 'camera_source_not_active')
+        self.check_storage()
+        # One producer. Bound queued + running JPEG writes before requesting another frame.
+        if len(self._pending) >= self._MAX_PENDING:
+            self.failed = True
+            raise ValueError('gripper_storage_backlog')
         require(self.count < self.max_captures, 'camera_capture_budget')
         remaining = deadline-self.clock.monotonic()
         require(_number(remaining) and remaining > 0, 'observation_deadline')
         scene = self._scene()
         self.count += 1
         folder = f'capture-{self.count:04d}'
-        name = folder + '/esp32-frame'
         intent = (self.uart.intent() if self.uart is not None else
                   dict(method='GET', path='/capture', query={'fresh':'1'}, headers={}))
         metadata = dict(intent, sessionId=self.session_id, hostClockId=self.session_id,
                         clockDomain='python_monotonic', requestStartedAt=self.clock.monotonic(), retry=False)
+        body = None
+        submitted = False
         try:
             self.store.write_json(folder+'/capture-intent.json', metadata)
             metadata['intentPersistedAt'] = self.clock.monotonic()
@@ -124,13 +205,18 @@ class GripperObservationSource:
                                                if k.lower().startswith('x-motionbrain-')}
                         body = response.read(2_000_001)
                         metadata['receivedAt'] = self.clock.monotonic()
-            # Preserve received bytes even if JPEG, headers or status are bad.
-            image = self.store._write(name+'.jpg', body)
-            metadata.update(sha256=image['sha256'], persistedAt=self.clock.monotonic())
-            self.store.write_json(name+'.json', metadata)
+            if self._writer is None:
+                self._persist(folder, body, metadata)
+            else:
+                body = bytes(body)
+                metadata['sha256'] = digest(body)
             if self.uart is None:
                 require(metadata['status'] == 200 and len(body) <= 2_000_000, 'camera_capture_response_invalid')
-            frame, checked_metadata, boot = read_frame(self.store.root/folder, 'frame', self.session_id)
+            if self._writer is None:
+                frame, checked_metadata, boot = read_frame(self.store.root/folder, 'frame', self.session_id)
+            else:
+                frame, checked_metadata, boot = _validate_frame(
+                    self.store.root/folder, metadata, body, self.session_id, persisted=False)
             require(boot == self.boot, 'camera_boot_binding_changed')
             require(self.previous_capture_us is None or frame['requestedUs'] > self.previous_capture_us,
                     'camera_frame_reused_or_regressed')
@@ -144,11 +230,18 @@ class GripperObservationSource:
             record = dict(frame={k: frame[k] for k in ('frameId', 'pixelSha256', 'width', 'height')},
                 context=context, hostClockId=self.session_id,
                 sourceEarliest=checked_metadata['requestStartedAt'],
-                sourceLatest=checked_metadata['receivedAt'], receivedAt=checked_metadata['receivedAt'],
-                persistedAt=checked_metadata['persistedAt'])
-            self._bindings[frame['frameId']] = dict(folder=folder, record=copy.deepcopy(record),
-                metadataSha256=digest(_read(self.store.root, name+'.json')), imageSha256=image['sha256'])
-            self.store.write_json(folder+'/source-binding.json', self._bindings[frame['frameId']])
+                sourceLatest=checked_metadata['receivedAt'], receivedAt=checked_metadata['receivedAt'])
+            if self._writer is None:
+                record['persistedAt'] = checked_metadata['persistedAt']
+                self._bind(folder, record, metadata)
+            else:
+                record['validatedAt'] = self.clock.monotonic()
+                result = Future()
+                self._jobs.put_nowait((result, (folder, body, copy.deepcopy(metadata), copy.deepcopy(record))))
+                self._pending.append(result)
+                submitted = True
+                self.check_storage()
+                self._live = (copy.deepcopy(record), body)
             return record
         except BaseException as exc:
             self.failed = True
@@ -160,6 +253,9 @@ class GripperObservationSource:
                 self.uart.close()
                 failure['uartRequest'] = metadata['uartRequest']
                 failure['rawHeaderHex'] = metadata.get('rawHeaderHex',metadata.get('uartHeader','').encode('ascii').hex())
+            if self._writer is not None and body is not None and not submitted:
+                # Preserve rejected responses as evidence, never as live bindings.
+                self._persist(folder, body, metadata)
             self.store.write_json(folder+'/capture-failure.json', failure)
             raise
 
@@ -215,12 +311,24 @@ class GripperObservationSource:
         return low, high
 
     def check(self):
+        self.check_storage()
         require(self.started and not self.closed and not self.failed, 'camera_source_not_active')
 
     def close(self, *, keep_uart=False):
-        if self.uart is not None and not keep_uart:
-            self.uart.close()
+        drain = not self.closed and self._writer is not None and self._writer.ident is not None
         self.closed = True
+        self._live = None
+        try:
+            if self.uart is not None and not keep_uart:
+                self.uart.close()
+        finally:
+            if drain:
+                self._jobs.put_nowait(None)
+                self._writer.join(timeout=self._DRAIN_SECONDS)
+                if self._writer.is_alive():
+                    # The OS write may finish later. Never certify this run as complete.
+                    self._drain_timeout = self.failed = True
+            self.check_storage()
         return dict(status='failed' if self.failed else 'completed', captures=self.count,
                     controllerWrites=0, automaticRetry=False)
 

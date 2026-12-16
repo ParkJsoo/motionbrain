@@ -39,9 +39,18 @@ def _http_source(metadata):
 def read_frame(root, name, session_id):
     metadata = _decode_json(_read(root, f'esp32-{name}.json'))
     body = _read(root, f'esp32-{name}.jpg')
+    return _validate_frame(root, metadata, body, session_id, persisted=True)
+
+
+def _validate_frame(root, metadata, body, session_id, *, persisted):
+    # Live receipts have no durability time. Disk readers always require it.
     require(metadata.get('sessionId') == session_id and metadata.get('hostClockId') == session_id
             and metadata.get('clockDomain') == 'python_monotonic', 'gripper_host_clock_binding')
-    times = [metadata.get(k) for k in ('requestStartedAt', 'receivedAt', 'persistedAt')]
+    times = [metadata.get(k) for k in ('requestStartedAt', 'receivedAt')]
+    if persisted:
+        times.append(metadata.get('persistedAt'))
+    else:
+        require('persistedAt' not in metadata, 'gripper_premature_persistence')
     require(all(type(x) in (int, float) and math.isfinite(x) for x in times)
             and times == sorted(times), 'gripper_receipt_times')
     require(digest(body) == metadata.get('sha256') and body.startswith(b'\xff\xd8')

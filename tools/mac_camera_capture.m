@@ -244,7 +244,7 @@ static NSDictionary *deviceInfo(AVCaptureDevice *d) {
 @property BOOL initialMirrored;
 @property double initialRotation;
 @property BOOL finished;
-@property BOOL streamMode;
+@property BOOL streamMode, livePipe;
 @property BOOL opticalDiagnostics;
 @property NSUInteger frameLimit, sampledOutFrames;
 @property unsigned long long byteLimit, savedBytes;
@@ -327,6 +327,7 @@ static NSDictionary *deviceInfo(AVCaptureDevice *d) {
         NSUInteger index=self.receipts.count;
         NSString *metadataFile=[NSString stringWithFormat:@"frame-%04lu.json",(unsigned long)index];
         double storageStart=hostNow();
+        if(self.livePipe)emit(@{@"event":@"begin",@"frameIndex":@(index),@"storageStartedHostSeconds":@(storageStart)});
         NSData *payload=nil;
         NSDictionary *storage=frameStorageRecord(raw,self.streamMode,index,&payload);
         if(!storage){[self stop:@"lossless_encoding_or_roundtrip_failed"];return;}
@@ -358,6 +359,22 @@ static NSDictionary *deviceInfo(AVCaptureDevice *d) {
             optical[@"metadataFile"]=metadataFile;optical[@"metadataSha256"]=digest(meta);
             optical[@"imageFile"]=imageFile;optical[@"imageSha256"]=imageHash;
             opticalRaw=json(optical);
+        }
+        // A dedicated, observation-only pipe. A published packet is never a disk receipt.
+        if(self.livePipe){
+            if(!meta || meta.length>65536){[self stop:@"live_metadata_invalid"];return;}
+            NSDictionary *packet=@{@"event":@"live",@"frameIndex":@(index),@"metadataBytes":@(meta.length),
+                @"metadataSha256":digest(meta),@"imageBytes":@(payload.length),@"imageSha256":imageHash};
+            emit(packet);
+            if(fwrite(meta.bytes,1,meta.length,stdout)!=meta.length ||
+               fwrite(payload.bytes,1,payload.length,stdout)!=payload.length || fflush(stdout)){
+                [self stop:@"live_pipe_failed"];return;
+            }
+            [self.receipts addObject:packet];
+            self.savedBytes+=payload.length;
+            self.lastPTS=pts;self.lastHostPTS=hostPTS;self.lastCallback=callback;
+            if(self.receipts.count==self.frameLimit)[self stop:@"frame_budget_exhausted"];
+            return;
         }
         double metadataPrepared=hostNow();
         NSDictionary *imageTiming=nil,*metadataTiming=nil,*opticalTiming=nil;
@@ -402,7 +419,7 @@ int main(int argc,const char *argv[]){@autoreleasepool{
             @"stream":@{@"frameSchemaVersion":@"motionbrain.mac_camera_frame.v2",@"storageEncoding":@"apple-lzbitmap-bgra8-v1",
                 @"processingMethod":@"lossless_record_only_v1",@"maxFrames":@1000,@"maxSeconds":@120,
                 @"maxSampleFps":@30,@"maxBytes":@(STREAM_MAX_BYTES),@"overallDeadlineSeconds":@(STREAM_OVERALL_SECONDS),
-                @"gracefulStop":@YES,@"droppedFramePolicy":@"fail_close",@"storageBudgetMs":@250},
+                @"livePipeVersion":@1,@"gracefulStop":@YES,@"droppedFramePolicy":@"fail_close",@"storageBudgetMs":@250},
             @"captureHostBoundsCalibrated":@NO,@"controlEligible":@NO,@"trainingEligible":@NO });return 0;
     }
     if(argc==2&&!strcmp(argv[1],"--list")){
@@ -410,7 +427,9 @@ int main(int argc,const char *argv[]){@autoreleasepool{
         emit(@{@"devices":list,@"authorizationStatus":@([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo])});return 0;
     }
     BOOL opticalDiagnostics=opticalDiagnosticsOption(&argc,argv);
-    BOOL streamMode=argc==10 && !strcmp(argv[1],"--stream");
+    BOOL livePipe=argc==10 && !strcmp(argv[1],"--live-stream");
+    if(livePipe && opticalDiagnostics)return 2;
+    BOOL streamMode=livePipe || (argc==10 && !strcmp(argv[1],"--stream"));
     if(!streamMode && (argc!=6||strcmp(argv[1],"--capture"))){fprintf(stderr,"usage: --capture DEVICE OUTPUT SESSION VIEW | --stream DEVICE OUTPUT SESSION VIEW FRAMES SECONDS FPS BYTES [--optical-diagnostics]\n");return 2;}
     unsigned long long frameLimit=21,seconds=10,fps=30,byteLimit=0;
     if(streamMode){
@@ -444,6 +463,7 @@ int main(int argc,const char *argv[]){@autoreleasepool{
     if(!selected||!selected.isContinuityCamera){fprintf(stderr,"selected Continuity Camera unavailable; no fallback\n");return 4;}
     Probe *probe=[Probe new];probe.directory=dir;probe.sessionId=sessionId;probe.viewId=viewId;probe.device=selected;probe.launchTime=launch;probe.receipts=[NSMutableArray array];
     probe.warmupTrace=[NSMutableArray array];probe.droppedTrace=[NSMutableArray array];
+    probe.livePipe=livePipe;
     probe.opticalDiagnostics=opticalDiagnostics;probe.streamMode=streamMode;probe.frameLimit=(NSUInteger)frameLimit;probe.measurementLimit=(double)seconds;probe.sampleInterval=1.0/(double)fps;probe.byteLimit=byteLimit;
     AVCaptureSession *session=[AVCaptureSession new];probe.session=session;
     [session beginConfiguration];
@@ -462,6 +482,7 @@ int main(int argc,const char *argv[]){@autoreleasepool{
        @"actualConfigurationBeforeStart":configurationRecord(session,selected,output),
        @"requestedPreset":@"640x480",@"requestedPixelFormat":@"BGRA8",@"processingMethod":streamMode?@"lossless_record_only_v1":@"bgra_luma_mean_v1",
        @"launchHostSeconds":@(launch),@"captureHostBoundsCalibrated":@NO,@"controlEligible":@NO,@"trainingEligible":@NO}];
+    if(livePipe)config[@"schemaVersion"]=@"motionbrain.mac_camera_live_session.v1";
     if(streamMode){
         config[@"streamBudget"]=@{@"maxFrames":@(frameLimit),@"maxSeconds":@(seconds),@"sampleFps":@(fps),@"maxBytes":@(byteLimit)};
         config[@"storageEncoding"]=@"apple-lzbitmap-bgra8-v1";
@@ -500,6 +521,12 @@ int main(int argc,const char *argv[]){@autoreleasepool{
        @"status":status,@"reason":probe.reason?:@"unknown",@"frames":probe.receipts,
        @"recordedFrames":@(probe.receipts.count),@"expectedFrames":@(frameLimit),@"sampledOutFrames":@(probe.sampledOutFrames),@"savedBytes":@(probe.savedBytes),@"warmupFrames":@(probe.warmupFrames),@"droppedFrames":@(probe.droppedFrames),
        @"captureHostBoundsCalibrated":@NO,@"controlEligible":@NO,@"trainingEligible":@NO};
+    if(livePipe){
+        terminal=@{@"schemaVersion":@"motionbrain.mac_camera_live_terminal.v1",
+            @"sessionId":sessionId,@"deviceUniqueId":deviceId,@"viewConfigurationId":viewId,
+            @"status":status,@"reason":probe.reason?:@"unknown",@"published":probe.receipts,
+            @"controlEligible":@NO,@"trainingEligible":@NO};
+    }
     if(!durable([dir stringByAppendingPathComponent:@"terminal.json"],json(terminal))||!syncDirectory(dir))return 6;
     emit(@{@"event":@"terminal",@"status":terminal[@"status"],@"reason":terminal[@"reason"]});return (success||operatorStop)?0:1;
 }}

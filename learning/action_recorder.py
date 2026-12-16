@@ -63,6 +63,8 @@ def recording_bridge(before, after):
 
 
 class ActionRecorder:
+    stream_option = '--stream'
+
     def __init__(self, root, helper, plan, *, clock=time):
         self.root, self.helper = Path(root), Path(helper)
         self.plan, self.clock = copy.deepcopy(plan), clock
@@ -103,6 +105,8 @@ class ActionRecorder:
         self.started = self.clock.monotonic()
         try:
             capabilities = stream_helper_capabilities(self.helper, self.plan)
+            if self.stream_option == '--live-stream' and capabilities['stream'].get('livePipeVersion') != 1:
+                raise ValueError('live_pipe_not_supported')
             self.root.mkdir(mode=0o700, parents=True, exist_ok=False)
             self.store = ArtifactStore(self.root/'host-ingress')
             self.store.write_json('helper-capabilities.json', capabilities)
@@ -111,7 +115,7 @@ class ActionRecorder:
             self.offset_low, self.offset_high = validate_sample(self.clock_before)
             self.store.write_json('clock-before.json', self.clock_before)
             p = self.plan
-            cmd = [str(self.helper.resolve(strict=True)), '--stream', p['deviceId'],
+            cmd = [str(self.helper.resolve(strict=True)), self.stream_option, p['deviceId'],
                    str(self.root.resolve()), p['sessionId'], p['viewId'],
                    str(p['maxFrames']), str(p['seconds']), str(p['sampleFps']), str(p['maxBytes'])]
             self.stderr = (self.root/'helper.stderr').open('xb')
@@ -152,18 +156,8 @@ class ActionRecorder:
                 self._fail('recording_source_stall')
                 raise ValueError(self.fault)
 
-    def _packet(self, receipt, read_at):
-        i = len(self.frames)
-        if i >= self.plan['maxFrames']: raise ValueError('recording_frame_budget')
-        name = f'frame-{i:04d}'
-        image_name = name+SUFFIX
-        if (receipt.get('frameIndex') != i or receipt.get('metadataFile') != name+'.json'
-                or receipt.get('imageFile') != image_name or receipt.get('durable') is not True):
-            raise ValueError('recording_receipt_invalid')
-        raw_meta = _read(self.root, name+'.json')
-        if hashlib.sha256(raw_meta).hexdigest() != receipt.get('metadataSha256'):
-            raise ValueError('recording_metadata_hash')
-        m = _decode_json(raw_meta)
+    def _validate_metadata(self, m, i, read_at):
+        image_name = f'frame-{i:04d}'+SUFFIX
         p = self.plan
         if (m.get('schemaVersion') != 'motionbrain.mac_camera_frame.v2'
                 or m.get('sessionId') != p['sessionId'] or m.get('viewConfigurationId') != p['viewId']
@@ -200,6 +194,23 @@ class ActionRecorder:
         earliest, latest = native+self.offset_low, native+self.offset_high
         if latest > read_at+.01 or earliest < self.started-.01:
             raise ValueError('recording_pts_outside_lifecycle')
+        return configuration, current, native, callback, earliest, latest
+
+    def _packet(self, receipt, read_at):
+        i = len(self.frames)
+        if i >= self.plan['maxFrames']: raise ValueError('recording_frame_budget')
+        name = f'frame-{i:04d}'
+        image_name = name+SUFFIX
+        if (receipt.get('frameIndex') != i or receipt.get('metadataFile') != name+'.json'
+                or receipt.get('imageFile') != image_name or receipt.get('durable') is not True):
+            raise ValueError('recording_receipt_invalid')
+        raw_meta = _read(self.root, name+'.json')
+        if hashlib.sha256(raw_meta).hexdigest() != receipt.get('metadataSha256'):
+            raise ValueError('recording_metadata_hash')
+        m = _decode_json(raw_meta)
+        p = self.plan
+        configuration, current, native, callback, earliest, latest = self._validate_metadata(m, i, read_at)
+        width, height = m["width"], m["height"]
         persistence = receipt.get('persistenceMs')
         if not finite(persistence) or persistence < 0:
             raise ValueError('recording_persistence_invalid')
@@ -257,6 +268,9 @@ class ActionRecorder:
             with self.lock: self.done = True
             self.stdout_log.close()
 
+    def _finish_storage(self):
+        pass
+
     def close(self):
         if self.closed is not None: return copy.deepcopy(self.closed)
         self.closing = True
@@ -271,6 +285,7 @@ class ActionRecorder:
                 if self.reader_thread.is_alive(): self._fail('recording_reader_not_closed')
             self.stderr.close()
             if self.process.stdout: self.process.stdout.close()
+        self._finish_storage()
         evidence = None
         if self.clock_source and self.clock_before:
             try:
