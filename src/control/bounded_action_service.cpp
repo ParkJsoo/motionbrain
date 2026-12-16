@@ -234,6 +234,15 @@ static bool pulseDue(uint32_t now) {
 }
 #endif
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+void finishApproachIfDue() {
+  // Main loop only. Do not renew the control lease before the cutoff.
+  if (!active()) return;
+  const auto* r = core->registry().at(core->activeOrdinal() - 1);
+  if (r && r->state == bounded::State::Running && bounded::sequenceApproach(r->request) &&
+      millis() - r->startedAtMs >= bounded::M3_CUTOFF_MS) tick();
+}
+#endif
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
 void finishWristIfDue() {
   // 메인 루프 전용. 만료 전에는 제어 생존 시간도 갱신하지 않는다.

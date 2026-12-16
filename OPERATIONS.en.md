@@ -38,6 +38,8 @@ Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](t
 
 The controller retains up to 32 command IDs per boot. Repeating the same ID and payload only returns the record. All five outputs must be off before the next command. A deadline overrun or unknown outcome blocks further actions for that boot. Failed commands are never retried automatically. Gripper closure remains blocked. [Simulated clock tests](tests/test_dual_view_sequence.py) cover software behavior. Electrical cutoff and physical joint stopping under power remain unverified.
 
+In one powered development run on 2026-12-16, the model selected three elbow descents. The previous firmware completed two in 541 ms and 540 ms. On the third, M3 first recorded zero at 540 ms, all five stops were logged at 555 ms, and the action timed out at 556 ms. Closure and lift did not run. The revised loop also checks for M3 cutoff immediately before serial, Wi-Fi and HTTP processing. A simulated clock test adds a 15 ms I/O delay just after cutoff. The cause of the hardware delay and powered performance of the revision remain unverified. If cutoff occurs during I/O, the full stop can still be late.
+
 At a pulse deadline, the ordinary dual-view timer records pending control commands or manual intervention as `cancelled/operator_override` and loss of motion clearance as `cancelled/state_changed`. Cancellations retain the actual end time and any overrun. A pending light command alone leaves the outcome unchanged. This change was verified with a simulated clock. The hardware results above predate the change.
 
 ## Choose an entry point

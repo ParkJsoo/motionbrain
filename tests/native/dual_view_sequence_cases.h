@@ -2,7 +2,7 @@
 static void sequenceCase(const char* scenario) {
   using namespace bounded;
   const auto is = [scenario](const char* name) { return !strcmp(scenario, name); };
-  nowMs = is("wrap") ? UINT32_MAX - 200 : 1000;
+  nowMs = (is("wrap") || is("before-io-wrap")) ? UINT32_MAX - 200 : 1000;
   auto r = request("seq-m3-00000000000000000000000000000000");
   r.motor = 3;
   r.pwm = 95;
@@ -38,6 +38,10 @@ static void sequenceCase(const char* scenario) {
       timer.callback(nullptr);
       BoundedActions::tick();
       if (!is("stall") || ms < 120) motorControl.update();
+      if (ms == cutoff - 1) {
+        BoundedActions::finishApproachIfDue();
+        assert(BoundedActions::active());
+      }
       if (is("cancel") && !i && ms == 320) break;
     }
     if (is("cancel") && !i) {
@@ -53,6 +57,12 @@ static void sequenceCase(const char* scenario) {
         assert(commandBus.enqueue(cmd));
       }
       if (!is("service")) timer.callback(nullptr);
+      if (is("before-io") || is("before-io-wrap") || is("pending") || is("unsafe")) {
+        BoundedActions::finishApproachIfDue();
+        if (!i) assert(!BoundedActions::active());
+        else assert(BoundedActions::active());
+      }
+      if (!i && (is("before-io") || is("before-io-wrap") || is("after-io"))) nowMs += 15;
       BoundedActions::tick();
     }
     const auto stopped = writes;
@@ -61,7 +71,7 @@ static void sequenceCase(const char* scenario) {
     assert(writes == stopped);
     for (auto duty : duties) assert(!duty);
     assert(BoundedActions::submit(first).code == SubmitCode::Duplicate && writes == stopped);
-    if (is("stall") || is("pending") || is("late") || is("unsafe")) {
+    if (is("stall") || is("pending") || is("late") || is("unsafe") || is("after-io")) {
       assert(a.record->state != State::Completed);
       if (is("stall")) {
         assert(BoundedActions::active() && a.record->outputOff);

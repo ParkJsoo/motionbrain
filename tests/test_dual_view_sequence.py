@@ -1,5 +1,6 @@
 """실제 펌웨어 코어와 가상 시계로 연속 동작 및 호스트의 영수증 검사를 검증한다."""
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock
 import unittest
 
@@ -20,6 +21,27 @@ def request(rec):
 
 class SequenceTest(NativeServiceFixture, unittest.TestCase):
     variants = ('sequence',)
+
+    def test_due_before_io_finishes_before_a_15ms_loop_delay(self):
+        cap, late, log = self.sample('after-io')
+        self.assertTrue(cap['stopOverrun'])
+        self.assertEqual((late['state'], late['elapsedMs']), ('timed_out', 555))
+        self.assertEqual(log['entries'][-6]['atMs'] - late['startedAtMs'], 540)
+        for case in ('before-io', 'before-io-wrap'):
+            cap, first, log, _, second, _ = self.sample(case)
+            self.assertFalse(cap['stopOverrun'])
+            self.assertEqual((first['state'], first['elapsedMs']), ('completed', 540))
+            self.assertEqual((second['motor'], second['elapsedMs']), (2, 100))
+            for entry in log['entries'][-6:]:
+                self.assertEqual((entry['atMs'] - first['startedAtMs']) % 2**32, 540)
+
+    def test_main_checks_after_dispatch_before_each_io_stage(self):
+        loop = (Path(__file__).parents[1]/'src/main.cpp').read_text().split('void loop() {', 1)[1]
+        slots = loop.split('BoundedActions::finishApproachIfDue();')
+        self.assertEqual(len(slots), 4)
+        self.assertIn('motorControl.update()', slots[0])
+        for section, call in zip(slots[1:], ('serialCommand', 'wifiAP', 'webServer')):
+            self.assertIn(call + '.update()', section)
 
     def sample(self, case):
         rows = self.run_case('sequence-'+case, 'sequence')

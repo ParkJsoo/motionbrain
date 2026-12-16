@@ -28,6 +28,9 @@ namespace BoundedActions {
 bool beforeLegacyCommand(CommandType type);
 void init();
 void tick();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+void finishApproachIfDue();
+#endif
 #if MOTIONBRAIN_WRIST_RAMP_PROBE || MOTIONBRAIN_WRIST_FINISH_PROBE
 #if !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || !MOTIONBRAIN_DUAL_VIEW_TIMER || MOTIONBRAIN_M2_VISUAL_PILOT
 #error "Wrist probes require the dual-view deadline and exclusive bounded profile"
