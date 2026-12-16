@@ -33,6 +33,34 @@ class VisualPort(FakePort):
 
 
 class DualViewTest(unittest.TestCase):
+    def test_refresh_keeps_capture_open_for_reserve_without_losing_dissent(self):
+        label = 'elbow/down'
+        for case in ('fresh', 'dissent', 'changed', 'fault', 'timeout'):
+            with self.subTest(case=case):
+                clock = FakeClock()
+                start = clock.monotonic()
+                def latest():
+                    if clock.monotonic() < start+.10 or case == 'timeout':
+                        return dict(pair(label, start-.382, 17), previousPair=pair(label, start-.515, 16))
+                    if case == 'fault':
+                        return {'fault': True}
+                    row = dict(pair(label, start+.01, 19), previousPair=pair(label, start-.12, 18))
+                    if case == 'dissent':
+                        row['lastDissent'][label] = start-.25
+                    if case == 'changed':
+                        row['action'] = 'hold'
+                    return row
+                control = VisualControl(latest, .69, .69, clock=clock.monotonic, dispatch_reserve=.4)
+                def refresh():
+                    return control.wait_for_fresh_admission(label, start-.6, sleep=clock.sleep)
+                if case == 'fresh':
+                    self.assertEqual(refresh()[1]['frameId'], 'side-19')
+                else:
+                    reason = {'fault':'camera_stopped', 'timeout':'fresh_pair_timeout'}.get(case, 'model_choice_changed')
+                    with self.assertRaisesRegex(ValueError, reason):
+                        refresh()
+                self.assertLessEqual(clock.monotonic()-start, 3.021)
+
     def test_real_shoulder_requires_its_own_default_speed_before_submit_and_after_stop(self):
         for speed, pwm, expected in ((None, 75, 'not_sent'), (True, 75, 'not_sent'),
                                      (100, 76, 'action_output_unverified'), (101, 75, 'observe_after_lift'),
@@ -258,7 +286,7 @@ class DualViewTest(unittest.TestCase):
                 self.assertEqual([p['shoulderDeg'] for p in row['startPoseChecks']], list(angles[1:]))
 
     def test_expired_final_pair_refreshes_once_while_off(self):
-        for case in ('same_choice', 'changed_choice', 'camera_fault', 'disabled'):
+        for case in ('same_choice', 'changed_choice', 'intervening_hold', 'camera_fault', 'disabled'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 clock = FakeClock()
                 label = 'wrist/down'
@@ -271,13 +299,19 @@ class DualViewTest(unittest.TestCase):
                         after_preflight.append(clock.monotonic())
                         return baseline
                 port = SlowPreflight(clock)
+                refreshed = False
                 def latest():
+                    nonlocal refreshed
                     now = clock.monotonic()
                     if after_preflight and now >= after_preflight[0]+.06:
                         if case == 'camera_fault':
                             return {'fault':True}
                         choice = 'elbow/down' if case == 'changed_choice' else label
                         t = after_preflight[0]+.04
+                        if case == 'intervening_hold' and refreshed:
+                            return dict(pair(label,t+.015,7),previousPair=pair(label,t+.010,6),
+                                        lastDissent={label:t+.005})
+                        refreshed = True
                         return dict(pair(choice,t,4),previousPair=pair(choice,t-.01,3))
                     return dict(pair(label,100.013,2),previousPair=pair(label,100.005,1))
                 control = VisualControl(latest,.69,.69,clock=clock.monotonic)
@@ -294,7 +328,7 @@ class DualViewTest(unittest.TestCase):
                 if case == 'same_choice':
                     self.assertEqual(refresh['offConfirmedAt'],after_preflight[0])
                     self.assertEqual(logs[0]['admissionPairs'],[['side-3','near-3'],['side-4','near-4']])
-                elif case == 'changed_choice':
+                elif case in ('changed_choice', 'intervening_hold'):
                     self.assertEqual(refresh['reason'],'model_choice_changed_during_admission_refresh')
                     self.assertEqual(logs[0]['admissionPairs'],[])
                 elif case == 'camera_fault':

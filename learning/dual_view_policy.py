@@ -219,14 +219,29 @@ class VisualControl:
     def wait_for_fresh_admission(self, label, boundary, *, sleep, candidate_boundary=None):
         """A reserved request can proceed only if two new pairs still select it."""
         deadline = self.clock() + 3.
+        waiting_since = None
         while self.clock() < deadline:
             sample = self.latest()
             if sample and sample.get('fault'):
                 raise ValueError('camera_stopped_during_admission_refresh')
+            if waiting_since is not None and sample and (
+                    sample.get('action') != label or sample.get('modelAction', label) != label
+                    or sample['lastDissent'].get(label, 0) > waiting_since):
+                raise ValueError('model_choice_changed_during_admission_refresh')
             pairs = self.admission(sample, boundary, candidate_boundary=candidate_boundary)
             if pairs:
                 if sample['action'] != label:
                     raise ValueError('model_choice_changed_during_admission_refresh')
+                # Keep capture running while OFF if this pair already lacks the
+                # reserve. The final pose and post-pause checks still run in full.
+                if self.dispatch_reserve:
+                    try:
+                        self.require_dispatch_reserve(sample, self.clock())
+                    except DispatchObservationExpired:
+                        if waiting_since is None:
+                            waiting_since = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+                        sleep(.01)
+                        continue
                 return pairs
             sleep(.02)
         raise ValueError('fresh_pair_timeout_during_admission_refresh')
@@ -583,7 +598,12 @@ class _VisualStep:
                 self.label, self.boundary, sleep=self.sleep,
                 candidate_boundary=self.boundary if self.on_off_pose is not None else None)
             refresh['pairs'] = _pair_ids(fresh)
-            self.admission = self._check_admission(request)
+            checked = self._check_admission(request)
+            # The mailbox may advance again between refresh and alignment.
+            refreshed_at = min(fresh[1][k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+            if checked[1]['lastDissent'].get(self.label, 0) > refreshed_at:
+                raise ValueError('model_choice_changed_during_admission_refresh')
+            self.admission = checked
         except ValueError as exc:
             refresh['reason'] = str(exc)
             raise
