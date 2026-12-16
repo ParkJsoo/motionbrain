@@ -235,13 +235,14 @@ class PostcloseTests(unittest.TestCase):
             cv2.rectangle(image,(x-5,20),(x+5,95),(30,30,30),-1)
         cv2.rectangle(image,(140,80),(179,120),(100,20,240),-1)
         raw = cv2.imencode('.jpg',image)[1].tobytes()
-        sample_row = dict(self.steps[0]['pairs'][0], fault=True, proposal='ambiguous',
+        sample_row = dict(self.steps[0]['pairs'][0], fault=True, proposal='ambiguous', lastUnsafeHold=1.25,
                           nearestMse=.005, nearestBankRows=[9, 16])
         pair = cycle.prism_pair(rgb,raw,180,cycle.LEGACY_SIDE_VIEW,sample_row)
         sample_row['nearestBankRows'].clear()
         self.assertEqual((pair['proposal'], pair['nearestMse'], pair['nearestBankRows']),
                          ('ambiguous', .005, [9, 16]))
         self.assertTrue(pair['fault'])
+        self.assertEqual(pair['lastUnsafeHold'], 1.25)
         self.assertEqual(pair['nearSha256'],hashlib.sha256(raw).hexdigest())
         self.assertEqual(pair['external']['object']['bottom'],830)
         with self.assertRaises(ValueError):

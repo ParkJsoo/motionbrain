@@ -1,0 +1,226 @@
+"""정지 영상과 동작 중 피드백을 순서대로 받는 집기 후반 모의 실행기.
+
+실물 진입점과 분리한다. 관측기는 제출 직전 정지 조회(off), 현재 양안 판독(latest),
+출력 종료 뒤 두 정지 조회와 그 사이의 모든 판독(settle)을 제공한다.
+"""
+from copy import deepcopy
+
+from learning.action_execution import finite
+from learning.gazebo_action_port import GazeboActionPort
+from learning.gazebo_transport import GazeboWorld
+from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
+from learning.postclose_cycle import AGE, CLOCKS, LABELS, STAGES, _off, _require, _votes, replay_postclose, route_blockers
+
+
+class CycleSimulationPort(GazeboActionPort):
+    """가상 관절 다섯 개에 정지 출력을 적용한다. 어깨 속도 기준은 가상 포트의 255다."""
+
+    def __init__(self, world, **kwargs):
+        # Engine readback advances the clock on every zero write. Its deadline
+        # contract cannot be represented by this instantaneous simulation.
+        if isinstance(world, GazeboWorld):
+            raise ValueError('instantaneous_simulation_required')
+        super().__init__(world, **kwargs)
+
+    def preflight(self, request):
+        log = super().preflight(request)
+        self.m4_preflight_evidence = None
+        if request['kind'] == 'shoulder':
+            self.m4_preflight_evidence = dict(
+                schemaVersion='motionbrain.m4_preflight.v1', simulation=True, verified=True,
+                request=request.copy(), fullStatusReceipt=dict(simulation=True, status=200,
+                json=dict(shoulderAngle=dict(motorDefaultSpeed=255))))
+        return log
+
+    def _write(self, request, pwm, at_ms, reason):
+        if reason == 'forced_off':
+            for motor in range(1, 6):
+                super()._write(dict(request, motor=motor), 0, at_ms, reason)
+        else:
+            if request['kind'] == 'shoulder' and pwm:
+                limit = 255 * request['percent'] // 100
+                pwm = limit if pwm > 0 else -limit
+            super()._write(request, pwm, at_ms, reason)
+
+
+def cycle_blockers(profiles, state, capability):
+    """닫기 전 어깨 왕복 자세와 이번 부팅에 남은 명령 수를 함께 확인한다."""
+    blockers = route_blockers(profiles, state)
+    if 'shoulder/down' in profiles:
+        table = state['shoulderAngle']['angleDeg']
+        if abs(profiles['shoulder/down']['command']['targetDegrees'] - table) > .5:
+            blockers.append('lower_target_not_at_table_pose')
+    capacity, count = capability.get('recordCapacity'), capability.get('recordCount')
+    if (type(capacity) is not int or type(count) is not int or not 0 <= count <= capacity
+            or capacity - count < len(STAGES)):
+        blockers.append('insufficient_action_capacity')
+    if capability.get('profile') == 'm3_approach_v1':
+        blockers.append('elbow_only_firmware')
+    return blockers
+
+
+def _command_id(start, stage):
+    return f"sim-{start['bootId']}-{start['cursor']}-{stage}"
+
+
+def _check_route(catalog, start, executor, angle):
+    for stage, label in zip(STAGES, LABELS):
+        request = catalog.request(label, angle, start['bootId'], _command_id(start, stage))
+        _require(executor.limits.validate(request.copy()) == request, 'executor_route_mismatch')
+        if request['kind'] == 'shoulder':
+            angle = request['targetDegrees']
+
+
+def _command(executor, observer, profiles, catalog, start, window, stage, label, cursor):
+    rows = window['pairs']
+    boundary = window['off']['at']
+    boot = start['bootId']
+    ready = window.get('endOff', window['off'])
+    angle = _off(ready, boot, cursor, boundary)
+    cid = _command_id(start, stage)
+    request = catalog.request(label, angle, boot, cid)
+    clock = executor.clock.monotonic
+    trace, poses = [], []
+
+    def latest():
+        row = observer.latest()
+        if (not row or row.get('stage') != stage or row.get('bankSha256') != start['bankSha256']
+                or row.get('proposal', label) != label or row.get('modelAction') != label
+                or not finite(row.get('lastUnsafeHold')) or row['lastUnsafeHold'] < 0
+                or not finite(row.get('decidedAt')) or row['decidedAt'] > clock()
+                or any(row[k]['availableAt'] > row['decidedAt'] for k in CLOCKS)):
+            return None
+        return row
+
+    control = VisualControl(latest, AGE, AGE, clock=clock)
+    feedback = None
+
+    def guard(req):
+        nonlocal feedback
+        _require(len(executor.port.entries) == cursor, 'changed_output_cursor')
+        snapshot = observer.off()
+        measured = _off(snapshot, boot, cursor, max(ready['at'], rows[-1]['decidedAt']))
+        _require(abs(executor.port.shoulder_angle() - measured) <= .5, 'simulation_pose_mismatch')
+        _require(abs(angle - measured) <= .5, 'pose_changed_since_observation')
+        if stage in ('release', 'retreat'):
+            target = profiles['shoulder/down']['command']['targetDegrees']
+            _require(abs(measured - target) <= .5, 'table_pose_lost')
+        poses.append(dict(shoulderDeg=measured, offConfirmedAt=snapshot['at']))
+        _require(catalog.request(label, measured, boot, cid) == req, 'pose_or_profile_changed')
+        if stage == 'close':
+            _check_route(catalog, start, executor, measured)
+            _require(not cycle_blockers(profiles, snapshot['state'], observer.capability()), 'return_path_unavailable')
+        elif stage == 'lift':
+            _require(not route_blockers(profiles, snapshot['state']), 'return_path_unavailable')
+        if req['kind'] == 'shoulder':
+            shoulder_drive_limit(req, getattr(executor.port, 'm4_preflight_evidence', None))
+        oldest = min(rows[-2][k]['sourceEarliest'] for k in CLOCKS)
+        _require(all(finite(r.get('lastUnsafeHold')) and 0 <= r['lastUnsafeHold'] <= oldest
+                     and all(r[k]['availableAt'] <= r['decidedAt'] for k in CLOCKS)
+                     for r in rows[-2:]), 'unverified_stationary_vote')
+        _require(latest() == rows[-1], 'observation_changed')
+        now = clock()
+        _require(snapshot['at'] <= now and rows[-1]['decidedAt'] < now, 'invalid_dispatch_time')
+        _votes(rows, label, boundary, now, catalog.eligible_at(measured))
+        feedback = control.feedback(label, boundary, trace, admitted_pair=rows[-1])
+
+    def during(req, ack):
+        decision = feedback(req, ack)
+        sample = trace[-1]
+        if (sample.get('unsafeHoldSinceAdmission') is not False or
+                sample['postAckPair'] and (sample['activeCommandId'] != cid or
+                sample['activeAcknowledgedAt'] != ack or sample['modelAction'] != label)):
+            sample.update(decision='cancel', reason='motion_context_changed')
+            return 'cancel'
+        return decision
+
+    executor.propose(request)
+    result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard, motion_feedback=during)
+    return dict(result, simulation=True, actionLabel=label, motionFeedback=trace,
+                transitionOffSequence=cursor, offConfirmedAt=boundary, startPoseChecks=poses,
+                admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]])
+
+
+def _approach_boundary(executor, start, approach):
+    port = executor.port
+    cursor = start['cursor']
+    _require(len(port.entries) == cursor and port.active is None, 'unexpected_simulation_output')
+    if not cursor:
+        _require(approach is None and not port.records, 'unexpected_approach')
+        return
+    _require(isinstance(approach, dict), 'approach_receipt_required')
+    _require(len(port.records) == 1 and approach['action']['outputSequenceBounds']['first'] == 1
+             and approach['action']['record']['ordinal'] == 1, 'unexpected_approach_history')
+    saved = executor.result(approach['commandId'])
+    _require(saved['executionState'] == 'known_terminal' and not saved.get('cancelAttempted')
+             and all(approach[k] == v for k, v in saved.items())
+             and 'transitionOutputError' not in approach and not approach.get('replayed')
+             and type(approach['observedRunningPairs']) is int and approach['observedRunningPairs'] > 0,
+             'approach_not_completed')
+    action = saved['action']
+    req = action['request']
+    _require(req['motor'] != 1 and req['bootId'] == port.boot and action['record']['state'] == 'completed'
+             and action['record'] == port.records[req['commandId']], 'approach_not_completed')
+    ack = last = action['startHostBounds']['latest']
+    seen = set()
+    for row in approach['motionFeedback']:
+        _require(row['decision'] == 'continue' and 'sideStop' not in row
+                 and row.get('unsafeHoldSinceAdmission', False) is False
+                 and row['acknowledged'] == ack and finite(row['at'])
+                 and last <= row['at'] <= action['outputOffHostBounds']['latest']
+                 and type(row['postAckPair']) is bool, 'approach_feedback_invalid')
+        last = row['at']
+        if row['postAckPair']:
+            frames = row['frames']
+            _require(row['modelAction'] == row['effectiveAction'] == approach['actionLabel']
+                     and row.get('activeCommandId') in (None, req['commandId'])
+                     and row.get('activeAcknowledgedAt') in (None, ack)
+                     and isinstance(frames, list) and len(frames) == 2
+                     and all(isinstance(k, str) and k for k in frames), 'approach_feedback_invalid')
+            seen.add(tuple(frames))
+    _require(len(seen) == approach['observedRunningPairs'], 'approach_feedback_missing')
+    previous = transition_output(approach, approach['actionLabel'], req,
+                                 action['outputSequenceBounds']['first'] - 1, None)
+    _require(previous['last'] == cursor and previous['ordinal'] == len(port.records)
+             and previous['clock'] == port.host_clock_id and previous['off'] <= start['off']['at'],
+             'stale_approach_boundary')
+
+
+def simulate_postclose(profiles, start, executor, observer, *, approach=None):
+    """닫기 전의 탁상 관측에서 출발한다. 한 단계라도 보류되면 다음 명령을 만들지 않는다."""
+    if not isinstance(executor.port, CycleSimulationPort):
+        raise ValueError('simulation_port_required')
+    profiles, start = deepcopy((profiles, start))
+    actions, history = [], []
+    report = dict(simulation=True, controlEligible=False, complete=False, actions=actions, history=history)
+    try:
+        catalog = Catalog(profiles)
+        report['stage'] = 'close'
+        blockers = cycle_blockers(profiles, start['off']['state'], observer.capability())
+        if blockers:
+            return dict(report, reason='return_path_unavailable', blockers=blockers)
+        cursor = start['cursor']
+        _require(start['clockId'] == executor.port.host_clock_id and start['bootId'] == executor.port.boot,
+                 'changed_simulation_clock')
+        _approach_boundary(executor, start, approach)
+        while True:
+            verdict = replay_postclose(profiles, start, history)
+            report.update(stage=verdict['stage'], verdict=verdict)
+            if verdict['complete'] or verdict['action'] == 'hold':
+                return dict(report, complete=verdict['complete'], reason=verdict['reason'])
+            stage = verdict['stage']
+            _require(len(history) < len(STAGES) and STAGES[len(history)] == stage, 'invalid_stage')
+            window = history[-1] if history else start
+            result = _command(executor, observer, profiles, catalog, start, window, stage, verdict['action'], cursor)
+            actions.append(result)
+            if (result['executionState'] != 'known_terminal' or result.get('cancelAttempted')
+                    or result.get('replayed') or result['action']['record']['state'] != 'completed'):
+                return dict(report, reason='command_not_completed')
+            cursor = result['action']['outputSequenceBounds']['last']
+            settled = deepcopy(observer.settle(stage, deepcopy(result)))
+            _require(settled['endOff']['at'] <= executor.clock.monotonic(), 'future_stop_observation')
+            measured = _off(settled['endOff'], start['bootId'], cursor, settled['off']['at'])
+            _require(abs(executor.port.shoulder_angle() - measured) <= .5, 'simulation_pose_mismatch')
+            history.append(dict(result=result, off=settled['off'], endOff=settled['endOff'], pairs=settled['pairs']))
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError) as exc:
+        return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)

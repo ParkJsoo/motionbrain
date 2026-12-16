@@ -144,6 +144,10 @@ python3 tools/audit_pick_approaches.py --registration "$REGISTRATION" \
 
 [두 카메라 실물 실행기](../tools/run_dual_view_policy.py)는 들기 뒤 하중을 받친 채 내려놓고 해제하는 절차를 지원하지 않는다. 따라서 닫기를 모델의 비교 후보로 유지하되 사전 점검에서 `executionBlocked`로 표시한다. 닫기가 선택되고 제출 자세 검사까지 통과하면 명령 제안 전에 `return_path_unavailable`로 종료한다. 개방이나 하강 명령을 목록에 추가해도 이 제한은 유지된다. 일반 접근 기록을 재생할 때 두 영상 쌍·자세·미전송 근거가 일치해야 이 중단을 인정한다. 이전 접근 출력은 보존하고 닫기 제출은 0건으로 센다.
 
+[모의 실행기](../learning/postclose_simulation.py)는 같은 가상 부팅과 명령 원장에서 접근 결과를 확인하고, 닫기·들기·내려놓기·열기·이격을 한 단계씩 실행한다. 닫기 전에 남은 명령 수와 전체 왕복 명령을 검사한다. 내려놓기 목표와 탁상 자세의 차이는 개발용 기준 0.5° 이내여야 한다. 열기 직전에도 하강 목표와 현재 각도를 대조한다. 시각·자세·출력 근거가 끊기면 다음 명령을 제출하지 않는다.
+
+저장소 루트에서 `PYTHONPATH=.:tests python3 -m unittest tests.test_postclose_simulation`으로 [회귀 시험](../tests/test_postclose_simulation.py)을 실행한다. 합성 영상 판독값과 합성 모델 투표를 사용하며 가상 속도 명령 적용 시간은 0으로 둔다. Gazebo 엔진은 속도 적용 확인 중에도 시간이 흘러 이 모의 실행기에서 차단한다. 실제 카메라 인식, 물체 접촉과 하중 지지, 실물 구동은 이 시험으로 검증할 수 없다.
+
 ### 추가 하강 장면에서 시연을 분리한 결과
 
 [단계별 영상 비교](../learning/postclose_cycle.py)의 `PostcloseProposer.vote`는 고정 시연 파일의 `bankSha256`과 최소 평균제곱오차를 낸 모든 행의 `nearestBankRows`를 반환한다. 번호는 단계별로 추리기 전 파일의 첫 행을 0으로 센다. 동률인 행의 라벨이 다르면 `ambiguous`로 보류한다. `advance`는 시연에서 사람이 마지막 버튼을 뗀 후 다음 단계를 시작하기 전 구간의 라벨이다. 이 라벨도 실행할 행동은 `hold`다.

@@ -84,7 +84,7 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
     for key in ('stage', 'bankSha256', 'proposal', 'nearestMse',
                 'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId',
                 'candidateVerifiedOffAt', 'eligibleActions',
-                'nearObservationMode', 'sideObservationMode', 'lastDissent', 'previousCommandId',
+                'nearObservationMode', 'sideObservationMode', 'lastDissent', 'lastUnsafeHold', 'previousCommandId',
                 'policyAction', 'modelAction', 'action'):
         if key in sample:
             row[key] = sample[key]
