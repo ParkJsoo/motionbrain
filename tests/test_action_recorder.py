@@ -16,6 +16,25 @@ def plan():
                 maxFrames=20,seconds=10,sampleFps=8,maxBytes=1000000,width=8,height=8)
 
 
+def write_frame(root,i=0,receipt_changes=None,**changes):
+    name=f'frame-{i:04d}';stored=b'compressed'+bytes([i]);sha=hashlib.sha256(stored).hexdigest()
+    m=dict(schemaVersion='motionbrain.mac_camera_frame.v2',sessionId='test-session',
+           viewConfigurationId='test-view',deviceUniqueId='test-device',frameIndex=i,
+           sourceFrameId=f'test-session:{i}',imageFile=name+'.bgra.lzbitmap',
+           storageEncoding=ENCODING,pixelFormat='BGRA8',clockDomain='coremedia_host_clock',
+           timestampSemantics='cmsamplebuffer_presentation_timestamp',width=8,height=8,rowBytes=32,
+           rawByteLength=256,storedByteLength=len(stored),imageSha256=sha,pixelSha256='a'*64,
+           actualConfigurationJson='{}',configurationSha256=hashlib.sha256(b'{}').hexdigest(),
+           pts=dict(value=99800+i*50,timescale=1000,epoch=0,flags=1),
+           convertedHostPtsSeconds=99.8+i*.05,callbackHostSeconds=99.81+i*.05,
+           videoMirrored=False,videoRotationAngle=0)
+    m.update(changes);raw=json.dumps(m).encode();(root/(name+'.json')).write_bytes(raw)
+    (root/(name+'.bgra.lzbitmap')).write_bytes(stored)
+    receipt=dict(frameIndex=i,metadataFile=name+'.json',imageFile=name+'.bgra.lzbitmap',durable=True,
+                 metadataSha256=hashlib.sha256(raw).hexdigest(),imageSha256=sha,persistenceMs=1)
+    receipt.update(receipt_changes or {});return receipt
+
+
 class RecorderTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -24,23 +43,8 @@ class RecorderTests(unittest.TestCase):
         self.rec.started=90.;self.rec.offset_low=-.000001;self.rec.offset_high=.000001
         self.rec.store=ArtifactStore(self.root/'host-ingress')
 
-    def frame(self,i=0,receipt_changes=None,**changes):
-        name=f'frame-{i:04d}';stored=b'compressed'+bytes([i]);sha=hashlib.sha256(stored).hexdigest()
-        m=dict(schemaVersion='motionbrain.mac_camera_frame.v2',sessionId='test-session',
-               viewConfigurationId='test-view',deviceUniqueId='test-device',frameIndex=i,
-               sourceFrameId=f'test-session:{i}',imageFile=name+'.bgra.lzbitmap',
-               storageEncoding=ENCODING,pixelFormat='BGRA8',clockDomain='coremedia_host_clock',
-               timestampSemantics='cmsamplebuffer_presentation_timestamp',width=8,height=8,rowBytes=32,
-               rawByteLength=256,storedByteLength=len(stored),imageSha256=sha,pixelSha256='a'*64,
-               actualConfigurationJson='{}',configurationSha256=hashlib.sha256(b'{}').hexdigest(),
-               pts=dict(value=99800+i*50,timescale=1000,epoch=0,flags=1),
-               convertedHostPtsSeconds=99.8+i*.05,callbackHostSeconds=99.81+i*.05,
-               videoMirrored=False,videoRotationAngle=0)
-        m.update(changes);raw=json.dumps(m).encode();(self.root/(name+'.json')).write_bytes(raw)
-        (self.root/(name+'.bgra.lzbitmap')).write_bytes(stored)
-        receipt=dict(frameIndex=i,metadataFile=name+'.json',imageFile=name+'.bgra.lzbitmap',durable=True,
-                     metadataSha256=hashlib.sha256(raw).hexdigest(),imageSha256=sha,persistenceMs=1)
-        receipt.update(receipt_changes or {});return receipt
+    def frame(self, i=0, receipt_changes=None, **changes):
+        return write_frame(self.root, i, receipt_changes, **changes)
 
     def test_constructor_never_starts_camera(self):
         with patch('subprocess.Popen') as spawn:

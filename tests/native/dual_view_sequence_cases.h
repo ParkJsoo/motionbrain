@@ -1,5 +1,45 @@
+// Drive the same service from the host integration test, one virtual timestamp
+// at a time. No serial device, sockets or wall-clock timers are involved.
+static void sequenceFeedback() {
+  using namespace bounded;
+  const Record* last = nullptr;
+  unsigned at;
+  char op, id[129];
+  while (scanf("%u %c %128s", &at, &op, id) == 3) {
+    assert(nowMs <= at && at <= 10000);
+    while (nowMs < at) {
+      ++nowMs;
+      timer.callback(nullptr);
+      BoundedActions::tick();
+      motorControl.update();
+    }
+    bool applied = false;
+    if (op == 'S') {
+      auto r = request(id);
+      r.motor = 3;
+      r.pwm = 95;
+      r.durationMs = 550;
+      const auto result = BoundedActions::submit(r);
+      assert(result.code == SubmitCode::Accepted);
+      last = result.record;
+    } else if (op == 'C') {
+      assert(last && !strcmp(id, last->request.commandId));
+      applied = BoundedActions::cancelTarget(*last);
+    } else {
+      assert(op == 'R');
+    }
+    String status, record, log;
+    BoundedActions::appendStatusJson(status);
+    if (last) BoundedActions::appendRecordJson(record, *last, op == 'C' ? &applied : nullptr);
+    BoundedActions::appendOutputJson(log);
+    printf("[%s,%s,%s]\n", status.c_str(), last ? record.c_str() : "null", log.c_str());
+    fflush(stdout);
+  }
+}
+
 // Actual service, registry, driver, and timer. Only the clock and peripherals are fake.
 static void sequenceCase(const char* scenario) {
+  if (!strcmp(scenario, "feedback")) return sequenceFeedback();
   using namespace bounded;
   const bool setup = !strncmp(scenario, "wrist-", 6);
   if (setup) scenario += 6;

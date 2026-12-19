@@ -9,6 +9,18 @@ from learning.artifacts import ArtifactStore
 from tests import test_action_recorder as fixtures
 
 
+def send_frame(r, i, start, corrupt=False, **changes):
+    row = fixtures.write_frame(r.root, i, storageStartedHostSeconds=start, **changes)
+    meta = (r.root/row['metadataFile']).read_bytes()
+    image = (r.root/row['imageFile']).read_bytes()
+    event = dict(frameIndex=i, metadataBytes=len(meta), imageBytes=len(image),
+                 metadataSha256=row['metadataSha256'], imageSha256=row['imageSha256'])
+    r.process.stdout = io.BytesIO(meta + (image[:-1] if corrupt else image))
+    r._begin(dict(frameIndex=i, storageStartedHostSeconds=start))
+    with patch('learning.live_recorder.decode', return_value=bytes(8*8*4)):
+        r._receive(event)
+
+
 class LiveTests(unittest.TestCase):
     def setUp(self):
         self.files = fixtures.RecorderTests()
@@ -22,16 +34,7 @@ class LiveTests(unittest.TestCase):
         self.r.process = Mock()
 
     def send(self, i, corrupt=False):
-        r = self.r
-        row = self.files.frame(i, storageStartedHostSeconds=99.81+i*.0475)
-        meta = (r.root/row['metadataFile']).read_bytes()
-        image = (r.root/row['imageFile']).read_bytes()
-        event = dict(frameIndex=i, metadataBytes=len(meta), imageBytes=len(image),
-                     metadataSha256=row['metadataSha256'], imageSha256=row['imageSha256'])
-        r.process.stdout = io.BytesIO(meta + (image[:-1] if corrupt else image))
-        r._begin(dict(frameIndex=i, storageStartedHostSeconds=99.81+i*.0475))
-        with patch('learning.live_recorder.decode', return_value=b'pixels'):
-            r._receive(event)
+        send_frame(self.r, i, 99.81+i*.0475, corrupt)
 
     def worker(self):
         self.r.writer = threading.Thread(target=self.r._write_loop, daemon=True)
