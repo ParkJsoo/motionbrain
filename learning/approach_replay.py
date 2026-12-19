@@ -173,10 +173,10 @@ def _polls(plan, result, admitted, pairs, *, request, now, ack, off=None):
         now, sample = saved['at'], row
         poll(request, ack)
         vote = trace[-1]
-        # Earlier recordings did not copy the active context into each poll.
+        # Earlier recordings omitted the active context or the visual deadline.
         if (saved.get('unsafeHoldSinceAdmission') is not vote.get('unsafeHoldSinceAdmission')
                 or type(saved['postAckPair']) is not bool or any(saved[k] != v for k, v in vote.items()
-                if k not in ('activeCommandId', 'activeAcknowledgedAt') or k in saved)
+                if k not in ('activeCommandId', 'activeAcknowledgedAt', 'visualDeadline') or k in saved)
                 or vote['postAckPair'] and (row['activeCommandId'] != result['commandId']
                                             or row['activeAcknowledgedAt'] != ack)):
             raise ValueError('recorded_feedback_changed')
@@ -217,6 +217,12 @@ def _feedback(plan, result, admitted, pairs):
             raise ValueError('unverified_cancel_time')
     elif 'cancelHostBounds' in result:
         raise ValueError('unexpected_cancel_time')
+    if 'observationExpiredAt' in result:
+        deadline = (last['visualDeadline'] if last else
+                    min(admitted[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + plan['maxAge'])
+        if confirmed or result['observationExpiredAt'] != deadline or off < deadline:
+            raise ValueError('unverified_terminal_expiry')
+        votes['observationExpiredAt'] = deadline
     return dict(votes, cancelAttempted=attempted, cancelConfirmed=confirmed)
 
 
@@ -348,7 +354,7 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
     for i, result in enumerate(actions):
         cid, label = result['commandId'], result['actionLabel']
         state = result['executionState']
-        if 'transitionOutputError' in result and i+1 < len(actions):
+        if ('transitionOutputError' in result or 'observationExpiredAt' in result) and i+1 < len(actions):
             raise ValueError('continued_after_stop')
         if label in cancelled:
             raise ValueError('cancelled_action_reselected')

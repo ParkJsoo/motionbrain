@@ -262,9 +262,15 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
         # extend the 690 ms deadline of the last complete admission pair.
         if self.scenario in ('side_loss', 'near_loss'):
             self.clock.now += .38
+        if self.scenario in ('between_polls', 'late_terminal', 'renewed'):
+            # Admission expires 505 ms after dispatch, before the 540 ms stop
+            # but between the normal 500 and 550 ms status lookups.
+            self.clock.now += .185
 
     def tick(self, seconds):
         self.clock.now += seconds
+        if self.scenario in ('between_polls', 'late_terminal'):
+            return
         elapsed = self.clock.now-self.started
         if self.frames_sent < 2 and elapsed >= .06 + self.frames_sent*.125:
             if self.scenario == 'near_write_error' and self.frames_sent == 1:
@@ -279,12 +285,16 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
     def lookup(self, request):
         if self.scenario in ('stall', 'side_loss', 'near_loss', 'lost_reply', 'near_write_error'):
             return self.pending
+        if self.scenario == 'late_terminal' and self.clock.now-self.started >= .49:
+            self.clock.now += .06
         future = Future()
         future.set_result(self.exchange()[1])
         return future
 
     def episode(self, scenario):
         self.scenario = scenario
+        if scenario in ('between_polls', 'late_terminal', 'renewed'):
+            self.core.async_feedback_interval = None
         self.clock.sleep = self.tick
 
         def record(row):
@@ -373,9 +383,9 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
         self.assertEqual(row['observedRunningPairs'], 0)
         last_pair = self.control.latest()
         self.assertEqual([last_pair['frameId'], last_pair['nearFrameId']], row['admissionPairs'][-1])
-        age = self.clock.now-min(last_pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
-        self.assertGreaterEqual(age, .69)
-        self.assertLessEqual(age, .711)
+        expiry = min(last_pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + .69
+        self.assertEqual(row['motionFeedback'][-1]['at'], expiry)
+        self.assertEqual(self.clock.now, expiry)
         self.assertEqual(self.near.count, 4 if scenario == 'side_loss' else 2)
         self.assertEqual(len(self.side.published), 3 if scenario == 'side_loss' else 5)
 
@@ -384,6 +394,34 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
 
     def test_uart_loss_while_side_continues(self):
         self.check_loss('near_loss')
+
+    def test_expiry_between_lookups_cancels_before_native_stop(self):
+        self.assertEqual(self.episode('between_polls'), 'action_cancelled')
+        row, = self.rows
+        self.assertEqual(self.posts, [row['commandId']])
+        self.assertEqual(self.cancels, self.posts)
+        self.assertTrue(row['cancelConfirmed'])
+        self.assertEqual(row['action']['record']['elapsedMs'], 505)
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'observation_expired_or_camera_stopped')
+        self.check_stop(row['action'])
+
+    def test_terminal_read_crossing_expiry_blocks_next_without_late_cancel(self):
+        self.assertEqual(self.episode('late_terminal'), 'observation_expired_at_terminal')
+        row, = self.rows
+        self.assertEqual(self.posts, [row['commandId']])
+        self.assertFalse(self.cancels)
+        self.assertEqual(row['observedRunningPairs'], 0)
+        self.assertEqual(row['action']['record']['state'], 'completed')
+        self.assertAlmostEqual(row['observationExpiredAt']-self.started, .505)
+        self.check_stop(row['action'])
+
+    def test_fresh_running_pair_extends_deadline_past_native_stop(self):
+        self.assertEqual(self.episode('renewed'), 'action_budget')
+        self.assertEqual(len(self.posts), 2)
+        self.assertFalse(self.cancels)
+        for row in self.rows:
+            self.assertEqual(row['observedRunningPairs'], 2)
+            self.assertNotIn('observationExpiredAt', row)
 
     def block_next_uart_read(self):
         read = self.camera.read

@@ -294,16 +294,23 @@ class _ActionPolls:
     def exhausted(self, maximum):
         return self.pending is None and self.count >= maximum
 
-    def ready(self, executor, checked_at, deadline):
+    def ready(self, executor, checked_at, deadline, feedback_by):
         interval = executor.poll_interval
         feedback = executor.async_feedback_interval
         if self.lookup is None or feedback is None:
-            executor.clock.sleep(interval)
+            wake_at = executor._now() + interval
         else:
             if self.next_at is None:
                 self.next_at = executor._now() + interval
             wake_at = min(self.next_at, checked_at + feedback, deadline)
-            executor.clock.sleep(max(0., wake_at - executor._now()))
+        if feedback_by is not None:
+            wake_at = min(wake_at, feedback_by)
+        executor.clock.sleep(max(0., wake_at - executor._now()))
+        # Do not start a GET across an expired visual deadline. Consume an
+        # already available reply first in case the controller has stopped.
+        if feedback_by is not None and executor._now() >= feedback_by:
+            return self.pending is not None and self.pending.done()
+        if self.next_at is not None:
             if executor._now() < self.next_at:
                 if self.pending is None or not self.pending.done():
                     return False
@@ -418,7 +425,8 @@ class BoundedActionExecutor:
             return {'m4PreflightEvidence': copy.deepcopy(evidence)}
         return {}
 
-    def confirm(self, cid, *, confirmed_request, dispatch_guard, motion_feedback=None, lookup_worker=None, recover_cancel_reads=False):
+    def confirm(self, cid, *, confirmed_request, dispatch_guard, motion_feedback=None, lookup_worker=None,
+                recover_cancel_reads=False, feedback_deadline=None):
         """Caller must confirm the exact displayed request and supply a fresh gate.
 
         The guard runs after journal reservation and all preflight I/O, immediately
@@ -427,6 +435,7 @@ class BoundedActionExecutor:
         An optional prestarted read-only worker grants an exclusive per-action lease.
         While that GET is pending the owner continues checking motion feedback;
         only this owner may submit, cancel or update the command journal.
+        feedback_deadline supplies the next mandatory feedback time on this clock.
         """
         with self.lock, ExitStack() as leases:
             if self.failed:
@@ -442,6 +451,8 @@ class BoundedActionExecutor:
                     return self._result(cid, "not_sent", error)
                 if motion_feedback is not None and not callable(motion_feedback):
                     raise ValueError('motion_feedback_callback_required')
+                if feedback_deadline is not None and (not callable(feedback_deadline) or motion_feedback is None):
+                    raise ValueError('invalid_feedback_deadline')
                 if lookup_worker is not None and motion_feedback is None:
                     raise ValueError('asynchronous_lookup_requires_active_monitor')
                 r = self.limits.validate(row["request"]["action"])
@@ -484,7 +495,7 @@ class BoundedActionExecutor:
                 ack = self.port.submit(r)
                 received = self._now()
                 record = self._accept(attempt, ack, received)
-                return self._monitor(attempt, record, received, motion_feedback, lookup)
+                return self._monitor(attempt, record, received, motion_feedback, lookup, feedback_deadline)
             except BaseException as exc:
                 if self.failed:
                     raise
@@ -506,7 +517,7 @@ class BoundedActionExecutor:
         attempt.start_bounds = self._bounds(attempt.started, received, "submit_round_trip")
         return record
 
-    def _monitor(self, attempt, record, received, motion_feedback, lookup):
+    def _monitor(self, attempt, record, received, motion_feedback, lookup, feedback_deadline):
         deadline = attempt.started + attempt.request["durationMs"]/1000 + 1.0
         polls = _ActionPolls(lookup)
         while True:
@@ -525,7 +536,10 @@ class BoundedActionExecutor:
                     record, received = self._visual_cancel(attempt, polls.pending is not None)
                     continue
 
-            if not polls.ready(self, checked_at, deadline):
+            feedback_by = feedback_deadline() if feedback_deadline is not None else None
+            if feedback_deadline is not None and (not finite(feedback_by) or feedback_by <= checked_at):
+                raise ValueError('invalid_feedback_deadline')
+            if not polls.ready(self, checked_at, deadline, feedback_by):
                 continue
             attempt.read_stage = 'action_lookup'
             observed = polls.read(self.port, attempt.request)

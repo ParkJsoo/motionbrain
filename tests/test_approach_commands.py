@@ -104,7 +104,7 @@ class RecordedCommandsTest(unittest.TestCase):
     def test_host_cancel_and_controller_completion_are_separate(self):
         rows, result = self.recording(change=True)
         for poll in result['motionFeedback']:
-            del poll['activeCommandId'], poll['activeAcknowledgedAt']
+            del poll['activeCommandId'], poll['activeAcknowledgedAt'], poll['visualDeadline']
         item, = self.replay(rows, result)
         self.assertEqual((item['polls'], item['observedPairs']), (4, 2))
         self.assertEqual(item['firstPostAck']['decision'], 'continue')
@@ -112,6 +112,21 @@ class RecordedCommandsTest(unittest.TestCase):
         self.assertTrue(item['nonzeroOutput'] and item['cancelAttempted'])
         self.assertFalse(item['cancelConfirmed'])
         self.assertEqual(item['controllerState'], 'completed')
+
+    def test_terminal_expiry_uses_last_renewal_and_blocks_continuation(self):
+        rows, result = self.recording()
+        result['action']['outputOffHostBounds']['latest'] = 2.35
+        result['observationExpiredAt'] = 1.6 + .69
+        item, = self.replay(rows, result)
+        self.assertEqual(item['observationExpiredAt'], 1.6 + .69)
+        with self.assertRaisesRegex(ValueError, 'continued_after_stop'):
+            self.replay(rows, result, result)
+        result['observationExpiredAt'] = 1.2 + .69
+        with self.assertRaisesRegex(ValueError, 'unverified_terminal_expiry'):
+            self.replay(rows, result)
+        result['motionFeedback'][-1]['visualDeadline'] = 1.2 + .69
+        with self.assertRaisesRegex(ValueError, 'recorded_feedback_changed'):
+            self.replay(rows, result)
 
     def test_expiry_before_first_pair_does_not_count_as_agreement(self):
         rows, result = self.recording(expired=True)

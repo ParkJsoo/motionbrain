@@ -367,6 +367,7 @@ class VisualControl:
                 if sample and 'lastUnsafeHold' in sample:
                     holds['unsafeHoldSinceAdmission'] = sample['lastUnsafeHold'] > admitted
                 trace.append(dict(at=now, acknowledged=acknowledged, decision=outcome, reason=reason,
+                                  visualDeadline=deadline,
                                   **holds,
                                   postAckPair=usable(sample, acknowledged, now, self.age, self.skew),
                                   activeCommandId=(sample or {}).get('activeCommandId'),
@@ -676,12 +677,20 @@ class _VisualStep:
                 return 'cancel'
         return self.feedback(request, ack)
 
+    def feedback_deadline(self):
+        # The submit reply itself may already be terminal, with no feedback poll.
+        for entry in reversed(self.trace):
+            if 'visualDeadline' in entry:
+                return entry['visualDeadline']
+        return min(self.admission[1][k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.control.age
+
     def execute(self, executor, lookup_worker, recover_cancel_reads):
         executor.propose(self.request)
         try:
             return executor.confirm(
                 self.cid, confirmed_request=self.request, dispatch_guard=lambda req: self.guard(executor, req),
-                motion_feedback=self.during, lookup_worker=lookup_worker, recover_cancel_reads=recover_cancel_reads)
+                motion_feedback=self.during, feedback_deadline=self.feedback_deadline,
+                lookup_worker=lookup_worker, recover_cancel_reads=recover_cancel_reads)
         finally:
             if self.gripper_gate is not None:
                 self.gripper_gate.resume()
@@ -719,6 +728,11 @@ def _verify_transition(step, result, previous, closing, intentional):
             step.timing['transitionOffSequence'] = cursor
         try:
             previous = transition_output(result, step.label, step.request, cursor, previous)
+            # A terminal reply can cross the deadline during I/O. Preserve the
+            # confirmed OFF record, but don't let a later image resume this run.
+            deadline = step.feedback_deadline()
+            if not intentional and previous['off'] >= deadline:
+                step.timing['observationExpiredAt'] = deadline
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             step.timing['transitionOutputError'] = str(exc) if isinstance(exc, ValueError) else 'missing_evidence'
     if closing:
@@ -726,6 +740,7 @@ def _verify_transition(step, result, previous, closing, intentional):
         if (result.get('commandId') != step.cid or result['action'].get('request') != step.request
                 or not closed_by_controller(result) or result.get('cancelConfirmed') is True and not intentional
                 or 'transitionOutputError' in step.timing
+                or 'observationExpiredAt' in step.timing
                 or not step.terminal_pick and terminal == 'timed_out'
                 or any('sideStop' in row for row in step.trace)):
             step.timing['closeTransitionBlocked'] = True
@@ -742,6 +757,8 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
         return 'side_stop'
     if 'transitionOutputError' in step.timing and not closing:
         return 'action_output_unverified'
+    if 'observationExpiredAt' in step.timing:
+        return 'observation_expired_at_terminal'
     if closing:
         if not step.terminal_pick and terminal['state'] == 'timed_out':
             return 'device_stopped'
