@@ -4,6 +4,7 @@
 #include <new>
 #include "control/bounded_action_service.h"
 #include "control/wrist_stage_trace.h"
+#include "control/m4_motion_trace.h"
 #include "control/finite_profile_runtime.h"
 #include "control/finite_profile_json.h"
 #include "control/numeric_validation.h"
@@ -157,6 +158,25 @@ bool MotionBrainWebServer::init(SystemStateManager* systemState, MotorControl* m
   server_.on("/actions", HTTP_GET, [this]() { this->handleActionStatus(); });
   server_.on("/actions/cancel", HTTP_POST, [this]() { this->handleActionCancel(); });
   server_.on("/action_outputs", HTTP_GET, [this]() { this->handleActionOutputs(); });
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  server_.on("/m4_motion_trace", HTTP_GET, [this]() {
+    sendNoStoreHeaders(server_);
+    if (BoundedActions::active() || !systemState_ || systemState_->getState() != SystemState::IDLE ||
+        !motorControl_ || motorControl_->hasPendingOutput()) {
+      sendErrorJson(409, "m4_trace_busy"); return;
+    }
+    uint32_t offset = 0;
+    if (server_.args() != 3 || !collection_http::unsignedArgument(server_.arg("offset").c_str(), offset)) {
+      sendErrorJson(400, "m4_trace_arguments"); return;
+    }
+    std::unique_ptr<char[]> buffer(new (std::nothrow) char[m4_trace::PAGE_BYTES]);
+    if (!buffer || !m4_trace::snapshot(server_.arg("bootId").c_str(), server_.arg("commandId").c_str(),
+                                       offset, buffer.get(), m4_trace::PAGE_BYTES)) {
+      sendErrorJson(409, "m4_trace_unavailable"); return;
+    }
+    server_.send(200, "application/json", buffer.get());
+  });
+#endif
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   server_.on("/wrist_trace", HTTP_GET, [this]() {
     sendNoStoreHeaders(server_);

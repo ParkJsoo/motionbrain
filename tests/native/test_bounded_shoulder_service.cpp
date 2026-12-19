@@ -2,6 +2,7 @@
 // Sensor values are scripted or generated from an explicit synthetic plant,
 // never fitted physical dynamics.
 #include "control/bounded_action_service.h"
+#include "control/m4_motion_trace.h"
 #include "control/shoulder_angle_controller.h"
 #include "control/command.h"
 #include "control/command_bus.h"
@@ -72,9 +73,65 @@ static unsigned corrections() {
 }
 static bool named(const char* mode, const char* value) { return !std::strcmp(mode, value); }
 
+#if MOTIONBRAIN_M4_MOTION_TRACE
+// Exercise the passive recorder without changing any driver or controller inputs.
+static void captureBoundaries() {
+  bounded::Record r;
+  std::strcpy(r.request.bootId, "test");
+  std::strcpy(r.request.commandId, "boundary");
+  r.ordinal = 1;
+  r.startedAtMs = 100;
+  char page[m4_trace::PAGE_BYTES];
+  auto snapshot = [&]() { return m4_trace::snapshot("test", "boundary", 0, page, sizeof(page)); };
+  auto sample = [&](unsigned t) {
+    nowMs = r.startedAtMs + t;
+    shoulderAngleSensor.sampleAt = nowMs;
+    m4_trace::sample(shoulderAngleSensor);
+  };
+  for (unsigned trial = 0; trial < 7; ++trial) {
+    r.state = bounded::State::Running;
+    r.outputOff = false;
+    m4_trace::begin(r);
+    assert(!snapshot());
+    if (trial != 0) m4_trace::written(1, 4, 10, 110, false);
+    sample(20);
+    if (trial == 1) for (unsigned t = 40; t <= 11000; t += 20) sample(t);
+    m4_trace::written(1, 4, 0, 140, false);
+    if (trial != 6) r.state = bounded::State::Cancelled;
+    r.outputOff = true;
+    r.elapsedMs = 40;
+    sample(40);
+    if (trial == 2) m4_trace::written(0, 3, 10, 155, false);
+    if (trial == 3) {
+      nowMs += 800; // No further polls after cutoff.
+      m4_trace::sample(shoulderAngleSensor);
+    }
+    if (trial == 4) sample(30);
+    if (trial >= 4) {
+      for (unsigned t = 60; t < 640; t += 20) sample(t);
+      assert(!snapshot());
+      sample(640);
+      if (trial == 6) {
+        assert(!snapshot());
+        r.state = bounded::State::Completed;
+        r.elapsedMs = 650;
+        shoulderAngleSensor.ready = false;
+        sample(700);
+      }
+      m4_trace::written(2, 3, 10, 750, false); // Already sealed.
+    }
+    assert(snapshot());
+    std::puts(page);
+  }
+}
+#endif
+
 int main(int argc, char** argv) {
   assert(argc == 2);
   const char* mode = argv[1];
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  if (named(mode, "boundaries")) { captureBoundaries(); return 0; }
+#endif
   const bool near = !std::strncmp(mode, "near-", 5);
   const bool plant = named(mode, "near-plant");
   const bool overshoot = named(mode, "near-overshoot");
@@ -109,6 +166,9 @@ int main(int argc, char** argv) {
   bounded::Request request;
   std::strcpy(request.bootId, BoundedActions::executor()->bootId());
   std::strcpy(request.commandId, "synthetic-shoulder");
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  if (named(mode, "calibration")) std::strcpy(request.commandId, "cal-m4-test");
+#endif
   request.kind = bounded::Kind::Shoulder;
   request.motor = 4;
   request.percent = 100;
@@ -118,6 +178,10 @@ int main(int argc, char** argv) {
   const auto submitted = BoundedActions::submit(request);
   assert(submitted.code == bounded::SubmitCode::Accepted && submitted.record);
   const auto* record = submitted.record;
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  char page[m4_trace::PAGE_BYTES];
+  assert(!m4_trace::snapshot(request.bootId, request.commandId, 0, page, sizeof(page)));
+#endif
   double plantAngle = shoulderAngleSensor.angle;
   uint32_t firstOff = 0;
   const size_t commandWrites = writes.size();
@@ -177,6 +241,9 @@ int main(int argc, char** argv) {
     }
     BoundedActions::tick();
     shoulderAngleController.update();
+#if MOTIONBRAIN_M4_MOTION_TRACE
+    m4_trace::sample(shoulderAngleSensor);
+#endif
     motorControl.update();
     if (near && elapsed == 20) assert(motorControl.hasPendingOutput());
     if (named(mode, "near-window") && elapsed == 200) assert(motorControl.hasPendingOutput());
@@ -218,6 +285,14 @@ int main(int argc, char** argv) {
     assert(record->state == bounded::State::Cancelled && !record->targetReached);
     assert(record->reason == (stalled ? bounded::Reason::StateChanged : named(mode, "cancel")
       ? bounded::Reason::Cancelled : bounded::Reason::OperatorOverride));
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  } else if (named(mode, "calibration")) {
+    assert(record->state == bounded::State::Cancelled && record->elapsedMs == 1850);
+    assert(record->reason == bounded::Reason::Cancelled && !record->targetReached);
+  } else if (named(mode, "safety")) {
+    assert(record->state == bounded::State::Cancelled && !record->targetReached);
+    assert(record->reason == bounded::Reason::StateChanged);
+#endif
   } else if (named(mode, "stale-sensor") || named(mode, "safety")) {
     assert(record->state == bounded::State::Failed && !record->targetReached);
   } else {
@@ -227,10 +302,14 @@ int main(int argc, char** argv) {
   assert(!shoulderAngleController.isActive() && !motorControl.hasPendingOutput());
   const size_t stoppedWrites = writes.size();
   // Actual controller and driver updates after the terminal cannot re-energize.
-  for (unsigned i = 0; i < 30; ++i) {
+  for (unsigned i = 0; i < 80; ++i) {
     nowMs += 10; timer.callback(nullptr);
-    shoulderAngleSensor.sampleAt = nowMs;
-    shoulderAngleController.update(); motorControl.update(); BoundedActions::tick();
+    if ((nowMs-started)%20 == 0) shoulderAngleSensor.sampleAt = nowMs;
+    shoulderAngleController.update();
+#if MOTIONBRAIN_M4_MOTION_TRACE
+    m4_trace::sample(shoulderAngleSensor);
+#endif
+    motorControl.update(); BoundedActions::tick();
     for (unsigned m = 0; m < 5; ++m) assert(duty[m] == 0);
   }
   for (size_t i = stoppedWrites; i < writes.size(); ++i) assert(writes[i].pwm == 0);
@@ -260,4 +339,21 @@ int main(int argc, char** argv) {
               "\"syntheticPlant\":%s,\"firstOffMs\":%u,\"finalAngle\":%.8f,\"stopReason\":\"%s\"}\n",
               corrections(), positive, negative, plant ? "false" : "true", plant ? "true" : "false",
               firstOff, shoulderAngleSensor.angle, shoulderAngleController.getLastStopReasonString());
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  std::printf("[");
+  for (size_t i = commandWrites; i < writes.size(); ++i) {
+    const auto& w = writes[i];
+    std::printf("%s[%u,%u,%d]", i == commandWrites ? "" : ",", w.at-started, w.motor, w.pwm);
+  }
+  std::puts("]");
+#endif
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  assert(!m4_trace::snapshot("other", request.commandId, 0, page, sizeof(page)));
+  assert(!m4_trace::snapshot(request.bootId, "other", 0, page, sizeof(page)));
+  assert(!m4_trace::snapshot(request.bootId, request.commandId, 0, page, 16));
+  assert(!m4_trace::snapshot(request.bootId, request.commandId, UINT32_MAX, page, sizeof(page)));
+  for (unsigned offset = 0; m4_trace::snapshot(request.bootId, request.commandId, offset,
+                                              page, sizeof(page)); offset += m4_trace::PAGE_SIZE)
+    std::puts(page);
+#endif
 }

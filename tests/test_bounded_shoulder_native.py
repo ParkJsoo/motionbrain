@@ -43,10 +43,87 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             "src/control/bounded_action_service.cpp", "src/control/bounded_action_executor.cpp",
             "src/motor/motor_driver.cpp", "src/motor/bounded_pwm_deadline.cpp",
             "src/control/command_bus.cpp")]
-        result = subprocess.run([*command, "-o", str(cls.binary)],
-                                capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
+        cls.sequence = Path(cls.temp.name) / "sequence"
+        cls.trace = Path(cls.temp.name) / "trace"
+        for binary in (cls.binary, cls.sequence, cls.trace):
+            variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
+            if binary == cls.trace:
+                variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
+            result = subprocess.run([*command, *variant, "-o", str(binary)],
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
+
+    def test_optional_trace_matches_uninstrumented_sequence_and_ledc_writes(self):
+        cases = ("up-short", "up-complete", "up-initial-drive", "down-complete", "near-window",
+                 "near-overshoot", "near-plant", "near-sensor-fault", "near-cancel", "near-deadline",
+                 "late-deadline", "exact-deadline", "lease-stall", "stale-sensor", "safety", "cancel",
+                 "operator-stop", "duplicate", "wrap", "no-response-short", "no-response-long", "calibration")
+        for case in cases:
+            with self.subTest(case=case):
+                self.compare_trace(case)
+
+    def test_trace_requires_complete_uninterrupted_observation(self):
+        result = subprocess.run([str(self.trace), "boundaries"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cases = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([c["complete"] for c in cases], [False]*5 + [True, True])
+        self.assertEqual(cases[0]["pulses"], [])
+        self.assertTrue(cases[1]["overflow"])
+        self.assertTrue(cases[2]["interrupted"])
+        self.assertTrue(cases[3]["badSensor"] and cases[3]["gap"])
+        self.assertTrue(cases[4]["badTime"])
+        self.assertEqual(cases[5]["points"][-1][0], 640)
+        self.assertEqual(cases[6]["points"], cases[5]["points"])
+
+    def compare_trace(self, case):
+        def run(binary):
+            result = subprocess.run([str(binary), case], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        original, traced = run(self.sequence), run(self.trace)
+        self.assertEqual(original, traced[:6])
+        _, status, record, _, _, writes = original
+        self.assertEqual(status["profile"], "dual_view_sequence_v1")
+        pages = traced[6:]
+        first = pages[0]
+        points = []
+        for page in pages:
+            self.assertEqual(page["offset"], len(points))
+            self.assertEqual({k: v for k, v in page.items() if k not in ("points", "offset")},
+                             {k: v for k, v in first.items() if k not in ("points", "offset")})
+            points.extend(page["points"])
+        self.assertEqual(len(points), first["count"])
+        for key in ("bootId", "commandId", "ordinal", "startedAtMs", "elapsedMs"):
+            self.assertEqual(first[key], record[key])
+        pulses = []
+        for t, motor, pwm in writes:
+            if motor != 4:
+                continue
+            if pwm and (not pulses or pulses[-1][1] is not None):
+                pulses.append([t, None])
+            if not pwm and pulses and pulses[-1][1] is None:
+                pulses[-1][1] = t
+        self.assertEqual([p[:2] for p in first["pulses"]], pulses)
+        if case in ("near-deadline", "late-deadline", "exact-deadline", "lease-stall"):
+            self.assertTrue(first["pulses"][-1][2])
+        if case == "late-deadline":
+            self.assertEqual((pulses[-1][1], record["elapsedMs"]), (800, 840))
+        self.assertEqual(first["complete"], case not in
+                         ("late-deadline", "lease-stall", "near-sensor-fault", "stale-sensor"))
+        if first["complete"]:
+            self.assertGreaterEqual(points[-1][0], pulses[-1][1]+600)
+        for i, (poll, seen, angle, short, long) in enumerate(points):
+            self.assertLessEqual(poll, seen)
+            if i:
+                self.assertGreater(poll, points[i-1][0])
+            for steps, velocity in ((1, short), (4, long)):
+                if i < steps or any(points[k][0]-points[k-1][0] > 30 for k in range(i-steps+1, i+1)):
+                    self.assertIsNone(velocity)
+                else:
+                    before = points[i-steps]
+                    self.assertAlmostEqual(velocity, (angle-before[2])*1000/(poll-before[0]), delta=.0001)
 
     def run_case(self, case):
         result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=10)

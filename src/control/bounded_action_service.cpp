@@ -2,6 +2,7 @@
 #include "control/finite_profile_legacy_guard.h"
 #include "control/bounded_action_service.h"
 #include "control/wrist_stage_trace.h"
+#include "control/m4_motion_trace.h"
 #include <esp_system.h>
 #include "control/command.h"
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
@@ -73,6 +74,10 @@ public:
   }
   bool start(const bounded::Request& request) override {
     motorControl.setActionOrdinal(owner->activeOrdinal());
+#if MOTIONBRAIN_M4_MOTION_TRACE
+    if (request.kind == bounded::Kind::Shoulder)
+      m4_trace::begin(*owner->registry().at(owner->activeOrdinal()-1));
+#endif
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
     wrist_trace::begin(owner->activeOrdinal(), admissionMs, request.durationMs, admissionUs);
 #endif

@@ -1,5 +1,6 @@
 #include "control/whole_arm_service.h"
 #include "control/wrist_stage_trace.h"
+#include "control/m4_motion_trace.h"
 #include "control/m4_goal_service.h"
 #include <Arduino.h>
 #include <esp_system.h>
@@ -255,6 +256,9 @@ void loop() {
   WRIST_STAGE(Control);
   M4GoalService::update();
   shoulderAngleController.update();
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  m4_trace::sample(shoulderAngleSensor);
+#endif
 
   // base 상대각 폐루프 업데이트
   angleController.update(safetySnapshot);

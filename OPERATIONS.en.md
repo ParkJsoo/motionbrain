@@ -44,6 +44,16 @@ In one powered development run on 2026-12-16, the model selected three elbow des
 
 At a pulse deadline, the ordinary dual-view timer records pending control commands or manual intervention as `cancelled/operator_override` and loss of motion clearance as `cancelled/state_changed`. Cancellations retain the actual end time and any overrun. A pending light command alone leaves the outcome unchanged. This change was verified with a simulated clock. The hardware results above predate the change.
 
+### Optional M4 motion recording
+
+Build with `pio run -e esp32dev_m4_motion_trace`. Recording is disabled in the default and standard dual-view builds. The sequence controller retains its output limits, corrections and deadlines. RAM holds the latest accepted M4 action only. The recorder uses existing readings through the first sample at least 600 ms after the final PWM transition to zero. It adds no wait to completion or subsequent actions.
+
+Once recording ends and the controller is `IDLE` with outputs off, request `GET /m4_motion_trace?bootId=<bootId>&commandId=<commandId>&offset=0`. Advance `offset` by the number of points returned (up to 32) until reaching `count`. Match the boot ID, command ID and `ordinal` on every page against `/actions`. Times are elapsed milliseconds from `startedAtMs`.
+
+- Each entry in `pulses` gives [first nonzero PWM write, first zero write, whether the deadline guard cut output], including corrections. Electrical cutoff and mechanical stopping times require separate physical measurements.
+- Each entry in `points` gives [sensor poll start, control loop observation time, angle (°), one-interval velocity (°/s), four-interval velocity (°/s)]. Velocities use actual poll intervals at retrieval. An interval outside 10–30 ms or a four-interval span outside 60–100 ms yields `null` for the affected estimate. Use only samples observed before cutoff for pre-cut velocity.
+- `complete` describes observation coverage. Check the action record for success and deadlines. Exclude records with missing output intervals, sensor faults, gaps over 30 ms, timing errors, storage overflow or intervening output from another action. Only [simulated clock tests](tests/test_bounded_shoulder_native.py) have been run. Device timing and inertia prediction remain unverified.
+
 ## Choose an entry point
 
 | Task | Guide |

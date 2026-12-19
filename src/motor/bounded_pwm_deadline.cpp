@@ -3,6 +3,7 @@
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "motor_driver.h"
 #include "control/wrist_stage_trace.h"
+#include "control/m4_motion_trace.h"
 #include <esp_timer.h>
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY || MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
 #error "Dual-view PWM deadline must own the motor driver's PWM write path"
@@ -110,11 +111,17 @@ void MotorControl::publishBoundedCutoff() {
     wrist_trace::cutoff(guard.cut);
 #endif
     outputLog_.append(guard.zeroAt, actionOrdinal_, guard.motor, 0, bounded::OutputReason::ForcedOff);
+#if MOTIONBRAIN_M4_MOTION_TRACE
+    m4_trace::written(actionOrdinal_, guard.motor, 0, guard.zeroAt, true);
+#endif
     guard.pending = false;
   }
 }
 
 bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::OutputReason reason) {
+#if MOTIONBRAIN_M4_MOTION_TRACE
+  uint32_t writtenAt = 0;
+#endif
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   const uint64_t entered = wrist_trace::now();
   uint32_t at = 0;
@@ -133,6 +140,8 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
     at = recordActualWrite(motor, speed, reason, actionOrdinal_);
     sample = wrist_trace::now();
+#elif MOTIONBRAIN_M4_MOTION_TRACE
+    writtenAt = recordActualWrite(motor, speed, reason, actionOrdinal_);
 #else
     recordActualWrite(motor, speed, reason, actionOrdinal_);
 #endif
@@ -140,6 +149,8 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
   if (guard.mutex) xSemaphoreGive(guard.mutex);
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   if (allowed) wrist_trace::written(actionOrdinal_, motor, speed, at, sample);
+#elif MOTIONBRAIN_M4_MOTION_TRACE
+  if (allowed) m4_trace::written(actionOrdinal_, motor, speed, writtenAt, false);
 #endif
   return allowed;
 }
