@@ -48,8 +48,11 @@ class GripperObservationSource:
 
     def __init__(self, url, session_id, expected_boot_id, scene_context, store, *,
                  timeout=6., max_captures=24, clock=time, opener=None, uart=None,
-                 async_storage=False):
+                 async_storage=False, on_storage_fault=None):
         require(type(async_storage) is bool, 'camera_async_storage_flag')
+        require(on_storage_fault is None or (async_storage and callable(on_storage_fault)),
+                'camera_storage_fault_callback')
+        self._on_storage_fault = on_storage_fault
         if uart is None:
             parsed = urllib.parse.urlsplit(url)
             require(parsed.scheme == 'http' and parsed.hostname and not parsed.username
@@ -101,6 +104,12 @@ class GripperObservationSource:
 
         if self._writer is not None:
             self._writer.start()
+
+    def _notify_storage_fault(self, result):
+        # Runs in the archive thread, even while the producer awaits another
+        # camera response. Keep the original exception for check_storage/close.
+        if result.exception() is not None:
+            self._on_storage_fault()
 
     def _store_frames(self):
         while True:
@@ -237,6 +246,8 @@ class GripperObservationSource:
             else:
                 record['validatedAt'] = self.clock.monotonic()
                 result = Future()
+                if self._on_storage_fault is not None:
+                    result.add_done_callback(self._notify_storage_fault)
                 self._jobs.put_nowait((result, (folder, body, copy.deepcopy(metadata), copy.deepcopy(record))))
                 self._pending.append(result)
                 submitted = True

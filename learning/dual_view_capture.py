@@ -448,14 +448,26 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     root = Path(root)
+    faulted = False
+
     def publish(value):
+        nonlocal faulted
         # Detailed observation-only calibration records stay in decisions.jsonl.
         # The bounded mailbox carries the vote, not the variable-size evidence table.
         if 'timedPick' in value or 'goalSetProposal' in value:
             value = {k:v for k,v in value.items() if k not in ('timedPick', 'goalSetProposal')}
         packet = json.dumps(dict(value, session=session), allow_nan=False).encode()
         with mailbox.get_lock():
+            # A writer can fail between the final storage check and publication.
+            # A vote already in progress must not clear that session fault.
+            if faulted and not value.get('fault'):
+                raise ValueError('live_observation_fault')
             mailbox.get_obj().value = packet
+            faulted = live_observation and bool(value.get('fault'))
+
+    def publish_fault():
+        publish(dict(fault=True, action='hold'))
+
     camera = gripper = None
     emitted = 0
     try:
@@ -481,7 +493,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         camera.start()
         camera.wait_ready()
         if live_observation:
-            camera.watch(lambda: publish(dict(fault=True, action='hold')))
+            camera.watch(publish_fault)
         previous = -1
         block = 0
         last_dissent, stops = {}, {}
@@ -502,7 +514,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     folder = root/('gripper' if block == 1 else f'gripper-{block:02d}')
                     gripper = GripperObservationSource(plan['gripperUrl'] if uart is None else None,
                         session, plan['gripperBootId'], plan['scene'], ArtifactStore(folder),
-                        timeout=2., max_captures=100, uart=uart, **({'async_storage': True} if live_observation else {}))
+                        timeout=2., max_captures=100, uart=uart,
+                        **(dict(async_storage=True, on_storage_fault=publish_fault) if live_observation else {}))
                     # The directory rotates, but device time and the camera boot continue.
                     gripper.previous_capture_us = previous_capture_us
                     gripper.start(deadline=time.monotonic()+2.)
@@ -601,7 +614,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             raise ValueError("no_paired_observations")
     finally:
         try:
-            publish(dict(fault=True, action='hold'))
+            publish_fault()
         finally:
             try:
                 if gripper is not None:

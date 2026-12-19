@@ -205,6 +205,12 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
         if self.scenario in ('stall', 'lost_reply'):
             with self.assertRaisesRegex(ValueError, 'external_capture_closure_unverified'):
                 self.capture.result(timeout=5)
+        elif self.scenario == 'near_write_error':
+            with self.assertRaisesRegex(OSError, 'gripper archive failure'):
+                self.capture.result(timeout=5)
+        elif self.scenario == 'late_vote':
+            with self.assertRaisesRegex(ValueError, 'live_observation_fault'):
+                self.capture.result(timeout=5)
         else:
             self.capture.result(timeout=5)
         receipt = json.loads((self.side.store.root/'live-archive.json').read_bytes())
@@ -244,7 +250,7 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
         if self.scenario != 'near_loss' or not self.posts:
             self.steps.put(False)
             self.await_step()
-            if self.near._pending:
+            if self.near._pending and not (self.posts and self.scenario == 'near_write_error'):
                 self.near._pending[-1].result(timeout=2)
 
     def off(self, labels, boundary):
@@ -261,14 +267,17 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
         self.clock.now += seconds
         elapsed = self.clock.now-self.started
         if self.frames_sent < 2 and elapsed >= .06 + self.frames_sent*.125:
-            self.pair()
+            if self.scenario == 'near_write_error' and self.frames_sent == 1:
+                self.block_next_uart_read()
+            else:
+                self.pair()
             self.frames_sent += 1
         if self.blocked.is_set() and self.side.outstanding:
             if self.clock.now-min(self.side.outstanding.values()) > .25:
                 self.assertTrue(self.fault.wait(1))
 
     def lookup(self, request):
-        if self.scenario in ('stall', 'side_loss', 'near_loss', 'lost_reply'):
+        if self.scenario in ('stall', 'side_loss', 'near_loss', 'lost_reply', 'near_write_error'):
             return self.pending
         future = Future()
         future.set_result(self.exchange()[1])
@@ -375,6 +384,63 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
 
     def test_uart_loss_while_side_continues(self):
         self.check_loss('near_loss')
+
+    def block_next_uart_read(self):
+        read = self.camera.read
+
+        def wait_for_release(size):
+            self.reading.set()
+            if not self.release.wait(3):
+                raise TimeoutError('UART test not released')
+            return read(size)
+
+        self.camera.read = wait_for_release
+        self.steps.put(False)
+        self.assertTrue(self.reading.wait(1))
+        error = self.near._pending[0].exception(timeout=1)
+        self.assertEqual(str(error), 'gripper archive failure')
+        until = time.monotonic()+1
+        while not self.latest().get('fault') and time.monotonic() < until:
+            time.sleep(.001)
+
+    def test_gripper_archive_error_cancels_while_next_uart_read_is_blocked(self):
+        self.reading = threading.Event()
+        archive = GripperObservationSource._archive
+
+        def fail_first_running_write(source, *args):
+            if not self.posts:
+                return archive(source, *args)
+            if not self.reading.wait(2):
+                raise TimeoutError('next UART read never started')
+            raise OSError('gripper archive failure')
+
+        with patch.object(GripperObservationSource, '_archive', fail_first_running_write):
+            outcome = self.episode('near_write_error')
+        self.assertTrue(self.latest().get('fault'), 'archive fault hidden by pending UART read')
+        self.assertEqual(outcome, 'action_cancelled')
+        row = self.check_cancel()
+        self.assertEqual(row['observedRunningPairs'], 1)
+        self.assertLess(row['action']['record']['elapsedMs'], 250)
+        self.assertFalse(self.release.is_set())
+
+    def test_fault_between_storage_check_and_mailbox_write_rejects_late_vote(self):
+        self.scenario = 'late_vote'
+        views.publish_candidates(self.candidates, SESSION, self.boot, [LABEL], self.clock.now)
+        self.clock.now += .125
+        self.external_frame()
+
+        def serialize(value, **kwargs):
+            packet = json.dumps(value, **kwargs)
+            if value.get('session') == SESSION and value.get('action') == LABEL:
+                self.near._on_storage_fault()
+            return packet
+
+        with patch.object(views, 'json', dumps=serialize):
+            self.steps.put(False)
+            with self.assertRaisesRegex(ValueError, 'live_observation_fault'):
+                self.capture.result(timeout=3)
+        self.assertTrue(self.latest()['fault'])
+        self.assertEqual((self.root/'decisions.jsonl').read_bytes(), b'')
 
     def check_unresolved(self):
         self.assertEqual(len(self.posts), 1)
