@@ -58,6 +58,19 @@ def verify_registered_entry(rows, resolutions, proof, *, first, second):
     return _prearm_failure(rows, resolutions, proof, **second, powered=True)
 
 
+def verify_current_entry(rows, resolutions, proof, *, first, second, third):
+    """세 차례의 ARM 전 중단과 그 사이의 같은 부팅·같은 미사용 명령을 검증한다."""
+    from learning.artifacts import _decode_json
+    from learning.action_execution import finite
+    original = verify_registered_entry(rows, resolutions, third['prior'], first=first, second=second)
+    events = [_decode_json(item['events_raw']) for item in (first, second, third)]
+    boundary = events[2].get('idleBoundary')
+    if (not finite(boundary) or boundary <= events[1]['idleBoundary']
+            or len({e['session'] for e in events}) != 3 or digest(third['request']) != digest(original)):
+        raise ValueError('m3_sample_entries_changed')
+    return _prearm_failure(rows, resolutions, proof, **third, powered=True)
+
+
 def _prearm_failure(rows, resolutions, proof, prior, request, events_raw, post, *, powered):
     from hashlib import sha256
     from learning.action_execution import finite

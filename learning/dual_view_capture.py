@@ -449,12 +449,16 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
             sample_idle_after=None):
     idle = None
+    current_view = plan.get('sampleCurrentView', False)
+    if type(current_view) is not bool or (current_view and (
+            sample_idle_after is None or 'sampleRegistration' in plan)):
+        raise ValueError('invalid_m3_current_view')
     if sample_idle_after is not None:
         from learning.action_execution import M3_SAMPLE_PROFILE
         from learning.m3_sample_vision import IdleReference
         if measure_m3 is not True or plan.get('controllerProfile') != M3_SAMPLE_PROFILE:
             raise ValueError('invalid_m3_observation_mode')
-        idle = IdleReference(session, plan['controllerBootId'], sample_idle_after)
+        idle = IdleReference(session, plan['controllerBootId'], sample_idle_after, current_view=current_view)
     if measure_m3:
         from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, M3_SAMPLE_PROFILE,
                                                 M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)

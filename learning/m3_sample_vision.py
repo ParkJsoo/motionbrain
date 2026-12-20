@@ -1,7 +1,7 @@
 """열린 빈 집게의 독립 M3 하강 관측. 출력 허용과 명령 귀속은 호출부에서 검사한다.
 
 연속 두 촬영의 정지 영상 15쌍에서 턱은 모두 (771, 601)에 검출됐다.
-이전 정지 영상은 배율·회전 정합에만 쓰고 제출 직전의 추적 기준은 현재 촬영에서 고른다.
+현재 구도 모드는 첫 IDLE 원본과 첫 네 쌍으로만 배경과 시작 자세를 고정한다.
 아래가 +Y다. 이 화면의 변화로 관절각·깊이·접촉·제동거리를 판정하지 않는다.
 """
 from math import hypot, isfinite
@@ -25,12 +25,42 @@ _POSE = dict(sideX=771, sideY=601, span=67.2, markX=802.85, markY=603.75)
 _OFFSET = (-83, 5)
 _AX, _AY = 1584., 735.75
 _SIDE = ('sideX', 'sideY', 'span', 'markX', 'markY', 'anchorX', 'anchorY', 'mappedX', 'mappedY')
+_LANDMARKS = ('sideX', 'sideY', 'markX', 'markY')
+
+
+def _current_centers(ref, sample):
+    from learning.m3_sample_registration import check_layout
+    _require(set(ref) == {'session', 'boot', 'pairsSha256', 'firstFrameId', 'firstGraySha256',
+                          'anchorX', 'anchorY', 'span', *_LANDMARKS}
+             and all(isinstance(ref[k], str) and ref[k] for k in ('session', 'boot', 'firstFrameId'))
+             and all(isinstance(ref[k], str) and len(ref[k]) == 64 for k in ('pairsSha256', 'firstGraySha256'))
+             and all(type(ref[k]) in (int, float) and 0 < ref[k] < 1920
+                     for k in (*_LANDMARKS, 'anchorX', 'anchorY'))
+             and type(ref['span']) is int and ref['span'] in (67, 68, 69)
+             and 'sourceSide' not in sample, 'm3_sample_current_reference')
+    check_layout(dict(_POSE, anchorX=_AX, anchorY=_AY), ref)
+    # 시작 전에 움직인 집게를 카메라 변화로 받아들이지 않도록 기존 자세 창도 독립 유지한다.
+    if sample['sideMode'] == START:
+        _require(all(abs(sample[k]-_POSE[k]) <= 1 for k in _LANDMARKS),
+                 'm3_sample_start_pose_changed')
+    bg = sample.get('background')
+    _require(isinstance(bg, dict) and bg.get('firstGraySha256') == ref['firstGraySha256']
+             and type(bg.get('cornerDrift')) in (float, int) and 0 <= bg['cornerDrift'] < .5
+             and type(bg.get('tracked')) is int and type(bg.get('candidates')) is int
+             and max(100, .4*bg['candidates']) <= bg['tracked'] <= bg['candidates'] <= 800
+             and isinstance(bg.get('quadrants'), list) and len(bg['quadrants']) == 4
+             and all(type(n) is int and n >= 10 for n in bg['quadrants'])
+             and .9*bg['tracked'] <= sum(bg['quadrants']) <= bg['tracked'], 'm3_sample_background')
+    return ref['anchorX'], ref['anchorY'], {key: ref[key] for key in _POSE}
 
 
 def _centers(sample):
+    ref = sample.get('idleReference')
+    if isinstance(ref, dict) and 'firstFrameId' in ref:
+        return _current_centers(ref, sample)
+    _require('background' not in sample, 'm3_sample_current_reference')
     if 'idleReference' not in sample:
         return _AX, _AY, _POSE
-    ref = sample['idleReference']
     _require(isinstance(ref, dict) and set(ref) == {'session', 'boot', 'pairsSha256', 'x', 'y', 'span'}
              and all(isinstance(ref[k], str) and ref[k] for k in ('session', 'boot', 'pairsSha256'))
              and len(ref['pairsSha256']) == 64
@@ -131,7 +161,7 @@ def measure(side, near, view_id, *, anchor=None, idle=None, source=None):
     sample = _observation(side, near, view_id, source)
     if idle is not None:
         _require(type(idle) is IdleReference, 'm3_sample_idle_reference')
-        sample['idleReference'] = idle.match(side)
+        sample['idleReference'] = idle.match(side, sample)
     if anchor is not None:
         _require(type(anchor) is FixedAnchor, 'm3_sample_anchor_required')
         sample['sideMode'] = REGISTERED
@@ -149,6 +179,8 @@ def _stable(samples, mode):
     middle = dict(sideMode=mode, pairCount=len(samples))
     if 'idleReference' in samples[0]:
         middle['idleReference'] = dict(samples[0]['idleReference'])
+    if 'background' in samples[0]:
+        middle['background'] = max((s['background'] for s in samples), key=lambda b: b['cornerDrift']).copy()
     if 'sourceSide' in samples[0]:
         middle['sourceSide'] = dict(registrationSha256=samples[0]['sourceSide']['registrationSha256'])
         for key in _SIDE:
@@ -190,15 +222,21 @@ def _ordered_idle(pairs, session, boundary):
         previous = pair
 
 
-def _fit(pairs, session, boot, boundary):
+def _fit(pairs, session, boot, boundary, *, current_view=False):
     from learning.action_journal import digest
     _require(len(pairs) == 4, 'm3_sample_idle_four_required')
     _ordered_idle(pairs, session, boundary)
     def center(key):
         return float(median(p['features'][key] for p in pairs))
     # 간격의 시작 허용 창만 픽셀 격자에 맞춘다. 원본 간격과 변위 계산은 반올림하지 않는다.
-    ref = dict(session=session, boot=boot, pairsSha256=digest(pairs),
-               x=center('anchorX'), y=center('anchorY'), span=round(center('span')))
+    ref = dict(session=session, boot=boot, pairsSha256=digest(pairs), span=round(center('span')))
+    if current_view:
+        first = pairs[0]['features'].get('background')
+        _require(isinstance(first, dict) and 'firstGraySha256' in first, 'm3_sample_background')
+        ref.update(firstFrameId=pairs[0]['frameId'], firstGraySha256=first['firstGraySha256'])
+        ref.update({k: center(k) for k in (*_LANDMARKS, 'anchorX', 'anchorY')})
+    else:
+        ref.update(x=center('anchorX'), y=center('anchorY'))
     samples = [dict(p['features'], idleReference=ref) for p in pairs]
     baseline(samples)
     return ref, samples
@@ -207,13 +245,15 @@ def _fit(pairs, session, boot, boundary):
 class IdleReference(_Patch):
     """전원 연결 뒤 IDLE 네 쌍만 사용한다. 첫 장의 무늬와 완성된 기준은 바꾸지 않는다."""
 
-    def __init__(self, session, boot, boundary):
+    def __init__(self, session, boot, boundary, *, current_view=False):
         _require(all(isinstance(s, str) and s for s in (session, boot))
                  and type(boundary) in (float, int) and isfinite(boundary) and boundary > 0,
                  'm3_sample_idle_boundary')
         self.session, self.boot, self.boundary = session, boot, boundary
         self.pairs = []
         self._ref = None
+        self.current_view = current_view
+        self._background = None
 
     @property
     def ready(self):
@@ -225,25 +265,32 @@ class IdleReference(_Patch):
         zone = _anchor_region(side, anchor_offset=_OFFSET)
         if not self.pairs:
             self.template = zone[9:-9, 9:-9].copy()
+            if self.current_view:
+                from learning.m3_sample_registration import CurrentBackground
+                self._background = CurrentBackground(side)
+        if self.current_view:
+            features['background'] = self._background.check(side)
         score, margin = self._match(zone)
         self.pairs.append(dict(pair, decidedAt=clock(), features=features, idleScore=score, idleMargin=margin,
                                controlEligible=False, trainingEligible=False))
         _ordered_idle(self.pairs, self.session, self.boundary)
         if len(self.pairs) == 4:
-            self._ref, _ = _fit(self.pairs, self.session, self.boot, self.boundary)
+            self._ref, _ = _fit(self.pairs, self.session, self.boot, self.boundary, current_view=self.current_view)
 
-    def match(self, side):
+    def match(self, side, sample):
         _require(self.ready, 'm3_sample_idle_four_required')
         self._match(_anchor_region(side, anchor_offset=_OFFSET))
+        if self.current_view:
+            sample['background'] = self._background.check(side)
         return self._ref.copy()
 
 
-def verify_idle_entry(calibration, entry, session, boot, boundary):
+def verify_idle_entry(calibration, entry, session, boot, boundary, *, current_view=False):
     """ARM 전에 별도 네 쌍과 첫 네 쌍의 신선도·독립성·정지 자세를 함께 대조한다."""
     _require(len(entry) == 4 and all(p.get('controlEligible') is False
              and p.get('trainingEligible') is False and .99 <= p['idleScore'] <= 1
              and .01 <= p['idleMargin'] <= 2 for p in calibration), 'm3_sample_idle_evidence')
-    ref, fitted = _fit(calibration, session, boot, boundary)
+    ref, fitted = _fit(calibration, session, boot, boundary, current_view=current_view)
     _ordered_idle(calibration + entry, session, boundary)
     baseline(fitted + [p['features'] for p in entry])
     return ref

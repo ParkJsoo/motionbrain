@@ -1,4 +1,5 @@
-"""M3 단발 하강의 외부 영상 정합. 현재 세션의 첫 IDLE 영상에서만 변환을 구한다."""
+"""M3 단발 하강의 외부 영상 정합과 현재 세션 내 배경 변화 검사."""
+import hashlib
 from math import atan2, degrees, hypot
 from pathlib import Path
 
@@ -63,6 +64,38 @@ def _consensus(matrices):
         _require(np.linalg.norm(_check_matrix(other)-shift, axis=1).max() < .5,
                  'm3_registration_disagreement')
     return matrix
+
+
+class CurrentBackground:
+    """첫 IDLE 원본을 고정한다. 이후 추정한 배경 이동은 거부에만 쓴다."""
+
+    def __init__(self, image):
+        self.gray = _gray(image)
+        self.points = _points(self.gray)
+        self.sha = hashlib.sha256(self.gray).hexdigest()
+
+    def check(self, image):
+        try:
+            matrix, stats = _estimate(self.gray, self.points, _gray(image))
+        except cv2.error as exc:
+            raise ValueError('m3_registration_failed') from exc
+        drift = float(np.linalg.norm(_check_matrix(matrix), axis=1).max())
+        _require(drift < .5, 'm3_registration_drift')
+        return dict(stats, firstGraySha256=self.sha, cornerDrift=drift)
+
+
+def check_layout(expected, observed):
+    """시작 구도 확인용 두 표식의 상대 위치 검사. 관측 픽셀에 변환을 적용하지 않는다."""
+    def point(p, name):
+        return complex(p[name+'X'], p[name+'Y'])
+    mark = point(expected, 'mark')
+    current = point(observed, 'mark')
+    ratio = (point(observed, 'anchor')-current)/(point(expected, 'anchor')-mark)
+    shift = current-ratio*mark
+    _check_matrix(np.array([[ratio.real, -ratio.imag, shift.real],
+                            [ratio.imag, ratio.real, shift.imag]]))
+    residual = point(observed, 'side')-(ratio*point(expected, 'side')+shift)
+    _require(max(abs(residual.real), abs(residual.imag)) <= 1, 'm3_sample_start_pose_changed')
 
 
 class Registration(FixedAnchor):
