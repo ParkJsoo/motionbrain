@@ -11,8 +11,10 @@ import urllib.parse
 import urllib.request
 from contextlib import nullcontext
 
-from learning.action_execution import (AUTO_M4_PREFIX, M3_WINDOW_PROFILE, canonical_request, finite,
-                                       m3_window_request, output_snapshot_cursor, SEQUENCE_PROFILE, sequence_approach, wrist_setup)
+from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PREFIX, M3_OUTPUT_PROFILE,
+                                       M3_WINDOW_PROFILE, SEQUENCE_PROFILE, canonical_request, finite,
+                                       m3_output_initial_off, m3_window_request, output_snapshot_cursor,
+                                       sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
 
@@ -53,6 +55,7 @@ class BoundedActionHTTP:
 
     def _preflight(self, request):
         self._prepared = None
+        self.m3_preflight_status = None
         self.m4_preflight_evidence = None
         r = canonical_request(request)
         if not self.writes_enabled:
@@ -65,6 +68,13 @@ class BoundedActionHTTP:
         capability = self.reader.capability()
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
+        measurement = r['commandId'].startswith(M3_OUTPUT_PREFIX)
+        if measurement or capability.get('profile') == M3_OUTPUT_PROFILE:
+            if (not measurement or self.required_profile != M3_OUTPUT_PROFILE or not self.allow_rolled_history
+                    or capability.get('recordCount') != 0 or capability.get('recordCapacity') != 1
+                    or capability.get('stopOverrun') is not False or type(capability.get('m3CutoffMs')) is not int
+                    or capability['m3CutoffMs'] != M3_OUTPUT_CUTOFF_MS):
+                raise DeviceReadError('m3_output_profile_mismatch')
         if r['commandId'].startswith(AUTO_M4_PREFIX) and (
                 capability.get('profile') not in ('dual_view_timer_v1', SEQUENCE_PROFILE)
                 or capability.get('shoulderSpeedBinding') is not True):
@@ -125,6 +135,13 @@ class BoundedActionHTTP:
                     or not m4["softMinDeg"] <= r["targetDegrees"] <= m4["softMaxDeg"]):
                 raise DeviceReadError("m4_state_unverified")
         output = self.reader.outputs()
+        if measurement:
+            try:
+                m3_output_initial_off(output, r['bootId'])
+                if len(output['entries']) != 5:
+                    raise ValueError('m3_output_already_used')
+            except ValueError as exc:
+                raise DeviceReadError('m3_output_requires_fresh_boot') from exc
         if self.allow_rolled_history:
             cursor = output_snapshot_cursor(output)
             receipt, _ = self.transport.get("controller", "/collection_status")
@@ -132,6 +149,13 @@ class BoundedActionHTTP:
                 self.m4_preflight_evidence['collectionStatusReceipt'] = copy.deepcopy(receipt)
             collection = _object(receipt)
             self.verify_off_cursor(collection, r["bootId"], cursor, state="ARMED")
+            if measurement:
+                from learning.m3_maintenance import _idle
+                try:
+                    _idle(collection, r['bootId'], cursor, state='ARMED')
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise DeviceReadError('m3_preflight_status_unverified') from exc
+                self.m3_preflight_status = copy.deepcopy(collection)
             if compact_m4:
                 current = collection.get('shoulderAngle', {})
                 # The later, already-required OFF snapshot supplies the current

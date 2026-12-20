@@ -259,6 +259,7 @@ static void m2Pilot() {
 }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "m3_window_cases.h"
+#include "m3_output_cases.h"
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 #include "dual_view_sequence_cases.h"
 #endif
@@ -338,6 +339,7 @@ int main(int argc, char** argv) {
   else {
     assert(BoundedActions::enabled());
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+    if (!strncmp(argv[1], "output-", 7)) { m3OutputCase(argv[1]+7); return 0; }
 #if MOTIONBRAIN_WRIST_FINISH_PROBE
     if (!strncmp(argv[1], "trace-", 6)) { wristTraceCase(argv[1]+6); return 0; }
 #endif

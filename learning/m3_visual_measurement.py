@@ -1,0 +1,184 @@
+"""빈 집게의 감독 M3 하강 계측. 각 카메라 원본 픽셀 단위이며 아래가 +Y다.
+
+12/20 정지 영상 231쌍에서 측면 끝은 x 828~829, y 553.5~554,
+전완 표식 간격 67.5~69, 근접 열린 끝 간격 132.3~133.2였다.
+이 범위는 같은 구도에서의 반복성만 나타낸다. 아래의 이동 중 보류 기준은
+추적을 잃을 때의 보수적 판단이며 각도·제동거리·깊이·경로 여유를 보증하지 않는다.
+호출부가 원시각, 프레임 중복, 명령 귀속과 취소를 관리한다.
+"""
+from math import hypot
+from statistics import median
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from learning.near_gripper_tip_observer import _tip, observer_policy
+from learning.open_side_approach import (LEGACY_SIDE_VIEW, _forearm_region, _has_distal_mark,
+                                         _paired_marker_tip)
+
+
+_MODE = 'paired_markers_with_distal_yellow'
+_FIELDS = ('sideX', 'sideY', 'span', 'markX', 'markY', 'anchorX', 'anchorY',
+           'leftX', 'leftY', 'rightX', 'rightY', 'gap')
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def _yellow(patch):
+    mask = cv2.inRange(patch, (15, 55, 60), (40, 255, 255))
+    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
+    points = []
+    for (x, y, w, h, area), center in zip(stats[1:], centers[1:]):
+        if area < 120:
+            continue
+        _require(12 <= w <= 32 and 12 <= h <= 30 and 160 <= area <= 430 and
+                 0 < x and x+w < mask.shape[1] and 0 < y and y+h < mask.shape[0],
+                 'm3_yellow_patch_clipped_or_changed')
+        points.append(center)
+    _require(len(points) == 1, 'm3_yellow_patch_missing_or_ambiguous')
+    return points[0]
+
+
+def _side(rgb):
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    region = _forearm_region(hsv)
+    _require(region is not None, 'm3_forearm_pair_missing')
+    x, y = _paired_marker_tip(rgb, *region)
+    # 측면 턱과 연결된 검은 윤곽 안에 자체 노란 표식도 남아 있어야 한다.
+    top, left = round(y)-35, x-4
+    _require(0 <= left <= 1920-56 and 0 <= top <= 1080-71, 'm3_jaw_clipped')
+    patch = hsv[top:top+71, left:left+56]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch[:, :, 2] < 90))
+    jaws = [i for i, (bx, _, w, _, area) in enumerate(stats[1:], 1)
+            if bx == 4 and w >= 45 and area >= 500]
+    _require(len(jaws) == 1, 'm3_distal_contour_missing')
+    jaw = labels == jaws[0]
+    _require(np.count_nonzero(jaw[:, 4:9]) >= 20 and
+             _has_distal_mark(patch, jaw, 4, 35, width=48), 'm3_distal_mark_hidden')
+    mx, my = _yellow(patch)
+    # 화면 우측에 고정된 별도 노란 성분. 가림이나 이동 시 보정으로 계속하지 않는다.
+    ax, ay = _yellow(hsv[690:765, 1635:1690])
+    return dict(sideX=float(x), sideY=float(y), span=float(region[2]),
+                markX=float(mx+left), markY=float(my+top),
+                anchorX=float(ax+1635), anchorY=float(ay+690))
+
+
+def _near(rgb):
+    policy = observer_policy()
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    points = []
+    for key in ('leftRoi', 'rightRoi'):
+        finger = _tip(hsv, policy[key], policy)
+        _require(1450 <= finger['area'] <= 2300 and 32 <= finger['bbox'][2] <= 50
+                 and 65 <= finger['bottomPixels'] <= 145, 'm3_finger_profile_changed')
+        points.append(finger['point'])
+    (lx, ly), (rx, ry) = points
+    return dict(leftX=lx, leftY=ly, rightX=rx, rightY=ry, gap=rx-lx)
+
+
+def _validate(sample):
+    _require(isinstance(sample, dict) and sample.get('sideMode') == _MODE and all(
+        type(sample.get(k)) in (float, int) and 0 < sample[k] < 1920 for k in _FIELDS),
+        'm3_measurement_missing')
+    _require(125 <= sample['gap'] <= 141 and
+             abs(sample['rightX']-sample['leftX']-sample['gap']) < .001 and
+             abs(sample['leftY']-sample['rightY']) <= 6 and
+             all(abs(sample[k]-center) <= 6 for k, center in
+                 (('leftX', 90), ('leftY', 111), ('rightX', 222), ('rightY', 109))),
+             'm3_open_fingers_changed')
+    _require(sample['sideY'] < 1080 and abs(sample['anchorX']-1660) <= 6
+             and abs(sample['anchorY']-729) <= 4
+             and 55 <= sample['span'] <= 85 and sample['markX'] > sample['sideX']
+             and abs(sample['markY']-sample['sideY']) <= 22
+             and 25 <= hypot(sample['markX']-sample['sideX'],
+                             sample['markY']-sample['sideY']) <= 36, 'm3_marker_changed')
+
+
+def measure(side, near, view_id):
+    """동일 쌍의 측면 가시 끝과 근접 개구를 읽는다. 물체 검출·모델 판단은 없다."""
+    _require(view_id == LEGACY_SIDE_VIEW and all(
+        isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
+        for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_view_changed')
+    sample = dict(sideMode=_MODE, **_side(np.asarray(side)), **_near(np.asarray(near)))
+    _validate(sample)
+    return sample
+
+
+def _start(sample):
+    _validate(sample)
+    _require(abs(sample['sideX']-829) <= 4 and abs(sample['sideY']-554) <= 4
+             and abs(sample['span']-68) <= 4, 'm3_start_pose_changed')
+
+
+def _stable(samples):
+    _require(isinstance(samples, (list, tuple)) and len(samples) >= 3, 'm3_three_pairs_required')
+    for sample in samples:
+        _validate(sample)
+    middle = dict(sideMode=_MODE, pairCount=len(samples))
+    for key in _FIELDS:
+        values = [s[key] for s in samples]
+        spread = max(values)-min(values)
+        _require(spread <= (4 if key == 'anchorX' else 2), 'm3_scene_unstable')
+        middle[key] = float(median(values))
+        if key in ('sideX', 'sideY', 'gap'):
+            middle[key+'Spread'] = spread
+    middle['gap'] = middle['rightX'] - middle['leftX']
+    _validate(middle)
+    return middle
+
+
+def baseline(samples):
+    """출력 OFF 이후 수집한 현재 화면의 시작 기준. 투영점이 이동했으면 보류한다."""
+    reference = _stable(samples)
+    for sample in samples:
+        _start(sample)
+    return reference
+
+
+def _displacement(reference, sample):
+    _start(reference)
+    _require(type(reference.get('pairCount')) is int and reference['pairCount'] >= 3,
+             'm3_baseline_required')
+    _validate(sample)
+    dx, dy, gap, ax, ay, marker = (sample[k]-reference[k] for k in
+                                 ('sideX', 'sideY', 'gap', 'anchorX', 'anchorY', 'markY'))
+    _require(abs(ax) <= 4 and abs(ay) <= 2, 'm3_anchor_drift')
+    _require(abs(gap) <= 4 and all(abs(sample[k]-reference[k]) <= 4
+             for k in ('leftX', 'leftY', 'rightX', 'rightY')), 'm3_fingers_shifted')
+    _require(abs(sample['span']-reference['span']) <= 8, 'm3_forearm_scale_changed')
+    _require(dy > -4 and marker > -4, 'm3_reverse_motion')
+    span = reference['span']
+    _require(abs(dx) < span and dy < 2*span, 'm3_tracking_range_exceeded')
+    return dict(sample, deltaX=dx, deltaY=dy, gapDelta=gap, anchorDeltaX=ax, anchorDeltaY=ay,
+                relativeDeltaY=dy-ay, markDeltaY=marker)
+
+
+def check_motion(reference, sample, previous=None):
+    """진행 중 매 쌍 검사. 직전 반환값을 previous로 유지하면 누적 역전도 감시한다."""
+    result = _displacement(reference, sample)
+    last = reference if previous is None else previous
+    _validate(last)
+    peak = last.get('peakY', last['sideY'])
+    _require(type(peak) in (float, int) and last['sideY'] <= peak < 1080,
+             'm3_previous_peak_invalid')
+    _require(sample['sideY'] > peak-4, 'm3_reverse_motion')
+    # 두 쌍 사이의 이동은 전완 표식 한 간격 미만, 누적 하강은 두 간격 미만만 추적.
+    _require(hypot(sample['sideX']-last['sideX'], sample['sideY']-last['sideY']) < reference['span'],
+             'm3_tracking_jump')
+    return dict(result, peakY=max(peak, sample['sideY']))
+
+
+def summarize(reference, samples):
+    """새 OFF 이후의 안정된 관측. 이동 중 연속성·정지 시각 자체를 증명하지 않는다."""
+    end = _stable(samples)
+    # 시작에서 종료까지는 여러 쌍이 지난다. 매 쌍 점프 검사는 진행 중에 별도로 한다.
+    for sample in samples:
+        _displacement(reference, sample)
+    report = _displacement(reference, end)
+    moved = min(report['deltaY'], report['relativeDeltaY'],
+                report['markDeltaY']-report['anchorDeltaY']) >= 4
+    return dict(report, motion='down' if moved else 'unresolved')

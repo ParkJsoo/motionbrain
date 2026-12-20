@@ -38,6 +38,12 @@ If the last of ten ramp steps is missing in a sequential approach, the controlle
 
 The [journal tool](tools/manage_action_journal.py) provides a read-only `inspect-m3` check for this case. Supply the preserved evidence and its digest with `--before` and `--before-sha256`. After authorized maintenance, include both `--after-controller-url` and `--output-dir` to verify the dedicated profile, zero commands and initial five-axis stop on a new boot. The check leaves the unknown history and motion block intact. Never erase the journal or treat a restart alone as resolution.
 
+### Single M3 output measurement
+
+The dedicated `esp32dev_m3_output_measurement` build accepts one M3 descent on a fresh boot. It targets +178/255, cuts M3 at 1,100 ms and checks all five outputs by 1,200 ms. In [virtual-clock tests](tests/test_m3_output_native.py), a delayed ramp peaking at +160 or a cutoff just 1 ms late left the outcome unknown. Driver records alone cannot establish terminal voltage or motion.
+
+The [supervised measurement](learning/m3_trial.py) checks maintenance evidence from the same controller and the initial stop history while preserving the original unknown outcome. Ordinary autonomous execution and training on the trial stay blocked. Confirm the gripper is open and empty and the full path is clear on site. Track the gripper tip and a stationary marker in the external view alongside the finger opening in the close view. Compare pixel positions before motion and after stopping. Loss of tracking or detected reversal triggers a cancellation request without a retry.
+
 ### Output and deadlines for autonomous dual-view approach
 
 Ordinary autonomous dual-view approach uses the [supervised collection limits](learning/attended_collection_profile.py) for both directions of all five axes. Plan for 60–100% of 255, normally preferring 70–100%, with a deadline of 1,000–1,500 ms. Output ramps up and may stop early on target arrival, cancellation or a safety stop. Never delay a stop to fill the time budget. Check actual output against driver writes and motion against observations before and after the action.

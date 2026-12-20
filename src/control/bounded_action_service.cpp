@@ -62,6 +62,11 @@ public:
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     const auto& log = motorControl.outputLog();
     if (!log.count() || !fiveOff(log.at(log.count()-1)->actionOrdinal)) return false;
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+    // Only the original five boot-time OFF writes may precede the measurement.
+    if (log.count() != 5 || log.dropped() || !fiveOff(0)) return false;
+    for (size_t i = 0; i < 5; ++i) if (log.at(i)->sequence != i + 1) return false;
+#endif
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     if (commandBus.hasPendingControlCommand()) return false;
@@ -129,7 +134,12 @@ public:
   bool windowOutputVerified(const bounded::Request& request, uint32_t startMs) const override {
     const auto& log = motorControl.outputLog();
     const auto cutoff = bounded::sequenceCutoff(request);
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+    const size_t ramp = 18;
+    if (log.dropped() || log.count() != 5 + ramp + 6 || cutoff != bounded::M3_CUTOFF_MS) return false;
+#else
     const size_t ramp = bounded::wristSetup(request) ? 12 : 10;
+#endif
     const size_t count = ramp + 6;
     if (log.count() < count) return false;
     const uint8_t stops[] = {request.motor, 1, 2, 3, 4, 5};
@@ -137,6 +147,10 @@ public:
     for (size_t i = 0; i < count; ++i) {
       const auto& e = *log.at(log.count()-count+i);
       const uint32_t offset = e.atMs - startMs;
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+      // Only the five follow-up writes may consume the stop reserve.
+      if (i == ramp && offset != cutoff) return false;
+#endif
       if (e.actionOrdinal != owner->activeOrdinal() || e.sequence != startCursor+1+i || offset < previous) return false;
       if (i < ramp) {
         const int expected = i+1 == ramp ? request.pwm : 10 * (i+1);
@@ -177,13 +191,21 @@ void clearFinishedContext() {
 
 namespace BoundedActions {
 bool beforeLegacyCommand(CommandType type) {
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  if (type == CommandType::ARM && !active())
+    return enabled() && core && !core->registry().count() &&
+           systemState.getState() == SystemState::IDLE && port.idle();
+#else
   if (!active()) return true;
+#endif
   switch (type) {
     case CommandType::LIGHT_ON:
     case CommandType::LIGHT_OFF:
     case CommandType::LIGHT_TOGGLE:
     case CommandType::ROUTINE_DRY_RUN:
+#if !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
     case CommandType::SEQUENCE_ADD:
+#endif
       return true;
     case CommandType::STOP:
     case CommandType::DISARM:
@@ -202,7 +224,11 @@ bool beforeLegacyCommand(CommandType type) {
       return true; // Unknown must never block the existing emergency stop path.
     default:
       cancel(bounded::Reason::OperatorOverride);
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+      return false;
+#else
       return !active();
+#endif
   }
 }
 void init() {
@@ -346,7 +372,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  json += "m3_output_measurement_v1";
+#elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   json += "dual_view_sequence_v1";
 #elif MOTIONBRAIN_M3_STOP_WINDOW
   json += "m3_stop_window_v1";
@@ -362,7 +390,7 @@ void appendStatusJson(String& json) {
   json += MOTIONBRAIN_M2_VISUAL_PILOT ? "m2_up_pwm180_ms1500" : "general";
 #endif
   json += "\"";
-#if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_DUAL_VIEW_TIMER && !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += ",\"shoulderSpeedBinding\":true";
 #endif
   json += ",\"bootId\":\"";
@@ -372,11 +400,16 @@ void appendStatusJson(String& json) {
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  json += ",\"m3CutoffMs\":";
+  json += bounded::M3_CUTOFF_MS;
+#else
   json += ",\"wristSetupWindow\":true,\"shoulderCalibrationCutoffMs\":1850";
+#endif
   json += ",\"stopOverrun\":";
   json += core && core->stopOverrun() ? "true" : "false";
 #endif
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += ",\"recordCapacity\":1,\"clockDomain\":\"controller_boot_millis\"}";
 #else
   json += ",\"recordCapacity\":32,\"clockDomain\":\"controller_boot_millis\"}";

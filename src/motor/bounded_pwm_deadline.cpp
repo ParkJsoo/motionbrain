@@ -2,6 +2,9 @@
 // reconciliation and output journal publication stay on the main loop.
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "motor_driver.h"
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#include "control/bounded_action_executor.h"
+#endif
 #include "control/wrist_stage_trace.h"
 #include "control/m4_motion_trace.h"
 #include <esp_timer.h>
@@ -134,7 +137,13 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
   expireLocked();
 #endif
   publishBoundedCutoff();
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&
+    guard.duration == bounded::M3_CUTOFF_MS && !guard.expired && actionOrdinal_ == 1 &&
+    speed > 0 && speed <= bounded::M3_MEASUREMENT_PWM);
+#else
   const bool allowed = !speed || !guard.motor || (motor == guard.motor && !guard.expired);
+#endif
   if (allowed) {
     ledcWrite(PWM_CHANNELS[motor-1], static_cast<uint8_t>(speed < 0 ? -speed : speed));
 #if MOTIONBRAIN_WRIST_STAGE_TRACE

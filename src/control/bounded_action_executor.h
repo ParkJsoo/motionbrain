@@ -5,7 +5,14 @@
 
 namespace bounded {
 
-#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE || !MOTIONBRAIN_DUAL_VIEW_TIMER || !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || MOTIONBRAIN_ENABLE_M4_GOAL_GUARD || MOTIONBRAIN_M4_MOTION_TRACE
+#error "M3 output measurement requires the exclusive dual-view timer and sequence stop checks"
+#endif
+constexpr int16_t M3_MEASUREMENT_PWM = 178;
+constexpr uint32_t M3_CUTOFF_MS = 1100;
+constexpr uint32_t M3_DEADLINE_MS = 1200;
+#elif MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 constexpr uint32_t M3_CUTOFF_MS = 540;
 constexpr uint32_t M3_DEADLINE_MS = 550;
 #endif
@@ -17,7 +24,12 @@ inline bool wristSetup(const Request& r) {
   return !strncmp(r.commandId, "seq-m2-", 7);
 }
 inline bool sequenceApproach(const Request& r) {
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  return r.kind == Kind::Pulse && r.motor == 3 && r.pwm == M3_MEASUREMENT_PWM &&
+         r.durationMs == M3_DEADLINE_MS;
+#else
   return r.kind == Kind::Pulse && r.motor == 3 && r.pwm == 95 && r.durationMs == M3_DEADLINE_MS;
+#endif
 }
 // 무하중 2초 계측만 종료 처리에 150ms를 남긴다. 목표 도달로 간주하지 않는다.
 inline uint32_t shoulderCalibrationCutoff(const Request& r) {

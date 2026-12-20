@@ -1,0 +1,121 @@
+"""M3 단발 감독 계측. 영상은 동작을 보류하거나 취소할 수 있다."""
+import time
+from learning.action_execution import finite
+from learning.dual_view_capture import _send_context
+from learning.dual_view_policy import usable
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def earliest(pair):
+    return min(pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+
+
+def validate_pair(pair, boundary, now, session, previous=None, cid=None, ack=None):
+    require(isinstance(pair, dict) and not pair.get('fault') and pair['session'] == session
+            and pair['action'] == 'observe' and pair['reason'] == 'supervised_m3'
+            and pair['activeCommandId'] == cid and pair['activeAcknowledgedAt'] == ack
+            and finite(pair['decidedAt']) and pair['decidedAt'] <= now
+            and usable(pair, boundary, pair['decidedAt'], .69, .69)
+            and usable(pair, boundary, now, .69, .69), 'm3_pair_invalid')
+    for key, stamp in (('frameId', 'extClock'), ('nearFrameId', 'nearClock')):
+        require(isinstance(pair[key], str) and pair[key] and (previous is None or (
+            previous[key] != pair[key] and previous[stamp]['sourceLatest'] < pair[stamp]['sourceEarliest'])),
+            'm3_frame_reused_or_reordered')
+
+
+def stable_samples(latest, session, boundary, count=4, *, clock=time.monotonic, sleep=time.sleep):
+    samples = []
+    until = clock()+6
+    while clock() < until:
+        pair = latest()
+        if pair:
+            require(not pair.get('fault'), 'm3_camera_unavailable')
+            if earliest(pair) > boundary and (not samples or pair['frameId'] != samples[-1]['frameId']):
+                validate_pair(pair, boundary, clock(), session, samples[-1] if samples else None)
+                samples.append(pair)
+                if len(samples) == count:
+                    return samples
+        sleep(.01)
+    raise ValueError('m3_stable_samples_missing')
+
+
+class MeasurementFeedback:
+    def __init__(self, request, session, latest, mailbox, gate, boundary, reference,
+                 *, clock=time.monotonic, sleep=time.sleep):
+        self.request, self.session = request, session
+        self.latest, self.mailbox, self.gate = latest, mailbox, gate
+        self.boundary, self.reference = boundary, reference
+        self.clock, self.sleep = clock, sleep
+        self.ack = self.deadline = self.last = None
+        self.trace = []
+        self.abort = None
+
+    def guard(self, request):
+        from learning.m3_visual_measurement import baseline, check_motion
+        require(self.request == request and self.last is None, 'm3_dispatch_changed')
+        self.gate.request_pause()
+        until = self.clock()+.69
+        while not self.gate.paused.is_set():
+            require(self.clock() < until, 'm3_pause_timeout')
+            self.sleep(.002)
+        pair = self.latest()
+        validate_pair(pair, self.boundary, self.clock(), self.session)
+        previous = pair['previousPair']
+        validate_pair(previous, self.boundary, self.clock(), self.session)
+        validate_pair(pair, self.boundary, self.clock(), self.session, previous)
+        baseline([self.reference, previous['features'], pair['features']])
+        check_motion(self.reference, pair['features'], previous['features'])
+        self.last = pair
+        self.deadline = earliest(pair)+.69
+        self.verify_dispatch(request)
+
+    def expiry(self):
+        return self.deadline
+
+    def verify_dispatch(self, request):
+        require(self.request == request and self.last and self.ack is None and not self.abort
+                and self.gate.paused.is_set() and self.latest() == self.last, 'm3_dispatch_changed')
+        now = self.clock()
+        require(self.deadline-now >= .4 and usable(self.last['previousPair'], self.boundary, now, .69, .69),
+                'm3_dispatch_reserve_missing')
+
+    def __call__(self, request, ack):
+        from learning.m3_visual_measurement import check_motion
+        try:
+            now = self.clock()
+            require(self.request == request and self.last and not self.abort
+                    and finite(ack) and ack <= now < self.deadline, 'm3_feedback_expired')
+            cid = request['commandId']
+            if self.ack is None:
+                require(self.gate.paused.is_set() and self.last['decidedAt'] <= ack, 'm3_ack_unaligned')
+                self.ack = ack
+                _send_context(self.mailbox, dict(session=self.session, boot=request['bootId'],
+                    commandId=cid, supervisedMotor=3, after=ack, reference=self.reference,
+                    last=self.last['features'], firstPairDeadline=self.deadline))
+                self.gate.resume()
+            require(self.ack == ack, 'm3_ack_changed')
+            current = self.latest()
+            require(current and not current.get('fault'), 'm3_camera_lost')
+            if current['frameId'] != self.last['frameId']:
+                validate_pair(current, ack, self.clock(), self.session, self.last, cid, ack)
+                previous = self.trace[-1]['delta'] if self.trace else self.last['features']
+                delta = check_motion(self.reference, current['features'], previous)
+                require(self.clock() < self.deadline, 'm3_feedback_gap')
+                self.trace.append(dict(acceptedAt=self.clock(), pair=current, delta=delta))
+                self.last = current
+                self.deadline = earliest(current)+.69
+            else:
+                require(current == self.last, 'm3_frame_changed')
+            require(self.clock() < self.deadline, 'm3_feedback_expired')
+            return 'continue'
+        except Exception as exc:
+            self.abort = type(exc).__name__ + ' ' + str(exc)[:100]
+            return 'cancel'
+
+    def close(self):
+        _send_context(self.mailbox, None)
+        self.gate.resume()

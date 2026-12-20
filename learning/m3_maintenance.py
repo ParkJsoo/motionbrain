@@ -41,13 +41,13 @@ def _capability(first, last, boot, *, before):
     _require(digest(first) == digest(last), 'maintenance_capability_changed')
 
 
-def _idle(status, boot, cursor):
+def _idle(status, boot, cursor, *, state='IDLE'):
     from learning.action_port import BoundedActionHTTP
     from learning.device_adapter import DeviceReadError
     from learning.supervised_transport import SequencePort
 
     try:
-        BoundedActionHTTP.verify_off_cursor(status, boot, cursor, state='IDLE')
+        BoundedActionHTTP.verify_off_cursor(status, boot, cursor, state=state)
     except DeviceReadError as exc:
         raise ValueError('maintenance_off_unverified') from exc
     _expect(status['sensor'], 'maintenance_sensor_unverified', connected=True, imuOk=True,

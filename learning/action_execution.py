@@ -25,6 +25,11 @@ from learning.device_adapter import TransientDeviceReadError
 SCHEMA = "motionbrain.host_bounded_action.v1"
 FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDegrees", "percent"}
 AUTO_M4_PREFIX = 'auto-m4-'
+M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
+M3_OUTPUT_PREFIX = 'measure-m3-'
+M3_OUTPUT_CUTOFF_MS = 1100
+M3_OUTPUT_DEADLINE_MS = 1200
+M3_OUTPUT_PWM = 178
 
 
 def finite(value):
@@ -63,6 +68,12 @@ def canonical_request(request):
         match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])
         if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
             raise ValueError('invalid_autonomous_shoulder_id')
+    if r['commandId'].startswith(M3_OUTPUT_PREFIX) and (
+            r['commandId'] != M3_OUTPUT_PREFIX + r['bootId']
+            or (r['kind'], r['motor'], r['pwm'], r['durationMs']) !=
+               ('pulse', 3, M3_OUTPUT_PWM, M3_OUTPUT_DEADLINE_MS)
+            or math.copysign(1, r['targetDegrees']) < 0):
+        raise ValueError('invalid_m3_output_request')
     return r
 
 
@@ -138,6 +149,24 @@ def checked_record(record, request):
     wrist = wrist_setup(request)
     sequence = sequence_approach(request)
     bench = m3_window_request(request)
+    measurement = request['commandId'].startswith(M3_OUTPUT_PREFIX)
+    if measurement:
+        canonical_request(request)
+        if (record['ordinal'] != 1 or record['targetReached'] or record.get('taskSuccess') is not None
+                or record.get('visuallySettled') is not None):
+            raise ValueError('invalid_m3_output_record')
+        if record['state'] == 'running':
+            if (record['reason'] != 'none' or record['outputOff'] or record['endedAtMs']
+                    or record['overrunMs'] or record['elapsedMs'] >= M3_OUTPUT_CUTOFF_MS):
+                raise ValueError('invalid_m3_output_running')
+        elif record['state'] == 'outcome_unknown':
+            # Retain read-only evidence without converting an unknown to a terminal outcome.
+            if ((record['endedAtMs'] - record['startedAtMs']) % 2**32 != record['elapsedMs']
+                    or record['overrunMs'] != max(0, record['elapsedMs'] - M3_OUTPUT_DEADLINE_MS)
+                    or record['reason'] not in ('output_unconfirmed', 'm3_stop_window', 'deadline_exceeded',
+                                                'start_failed', 'safety_blocked', 'state_changed',
+                                                'operator_override', 'cancelled')):
+                raise ValueError('invalid_m3_output_unknown')
     if bench and record["ordinal"] != 1:
         raise ValueError("unexpected_m3_window_ordinal")
     if record["state"] in KNOWN_TERMINAL:
@@ -146,7 +175,9 @@ def checked_record(record, request):
                 or record["overrunMs"] != max(0, record["elapsedMs"]-request["durationMs"])):
             raise ValueError("invalid_action_terminal")
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
-        if state == "completed" and wrist:
+        if state == "completed" and measurement:
+            valid = reason == 'm3_stop_window' and M3_OUTPUT_CUTOFF_MS <= elapsed <= M3_OUTPUT_DEADLINE_MS
+        elif state == "completed" and wrist:
             valid = reason == "wrist_setup_window" and 790 <= elapsed <= 800 and not reached
         elif state == "completed" and (bench or sequence):
             valid = reason == "m3_stop_window" and 540 <= elapsed <= 550 and not reached
@@ -184,6 +215,21 @@ def output_snapshot_cursor(log):
     return dropped + len(entries)
 
 
+def m3_output_initial_off(log, boot):
+    """Verify the first five writes in a fresh boot, also when rereading a longer log."""
+    if (output_snapshot_cursor(log) < 5 or log['dropped'] or log.get('bootId') != boot
+            or log.get('clockDomain') != 'controller_boot_millis' or log.get('evidence') != 'driver_write'):
+        raise ValueError('m3_output_initial_off_required')
+    previous = 0
+    for motor, entry in enumerate(log['entries'][:5], 1):
+        if (any(type(entry.get(k)) is not int for k in ('motor', 'actionOrdinal', 'atMs', 'pwm'))
+                or not previous <= entry['atMs'] < 2**32 or entry['motor'] != motor
+                or entry['actionOrdinal'] or entry['pwm'] or entry.get('reason') != 'forced_off'):
+            raise ValueError('m3_output_initial_off_required')
+        previous = entry['atMs']
+    return previous
+
+
 def selected_outputs(log, record, baseline, *, allow_rolled_history=False):
     if (not isinstance(log, dict) or log.get("bootId") != record["bootId"]
             or log.get("clockDomain") != "controller_boot_millis" or log.get("evidence") != "driver_write"
@@ -193,6 +239,11 @@ def selected_outputs(log, record, baseline, *, allow_rolled_history=False):
             or type(baseline.get("dropped")) is not int or baseline["dropped"] < 0
             or not isinstance(baseline.get("entries"), list)):
         raise ValueError("baseline_outputs_unverified")
+    if record.get('commandId', '').startswith(M3_OUTPUT_PREFIX):
+        m3_output_initial_off(baseline, record['bootId'])
+        if (not allow_rolled_history or len(baseline['entries']) != 5
+                or log['entries'][:5] != baseline['entries']):
+            raise ValueError('m3_output_baseline_changed')
     if allow_rolled_history:
         baseline_last = output_snapshot_cursor(baseline)
         off_cursor = baseline.get("verifiedOffSequence")
@@ -213,6 +264,12 @@ def selected_output_window(log, record, off_cursor, previous_dropped):
             or type(previous_dropped) is not int or type(log.get("dropped")) is not int
             or not 0 <= previous_dropped <= log["dropped"] <= off_cursor):
         raise ValueError("output_window_unverified")
+    if record.get('commandId', '').startswith(M3_OUTPUT_PREFIX):
+        if off_cursor != 5 or previous_dropped != 0 or record.get('state') == 'running':
+            raise ValueError('m3_output_window_invalid')
+        checked_record(record, {**{k: record.get(k) for k in FIELDS - {'pwm'}}, 'pwm': record.get('requestedPwm')})
+        if m3_output_initial_off(log, record['bootId']) > record['startedAtMs']:
+            raise ValueError('m3_output_baseline_after_action')
     return _select_action_outputs(log, record, off_cursor, terminal_cursor=output_snapshot_cursor(log))
 
 
@@ -241,7 +298,7 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
-    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-')):
+    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-', M3_OUTPUT_PREFIX)):
         _check_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
@@ -254,13 +311,28 @@ def _check_window_outputs(record, entries):
     zero = next(i for i, e in enumerate(entries) if not e['pwm'])
     drive, stops = entries[:zero], entries[zero:]
     wrist = record['commandId'].startswith('seq-m2-')
-    motor, peak, limit, count = (2, 120, 790, 12) if wrist else (3, 95, 540, 10)
+    measurement = record['commandId'].startswith(M3_OUTPUT_PREFIX)
+    if measurement:
+        motor, peak, limit, count = 3, M3_OUTPUT_PWM, M3_OUTPUT_CUTOFF_MS, 18
+    else:
+        motor, peak, limit, count = (2, 120, 790, 12) if wrist else (3, 95, 540, 10)
     timer = [e['motor'] for e in stops] == [motor, 1, 2, 3, 4, 5]
     if (not timer and [e['motor'] for e in stops] != [1, 2, 3, 4, 5]
             or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
             or len(drive) > count or any(e['motor'] != motor or e['reason'] != 'driver_write'
                    or e['pwm'] != min(10*i, peak) for i, e in enumerate(drive, 1))):
         raise ValueError('unverified_wrist_outputs' if wrist else 'unverified_m3_window_outputs')
+    if measurement:
+        # A cancelled pulse may contain only a prefix and the synchronous five OFFs.
+        # A missing peak or a late cutoff may remain evidence, never completion.
+        cutoff = (stops[0]['atMs'] - record['startedAtMs']) % 2**32
+        if (any(not 50 * i <= (e['atMs'] - record['startedAtMs']) % 2**32 < limit
+                for i, e in enumerate(drive))
+                or record['state'] == 'completed' and (len(drive) != count or not timer or cutoff != limit)
+                or record['state'] == 'timed_out' and (not timer or cutoff < limit)
+                or record['reason'] == 'start_failed' and drive):
+            raise ValueError('unverified_m3_output_window')
+        return
     if record['commandId'].startswith(('seq-m3-', 'seq-m2-')) and record['state'] == 'completed' and len(drive) != count:
         raise ValueError('incomplete_sequence_approach')
     if record['state'] in ('completed', 'timed_out'):
@@ -411,8 +483,16 @@ class BoundedActionExecutor:
             r = self.limits.validate(request)
             fingerprint = hashlib.sha256(json.dumps(r, sort_keys=True, allow_nan=False).encode()).hexdigest()
             now = self._now()
+            proposal = {"executorSchema": SCHEMA, "action": r, "createdMonotonic": now}
+            if r['commandId'].startswith('measure-m3-'):
+                from learning.m3_trial import MeasurementLimits, verify_isolated_trial
+                from learning.action_journal import _resolutions
+                if (type(self.limits) is not MeasurementLimits or verify_isolated_trial(
+                        self.journal.records(), _resolutions(self.journal.connection), self.limits.proof) != r):
+                    raise ValueError('m3_maintenance_required')
+                proposal['m3Review'] = copy.deepcopy(self.limits.proof)
             return self.journal.insert(r["commandId"], fingerprint,
-                {"executorSchema": SCHEMA, "action": r, "createdMonotonic": now}, now+self.ttl,
+                proposal, now+self.ttl,
                 self._result(r["commandId"], "not_sent", "awaiting_confirmation"))
 
     def result(self, cid):
@@ -461,6 +541,14 @@ class BoundedActionExecutor:
                 if lookup_worker is not None and motion_feedback is None:
                     raise ValueError('asynchronous_lookup_requires_active_monitor')
                 r = self.limits.validate(row["request"]["action"])
+                measurement = cid.startswith(M3_OUTPUT_PREFIX)
+                if measurement:
+                    from learning.m3_trial import MeasurementLimits
+                    if (type(self.limits) is not MeasurementLimits or lookup_worker is None
+                            or recover_cancel_reads or getattr(self.port, 'required_profile', None) != M3_OUTPUT_PROFILE
+                            or getattr(self.port, 'allow_rolled_history', False) is not True):
+                        raise ValueError('m3_live_feedback_required')
+                    self.limits.verify_monitor(row['request'], motion_feedback, dispatch_guard, feedback_deadline)
                 if canonical_request(confirmed_request) != r or not callable(dispatch_guard):
                     raise ValueError("explicit_matching_confirmation_required")
                 def fresh():
@@ -474,6 +562,8 @@ class BoundedActionExecutor:
                     origin = self.port.transport.bases['controller']
                     lookup = leases.enter_context(lookup_worker.reserve(r,origin))
                 baseline = self.port.preflight(r)
+                if measurement:
+                    self.limits.verify_initial_outputs(baseline, self.port.m3_preflight_status)
                 rolled_history = getattr(self.port, "allow_rolled_history", False)
                 baseline_evidence = ({"outputBaseline": {
                     "verifiedOffSequence": baseline["verifiedOffSequence"], "dropped": baseline["dropped"]}}
@@ -499,6 +589,9 @@ class BoundedActionExecutor:
                 if lookup is not None:
                     lookup.check_ready(self.port.transport.bases['controller'])
                 fresh()
+                if measurement:
+                    motion_feedback.verify_dispatch(r)
+                    fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)
                 received = self._now()
@@ -559,11 +652,26 @@ class BoundedActionExecutor:
             if received < previous:
                 raise ValueError("clock_regressed")
 
+    def _reserve_cancel(self, attempt, result):
+        """A live M3 stop must still be attempted if its reservation cannot be saved."""
+        request = attempt.request
+        cid = request['commandId']
+        try:
+            self._save(cid, 'outcome_unknown', result)
+        except BaseException:
+            if cid.startswith(M3_OUTPUT_PREFIX) and attempt.started is not None and self.failed:
+                # Dispatch was durably reserved. Keep it unresolved even on a stop ACK.
+                try:
+                    self.port.cancel(request)
+                except Exception:
+                    pass  # Never repeat a stop whose reply may have been lost.
+            raise
+
     def _visual_cancel(self, attempt, outstanding):
         # Reserve the single cancellation before I/O, including when its reply is lost.
         attempt.visual_cancel = True
         cid = attempt.request['commandId']
-        self._save(cid, 'outcome_unknown', self._result(
+        self._reserve_cancel(attempt, self._result(
             cid, 'outcome_unknown', 'visual_cancel_reserved', True,
             cancelAttempted=True, cancelConfirmed=False, **attempt.evidence))
         attempt.cancel_timing['lookupOutstandingAtCancel'] = outstanding
@@ -607,6 +715,11 @@ class BoundedActionExecutor:
             result['lookupFailure'] = exc.lookup_failure
         if attempt.visual_cancel:
             result.update(cancelAttempted=True, cancelConfirmed=False, **attempt.cancel_timing)
+        elif attempted and cid.startswith(M3_OUTPUT_PREFIX):
+            # Reserve the stop together with the failed submit/lookup, before any other journal I/O.
+            result.update(cancelAttempted=True, cancelConfirmed=False)
+            self._reserve_cancel(attempt, result)
+            return self._send_cancel(cid, request, result)
         result = self._save(cid, phase, result)
         if not attempted:
             return result
@@ -670,20 +783,27 @@ class BoundedActionExecutor:
         with self.lock:
             if self.failed:
                 return self._result(cid, "outcome_unknown", "journal_unavailable")
+            # Only the live measurement owns this stop. After a disk failure the
+            # persisted row cannot tell whether an emergency stop was sent.
+            if isinstance(cid, str) and cid.startswith(M3_OUTPUT_PREFIX):
+                return self.result(cid)
             row = self.journal.get(cid)
             if row is None or row["phase"] != "outcome_unknown" or row["result"].get("cancelAttempted"):
                 return self.result(cid)
             result = {**row["result"], "cancelAttempted": True, "cancelConfirmed": False}
             self._save(cid, "outcome_unknown", result)
-            try:
-                reply = self.port.cancel(row["request"]["action"])
-                record = checked_record(reply, row["request"]["action"])
-                if reply.get('cancelApplied') is True:
-                    result['cancelApplied'] = True
-                result.update(cancelConfirmed=record["state"] in KNOWN_TERMINAL and record["outputOff"], cancelRecord=record)
-            except Exception as exc:
-                result["cancelError"] = type(exc).__name__
-            return self._save(cid, "outcome_unknown", result)
+            return self._send_cancel(cid, row["request"]["action"], result)
+
+    def _send_cancel(self, cid, request, result):
+        try:
+            reply = self.port.cancel(request)
+            record = checked_record(reply, request)
+            if reply.get('cancelApplied') is True:
+                result['cancelApplied'] = True
+            result.update(cancelConfirmed=record["state"] in KNOWN_TERMINAL and record["outputOff"], cancelRecord=record)
+        except Exception as exc:
+            result["cancelError"] = type(exc).__name__
+        return self._save(cid, "outcome_unknown", result)
 
     def inspect(self, cid):
         """Read controller evidence without clearing unknown, retrying, or re-arming."""

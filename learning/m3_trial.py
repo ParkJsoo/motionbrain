@@ -1,0 +1,82 @@
+"""한 부팅의 한 계측만 심사한다. 기존 명령의 결과와 일반 구동 잠금은 유지한다."""
+from copy import deepcopy
+
+from learning.action_journal import digest, validate_row
+from learning.m3_maintenance_review import verify_after
+
+
+def verify_pose(before, *statuses):
+    from learning.supervised_transport import SequencePort
+    angle = before['readReceipts'][-1]['json']['shoulderAngle']['angleDeg']
+    for status in statuses:
+        if (status['shoulderAngle']['active'] is not False
+                or abs(SequencePort._shoulder_angle(status, boundary_margin=0) - angle) > .5):
+            raise ValueError('m3_shoulder_pose_changed')
+
+
+def trial_request(boot):
+    from learning.action_execution import canonical_request
+    return canonical_request(dict(bootId=boot, commandId='measure-m3-'+boot, kind='pulse',
+                                  motor=3, pwm=178, durationMs=1200, percent=0, targetDegrees=0))
+
+
+def verify_isolated_trial(rows, resolutions, proof):
+    """정비 전 원장과 새 부팅에 묶는다. 미결 이후 다른 제안이 생기면 재사용할 수 없다."""
+    if (not isinstance(proof, dict) or proof.get('operatorReviewed') is not True
+            or proof.get('sameControllerVerified') is not True
+            or proof.get('trainingEligible') is not False
+            or proof.get('originalOutcomeChanged') is not False):
+        raise ValueError('m3_review_required')
+    before, report = proof['before'], proof['report']
+    if (report.get('beforeCanonicalSha256') != digest(before)
+            or proof['confirmedReportSha256'] != digest(report)
+            or report.get('executionAuthorized') is not False or report.get('journalChanged') is not False
+            or report.get('originalOutcome') != 'outcome_unknown' or report.get('trainingEligible') is not False):
+        raise ValueError('m3_maintenance_review_mismatch')
+    boot = verify_after(rows, resolutions, before, report['after'])
+    current = verify_after(rows, resolutions, before, proof['current'])
+    for readings in (report['after'], proof['current']):
+        verify_pose(before, readings['initialStatus'], readings['outputStatus'])
+    if (current != boot or digest(proof['current']['outputs']) != digest(report['after']['outputs'])
+            or proof['current']['initialStatus']['uptimeMs'] <= report['after']['outputStatus']['uptimeMs']):
+        raise ValueError('m3_measurement_epoch_changed')
+    return trial_request(boot)
+
+
+def verify_proposal(rows, resolutions):
+    proposal = rows[-1]
+    expected = verify_isolated_trial(rows[:-1], resolutions, proposal['request'].get('m3Review'))
+    if proposal['phase'] != 'pending' or validate_row(proposal) != expected:
+        raise ValueError('m3_proposal_binding_changed')
+
+
+class MeasurementLimits:
+    """동일 제어기의 정비 증거와 새 제안을 잠근 원장에서 대조한다."""
+    def __init__(self, proof):
+        self.proof = deepcopy(proof)
+
+    def validate(self, request):
+        from learning.action_execution import canonical_request
+        value = canonical_request(request)
+        if value != trial_request(self.proof['current']['capability']['bootId']):
+            raise ValueError('m3_measurement_request_mismatch')
+        return value
+
+    def verify_monitor(self, proposal, feedback, guard, expiry):
+        from learning.m3_feedback import MeasurementFeedback
+        if (digest(self.proof) != digest(proposal['m3Review'])
+                or type(feedback) is not MeasurementFeedback or feedback.request != proposal['action']
+                or getattr(guard, '__self__', None) is not feedback
+                or getattr(guard, '__func__', None) is not MeasurementFeedback.guard
+                or getattr(expiry, '__self__', None) is not feedback
+                or getattr(expiry, '__func__', None) is not MeasurementFeedback.expiry):
+            raise ValueError('m3_monitor_binding_required')
+
+    def verify_initial_outputs(self, output, status):
+        verify_pose(self.proof['before'], status)
+        if status['uptimeMs'] <= self.proof['current']['outputStatus']['uptimeMs']:
+            raise ValueError('m3_preflight_stale')
+        if (output.get('verifiedOffSequence') != 5 or
+                digest({k: v for k, v in output.items() if k != 'verifiedOffSequence'})
+                != digest(self.proof['current']['outputs'])):
+            raise ValueError('m3_initial_outputs_changed')

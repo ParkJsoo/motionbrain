@@ -427,12 +427,12 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
     # Supervised M4 also supplies the original admission expiry. At 8 fps
     # transport alone can outlast one period, even with a timely exposure.
     if boundary is not None and not (sequence and ('action' in active or
-            (active.get('supervisedMotor') == 4 and active.get('commandId')))):
+            (active.get('supervisedMotor') in (3, 4) and active.get('commandId')))):
         deadline = min(deadline, clock()+1/fps)
     # A second near image may arrive before the next side exposure. Reuse
     # neither image from the last vote. The feedback thread still expires
     # that vote on its original clocks even while this worker is waiting.
-    if (boundary is not None and sequence and active.get('supervisedMotor') == 4
+    if (boundary is not None and sequence and active.get('supervisedMotor') in (3, 4)
             and active.get('commandId') and previous_pair
             and previous_pair.get('activeCommandId') == active['commandId']
             and previous_pair.get('action') != 'hold'
@@ -446,7 +446,18 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
 
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
-            short_measurement=None, on_decoded_side=None, live_observation=False):
+            short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False):
+    if measure_m3:
+        from learning.action_execution import M3_OUTPUT_PROFILE
+        from learning.m3_visual_measurement import measure, check_motion
+        if (measure_m3 is not True or plan.get('controllerProfile') != M3_OUTPUT_PROFILE
+                or plan.get('maxAge') != .69 or plan.get('maxSkew') != .69
+                or gripper_gate is None or active_mailbox is None or plan.get('maxActions') != 1
+                or any(k in plan for k in ('examples','responsePolicy','developmentPick','phaseObserver',
+                                           'poweredElbowMeasurement'))
+                or shoulder_entry or short_measurement or live_observation or on_decoded_side):
+            raise ValueError('invalid_m3_observation_mode')
+        last_m3 = None
     if live_observation and (gripper_gate is not None or shoulder_entry or short_measurement):
         raise ValueError('live_stream_observation_only')
     if on_decoded_side is not None and (not allow_observation_stop or not callable(on_decoded_side)
@@ -477,7 +488,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
     emitted = 0
     try:
         uart = GripperUart(plan['gripperSerial'], plan['gripperBootId']) if 'gripperSerial' in plan else None
-        policy = load_policy(plan)
+        policy = None if measure_m3 else load_policy(plan)
         observer = WidePhaseObserver(plan) if 'phaseObserver' in plan and 'developmentPick' not in plan else None
         duration = plan['seconds']
         fps = side_sample_fps(plan)
@@ -539,7 +550,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
                 frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
-                                      sequence=plan.get('controllerProfile') == 'dual_view_sequence_v1',
+                                      sequence=measure_m3 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
                                       previous_pair=previous_pair)
                 if frame['frameIndex'] <= previous:
                     continue
@@ -549,7 +560,17 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     side = Image.frombytes('RGBA', (frame['width'], frame['height']), frame['pixels'], 'raw', 'BGRA')
                 else:
                     side = side_image(camera.root, frame, config)
-                if 'responsePolicy' in plan:
+                if measure_m3:
+                    features = measure(side.convert('RGB'), near, config['viewConfigurationId'])
+                    if active:
+                        if (active['supervisedMotor'] != 3 or active['commandId'] != 'measure-m3-'+plan['controllerBootId']
+                                or min(frame['sourceEarliest'], item['sourceEarliest']) <= active['after']):
+                            raise ValueError('m3_unbound_frame')
+                        last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
+                    vote = dict(action='observe', reason='supervised_m3', features=features,
+                                activeCommandId=active['commandId'] if active else None,
+                                activeAcknowledgedAt=active['after'] if active else None)
+                elif 'responsePolicy' in plan:
                     earliest = min(frame['sourceEarliest'], item['sourceEarliest'])
                     boot = plan['controllerBootId']
                     # A terminal reply can clear the slot while the side frame
@@ -587,12 +608,19 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if 'poweredElbowMeasurement' in plan:
                     from learning.powered_elbow_measurement import guard_vote
                     guard_vote(vote)
-                effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
+                if measure_m3:
+                    if not usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew']):
+                        raise ValueError('m3_expired_observation')
+                else:
+                    effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
                 if 'phaseProposal' in vote:
                     vote['phaseProposal']['fresh'] = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                 vote['previousPair'] = previous_pair
                 previous_pair = {key: vote[key] for key in ('action', 'extClock', 'nearClock', 'frameId', 'nearFrameId')}
-                if 'responsePolicy' in plan:
+                if measure_m3:
+                    previous_pair = {key: value for key, value in vote.items() if key != 'previousPair'}
+                    previous_pair['session'] = session
+                elif 'responsePolicy' in plan:
                     previous_pair.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
                     for key in ('nearObservationMode', 'sideObservationMode'):
                         if key in vote:

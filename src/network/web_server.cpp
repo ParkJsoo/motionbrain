@@ -2398,6 +2398,22 @@ void MotionBrainWebServer::handleAction() {
   bounded::Request request;
   const String boot = server_.arg("bootId");
   const String id = server_.arg("commandId");
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  // Pulse parsing normally ignores shoulder fields. In this profile bind all
+  // eight fields; reject extra/duplicate fields and truncated string aliases.
+  const String target = server_.arg("targetDegrees");
+  if (server_.args() != 8 || boot.length() != 32 || id.length() != 43 ||
+      server_.arg("kind") != "pulse" || server_.arg("percent") != "0" ||
+      (target != "0" && target != "0.0")) {
+    sendErrorJson(400, "invalid_m3_measurement_fields"); return;
+  }
+  for (int i = 0; i < server_.args(); ++i) {
+    const String value = server_.arg(i);
+    if (strlen(value.c_str()) != value.length()) {
+      sendErrorJson(400, "invalid_m3_measurement_value"); return;
+    }
+  }
+#endif
   if (boot.length() == 0 || boot.length() >= sizeof(request.bootId) ||
       id.length() == 0 || id.length() >= sizeof(request.commandId)) {
     sendErrorJson(400, "invalid_action_identity"); return;

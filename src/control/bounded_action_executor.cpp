@@ -27,6 +27,12 @@ Executor::Executor(Port& port, const char* bootId)
 bool Executor::validRequest(const Request& r) {
   if (!validId(r.bootId, sizeof(r.bootId)) || !validId(r.commandId, sizeof(r.commandId)) ||
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  return sequenceApproach(r) && r.targetDegrees == 0 && r.percent == 0 &&
+         strlen(r.bootId) == 32 && strspn(r.bootId, "0123456789abcdef") == 32 &&
+         strncmp(r.commandId, "measure-m3-", 11) == 0 && strcmp(r.commandId + 11, r.bootId) == 0;
+#else
+  if (!strncmp(r.commandId, "measure-m3-", 11)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
   if (!strncmp(r.commandId, "auto-m4-", 8)) {
     // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.
@@ -59,6 +65,7 @@ bool Executor::validRequest(const Request& r) {
   if (r.kind == Kind::Shoulder)
     return r.motor == 4 && r.pwm == 0 && r.percent >= 1 && r.percent <= 100;
   return false;
+#endif
 }
 
 bool Executor::samePayload(const Request& a, const Request& b) {
@@ -73,7 +80,7 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   Record* existing = registry_.find(request.commandId);
   if (existing) return {samePayload(existing->request, request) ? SubmitCode::Duplicate : SubmitCode::Conflict, existing};
   if (!validRequest(request)) return {SubmitCode::Invalid, nullptr};
-#if MOTIONBRAIN_M3_STOP_WINDOW
+#if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   // A duplicate stays read-only. No second submission in this boot.
   if (registry_.count()) return {SubmitCode::SafetyBlocked, nullptr};
 #endif
