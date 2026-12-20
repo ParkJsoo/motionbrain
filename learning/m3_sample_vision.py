@@ -1,7 +1,7 @@
 """열린 빈 집게의 독립 M3 하강 관측. 출력 허용과 명령 귀속은 호출부에서 검사한다.
 
 연속 두 촬영의 정지 영상 15쌍에서 턱은 모두 (771, 601)에 검출됐다.
-두 촬영은 각각 저장하고 제출 전의 정합 기준은 같은 촬영에서만 선택한다.
+이전 정지 영상은 배율·회전 정합에만 쓰고 제출 직전의 추적 기준은 현재 촬영에서 고른다.
 아래가 +Y다. 이 화면의 변화로 관절각·깊이·접촉·제동거리를 판정하지 않는다.
 """
 from math import hypot, isfinite
@@ -21,9 +21,10 @@ REGISTERED = 'm3_sample_registered'
 _REGISTRATION = ('anchorFrameId', 'colorAnchorX', 'anchorScore', 'anchorMargin')
 _FINGERS = dict(leftX=90, leftY=111, rightX=223, rightY=109, gap=133)
 _POSE = dict(sideX=771, sideY=601, span=67.2, markX=802.85, markY=603.75)
-# 고정점 탐색 창만 이동한다. 좌표를 보정하거나 실행 도중 기준을 다시 잡지 않는다.
+# 정합 시에도 탐색 창은 기준 좌표계에 고정한다.
 _OFFSET = (-83, 5)
 _AX, _AY = 1584., 735.75
+_SIDE = ('sideX', 'sideY', 'span', 'markX', 'markY', 'anchorX', 'anchorY', 'mappedX', 'mappedY')
 
 
 def _centers(sample):
@@ -40,7 +41,9 @@ def _centers(sample):
 
 
 def _same_reference(first, other):
-    _require(first.get('idleReference') == other.get('idleReference'), 'm3_sample_reference_changed')
+    _require(first.get('idleReference') == other.get('idleReference')
+             and first.get('sourceSide', {}).get('registrationSha256')
+             == other.get('sourceSide', {}).get('registrationSha256'), 'm3_sample_reference_changed')
 
 
 def _validate(sample):
@@ -48,6 +51,17 @@ def _validate(sample):
              and all(type(sample.get(k)) in (int, float) and 0 < sample[k] < 1920 for k in _FIELDS),
              'm3_sample_measurement_missing')
     ax, ay, pose = _centers(sample)
+    if 'sourceSide' in sample:
+        raw = sample['sourceSide']
+        _require('idleReference' in sample and isinstance(raw, dict)
+                 and set(raw) == set(_SIDE) | {'registrationSha256'}
+                 and isinstance(raw.get('registrationSha256'), str) and len(raw['registrationSha256']) == 64
+                 and all(type(raw.get(k)) in (int, float) and 0 < raw[k] < 1920 for k in _SIDE)
+                 and 55 <= raw['span'] <= 85 and max(raw['sideY'], raw['markY']) < 1080
+                 and raw['markX'] > raw['sideX'] and abs(raw['markY']-raw['sideY']) <= 22
+                 and 25 <= hypot(raw['markX']-raw['sideX'], raw['markY']-raw['sideY']) <= 36
+                 and raw['mappedX'] == sample.get('colorAnchorX', sample['anchorX'])
+                 and raw['mappedY'] == sample['anchorY'], 'm3_sample_source_invalid')
     _require(abs(sample['anchorX']-ax) <= .5 and abs(sample['anchorY']-ay) <= .5,
              'm3_sample_anchor_changed')
     if sample['sideMode'] == START:
@@ -104,8 +118,17 @@ def _raw(side, near, view_id):
     return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET), **_near(np.asarray(near)))
 
 
-def measure(side, near, view_id, *, anchor=None, idle=None):
+def _observation(side, near, view_id, source):
     sample = _raw(side, near, view_id)
+    if source is not None:
+        _require(abs(sample['anchorX']-source['mappedX']) <= .5
+                 and abs(sample['anchorY']-source['mappedY']) <= .5, 'm3_sample_anchor_projection')
+        sample.update(sourceSide=source, anchorX=source['mappedX'], anchorY=source['mappedY'])
+    return sample
+
+
+def measure(side, near, view_id, *, anchor=None, idle=None, source=None):
+    sample = _observation(side, near, view_id, source)
     if idle is not None:
         _require(type(idle) is IdleReference, 'm3_sample_idle_reference')
         sample['idleReference'] = idle.match(side)
@@ -126,6 +149,12 @@ def _stable(samples, mode):
     middle = dict(sideMode=mode, pairCount=len(samples))
     if 'idleReference' in samples[0]:
         middle['idleReference'] = dict(samples[0]['idleReference'])
+    if 'sourceSide' in samples[0]:
+        middle['sourceSide'] = dict(registrationSha256=samples[0]['sourceSide']['registrationSha256'])
+        for key in _SIDE:
+            values = [s['sourceSide'][key] for s in samples]
+            _require(max(values)-min(values) < 2, 'm3_sample_source_unstable')
+            middle['sourceSide'][key] = float(median(values))
     if mode == REGISTERED:
         _require(len({(s['anchorFrameId'], s['anchorX']) for s in samples}) == 1,
                  'm3_sample_anchor_replaced')
@@ -190,9 +219,9 @@ class IdleReference(_Patch):
     def ready(self):
         return self._ref is not None
 
-    def add(self, side, near, view_id, pair, *, clock):
+    def add(self, side, near, view_id, pair, *, clock, source=None):
         _require(not self.ready and len(self.pairs) < 4, 'm3_sample_reference_frozen')
-        features = _raw(side, near, view_id)
+        features = _observation(side, near, view_id, source)
         zone = _anchor_region(side, anchor_offset=_OFFSET)
         if not self.pairs:
             self.template = zone[9:-9, 9:-9].copy()
@@ -226,21 +255,30 @@ def _delta(reference, sample):
              'm3_sample_baseline_required')
     _validate(sample)
     _same_reference(reference, sample)
-    dx, dy, mark, gap, ay = (sample[k]-reference[k] for k in
-                            ('sideX', 'sideY', 'markY', 'gap', 'anchorY'))
+    _require(all(abs(sample[k]-reference[k]) < 2 for k in _FINGERS), 'm3_sample_fingers_shifted')
+    result = dict(sample, gapDelta=sample['gap']-reference['gap'], **_side_delta(reference, sample))
+    if 'sourceSide' in sample:
+        result['sourceDelta'] = _side_delta(reference['sourceSide'], sample['sourceSide'])
+    return result
+
+
+def _side_delta(reference, sample):
+    dx, dy, mark, ay = (sample[k]-reference[k] for k in ('sideX', 'sideY', 'markY', 'anchorY'))
     ax = sample.get('colorAnchorX', sample['anchorX'])-reference['anchorX']
     _require(abs(ax) <= 1 and abs(ay) <= 1, 'm3_sample_anchor_drift')
-    _require(all(abs(sample[k]-reference[k]) < 2 for k in _FINGERS), 'm3_sample_fingers_shifted')
     _require(abs(sample['span']-reference['span']) <= 8, 'm3_sample_forearm_changed')
     _require(min(dy, mark, dy-ay, mark-ay) > -4, 'm3_sample_reverse_motion')
     _require(abs(dx) < reference['span'] and dy < 2*reference['span'], 'm3_sample_tracking_range_exceeded')
-    return dict(sample, deltaX=dx, deltaY=dy, gapDelta=gap, anchorDeltaX=ax, anchorDeltaY=ay,
+    return dict(deltaX=dx, deltaY=dy, anchorDeltaX=ax, anchorDeltaY=ay,
                 relativeDeltaY=dy-ay, markDeltaY=mark)
 
 
 def _heights(sample):
     y, mark, anchor = sample['sideY'], sample['markY'], sample['anchorY']
-    return dict(peakY=y, peakMarkY=mark, peakRelativeY=y-anchor, peakRelativeMarkY=mark-anchor)
+    peaks = dict(peakY=y, peakMarkY=mark, peakRelativeY=y-anchor, peakRelativeMarkY=mark-anchor)
+    if 'sourceSide' in sample:
+        peaks.update({'source_'+k: v for k, v in _heights(sample['sourceSide']).items()})
+    return peaks
 
 
 def check_motion(reference, sample, previous=None):
@@ -256,6 +294,10 @@ def check_motion(reference, sample, previous=None):
         _require(sample['anchorX'] == last['anchorX'], 'm3_sample_anchor_replaced')
     _require(hypot(sample['sideX']-last['sideX'], sample['sideY']-last['sideY'])
              < reference['span'], 'm3_sample_tracking_jump')
+    if 'sourceSide' in sample:
+        raw, before = sample['sourceSide'], last['sourceSide']
+        _require(hypot(raw['sideX']-before['sideX'], raw['sideY']-before['sideY'])
+                 < reference['sourceSide']['span'], 'm3_sample_tracking_jump')
     prior = _heights(last)
     tracked = 'deltaY' in last or any(key in last for key in prior)
     for key, value in _heights(sample).items():
@@ -273,6 +315,8 @@ def summarize(reference, samples):
     for sample in samples:
         _delta(reference, sample)
     report = _delta(reference, end)
-    moved = min(report['deltaY'], report['relativeDeltaY'], report['markDeltaY'],
-                report['markDeltaY']-report['anchorDeltaY']) >= 4
+    def moved_down(delta):
+        return min(delta['deltaY'], delta['relativeDeltaY'], delta['markDeltaY'],
+                   delta['markDeltaY']-delta['anchorDeltaY']) >= 4
+    moved = moved_down(report) and ('sourceDelta' not in report or moved_down(report['sourceDelta']))
     return dict(report, motion='down' if moved else 'unresolved', physicalArrivalVerified=False)

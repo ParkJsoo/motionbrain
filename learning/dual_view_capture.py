@@ -476,6 +476,13 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 or shoulder_entry or short_measurement or live_observation or on_decoded_side):
             raise ValueError('invalid_m3_observation_mode')
         last_m3 = anchor = pre_anchor = None
+    registration = None
+    if 'sampleRegistration' in plan:
+        if idle is None:
+            raise ValueError('m3_sample_idle_required')
+        from learning.m3_sample_registration import Registration
+        registration = Registration.load(plan['sampleRegistration'], plan['external'], session,
+                                         plan['controllerBootId'])
     if live_observation and (gripper_gate is not None or shoulder_entry or short_measurement):
         raise ValueError('live_stream_observation_only')
     if on_decoded_side is not None and (not allow_observation_stop or not callable(on_decoded_side)
@@ -603,19 +610,29 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     vote = dict(action='observe', reason='supervised_m3',
                                 activeCommandId=active['commandId'] if active else None,
                                 activeAcknowledgedAt=active['after'] if active else None)
-                    if idle is not None and not idle.ready:
-                        if active or anchor is not None:
-                            raise ValueError('m3_sample_idle_required')
-                    elif tracking_failure is None:
+                    if tracking_failure is None:
                         rgb = side.convert('RGB')
+                        original = None
                         try:
-                            features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor,
-                                               **({'idle': idle} if idle is not None else {}))
-                            if anchor is None:
-                                pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
-                            if active:
-                                last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
-                            vote['features'] = features
+                            if registration is not None:
+                                first = registration.record is None
+                                if first and (active or anchor is not None or idle.ready):
+                                    raise ValueError('m3_sample_idle_required')
+                                rgb, original = registration.apply(rgb, frame['frameId'])
+                                if first:
+                                    with (root/'registration.json').open('x') as evidence:
+                                        json.dump(registration.record, evidence, allow_nan=False)
+                            if idle is not None and not idle.ready:
+                                if active or anchor is not None:
+                                    raise ValueError('m3_sample_idle_required')
+                            else:
+                                options = dict(idle=idle, source=original) if idle is not None else {}
+                                features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor, **options)
+                                if anchor is None:
+                                    pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
+                                if active:
+                                    last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
+                                vote['features'] = features
                         except ValueError as exc:
                             # A bad initial observation still blocks admission. After ACK
                             # keep the raw streams alive without ever resuming control.
@@ -664,8 +681,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if measure_m3:
                     if idle is not None and not idle.ready:
                         # No calibration image enters the mailbox or the previous-pair chain.
-                        idle.add(side.convert('RGB'), near, config['viewConfigurationId'],
-                                 dict(vote, session=session), clock=time.monotonic)
+                        idle.add(rgb, near, config['viewConfigurationId'], dict(vote, session=session),
+                                 clock=time.monotonic, source=original)
                         if idle.ready:
                             with (root/'idle-reference.json').open('x') as evidence:
                                 json.dump(idle.pairs, evidence, allow_nan=False)

@@ -45,7 +45,22 @@ def verify_sample_trial(rows, resolutions, proof):
 
 def verify_sample_entry(rows, resolutions, proof, *, prior, request, events_raw, post):
     """ARM 전 촬영 중단만 허용한다. 호출부가 보존 원본의 해시와 새 승인을 별도 확인한다."""
+    return _prearm_failure(rows, resolutions, proof, prior, request, events_raw, post, powered=False)
+
+
+def verify_registered_entry(rows, resolutions, proof, *, first, second):
+    """두 IDLE 중단 사이를 포함해 동일 요청·부팅·원장의 연속성을 검증한다."""
+    from learning.artifacts import _decode_json
+    original = verify_sample_entry(rows, resolutions, second['prior'], **first)
+    if (_decode_json(first['events_raw'])['session'] == _decode_json(second['events_raw'])['session']
+            or digest(original) != digest(second['request'])):
+        raise ValueError('m3_sample_entries_changed')
+    return _prearm_failure(rows, resolutions, proof, **second, powered=True)
+
+
+def _prearm_failure(rows, resolutions, proof, prior, request, events_raw, post, *, powered):
     from hashlib import sha256
+    from learning.action_execution import finite
     from learning.artifacts import _decode_json
     events = _decode_json(events_raw)
     session = events.get('session')
@@ -53,6 +68,11 @@ def verify_sample_entry(rows, resolutions, proof, *, prior, request, events_raw,
                     trainingEligible=False, autonomous=False, measurementVerified=False,
                     outputWindowVerified=False, sampleStatus='incomplete',
                     captureExit='capture_process_failed', error='ValueError')
+    if powered:
+        boundary = events.get('idleBoundary')
+        if not finite(boundary) or boundary <= 0:
+            raise ValueError('m3_sample_prior_boundary')
+        expected['idleBoundary'] = boundary
     if (not isinstance(session, str) or not session or digest(events) != digest(expected)
             or post.get('eventsSha256') != sha256(events_raw).hexdigest()
             or post.get('armAttempted') is not False or post.get('dispatchAttempted') is not False
