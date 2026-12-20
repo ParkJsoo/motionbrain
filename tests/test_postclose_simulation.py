@@ -275,6 +275,22 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertEqual(self.cycle()['reason'], 'future_stop_observation')
         self.assertEqual(self.port.submit_count, 5)
 
+    def test_changed_output_cursor_after_lift_stops_before_lower(self):
+        self.port.steps[1]['endOff']['state']['outputProof']['sequenceAfter'] += 1
+        result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual((result['stage'], result['reason']), ('lift', 'DeviceReadError'))
+        self.assertEqual((len(result['history']), len(result['actions'])), (1, 2))
+        self.assertEqual(self.port.submit_count, 2)
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_changed_boot_at_final_off_prevents_completion(self):
+        self.port.steps[-1]['endOff']['state']['outputProof']['bootId'] = 'other'
+        result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual((result['stage'], result['reason']), ('retreat', 'DeviceReadError'))
+        self.assertEqual((len(result['history']), self.port.submit_count), (4, 5))
+
     def test_stale_vote_blocks_close(self):
         self.port.sleep(1)
         self.assertFalse(self.cycle()['complete'])

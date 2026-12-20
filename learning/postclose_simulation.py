@@ -6,6 +6,7 @@
 from copy import deepcopy
 
 from learning.action_execution import finite
+from learning.device_adapter import DeviceReadError
 from learning.gazebo_action_port import GazeboActionPort
 from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
@@ -221,5 +222,5 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             if stage in ('close', 'lower', 'release'):
                 _check_table_pose(profiles, start, measured, actual)
             history.append(dict(result=result, off=settled['off'], endOff=settled['endOff'], pairs=settled['pairs']))
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError, DeviceReadError) as exc:
         return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
