@@ -51,6 +51,7 @@ class MeasurementFeedback:
         self.boundary, self.reference = boundary, reference
         self.clock, self.sleep = clock, sleep
         self.ack = self.deadline = self.last = None
+        self.anchor_id = self.anchor_x = None
         self.trace = []
         self.abort = None
 
@@ -70,6 +71,7 @@ class MeasurementFeedback:
         baseline([self.reference, previous['features'], pair['features']])
         check_motion(self.reference, pair['features'], previous['features'])
         self.last = pair
+        self.anchor_id, self.anchor_x = pair['frameId'], pair['features']['anchorX']
         self.deadline = earliest(pair)+.69
         self.verify_dispatch(request)
 
@@ -95,13 +97,15 @@ class MeasurementFeedback:
                 self.ack = ack
                 _send_context(self.mailbox, dict(session=self.session, boot=request['bootId'],
                     commandId=cid, supervisedMotor=3, after=ack, reference=self.reference,
-                    last=self.last['features'], firstPairDeadline=self.deadline))
+                    last=self.last['features'], anchorFrameId=self.last['frameId'], firstPairDeadline=self.deadline))
                 self.gate.resume()
             require(self.ack == ack, 'm3_ack_changed')
             current = self.latest()
             require(current and not current.get('fault'), 'm3_camera_lost')
             if current['frameId'] != self.last['frameId']:
                 validate_pair(current, ack, self.clock(), self.session, self.last, cid, ack)
+                require(current['features']['anchorFrameId'] == self.anchor_id
+                        and current['features']['anchorX'] == self.anchor_x, 'm3_anchor_reference_changed')
                 previous = self.trace[-1]['delta'] if self.trace else self.last['features']
                 delta = check_motion(self.reference, current['features'], previous)
                 require(self.clock() < self.deadline, 'm3_feedback_gap')

@@ -96,20 +96,63 @@ def _validate(sample):
              and abs(sample['markY']-sample['sideY']) <= 22
              and 25 <= hypot(sample['markX']-sample['sideX'],
                              sample['markY']-sample['sideY']) <= 36, 'm3_marker_changed')
+    if 'anchorFrameId' in sample or 'colorAnchorX' in sample:
+        raw = sample.get('colorAnchorX')
+        _require(isinstance(sample.get('anchorFrameId'), str) and sample['anchorFrameId']
+                 and type(raw) in (float, int) and (abs(raw-1660) <= 6 or abs(raw-sample['anchorX']) < .5)
+                 and type(sample.get('anchorScore')) in (int, float) and .99 <= sample['anchorScore'] <= 1
+                 and type(sample.get('anchorMargin')) in (int, float) and .01 <= sample['anchorMargin'] <= 2,
+                 'm3_anchor_registration')
 
 
-def measure(side, near, view_id):
+def _anchor_region(side):
+    return cv2.cvtColor(np.asarray(side)[675:783, 1607:1713], cv2.COLOR_RGB2GRAY)
+
+
+class FixedAnchor:
+    """제출 직전 승인된 한 장에 고정한다. 추적 중 기준 갱신이나 이동 보정은 없다."""
+    def __init__(self, side, frame_id, sample):
+        _start(sample)
+        self.frame_id = frame_id
+        self.x = sample['anchorX']
+        zone = _anchor_region(side)
+        self.template = zone[9:-9, 9:-9].copy()
+        self._match(zone)  # 시작 전에 저대비나 반복 무늬로 추적할 수 없는 기준은 거부한다.
+
+    def _match(self, zone):
+        # 88×90 영역을 원위치와 주변 ±9px에서 비교한다. 저대비·동률도 거부한다.
+        _require(self.template.std() >= 5 and zone[9:-9, 9:-9].std() >= 5, 'm3_anchor_contrast')
+        scores = cv2.matchTemplate(zone, self.template, cv2.TM_CCOEFF_NORMED)
+        center = float(scores[9, 9])
+        scores[9, 9] = -1
+        margin = center - float(scores.max())
+        _require(center >= .99 and margin >= .01, 'm3_anchor_registration')
+        return center, margin
+
+    def register(self, side, sample):
+        center, margin = self._match(_anchor_region(side))
+        # 색상 중심은 그대로 기록한다. 절대 경계를 넘으면 제출 직전 중심과도
+        # 반 픽셀 미만으로 일치해야 한다. 수직 좌표와 기존 상대 변위 검사는 유지한다.
+        raw = sample['anchorX']
+        sample.update(anchorX=self.x, colorAnchorX=raw, anchorFrameId=self.frame_id,
+                      anchorScore=center, anchorMargin=margin)
+
+
+def measure(side, near, view_id, *, anchor=None):
     """동일 쌍의 측면 가시 끝과 근접 개구를 읽는다. 물체 검출·모델 판단은 없다."""
     _require(view_id == LEGACY_SIDE_VIEW and all(
         isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
         for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_view_changed')
     sample = dict(sideMode=_MODE, **_side(np.asarray(side)), **_near(np.asarray(near)))
+    if anchor is not None:
+        anchor.register(side, sample)
     _validate(sample)
     return sample
 
 
 def _start(sample):
     _validate(sample)
+    _require('colorAnchorX' not in sample, 'm3_original_start_required')
     _require(abs(sample['sideX']-829) <= 4 and abs(sample['sideY']-554) <= 4
              and abs(sample['span']-68) <= 4, 'm3_start_pose_changed')
 
@@ -118,6 +161,11 @@ def _stable(samples):
     _require(isinstance(samples, (list, tuple)) and len(samples) >= 3, 'm3_three_pairs_required')
     for sample in samples:
         _validate(sample)
+    if any('anchorFrameId' in s for s in samples):
+        _require(len({s.get('anchorFrameId') for s in samples}) == 1
+                 and len({s['anchorX'] for s in samples}) == 1, 'm3_anchor_reference_changed')
+        centers = [s['colorAnchorX'] for s in samples]
+        _require(max(centers)-min(centers) <= 4, 'm3_scene_unstable')
     middle = dict(sideMode=_MODE, pairCount=len(samples))
     for key in _FIELDS:
         values = [s[key] for s in samples]
@@ -146,7 +194,9 @@ def _displacement(reference, sample):
     _validate(sample)
     dx, dy, gap, ax, ay, marker = (sample[k]-reference[k] for k in
                                  ('sideX', 'sideY', 'gap', 'anchorX', 'anchorY', 'markY'))
-    _require(abs(ax) <= 4 and abs(ay) <= 2, 'm3_anchor_drift')
+    raw = sample.get('colorAnchorX', sample['anchorX'])
+    _require(type(raw) in (int, float) and abs(raw-reference['anchorX']) <= 4
+             and abs(ax) <= 4 and abs(ay) <= 2, 'm3_anchor_drift')
     _require(abs(gap) <= 4 and all(abs(sample[k]-reference[k]) <= 4
              for k in ('leftX', 'leftY', 'rightX', 'rightY')), 'm3_fingers_shifted')
     _require(abs(sample['span']-reference['span']) <= 8, 'm3_forearm_scale_changed')

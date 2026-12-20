@@ -449,7 +449,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False):
     if measure_m3:
         from learning.action_execution import M3_OUTPUT_PROFILE
-        from learning.m3_visual_measurement import measure, check_motion
+        from learning.m3_visual_measurement import FixedAnchor, measure, check_motion
         if (measure_m3 is not True or plan.get('controllerProfile') != M3_OUTPUT_PROFILE
                 or plan.get('maxAge') != .69 or plan.get('maxSkew') != .69
                 or gripper_gate is None or active_mailbox is None or plan.get('maxActions') != 1
@@ -457,7 +457,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                                            'poweredElbowMeasurement'))
                 or shoulder_entry or short_measurement or live_observation or on_decoded_side):
             raise ValueError('invalid_m3_observation_mode')
-        last_m3 = None
+        last_m3 = anchor = pre_anchor = None
     if live_observation and (gripper_gate is not None or shoulder_entry or short_measurement):
         raise ValueError('live_stream_observation_only')
     if on_decoded_side is not None and (not allow_observation_stop or not callable(on_decoded_side)
@@ -561,11 +561,17 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 else:
                     side = side_image(camera.root, frame, config)
                 if measure_m3:
-                    features = measure(side.convert('RGB'), near, config['viewConfigurationId'])
+                    rgb = side.convert('RGB')
                     if active:
                         if (active['supervisedMotor'] != 3 or active['commandId'] != 'measure-m3-'+plan['controllerBootId']
+                                or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']
                                 or min(frame['sourceEarliest'], item['sourceEarliest']) <= active['after']):
                             raise ValueError('m3_unbound_frame')
+                        anchor = pre_anchor
+                    features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor)
+                    if anchor is None:
+                        pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
+                    if active:
                         last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
                     vote = dict(action='observe', reason='supervised_m3', features=features,
                                 activeCommandId=active['commandId'] if active else None,

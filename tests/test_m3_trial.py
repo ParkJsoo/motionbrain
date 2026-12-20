@@ -174,12 +174,14 @@ class IsolationTest(unittest.TestCase):
 
 def sample(i, ts, y=554, ack=None):
     clock = dict(sourceEarliest=ts, sourceLatest=ts+.02, availableAt=ts+.03)
+    registration = {} if ack is None else dict(anchorFrameId='a2', anchorMargin=.02, anchorScore=.998,
+                                                colorAnchorX=1660.)
     return dict(session='s', action='observe', reason='supervised_m3', decidedAt=ts+.04,
                 frameId='a'+str(i), nearFrameId='b'+str(i), extClock=clock, nearClock=clock,
                 activeCommandId=None if ack is None else trial_request(NEW)['commandId'],
                 activeAcknowledgedAt=ack, features=dict(sideMode='paired_markers_with_distal_yellow',
                     sideX=829., sideY=y, span=68., markX=857., markY=y+10, anchorX=1660., anchorY=729.,
-                    leftX=90., leftY=111., rightX=222., rightY=109., gap=132.))
+                    leftX=90., leftY=111., rightX=222., rightY=109., gap=132., **registration))
 
 
 class FeedbackTest(unittest.TestCase):
@@ -250,6 +252,15 @@ class FeedbackTest(unittest.TestCase):
             self.pair = p
             self.f.abort = None
             self.assertEqual(self.f(self.req, 10.2), 'cancel')
+        self.assertFalse(self.f.trace)
+
+    def test_replacing_dispatch_anchor_cancels(self):
+        self.f.guard(self.req)
+        self.f(self.req, 10.2)
+        self.now = 10.5
+        self.pair = sample(3, 10.3, ack=10.2)
+        self.pair['features']['anchorFrameId'] = 'a1'
+        self.assertEqual(self.f(self.req, 10.2), 'cancel')
         self.assertFalse(self.f.trace)
 
     def test_expired_previous_sample_refuses_dispatch(self):

@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from learning.m3_visual_measurement import baseline, check_motion, measure, summarize
+from learning.m3_visual_measurement import FixedAnchor, baseline, check_motion, measure, summarize
 from learning.open_side_approach import LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW
 
 
@@ -30,6 +30,53 @@ def _read(dx=0, dy=0):
 
 
 class VisualMeasurementTests(unittest.TestCase):
+    def test_low_contrast_template_rejected_before_submission(self):
+        side, near = _views()
+        pixels = np.array(side)
+        zone = pixels[675:783, 1607:1713]
+        zone[zone[:, :, 0] == 225] = 194
+        side = Image.fromarray(pixels)
+        raw = measure(side, near, LEGACY_SIDE_VIEW)
+        with self.assertRaisesRegex(ValueError, 'anchor_contrast'):
+            FixedAnchor(side, 'pre', raw)
+        self.assertNotIn('anchorFrameId', raw)
+
+    def test_subpixel_colour_change_only_after_registered_start(self):
+        side, near = _views()
+        pixels = np.array(side)
+        pixels[680:770, 1631:1700] = 225
+        cv2.circle(pixels, (1666, 729), 9, (240, 200, 25), -1)
+        before = Image.fromarray(pixels)
+        start = measure(before, near, LEGACY_SIDE_VIEW)
+        template = FixedAnchor(before, 'before', start)
+        pixels[728:731, 1658] = 225
+        changed = Image.fromarray(pixels)
+        with self.assertRaisesRegex(ValueError, 'marker_changed'):
+            measure(changed, near, LEGACY_SIDE_VIEW)
+        tracked = measure(changed, near, LEGACY_SIDE_VIEW, anchor=template)
+        self.assertGreater(tracked['colorAnchorX'], 1666)
+        self.assertEqual(tracked['anchorX'], 1666)
+        with self.assertRaisesRegex(ValueError, 'original_start'):
+            baseline([tracked]*3)
+        ref = baseline([start]*3)
+        check_motion(ref, tracked)
+        for update in (dict(colorAnchorX=1666.5), dict(anchorMargin=0), dict(anchorScore=.989)):
+            with self.assertRaisesRegex(ValueError, 'registration'):
+                check_motion(ref, dict(tracked, **update))
+        with self.assertRaisesRegex(ValueError, 'reference_changed'):
+            summarize(ref, [tracked, tracked, dict(tracked, anchorFrameId='other')])
+
+    def test_one_pixel_translation_or_missing_anchor_stops(self):
+        side, near = _views()
+        anchor = FixedAnchor(side, 'pre', _read())
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            shifted = Image.fromarray(np.roll(np.array(side), (dy, dx), axis=(0, 1)))
+            with self.assertRaisesRegex(ValueError, 'registration'):
+                measure(shifted, near, LEGACY_SIDE_VIEW, anchor=anchor)
+        side.paste((225, 225, 225), (1645, 713, 1674, 746))
+        with self.assertRaisesRegex(ValueError, 'yellow_patch'):
+            measure(side, near, LEGACY_SIDE_VIEW, anchor=anchor)
+
     def test_only_arm_and_jaw_features_are_needed(self):
         side, near = _views()
         sample = measure(side, near, LEGACY_SIDE_VIEW)
