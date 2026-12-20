@@ -91,6 +91,32 @@ class CurrentViewTests(unittest.TestCase):
             self.assertEqual(report['motion'], outcome)
             self.assertNotIn('sourceSide', report)
 
+    def test_start_spacing_uses_spatial_evidence_and_keeps_original_readings(self):
+        side, near = textured()
+        idle = vision.IdleReference('s', NEW, 9., current_view=True)
+        raw = vision._raw(side, near, VIEW)
+        readings = [68.119, 67.375, 68.259, 67.331, 66.890]
+        with patch.object(vision, '_raw', side_effect=[dict(raw, span=x) for x in readings]), \
+             patch.object(vision, '_start_span', side_effect=[68.15, 68.09, 68.24, 67.97, 68.12]):
+            for i in range(4):
+                p = pair(i)
+                idle.add(side, near, VIEW, p, clock=lambda: p['decidedAt'])
+            current = vision.measure(side, near, VIEW, idle=idle)
+        self.assertEqual((current['span'], current['startSpan']), (66.890, 68.12))
+        self.assertEqual(current['idleReference']['span'], 68)
+        for change in (dict(startSpan=66.99), dict(span=66.12), dict(startSpan=float('nan'))):
+            with self.assertRaises(ValueError):
+                vision.baseline([current, current, dict(current, **change)])
+        with self.assertRaisesRegex(ValueError, 'scene_unstable'):
+            vision.baseline([current, current, dict(current, span=68.90)])
+        shifted = side.copy()
+        patch_region = (1154, 334, 1200, 380)
+        shifted.paste((225, 225, 225), patch_region)
+        shifted.paste(side.crop(patch_region), (1157, 334))
+        self.assertGreater(vision._start_span(shifted)-vision._start_span(side), 2)
+        with self.assertRaises(ValueError):
+            vision.measure(shifted, near, VIEW, idle=self.fit())
+
     def test_capture_requires_idle_and_never_loads_reference_files(self):
         loop = faults.TrackingFaultTests()
         loop.setUp()

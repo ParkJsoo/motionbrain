@@ -7,13 +7,14 @@
 from math import hypot, isfinite
 from statistics import median
 
+import cv2
 import numpy as np
 from PIL import Image
 
 from learning.m3_visual_measurement import (
     FixedAnchor as _Patch, _FIELDS, _anchor_region, _near, _require, _side,
 )
-from learning.open_side_approach import LEGACY_SIDE_VIEW
+from learning.open_side_approach import LEGACY_SIDE_VIEW, _forearm_region
 
 
 START = 'm3_sample_start'
@@ -26,6 +27,15 @@ _OFFSET = (-83, 5)
 _AX, _AY = 1584., 735.75
 _SIDE = ('sideX', 'sideY', 'span', 'markX', 'markY', 'anchorX', 'anchorY', 'mappedX', 'mappedY')
 _LANDMARKS = ('sideX', 'sideY', 'markX', 'markY')
+
+
+def _start_span(side):
+    """현재 한 장의 녹색 표식만 공간 필터링한다. 원본 턱·표식 검출은 별도로 유지한다."""
+    patch = np.asarray(side)[246:455, 1010:1280]
+    smooth = cv2.GaussianBlur(patch, (0, 0), 1.)
+    region = _forearm_region(cv2.cvtColor(smooth, cv2.COLOR_RGB2HSV))
+    _require(region is not None, 'm3_sample_start_forearm_missing')
+    return float(region[2])
 
 
 def _current_centers(ref, sample):
@@ -41,7 +51,10 @@ def _current_centers(ref, sample):
     check_layout(dict(_POSE, anchorX=_AX, anchorY=_AY), ref)
     # 시작 전에 움직인 집게를 카메라 변화로 받아들이지 않도록 기존 자세 창도 독립 유지한다.
     if sample['sideMode'] == START:
-        _require(all(abs(sample[k]-_POSE[k]) <= 1 for k in _LANDMARKS),
+        _require(all(abs(sample[k]-_POSE[k]) <= 1 for k in _LANDMARKS)
+                 and type(sample.get('startSpan')) in (int, float)
+                 and abs(sample['startSpan']-sample['span']) < 2
+                 and abs(sample['startSpan']-ref['span']) <= 1,
                  'm3_sample_start_pose_changed')
     bg = sample.get('background')
     _require(isinstance(bg, dict) and bg.get('firstGraySha256') == ref['firstGraySha256']
@@ -51,7 +64,7 @@ def _current_centers(ref, sample):
              and isinstance(bg.get('quadrants'), list) and len(bg['quadrants']) == 4
              and all(type(n) is int and n >= 10 for n in bg['quadrants'])
              and .9*bg['tracked'] <= sum(bg['quadrants']) <= bg['tracked'], 'm3_sample_background')
-    return ref['anchorX'], ref['anchorY'], {key: ref[key] for key in _POSE}
+    return ref['anchorX'], ref['anchorY'], {key: ref[key] for key in _LANDMARKS}
 
 
 def _centers(sample):
@@ -162,6 +175,8 @@ def measure(side, near, view_id, *, anchor=None, idle=None, source=None):
     if idle is not None:
         _require(type(idle) is IdleReference, 'm3_sample_idle_reference')
         sample['idleReference'] = idle.match(side, sample)
+        if idle.current_view and anchor is None:
+            sample['startSpan'] = _start_span(side)
     if anchor is not None:
         _require(type(anchor) is FixedAnchor, 'm3_sample_anchor_required')
         sample['sideMode'] = REGISTERED
@@ -181,6 +196,10 @@ def _stable(samples, mode):
         middle['idleReference'] = dict(samples[0]['idleReference'])
     if 'background' in samples[0]:
         middle['background'] = max((s['background'] for s in samples), key=lambda b: b['cornerDrift']).copy()
+        if mode == START:
+            spans = [s['startSpan'] for s in samples]
+            _require(max(spans)-min(spans) < 2, 'm3_sample_scene_unstable')
+            middle['startSpan'] = float(median(spans))
     if 'sourceSide' in samples[0]:
         middle['sourceSide'] = dict(registrationSha256=samples[0]['sourceSide']['registrationSha256'])
         for key in _SIDE:
@@ -229,14 +248,15 @@ def _fit(pairs, session, boot, boundary, *, current_view=False):
     def center(key):
         return float(median(p['features'][key] for p in pairs))
     # 간격의 시작 허용 창만 픽셀 격자에 맞춘다. 원본 간격과 변위 계산은 반올림하지 않는다.
-    ref = dict(session=session, boot=boot, pairsSha256=digest(pairs), span=round(center('span')))
+    ref = dict(session=session, boot=boot, pairsSha256=digest(pairs))
     if current_view:
         first = pairs[0]['features'].get('background')
         _require(isinstance(first, dict) and 'firstGraySha256' in first, 'm3_sample_background')
-        ref.update(firstFrameId=pairs[0]['frameId'], firstGraySha256=first['firstGraySha256'])
+        ref.update(firstFrameId=pairs[0]['frameId'], firstGraySha256=first['firstGraySha256'],
+                   span=round(center('startSpan')))
         ref.update({k: center(k) for k in (*_LANDMARKS, 'anchorX', 'anchorY')})
     else:
-        ref.update(x=center('anchorX'), y=center('anchorY'))
+        ref.update(x=center('anchorX'), y=center('anchorY'), span=round(center('span')))
     samples = [dict(p['features'], idleReference=ref) for p in pairs]
     baseline(samples)
     return ref, samples
@@ -270,6 +290,7 @@ class IdleReference(_Patch):
                 self._background = CurrentBackground(side)
         if self.current_view:
             features['background'] = self._background.check(side)
+            features['startSpan'] = _start_span(side)
         score, margin = self._match(zone)
         self.pairs.append(dict(pair, decidedAt=clock(), features=features, idleScore=score, idleMargin=margin,
                                controlEligible=False, trainingEligible=False))
