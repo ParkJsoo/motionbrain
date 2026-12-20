@@ -163,13 +163,15 @@ class FixedAnchor(_Patch):
         super().register(side, sample)
 
 
-def _raw(side, near, view_id, *, identify_anchor=False, jaw_detector=None):
+def _raw(side, near, view_id, *, identify_anchor=False, jaw_detector=None, anchor_pixel=None):
     _require(view_id == LEGACY_SIDE_VIEW and all(
         isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
         for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_sample_view_changed')
     # 첫 네 장에서 고정 표식의 지정 픽셀이 검출한 노란 성분 안에 있어야 한다.
-    pixel = (round(_AX), round(_AY)) if identify_anchor else None
-    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=pixel,
+    if identify_anchor:
+        _require(anchor_pixel is None, 'm3_anchor_identity_changed')
+        anchor_pixel = (round(_AX), round(_AY))
+    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=anchor_pixel,
                                         jaw_detector=jaw_detector, anchor_core=jaw_detector is not None),
                 **_near(np.asarray(near)))
 

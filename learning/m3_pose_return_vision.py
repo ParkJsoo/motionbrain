@@ -103,7 +103,10 @@ def _start(sample):
 
 def _observe(side, near, view_id, mode):
     # 낮아진 자세에서도 같은 검은 턱의 윤곽과 하트가 모두 보여야 한다.
-    sample = _raw(side, near, view_id, identify_anchor=True, jaw_detector=partial(jaw_marker, check_step=True))
+    # 하강 시작점의 고정 픽셀은 이 구도에서는 노란 부분의 가장자리에 걸린다.
+    # 별도 정지 영상에서 안쪽임을 확인한 한 지점을 계속 요구한다.
+    sample = _raw(side, near, view_id, anchor_pixel=(1590, 739),
+                  jaw_detector=partial(jaw_marker, check_step=True))
     sample['sideMode'] = mode
     # 전역에서 유일한 전완 표식 두 개가 모두 배경 검사 영역 안에 있는지 다시 확인한다.
     patch = np.asarray(side)[246:455, 1010:1280]

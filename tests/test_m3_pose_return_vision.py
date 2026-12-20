@@ -130,6 +130,39 @@ class PoseReturnTests(unittest.TestCase):
         mark[43, 51] = True
         self.assertFalse(_inside(mark, contour, line-.45, normal, jaw=jaw))
 
+    def test_separate_diagonal_color_singletons_only_on_measured_edge(self):
+        from learning.m3_sample_marker import _return_body
+        # 4방향으로는 분리되지만 8방향으로는 한 성분인 원본 마스크
+        y, x = np.indices((57, 64))
+        normal = np.array([.8, .6])
+        lower = 48.75
+        contour = np.uint8(.8*x + .6*(y-28) < lower)*255
+        body = np.zeros_like(contour, dtype=bool)
+        body[25:42, 30:51] = True
+        mark = body.copy()
+        mark[42, 51] = True
+        expected = mark.copy()
+        expected[42, 51] = False
+        jaw = contour > 0
+        original = mark.copy()
+        np.testing.assert_array_equal(_return_body(mark, contour, jaw, lower, normal), expected)
+        np.testing.assert_array_equal(mark, original)
+        lost = jaw.copy()
+        lost[42, 50] = False
+        with self.assertRaises(ValueError):
+            _return_body(mark, contour, lost, lower, normal)
+        for extra in ((43, 51), (24, 29), (43, 52)):
+            damaged = mark.copy()
+            damaged[extra] = True
+            with self.assertRaises(ValueError):
+                _return_body(damaged, contour, jaw, lower, normal)
+
+    def test_return_requires_interior_anchor_pixel_even_when_previous_pixel_remains(self):
+        side = self.side.copy()
+        side.putpixel((1590, 739), (225, 225, 225))
+        with self.assertRaisesRegex(ValueError, 'm3_anchor_identity_changed'):
+            vision.measure(side, self.near, VIEW, idle=self.idle)
+
     def test_no_prior_profile_or_transformed_input(self):
         old = previous.measure(*old_scene(), VIEW)
         for fn in (lambda: vision.measure(self.side, self.near, VIEW),

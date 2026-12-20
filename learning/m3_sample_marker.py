@@ -80,6 +80,29 @@ def _inside(mark, contour, lower, normal, *, jaw=None):
     return distance <= .5 * np.abs(normal).sum()
 
 
+def _return_body(mark, contour, jaw, lower, normal):
+    """모서리로만 닿은 점은 모양 판독에서 분리하고, 원본 위치와 가장자리는 모두 검사한다."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mark.astype(np.uint8), connectivity=4)
+    label = 1 + int(np.argmax(stats[1:, 4]))
+    body = labels == label
+    fringe = mark & ~body
+    if not fringe.any():
+        return body
+    _require((stats[labels[fringe], 4] == 1).all() and body.sum() >= 240,
+             'm3_distal_shape_changed')
+    # 작은 별도 성분이라도 중심이 흔들리거나 턱의 실측 직선과 만나지 않으면 거부한다.
+    offset = np.argwhere(body).mean(axis=0) - np.argwhere(mark).mean(axis=0)
+    _require(np.linalg.norm(offset) < .5, 'm3_distal_center_changed')
+    for y, x in np.argwhere(fringe):
+        gap = abs(float(np.array([x, y-28]) @ normal) - lower)
+        _require(gap <= .5 * np.abs(normal).sum(), 'm3_distal_mark_hidden')
+        if not contour[y, x]:
+            _require(0 < x < mark.shape[1]-1 and 0 < y < mark.shape[0]-1
+                     and jaw[y-1, x] and jaw[y, x-1] and not contour[y+1, x] and not contour[y, x+1]
+                     and body[y-1:y+2, x-1:x+2].any(), 'm3_distal_mark_hidden')
+    return body
+
+
 def _heart_notch(mark, center, tangent, normal):
     # 단순 사다리꼴도 폭의 비대칭 검사를 통과할 수 있다. 위쪽의 두 돌출부
     # 사이에서 중심선 부근으로 적어도 2px 들어간 홈을 확인한다.
@@ -137,14 +160,15 @@ def jaw_marker(hsv, x, y, *, check_step=False):
     contours, _ = cv2.findContours(jaw.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     inside = np.zeros(jaw.shape, np.uint8)
     cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
-    _require(_inside(mark, inside[roi], pose['lower'], normal, jaw=jaw[roi] if check_step else None),
+    body = _return_body(mark, inside[roi], jaw[roi], pose['lower'], normal) if check_step else mark
+    _require(_inside(body, inside[roi], pose['lower'], normal, jaw=jaw[roi] if check_step else None),
              'm3_distal_mark_hidden')
     my, mx = np.nonzero(mark)
     shape = np.column_stack((mx, my)) - center
     u, v = shape @ tangent, shape @ normal
     # 하트의 두 돌출부가 아래쪽 꼭짓점보다 넓다. 같은 색 원이나 타원과 구분한다.
     _require(240 <= len(mx) <= 360 and np.mean(u*u*v) < -.10*np.mean(u*u)*np.std(v)
-             and _heart_notch(mark, center, tangent, normal),
+             and _heart_notch(body, center, tangent, normal),
              'm3_distal_shape_changed')
     result = dict(markX=float(center[0]+x), markY=float(center[1]+top+52), jawPose=pose)
     verify_jaw_marker(dict(result, sideX=x, sideY=y))
