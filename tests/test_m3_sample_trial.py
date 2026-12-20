@@ -1,5 +1,7 @@
 """가상 원장에서만 이전 두 취소와 독립 하강 한 건의 결속을 검사한다."""
 from copy import deepcopy
+from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +11,7 @@ from learning.action_execution import BoundedActionExecutor, M3_SAMPLE_PROFILE, 
 from learning.action_journal import digest
 from learning.m3_sample_vision import REGISTERED, START, baseline
 from learning.m3_trial import (MeasurementLimits, RETURN_PURPOSE, SAMPLE_PURPOSE,
-                               trial_request, verify_sample_trial)
+                               trial_request, verify_sample_entry, verify_sample_trial)
 from tests.test_m3_maintenance import NEW, OLD
 from tests.test_m3_return_review import cancelled_fixture, return_fixture
 from tests.test_m3_return_trial import BOOT, fresh
@@ -62,6 +64,36 @@ class SampleTests(unittest.TestCase):
         for r in self.rows:
             self.j.insert(r['commandId'], r['fingerprint'], r['request'], r['expiresAt'], {})
             self.j.save(r['commandId'], r['phase'], r['result'])
+
+    def test_pre_arm_capture_failure_only_with_unspent_request_and_continuous_idle(self):
+        def reading(t):
+            result = fresh(FRESH, t)
+            for k in ('initialCapability', 'capability'):
+                result[k]['profile'] = M3_SAMPLE_PROFILE
+            return result
+        events = dict(session='s', after=[], verifiedOff=False, disarmed=False, trainingEligible=False,
+                      autonomous=False, measurementVerified=False, outputWindowVerified=False,
+                      sampleStatus='incomplete', captureExit='capture_process_failed', error='ValueError')
+        def check(*, rows=None, request=None, at=2000, change=None, **post):
+            raw = json.dumps(dict(events, **(change or {}))).encode()
+            evidence = dict(armAttempted=False, dispatchAttempted=False, read=reading(1600),
+                            eventsSha256=sha256(raw).hexdigest(), snapshotSha256=digest(self.rows))
+            evidence.update(post)
+            return verify_sample_entry(self.rows if rows is None else rows, self.res,
+                dict(self.proof, current=reading(at)), prior=self.proof, request=request or self.request,
+                events_raw=raw, post=evidence)
+        self.assertEqual(check(), self.request)
+        for kwargs in (dict(armAttempted=True), dict(dispatchAttempted=0), dict(eventsSha256='x'),
+                       dict(at=1700), dict(read=reading(1200)), dict(read=fresh(BOOT, 1600)),
+                       dict(request=trial_request(NEW, sampling=True)), dict(snapshotSha256='x'),
+                       dict(change=dict(armAttempt=0)), dict(change=dict(result=None)),
+                       dict(change=dict(after=[{}])), dict(change=dict(entry=[]))):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                check(**kwargs)
+        self.executor.propose(self.request)
+        with self.assertRaises(ValueError):
+            check(rows=self.j.records(), snapshotSha256=digest(self.j.records()))
+        self.assertFalse(self.port.mock_calls)
 
     def test_new_profile_does_not_admit_old_request_boot_or_changed_prior(self):
         self.assertEqual(verify_sample_trial(self.rows, self.res, self.proof), self.request)

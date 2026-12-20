@@ -44,7 +44,7 @@ class TrackingFaultTests(unittest.TestCase):
             controllerBootId=NEW, controllerProfile=M3_OUTPUT_PROFILE, gripperBootId='b'*32,
             gripperUrl='http://unused', scene={}, external=dict(deviceUniqueId='id', viewConfigurationId=LEGACY_SIDE_VIEW))
 
-    def collect(self, *, failure=None, anchor_box=(1645, 713, 1674, 746)):
+    def collect(self, *, failure=None, anchor_box=(1645, 713, 1674, 746), powered=False):
         if self.plan['controllerProfile'] == M3_RETURN_PROFILE:
             from learning import m3_return_vision
             from tests.test_m3_return_vision import scene
@@ -63,26 +63,31 @@ class TrackingFaultTests(unittest.TestCase):
         source = Mock(count=0, max_captures=100, _bindings={})
         source.store.root = self.root
         self.snapshots = []
+        offset = 7 if powered else 0  # four calibration pairs, then four distinct IDLE observations
         def bind():
+            start = json.loads(self.box.value)['features'] if powered else before
             _send_context(self.active, dict(session='s', boot=NEW, commandId=self.req['commandId'],
-                supervisedMotor=3, after=time.monotonic()-.001, reference=reference, last=before,
-                anchorFrameId='wrong' if failure == 'binding' else 'side1'))
+                supervisedMotor=3, after=time.monotonic()-.001,
+                reference=baseline([start]*4) if powered else reference, last=start,
+                anchorFrameId='wrong' if failure == 'binding' else 'side'+str(1+offset)))
         def camera_check():
-            if source.count == 1:
+            if source.count == 1+offset:
                 bind()
-            if source.count == 3:
+            if source.count == 3+offset:
                 _send_context(self.active, None)
         camera.check.side_effect = camera_check
         def take(**_):
             source.count += 1
             i = source.count
-            if i > 1:
+            if powered and i <= 5:
+                self.assertFalse(self.box.value)
+            elif i > 1:
                 self.snapshots.append(json.loads(self.box.value))
             if i == 2 and failure in ('clear', 'delayed'):
                 _send_context(self.active, None)
             if i == 4 and failure == 'transport':
                 raise OSError('camera disconnected')
-            last = 8 if failure == 'late' else 7
+            last = (8 if failure == 'late' else 7)+offset
             if i == last:
                 self.stop.set()
             self.assertLessEqual(i, last)
@@ -98,7 +103,7 @@ class TrackingFaultTests(unittest.TestCase):
                 return hidden
             if failure == 'late':
                 return hidden if source.count == 8 else side
-            return hidden if source.count == 2 and failure != 'normal' else side
+            return hidden if source.count == 2+offset and failure != 'normal' else side
         for name, obj in [('ActionRecorder',camera), ('GripperObservationSource',source), ('gripper_image',near)]:
             self.enterContext(patch('learning.dual_view_capture.'+name, return_value=obj))
         self.enterContext(patch('learning.dual_view_capture.side_image',side_effect=image))
@@ -106,7 +111,8 @@ class TrackingFaultTests(unittest.TestCase):
                     if failure in (None, 'late', 'clear') else nullcontext())
         with expected:
             capture(self.plan, self.root, 's', self.stop, self.box, active_mailbox=self.active,
-                    gripper_gate=self.gate, measure_m3=True)
+                    gripper_gate=self.gate, measure_m3=True,
+                    sample_idle_after=time.monotonic() if powered else None)
         return list(map(json.loads, (self.root/'decisions.jsonl').read_text().splitlines()))
 
     def test_rise_stops_and_cannot_be_cleared_by_later_still_pairs(self):

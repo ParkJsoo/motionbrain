@@ -446,7 +446,15 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
 
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
-            short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False):
+            short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
+            sample_idle_after=None):
+    idle = None
+    if sample_idle_after is not None:
+        from learning.action_execution import M3_SAMPLE_PROFILE
+        from learning.m3_sample_vision import IdleReference
+        if measure_m3 is not True or plan.get('controllerProfile') != M3_SAMPLE_PROFILE:
+            raise ValueError('invalid_m3_observation_mode')
+        idle = IdleReference(session, plan['controllerBootId'], sample_idle_after)
     if measure_m3:
         from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, M3_SAMPLE_PROFILE,
                                                 M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)
@@ -595,10 +603,14 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     vote = dict(action='observe', reason='supervised_m3',
                                 activeCommandId=active['commandId'] if active else None,
                                 activeAcknowledgedAt=active['after'] if active else None)
-                    if tracking_failure is None:
+                    if idle is not None and not idle.ready:
+                        if active or anchor is not None:
+                            raise ValueError('m3_sample_idle_required')
+                    elif tracking_failure is None:
                         rgb = side.convert('RGB')
                         try:
-                            features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor)
+                            features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor,
+                                               **({'idle': idle} if idle is not None else {}))
                             if anchor is None:
                                 pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
                             if active:
@@ -650,6 +662,14 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     from learning.powered_elbow_measurement import guard_vote
                     guard_vote(vote)
                 if measure_m3:
+                    if idle is not None and not idle.ready:
+                        # No calibration image enters the mailbox or the previous-pair chain.
+                        idle.add(side.convert('RGB'), near, config['viewConfigurationId'],
+                                 dict(vote, session=session), clock=time.monotonic)
+                        if idle.ready:
+                            with (root/'idle-reference.json').open('x') as evidence:
+                                json.dump(idle.pairs, evidence, allow_nan=False)
+                        continue
                     valid = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                     if not valid and tracking_failure is None:
                         if anchor is None:

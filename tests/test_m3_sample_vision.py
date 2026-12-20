@@ -1,4 +1,5 @@
 """독립 하강의 양안 관측·제출·취소를 장비 없이 합성 장면으로 검사한다."""
+from copy import deepcopy
 import json
 import threading
 import unittest
@@ -41,6 +42,106 @@ class SampleVisionTests(unittest.TestCase):
 
     def registered(self, dx=0, dy=0, **kw):
         return vision.measure(*scene(dx, dy, **kw), VIEW, anchor=self.anchor)
+
+    def fitted(self):
+        idle = vision.IdleReference('s', NEW, 9.)
+        side, near = scene(ax=1585)
+        for i in range(4):
+            pair = mock_pair(i, 10+i/10)
+            idle.add(side, near, VIEW, pair, clock=lambda: pair['decidedAt'])
+        features = vision.measure(side, near, VIEW, idle=idle)
+        entry = [dict(mock_pair(i, 10+i/10), features=deepcopy(features)) for i in range(4, 8)]
+        return idle, entry
+
+    def test_fixed_idle_reference_is_not_recentered_during_motion(self):
+        idle, entry = self.fitted()
+        ref = vision.verify_idle_entry(idle.pairs, entry, 's', NEW, 9.)
+        self.assertEqual(ref['x'], 1585)
+        first = entry[0]['features']
+        base = vision.baseline([p['features'] for p in entry])
+        anchor = vision.FixedAnchor(scene(ax=1585)[0], 'a7', first)
+        def moved(dy):
+            return vision.measure(*scene(ax=1585, dy=dy), VIEW, idle=idle, anchor=anchor)
+        down = vision.check_motion(base, moved(12), first)
+        self.assertEqual(down['deltaY'], 12)
+        self.assertEqual(down['idleReference'], ref)
+        with self.assertRaisesRegex(ValueError, 'reverse_motion'):
+            vision.check_motion(base, moved(8), down)
+        for fn in (lambda: vision.measure(*scene(ax=1585), VIEW),
+                   lambda: vision.measure(*scene(ax=1585, dy=2), VIEW, idle=idle),
+                   lambda: vision.measure(*scene(), VIEW, idle=idle, anchor=anchor),
+                   lambda: vision.measure(*scene(ax=1585), VIEW, idle=idle, anchor=self.anchor),
+                   lambda: vision.check_motion(base, moved(12), self.before),
+                   lambda: vision.baseline([first, first, self.before]),
+                   lambda: idle.add(*scene(), VIEW, entry[0], clock=lambda: 11.)):
+            with self.assertRaises(ValueError):
+                fn()
+
+    def test_fit_rejects_stale_repeated_active_or_unsettled_pair_and_changed_view(self):
+        for change in (dict(session='x'), dict(activeCommandId='c'), dict(nearFrameId='b0'),
+                       dict(frameId='a0'), dict(decidedAt=12.), dict(fault=True)):
+            idle = vision.IdleReference('s', NEW, 9.)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                for i in range(4):
+                    p = mock_pair(i, 10+i/10)
+                    if i == 3:
+                        p.update(change)
+                    idle.add(self.side, self.near, VIEW, p, clock=lambda: p['decidedAt'])
+            self.assertFalse(idle.ready)
+        for kw in (dict(ax=1586), dict(dy=3), dict(mark=(32, 6))):
+            idle = vision.IdleReference('s', NEW, 9.)
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                for i in range(4):
+                    p = mock_pair(i, 10+i/10)
+                    idle.add(*scene(**kw), VIEW, p, clock=lambda: p['decidedAt'])
+            self.assertFalse(idle.ready)
+
+    def test_independent_check_requires_disjoint_pairs_and_bound_reference(self):
+        idle, entry = self.fitted()
+        for change in (lambda c,e: c.pop(), lambda c,e: e.pop(),
+                       lambda c,e: e[0].update(frameId=c[0]['frameId']),
+                       lambda c,e: e[3].update(nearFrameId=c[1]['nearFrameId']),
+                       lambda c,e: e[0].update(extClock=c[-1]['extClock']),
+                       lambda c,e: c[0].update(idleScore=.98),
+                       lambda c,e: c[0]['features'].update(span=67.1),
+                       lambda c,e: e[2]['features']['idleReference'].update(boot='other')):
+            c, e = deepcopy(idle.pairs), deepcopy(entry)
+            change(c, e)
+            with self.assertRaises(ValueError):
+                vision.verify_idle_entry(c, e, 's', NEW, 9.)
+        with self.assertRaises(ValueError):
+            vision.verify_idle_entry(idle.pairs, entry, 's', NEW, 10.)
+
+    def test_only_span_window_center_is_rounded(self):
+        idle = vision.IdleReference('s', NEW, 9.)
+        readings = [dict(self.before, span=span) for span in (67.84, 68.93, 68.37, 68.40, 67.06, 66.99)]
+        with patch.object(vision, '_raw', side_effect=readings):
+            for i in range(4):
+                p = mock_pair(i, 10+i/10)
+                idle.add(self.side, self.near, VIEW, p, clock=lambda: p['decidedAt'])
+            accepted = vision.measure(self.side, self.near, VIEW, idle=idle)
+            self.assertEqual(accepted['idleReference']['span'], 68)
+            self.assertEqual(accepted['span'], 67.06)
+            with self.assertRaisesRegex(ValueError, 'start_pose'):
+                vision.measure(self.side, self.near, VIEW, idle=idle)
+
+    def test_powered_capture_keeps_calibration_private_and_latches_active_fault(self):
+        loop = faults.TrackingFaultTests()
+        loop.setUp()
+        self.addCleanup(loop.doCleanups)
+        with self.assertRaisesRegex(ValueError, 'invalid_m3_observation_mode'):
+            faults.capture(loop.plan, loop.root, 's', loop.stop, loop.box, measure_m3=True,
+                           gripper_gate=loop.gate, active_mailbox=loop.active, sample_idle_after=1.)
+        loop.plan['controllerProfile'] = M3_SAMPLE_PROFILE
+        loop.req = trial_request(NEW, sampling=True)
+        with patch.multiple(faults, _views=scene, _read=lambda: self.before, baseline=vision.baseline):
+            rows = loop.collect(anchor_box=(1569, 719, 1598, 752), powered=True)
+        calibration = json.loads((loop.root/'idle-reference.json').read_bytes())
+        self.assertEqual([p['frameId'] for p in calibration], ['side1','side2','side3','side4'])
+        self.assertIsNone(rows[0]['previousPair'])
+        self.assertEqual([p['frameId'] for p in rows[:4]], ['side5','side6','side7','side8'])
+        vision.verify_idle_entry(calibration, loop.snapshots[:4], 's', NEW, 1.)
+        self.assertTrue(all(p['fault'] and p['evidenceOnly'] for p in rows[4:]))
 
     def test_new_start_and_independent_anchor_only(self):
         self.assertEqual((self.ref['sideX'], self.ref['sideY']), (771, 601))

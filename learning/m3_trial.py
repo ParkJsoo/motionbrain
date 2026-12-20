@@ -43,6 +43,32 @@ def verify_sample_trial(rows, resolutions, proof):
     return _verify(rows, resolutions, proof, returning=False, sampling=True)
 
 
+def verify_sample_entry(rows, resolutions, proof, *, prior, request, events_raw, post):
+    """ARM 전 촬영 중단만 허용한다. 호출부가 보존 원본의 해시와 새 승인을 별도 확인한다."""
+    from hashlib import sha256
+    from learning.artifacts import _decode_json
+    events = _decode_json(events_raw)
+    session = events.get('session')
+    expected = dict(session=session, after=[], verifiedOff=False, disarmed=False,
+                    trainingEligible=False, autonomous=False, measurementVerified=False,
+                    outputWindowVerified=False, sampleStatus='incomplete',
+                    captureExit='capture_process_failed', error='ValueError')
+    if (not isinstance(session, str) or not session or digest(events) != digest(expected)
+            or post.get('eventsSha256') != sha256(events_raw).hexdigest()
+            or post.get('armAttempted') is not False or post.get('dispatchAttempted') is not False
+            or post.get('snapshotSha256') != digest(rows)
+            or digest(dict(proof, current=None)) != digest(dict(prior, current=None))):
+        raise ValueError('m3_sample_prior_entry_uncertain')
+    # 같은 검증을 중단 전, 중단 직후, 새 진입 시점에 적용한다. 초기 출력 기록도 같아야 한다.
+    last = prior['report']['after']['outputStatus']['uptimeMs']
+    for reading in (prior['current'], post['read'], proof['current']):
+        checked = verify_sample_trial(rows, resolutions, dict(proof, current=reading))
+        if digest(checked) != digest(request) or reading['initialStatus']['uptimeMs'] <= last:
+            raise ValueError('m3_sample_prior_epoch_changed')
+        last = reading['outputStatus']['uptimeMs']
+    return checked
+
+
 def _verify(rows, resolutions, proof, *, returning, sampling=False):
     if (not isinstance(proof, dict) or proof.get('operatorReviewed') is not True
             or proof.get('sameControllerVerified') is not True
