@@ -78,7 +78,8 @@ class CurrentViewTests(unittest.TestCase):
         self.assertEqual((ref['sideY'], ref['firstFrameId']), (600, pair(0)['frameId']))
         with self.assertRaises(ValueError):
             vision.verify_idle_entry(idle.pairs, entry, 's', NEW, 9.)
-        for changed in (dict(firstGraySha256='x'*64), dict(cornerDrift=.5),
+        for changed in (dict(firstGraySha256='x'*64), dict(cornerDrift=.5), dict(matrix=None),
+                        dict(measurementDrift=.5), dict(relativeDrift=.5),
                         dict(tracked=0), dict(quadrants=[0, 300, 50, 90])):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 with patch.dict(entry[1]['features']['background'], changed):
@@ -87,6 +88,26 @@ class CurrentViewTests(unittest.TestCase):
             verify_reused = dict(entry[0], nearFrameId=idle.pairs[1]['nearFrameId'])
             vision.verify_idle_entry(idle.pairs, [verify_reused]+entry[1:], 's', NEW, 9., current_view=True)
         self.assertEqual(verify(), ref)
+
+    def test_drift_is_bounded_over_the_field_and_between_points(self):
+        from learning.m3_sample_registration import _drifts, verify_background
+        matrix = cv2.getRotationMatrix2D((960., 540.), 0., 1.00046)
+        values = _drifts(matrix)
+        self.assertGreater(values['cornerDrift'], .5)
+        self.assertLess(values['measurementDrift'], .5)
+        self.assertLess(values['relativeDrift'], .5)
+        stats = dict(values, matrix=matrix.tolist(), firstGraySha256='a'*64, candidates=120,
+                     tracked=120, quadrants=[30]*4)
+        verify_background(stats, 'a'*64)
+        with self.assertRaises(ValueError):
+            verify_background(dict(stats, matrix=np.eye(2, 3).tolist()), 'a'*64)
+        # 중심 회전은 영역 안의 점별 이동이 작아도 상대 높이를 바꾼다.
+        for transform in (cv2.getRotationMatrix2D((1107.5, 479.5), .038, 1),
+                          cv2.getRotationMatrix2D((1587., 737.), .033, 1),
+                          np.array([[1., 0., .3], [0., 1., .4]]),
+                          np.array([[1., 0., .5], [0., 1., 0.]])):
+            with self.assertRaisesRegex(ValueError, 'registration_drift'):
+                _drifts(transform)
 
     def test_current_view_checks_actual_anchor_without_extrapolating_corners(self):
         # 고정점이 5px 오른쪽이면 두 점으로 추정한 배율과 모서리는 이전 정합 한도를 모두 넘는다.

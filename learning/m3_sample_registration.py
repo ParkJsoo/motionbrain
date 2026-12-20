@@ -18,11 +18,17 @@ def _gray(image):
     return cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2GRAY)
 
 
-def _points(gray):
+# 가동부·전완·물체·고정점의 전체 탐색 범위. 현재 표식 위치로 좁히지 않는다.
+_FIELD = np.array([[550, 80], [550, 879], [1665, 80], [1665, 879]], dtype=float)
+
+
+def _points(gray, *, current_view=False):
     # 이 구도의 가동부·집게 위 카메라·물체와 독립 검사용 고정점은 추정에서 제외한다.
     mask = np.full(gray.shape, 255, np.uint8)
     for x0, y0, x1, y1 in ((550, 80, 1350, 680), (550, 600, 700, 880), (1488, 644, 1666, 824)):
         mask[y0:y1, x0:x1] = 0
+    if current_view:
+        mask[680:880, 550:1350] = 0  # 하강한 턱도 배경 추정에서 제외한다.
     points = cv2.goodFeaturesToTrack(gray, 800, .03, 12, mask=mask)
     _require(points is not None and len(points) >= 100, 'm3_registration_texture')
     return points
@@ -72,12 +78,41 @@ def _consensus(matrices):
     return matrix
 
 
+def _drifts(matrix):
+    corner = float(np.linalg.norm(_corner_shifts(matrix), axis=1).max())
+    # 선형 변환의 이동량은 고정 사각형 꼭짓점에서 최대가 된다. 회전할 때
+    # 개별 점은 적게 움직여도 턱과 고정점의 상대 높이는 더 크게 변할 수 있다.
+    delta = _FIELD @ (matrix[:, :2]-np.eye(2)).T + matrix[:, 2]
+    absolute = float(np.linalg.norm(delta, axis=1).max())
+    relative = float(np.ptp(delta[:, 1]))
+    _require(np.isfinite(corner) and absolute < .5 and relative < .5, 'm3_registration_drift')
+    return dict(cornerDrift=corner, measurementDrift=absolute, relativeDrift=relative)
+
+
+def verify_background(stats, first_sha):
+    _require(isinstance(stats, dict) and stats.get('firstGraySha256') == first_sha
+             and type(stats.get('tracked')) is int and type(stats.get('candidates')) is int
+             and max(100, .4*stats['candidates']) <= stats['tracked'] <= stats['candidates'] <= 800
+             and isinstance(stats.get('quadrants'), list) and len(stats['quadrants']) == 4
+             and all(type(n) is int and n >= 10 for n in stats['quadrants'])
+             and .9*stats['tracked'] <= sum(stats['quadrants']) <= stats['tracked'],
+             'm3_sample_background')
+    matrix = stats.get('matrix')
+    _require(isinstance(matrix, list) and len(matrix) == 2
+             and all(isinstance(row, list) and len(row) == 3
+                     and all(type(n) in (int, float) for n in row) for row in matrix),
+             'm3_sample_background')
+    expected = _drifts(np.asarray(matrix, dtype=float))
+    _require(all(type(stats.get(k)) in (float, int) and stats[k] == value
+                 for k, value in expected.items()), 'm3_sample_background')
+
+
 class CurrentBackground:
     """첫 IDLE 원본을 고정한다. 이후 추정한 배경 이동은 거부에만 쓴다."""
 
     def __init__(self, image):
         self.gray = _gray(image)
-        self.points = _points(self.gray)
+        self.points = _points(self.gray, current_view=True)
         self.sha = hashlib.sha256(self.gray).hexdigest()
 
     def check(self, image):
@@ -85,9 +120,7 @@ class CurrentBackground:
             matrix, stats = _estimate(self.gray, self.points, _gray(image))
         except cv2.error as exc:
             raise ValueError('m3_registration_failed') from exc
-        drift = float(np.linalg.norm(_corner_shifts(matrix), axis=1).max())
-        _require(drift < .5, 'm3_registration_drift')
-        return dict(stats, firstGraySha256=self.sha, cornerDrift=drift)
+        return dict(stats, firstGraySha256=self.sha, matrix=matrix.tolist(), **_drifts(matrix))
 
 
 class Registration(FixedAnchor):

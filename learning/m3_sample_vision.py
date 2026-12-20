@@ -65,14 +65,10 @@ def _current_centers(ref, sample):
                  and abs(sample['startSpan']-sample['span']) < 2
                  and abs(sample['startSpan']-ref['span']) <= 1,
                  'm3_sample_start_pose_changed')
-    bg = sample.get('background')
-    _require(isinstance(bg, dict) and bg.get('firstGraySha256') == ref['firstGraySha256']
-             and type(bg.get('cornerDrift')) in (float, int) and 0 <= bg['cornerDrift'] < .5
-             and type(bg.get('tracked')) is int and type(bg.get('candidates')) is int
-             and max(100, .4*bg['candidates']) <= bg['tracked'] <= bg['candidates'] <= 800
-             and isinstance(bg.get('quadrants'), list) and len(bg['quadrants']) == 4
-             and all(type(n) is int and n >= 10 for n in bg['quadrants'])
-             and .9*bg['tracked'] <= sum(bg['quadrants']) <= bg['tracked'], 'm3_sample_background')
+    from learning.m3_sample_registration import verify_background
+    verify_background(sample.get('background'), ref['firstGraySha256'])
+    _require(all(550 <= sample[name+'X'] <= 1665 and 80 <= sample[name+'Y'] <= 879
+                 for name in ('side', 'mark', 'anchor')), 'm3_sample_outside_measurement_field')
     return ref['anchorX'], ref['anchorY'], {key: ref[key] for key in _LANDMARKS}
 
 
@@ -216,7 +212,7 @@ def _stable(samples, mode):
         middle['idleReference'] = dict(samples[0]['idleReference'])
     if 'background' in samples[0]:
         middle['anchorCoreX'] = float(median(s['anchorCoreX'] for s in samples))
-        middle['background'] = max((s['background'] for s in samples), key=lambda b: b['cornerDrift']).copy()
+        middle['background'] = max((s['background'] for s in samples), key=lambda b: max(b['measurementDrift'], b['relativeDrift'])).copy()
         if mode == START:
             spans = [s['startSpan'] for s in samples]
             _require(max(spans)-min(spans) < 2, 'm3_sample_scene_unstable')
