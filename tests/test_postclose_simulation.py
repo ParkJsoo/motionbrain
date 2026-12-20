@@ -296,6 +296,42 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertFalse(self.cycle()['complete'])
         self.assertFalse(self.port.submit_count)
 
+    def delay_near_capture_delivery(self, seconds):
+        for row in self.port.start['pairs']:
+            row['nearClock']['sourceEarliest'] -= seconds
+            row['nearClock']['sourceLatest'] -= seconds
+
+    def test_fresh_votes_without_dispatch_reserve_block_close(self):
+        # Latest pair is 291 ms old. Both votes are valid, but only 399 ms remain.
+        self.delay_near_capture_delivery(.181)
+        result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual(self.port.submit_count, 0)
+        self.assertEqual(result['actions'][0]['reason'], 'DispatchObservationExpired')
+
+    def test_dispatch_reserve_uses_latest_pair_only(self):
+        self.delay_near_capture_delivery(.179)
+        result = self.cycle()
+        self.assertTrue(result['complete'], result['reason'])
+        self.assertAlmostEqual(result['actions'][0]['dispatchVisualRemainingMs'], 401.)
+        self.assertTrue(all(a['dispatchVisualRemainingMs'] >= 400 for a in result['actions']))
+
+    def test_slow_pose_read_after_lift_prevents_lower_submission(self):
+        original = self.port.off
+
+        def slow_off():
+            if self.port.index == 2:
+                self.port.sleep(.2)
+            return original()
+
+        self.port.off = slow_off
+        result = self.cycle()
+        self.assertFalse(result['complete'])
+        self.assertEqual((result['stage'], self.port.submit_count), ('lower', 2))
+        self.assertEqual(result['actions'][-1]['executionState'], 'not_sent')
+        self.assertEqual(result['actions'][-1]['reason'], 'DispatchObservationExpired')
+        self.assertEqual(self.port.cancel_count, 0)
+
     def test_replaying_a_complete_cycle_does_not_resubmit_close(self):
         self.assertTrue(self.cycle()['complete'])
         self.port.index = 0

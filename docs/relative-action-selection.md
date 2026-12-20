@@ -146,6 +146,8 @@ python3 tools/audit_pick_approaches.py --registration "$REGISTRATION" \
 
 [모의 실행기](../learning/postclose_simulation.py)는 같은 가상 부팅과 명령 원장에서 접근 결과를 확인하고, 닫기·들기·내려놓기·열기·이격을 한 단계씩 실행한다. 닫기 전에 남은 명령 수와 전체 왕복 명령을 검사한다. 내려놓기 목표와 탁상 자세의 차이는 개발용 기준 0.5° 이내여야 한다. 열기 직전에도 하강 목표와 현재 각도를 대조한다. 시각·자세·출력 근거가 끊기면 다음 명령을 제출하지 않는다.
 
+모의 실행기는 각 명령 제출 직전 자세를 다시 조회한 뒤 독립된 두 영상 쌍의 선택 일치와 690ms 유효 기한을 확인한다. 최신 쌍은 두 카메라 중 더 이른 원시각을 기준으로 400ms 이상의 여유가 남아야 한다. 이 검사를 통과하면 남은 시간을 `dispatchVisualRemainingMs`에 기록한다. 여유가 부족하면 해당 명령을 제출하지 않고 `not_sent`와 `DispatchObservationExpired`를 남긴다. 저장된 단계의 재생 판정만으로 이 전송 조건까지 검증할 수는 없다.
+
 저장소 루트에서 `PYTHONPATH=.:tests python3 -m unittest tests.test_postclose_simulation`으로 [회귀 시험](../tests/test_postclose_simulation.py)을 실행한다. 합성 영상 판독값과 합성 모델 투표를 사용하며 가상 속도 명령 적용 시간은 0으로 둔다. Gazebo 엔진은 속도 적용 확인 중에도 시간이 흘러 이 모의 실행기에서 차단한다. 실제 카메라 인식, 물체 접촉과 하중 지지, 실물 구동은 이 시험으로 검증할 수 없다.
 
 ### 추가 하강 장면에서 시연을 분리한 결과

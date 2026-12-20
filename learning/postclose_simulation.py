@@ -13,6 +13,9 @@ from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_lim
 from learning.postclose_cycle import AGE, CLOCKS, LABELS, STAGES, _check_table_pose, _off, _require, _votes, replay_postclose, route_blockers
 
 
+DISPATCH_RESERVE = .4
+
+
 class CycleSimulationPort(GazeboActionPort):
     """가상 관절 다섯 개에 정지 출력을 적용한다. 어깨 속도 기준은 가상 포트의 255다."""
 
@@ -77,7 +80,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
     cid = _command_id(start, stage)
     request = catalog.request(label, angle, boot, cid)
     clock = executor.clock.monotonic
-    trace, poses = [], []
+    trace, poses, timing = [], [], {}
 
     def latest():
         row = observer.latest()
@@ -89,7 +92,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
             return None
         return row
 
-    control = VisualControl(latest, AGE, AGE, clock=clock)
+    control = VisualControl(latest, AGE, AGE, clock=clock, dispatch_reserve=DISPATCH_RESERVE)
     feedback = None
 
     def guard(req):
@@ -119,6 +122,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         now = clock()
         _require(snapshot['at'] <= now and rows[-1]['decidedAt'] < now, 'invalid_dispatch_time')
         _votes(rows, label, boundary, now, catalog.eligible_at(measured))
+        timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(rows[-1], now)
         feedback = control.feedback(label, boundary, trace, admitted_pair=rows[-1])
 
     def during(req, ack):
@@ -135,7 +139,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
     result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard, motion_feedback=during)
     return dict(result, simulation=True, actionLabel=label, motionFeedback=trace,
                 transitionOffSequence=cursor, offConfirmedAt=boundary, startPoseChecks=poses,
-                admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]])
+                admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]], **timing)
 
 
 def _approach_boundary(executor, start, approach):
