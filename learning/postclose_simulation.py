@@ -10,10 +10,9 @@ from learning.device_adapter import DeviceReadError
 from learning.gazebo_action_port import GazeboActionPort
 from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
-from learning.postclose_cycle import AGE, CLOCKS, LABELS, STAGES, _check_table_pose, _off, _require, _votes, replay_postclose, route_blockers
-
-
-DISPATCH_RESERVE = .4
+from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, STAGES, _check_motion,
+                                      _check_table_pose, _off, _require, _votes, replay_postclose,
+                                      route_blockers)
 
 
 class CycleSimulationPort(GazeboActionPort):
@@ -107,6 +106,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
             _check_table_pose(profiles, start, measured, actual)
         poses.append(dict(shoulderDeg=measured, offConfirmedAt=snapshot['at']))
         _require(catalog.request(label, measured, boot, cid) == req, 'pose_or_profile_changed')
+        _check_motion(label, req, measured, actual)
         if stage == 'close':
             _check_route(catalog, start, executor, measured)
             _require(not cycle_blockers(profiles, snapshot['state'], observer.capability()), 'return_path_unavailable')

@@ -28,6 +28,9 @@ STAGES = ('close', 'lift', 'lower', 'release', 'retreat')
 LABELS = ('gripper/close', 'shoulder/up', 'shoulder/down', 'gripper/open', 'shoulder/up')
 CLOCKS = ('extClock', 'nearClock')
 AGE = .69
+DISPATCH_RESERVE = .4
+# 제어기의 무출력 완료 범위에 AS5600 한 칸과 소수 둘째 자리 표시 오차를 더한다.
+M4_MIN_DELTA = .4 + 360 / 4096 + .005
 # 이격의 개발용 영상 기준. 물리적 여유 거리로 환산하지 않는다.
 TIP_ABOVE_TOP_PX = 20
 
@@ -164,6 +167,14 @@ def _held(row):
         raise _HoldRejected('postclose_gap_too_wide', row, gapAboveVisibleWidthPx=gap-width, limitPx=limit)
 
 
+def _retained(origin, row):
+    start, current = origin['near']['state'], row['near']['state']
+    shift = math.dist(start[:2], current[:2])
+    gap_change = abs(start[2]-current[2])
+    if shift > POLICY['maximumGripperRelativeDistancePx'] or gap_change > POLICY['maximumRetentionGapChangePx']:
+        raise _HoldRejected('object_slipped', row, shiftPx=shift, gapChangePx=gap_change)
+
+
 def _window(stage, baseline, pairs, after, before_open):
     _require(stage in STAGES and isinstance(pairs, list) and len(pairs) >= 2, 'two_new_pairs_required')
     base = _check_pair(baseline, baseline, 0)
@@ -195,14 +206,11 @@ def _window(stage, baseline, pairs, after, before_open):
     metrics = dict(count=len(pairs), spanSeconds=span,
                    risePx=[base['bottom']-o['bottom'] for o in objects])
     if stage == 'lift':
-        start = baseline['near']['state']
         _require(min(metrics['risePx']) >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
         _require(all(math.dist(a['center'], b['center']) <= POLICY['maximumStableCenterDistancePx']
                      for a, b in combinations(objects, 2)), 'unstable_lift')
         for row in pairs:
-            state = row['near']['state']
-            _require(math.dist(start[:2], state[:2]) <= POLICY['maximumGripperRelativeDistancePx']
-                     and abs(start[2]-state[2]) <= POLICY['maximumRetentionGapChangePx'], 'object_slipped')
+            _retained(baseline, row)
     else:
         stable = final_table_stability(base, objects)
         _require(stable['accepted'], stable['evidence'].get('reason', 'unstable_table'))
@@ -221,10 +229,15 @@ def _window(stage, baseline, pairs, after, before_open):
     return metrics
 
 
-def assess_window(stage, baseline, pairs, *, after, before_open=None):
+def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_references=()):
     """정지 후 한 단계의 영상만 판정한다. 명령이나 이전 단계의 성공을 추론하지 않는다."""
     try:
         metrics = _window(stage, baseline, pairs, after, before_open)
+        if stage == 'lower':
+            # 탁상 복귀는 닫기 전 외부 영상, 파지 유지는 닫기·들기 뒤의 근접 영상 기준.
+            for row in pairs:
+                for origin in hold_references:
+                    _retained(origin, row)
         return dict(accepted=True, stage=stage, metrics=metrics)
     except _HoldRejected as exc:
         return dict(accepted=False, stage=stage, reason=str(exc), failedPair=exc.pair)
@@ -247,6 +260,11 @@ def route_blockers(profiles, state):
             continue
         if angle is not None and label not in catalog.eligible_at(angle):
             blockers.append(stage + '_pose_unsupported')
+        elif angle is not None and label.startswith('shoulder/'):
+            # 하강과 이격은 이전 목표에 ±0.5° 정지 편차가 있어도 이동이 필요해야 한다.
+            delta = abs(profiles[label]['command']['targetDegrees'] - angle)
+            if delta <= M4_MIN_DELTA + (0 if stage == 'lift' else .5):
+                blockers.append(stage + '_travel_too_small')
         if label.startswith('shoulder/'):
             angle = profiles[label]['command']['targetDegrees']
             if not shoulder['manualDownBoundaryDeg'] + 4 < angle < shoulder['manualUpBoundaryDeg'] - 4:
@@ -254,6 +272,13 @@ def route_blockers(profiles, state):
             if stage == 'lower' and abs(angle - table_angle) > .5:
                 blockers.append('lower_target_not_at_table_pose')
     return blockers
+
+
+def _check_motion(label, command, *angles):
+    motor, sign = ACTIONS[label]
+    if motor == 4:
+        _require(all(sign*(command['targetDegrees']-a) > M4_MIN_DELTA for a in angles),
+                 'insufficient_shoulder_motion')
 
 
 def _check_table_pose(profiles, start, *angles):
@@ -378,7 +403,8 @@ def replay_postclose(profiles, start, history):
             _check_pair(row, table, boundary)
             _require(row['near']['nearClosingVisibilityGate']['passed'] is True, 'preclose_target_missing')
         _stationary_context(rows[-2:], 'close', boundary, None, bank)
-        held = before_open = ordinal = None
+        held = lifted = before_open = ordinal = None
+        timing = VisualControl(None, AGE, AGE, dispatch_reserve=DISPATCH_RESERVE)
         used = set()
         ready_at = table['decidedAt']
         for i, (stage, label) in enumerate(zip(STAGES, LABELS)):
@@ -390,19 +416,24 @@ def replay_postclose(profiles, start, history):
             eligible = catalog.eligible_at(angle)
             _require(eligible == catalog.eligible_at(first_angle), 'pose_candidate_menu_changed')
             _require(label in eligible, 'action_unavailable_at_pose')
+            command = profiles[label]['command']
+            _check_motion(label, command, first_angle, angle)
             if stage != 'lower':
                 _check_table_pose(profiles, start, first_angle, angle)
             if i == len(history):
                 _votes(rows, label, boundary, ready_at, eligible)
+                timing.require_dispatch_reserve(rows[-1], ready_at)
                 return dict(out, action=label, reason='model_proposal_supported')
             step = history[i]
             result = step['result']
             dispatch = result['action']['startHostBounds']['earliest']
             _require(finite(dispatch) and ready_at <= dispatch, 'dispatch_before_observation')
             _votes(rows, label, boundary, dispatch, eligible)
+            timing.require_dispatch_reserve(rows[-1], dispatch)
             cursor, end, ordinal = _receipt(result, catalog, i, angle, boot, cursor, rows,
                                            used, clock, ordinal, step['pairs'][0])
             submitted = result['startPoseChecks'][-1]['shoulderDeg']
+            _check_motion(label, command, submitted)
             if stage != 'lower':
                 _check_table_pose(profiles, start, submitted)
             _require(abs(angle - submitted) <= .5, 'pose_changed_since_observation')
@@ -422,11 +453,13 @@ def replay_postclose(profiles, start, history):
             ready_at = step['endOff']['at']
             _require(usable(rows[-1], boundary, ready_at, AGE, AGE), 'expired_at_final_off')
             check = assess_window(stage, held if stage == 'lift' else table, rows,
-                                  after=boundary, before_open=before_open)
+                                  after=boundary, before_open=before_open, hold_references=(held, lifted))
             out['checks'].append(check)
             _require(check['accepted'], check.get('reason'))
             if stage == 'close':
                 held = rows[-1]
+            elif stage == 'lift':
+                lifted = rows[-1]
             elif stage == 'lower':
                 before_open = rows[-1]
         return dict(out, stage='done', complete=True, reason='visual_cycle_replayed')

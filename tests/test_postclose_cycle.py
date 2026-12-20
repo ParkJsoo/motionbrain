@@ -30,6 +30,17 @@ def off(t, cursor, angle):
     return dict(at=t, state=s)
 
 
+def slipped_object():
+    """턱 사이에 보이지만 닫기 때보다 위로 밀린 물체."""
+    image = np.full((240, 320, 3), 180, np.uint8)
+    for x in (130, 190):
+        cv2.rectangle(image, (x-5, 20), (x+5, 95), (30, 30, 30), -1)
+    cv2.rectangle(image, (140, 36), (179, 76), (100, 20, 240), -1)
+    ok, raw = cv2.imencode('.png', image)
+    assert ok
+    return cycle.NearGripperTipObserver(policy_version=3).observe(raw.tobytes())
+
+
 def sample(t, gap, rise, label, parent):
     stamp = dict(sourceEarliest=t, sourceLatest=t+.02, availableAt=t+.05)
     obj = dict(center=[690, 740-rise], bottom=830-rise, upright=True, bbox=[660, 650-rise, 60, 180])
@@ -380,6 +391,40 @@ class PostcloseTests(unittest.TestCase):
         result = cycle.replay_postclose(profiles, self.start, [])
         self.assertIn('lower_target_not_at_table_pose', result['blockers'])
         self.assertEqual(result['action'], 'hold')
+
+    def test_no_zero_output_or_marginal_return_before_close(self):
+        profiles = copy.deepcopy(PROFILES)
+        for lift in (200.375, 200.875, 201.):
+            profiles['shoulder/up']['command']['targetDegrees'] = lift
+            result = cycle.replay_postclose(profiles, self.start, [])
+            self.assertEqual(result['action'], 'gripper/close' if lift == 201 else 'hold')
+            if lift < 201:
+                self.assertIn('lower_travel_too_small', result['blockers'])
+                self.assertIn('retreat_travel_too_small', result['blockers'])
+            if lift == 200.375:
+                self.assertIn('lift_travel_too_small', result['blockers'])
+
+    def test_replay_checks_remaining_time_at_dispatch(self):
+        for row in self.start['pairs']:
+            for key in ('sourceEarliest', 'sourceLatest'):
+                row['nearClock'][key] -= .185
+        self.assertEqual(self.run_history()['reason'], 'insufficient_visual_time_before_submit')
+
+    def test_no_release_proposal_if_reserve_already_lost_at_final_off(self):
+        for row in self.steps[2]['pairs'][-2:]:
+            for key in ('sourceEarliest', 'sourceLatest'):
+                row['nearClock'][key] -= .225
+        result = self.run_history(3)
+        self.assertEqual((result['stage'], result['action'], result['reason']),
+                         ('release', 'hold', 'insufficient_visual_time_before_submit'))
+
+    def test_lowering_checks_every_pair_against_held_object(self):
+        row = self.steps[2]['pairs'][4]
+        moved = slipped_object()
+        row.update(near=moved, nearSha256=moved['imageSha256'])
+        result = self.run_history()
+        self.assertEqual((result['stage'], result['action'], result['reason']), ('lower', 'hold', 'object_slipped'))
+        self.assertGreater(result['checks'][-1]['failedPair']['shiftPx'], 25)
 
     def test_table_and_target_tolerances_cannot_accumulate(self):
         self.start['off']['state']['shoulderAngle']['angleDeg'] = 199.625

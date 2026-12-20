@@ -15,7 +15,7 @@ from learning.dual_view_policy import ACTIONS, VisualControl, run_actions
 from tests.test_dual_view_policy import command, pair
 from tests.test_gazebo_action_port import SteppedWorld
 from tests.test_action_execution import FakeClock, FakePort
-from tests.test_postclose_cycle import PROFILES, episode, off
+from tests.test_postclose_cycle import PROFILES, episode, off, slipped_object
 
 
 class CycleFixture(CycleSimulationPort):
@@ -203,6 +203,14 @@ class SimulatedCycleTest(unittest.TestCase):
             row['external'] = deepcopy(self.port.steps[1]['pairs'][0]['external'])
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual(self.port.submit_count, 3)
+
+    def test_no_release_if_object_slips_during_lowering(self):
+        moved = slipped_object()
+        self.port.steps[2]['pairs'][3].update(near=moved, nearSha256=moved['imageSha256'])
+        result = self.cycle()
+        self.assertEqual(result['reason'], 'object_slipped')
+        self.assertEqual(self.port.submit_count, 3)
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
 
     def test_missing_lift_vote_stops_after_close(self):
         self.port.steps[0]['pairs'][-1]['proposal'] = 'advance'
