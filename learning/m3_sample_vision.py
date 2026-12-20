@@ -1,8 +1,8 @@
 """열린 빈 집게의 독립 M3 하강 관측. 출력 허용과 명령 귀속은 호출부에서 검사한다.
 
-직전 정지 확인 뒤 원본 8쌍에서 측면 턱 (848, 595), 노란 표식
-(880.26~880.39, 597.56~597.64), 전완 표식 간격 68.22~69.26,
-고정점 (1667.13~1667.21, 730.26~730.32), 개구 132.87~133.24px였다.
+설치 후 정지 확인 뒤 원본 6쌍에서 측면 턱 (776, 604~605), 노란 표식
+(807.40~807.83, 606.80~607.72), 전완 표식 간격 68.57~69.23,
+고정점 (1588.39~1588.92, 739.22~739.38), 개구 132.55~132.97px였다.
 아래가 +Y다. 이 화면의 변화로 관절각·깊이·접촉·제동거리를 판정하지 않는다.
 """
 from math import hypot
@@ -21,14 +21,17 @@ START = 'm3_sample_start'
 REGISTERED = 'm3_sample_registered'
 _REGISTRATION = ('anchorFrameId', 'colorAnchorX', 'anchorScore', 'anchorMargin')
 _FINGERS = dict(leftX=90, leftY=111, rightX=223, rightY=109, gap=133)
-_POSE = dict(sideX=848, sideY=595, span=68.75, markX=880.3, markY=597.6)
+_POSE = dict(sideX=776, sideY=605, span=68.75, markX=807.6, markY=607.4)
+# 고정점 탐색 창만 이동한다. 좌표를 보정하거나 실행 도중 기준을 다시 잡지 않는다.
+_OFFSET = (-78, 9)
+_AX, _AY = 1588.7, 739.25
 
 
 def _validate(sample):
     _require(isinstance(sample, dict) and sample.get('sideMode') in (START, REGISTERED)
              and all(type(sample.get(k)) in (int, float) and 0 < sample[k] < 1920 for k in _FIELDS),
              'm3_sample_measurement_missing')
-    _require(abs(sample['anchorX']-1667) <= .5 and abs(sample['anchorY']-730.25) <= .5,
+    _require(abs(sample['anchorX']-_AX) <= .5 and abs(sample['anchorY']-_AY) <= .5,
              'm3_sample_anchor_changed')
     if sample['sideMode'] == START:
         _require(not any(k in sample for k in _REGISTRATION), 'm3_sample_unregistered_required')
@@ -37,7 +40,7 @@ def _validate(sample):
     else:
         raw = sample.get('colorAnchorX')
         _require(isinstance(sample.get('anchorFrameId'), str) and sample['anchorFrameId']
-                 and type(raw) in (int, float) and abs(raw-1667) <= .5
+                 and type(raw) in (int, float) and abs(raw-_AX) <= .5
                  and abs(raw-sample['anchorX']) < .5
                  and type(sample.get('anchorScore')) in (int, float) and .99 <= sample['anchorScore'] <= 1
                  and type(sample.get('anchorMargin')) in (int, float) and .01 <= sample['anchorMargin'] <= 2,
@@ -58,13 +61,15 @@ def _start(sample):
 
 class FixedAnchor(_Patch):
     """제출 직전 한 장의 패치를 고정한다. 다른 계측의 정합 자료는 허용하지 않는다."""
+    _offset = _OFFSET
+
     def __init__(self, side, frame_id, sample):
         _start(sample)
         _require(isinstance(frame_id, str) and frame_id and isinstance(side, Image.Image)
                  and side.mode == 'RGB' and side.size == (1920, 1080), 'm3_sample_anchor_source')
         self.frame_id = frame_id
         self.x = sample['anchorX']
-        zone = _anchor_region(side)
+        zone = _anchor_region(side, anchor_offset=self._offset)
         self.template = zone[9:-9, 9:-9].copy()
         self._match(zone)
 
@@ -77,7 +82,7 @@ def measure(side, near, view_id, *, anchor=None):
     _require(view_id == LEGACY_SIDE_VIEW and all(
         isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
         for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_sample_view_changed')
-    sample = dict(sideMode=START, **_side(np.asarray(side)), **_near(np.asarray(near)))
+    sample = dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET), **_near(np.asarray(near)))
     if anchor is not None:
         _require(type(anchor) is FixedAnchor, 'm3_sample_anchor_required')
         sample['sideMode'] = REGISTERED

@@ -43,7 +43,7 @@ def _yellow(patch):
     return points[0]
 
 
-def _side(rgb):
+def _side(rgb, *, anchor_offset=(0, 0)):
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     region = _forearm_region(hsv)
     _require(region is not None, 'm3_forearm_pair_missing')
@@ -61,10 +61,11 @@ def _side(rgb):
              _has_distal_mark(patch, jaw, 4, 35, width=48), 'm3_distal_mark_hidden')
     mx, my = _yellow(patch)
     # 화면 우측에 고정된 별도 노란 성분. 가림이나 이동 시 보정으로 계속하지 않는다.
-    ax, ay = _yellow(hsv[690:765, 1635:1690])
+    ax0, ay0 = 1635+anchor_offset[0], 690+anchor_offset[1]
+    ax, ay = _yellow(hsv[ay0:ay0+75, ax0:ax0+55])
     return dict(sideX=float(x), sideY=float(y), span=float(region[2]),
                 markX=float(mx+left), markY=float(my+top),
-                anchorX=float(ax+1635), anchorY=float(ay+690))
+                anchorX=float(ax+ax0), anchorY=float(ay+ay0))
 
 
 def _near(rgb):
@@ -105,12 +106,15 @@ def _validate(sample):
                  'm3_anchor_registration')
 
 
-def _anchor_region(side):
-    return cv2.cvtColor(np.asarray(side)[675:783, 1607:1713], cv2.COLOR_RGB2GRAY)
+def _anchor_region(side, *, anchor_offset=(0, 0)):
+    x, y = 1607+anchor_offset[0], 675+anchor_offset[1]
+    return cv2.cvtColor(np.asarray(side)[y:y+108, x:x+106], cv2.COLOR_RGB2GRAY)
 
 
 class FixedAnchor:
     """제출 직전 승인된 한 장에 고정한다. 추적 중 기준 갱신이나 이동 보정은 없다."""
+    _offset = (0, 0)
+
     def __init__(self, side, frame_id, sample):
         _start(sample)
         self.frame_id = frame_id
@@ -130,7 +134,7 @@ class FixedAnchor:
         return center, margin
 
     def register(self, side, sample):
-        center, margin = self._match(_anchor_region(side))
+        center, margin = self._match(_anchor_region(side, anchor_offset=self._offset))
         # 색상 중심은 그대로 기록한다. 절대 경계를 넘으면 제출 직전 중심과도
         # 반 픽셀 미만으로 일치해야 한다. 수직 좌표와 기존 상대 변위 검사는 유지한다.
         raw = sample['anchorX']

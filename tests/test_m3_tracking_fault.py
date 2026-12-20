@@ -44,7 +44,7 @@ class TrackingFaultTests(unittest.TestCase):
             controllerBootId=NEW, controllerProfile=M3_OUTPUT_PROFILE, gripperBootId='b'*32,
             gripperUrl='http://unused', scene={}, external=dict(deviceUniqueId='id', viewConfigurationId=LEGACY_SIDE_VIEW))
 
-    def collect(self, *, failure=None):
+    def collect(self, *, failure=None, anchor_box=(1645, 713, 1674, 746)):
         if self.plan['controllerProfile'] == M3_RETURN_PROFILE:
             from learning import m3_return_vision
             from tests.test_m3_return_vision import scene
@@ -55,7 +55,7 @@ class TrackingFaultTests(unittest.TestCase):
         else:
             side, near = _views()
             hidden, _ = _views()
-            hidden.paste((225, 225, 225), (1645, 713, 1674, 746))
+            hidden.paste((225, 225, 225), anchor_box)
             before = _read()
             reference = baseline([before]*3)
         camera = Mock(lock=nullcontext())
