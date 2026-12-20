@@ -28,12 +28,19 @@ def _points(gray):
     return points
 
 
-def _check_matrix(matrix):
+def _corner_shifts(matrix):
     _require(matrix.shape == (2, 3) and np.isfinite(matrix).all(), 'm3_registration_invalid')
     a, b = matrix[:, 0]
     corners = np.array([[0, 0], [0, 1079], [1919, 0], [1919, 1079]], dtype=float)
-    shift = corners @ matrix[:, :2].T + matrix[:, 2] - corners
-    _require(matrix[0, 1] == -b and matrix[1, 1] == a and abs(hypot(a, b)-1) <= .005
+    _require(matrix[0, 1] == -b and matrix[1, 1] == a, 'm3_registration_invalid')
+    return corners @ matrix[:, :2].T + matrix[:, 2] - corners
+
+
+def _check_matrix(matrix):
+    """이전 영상 좌표계로 보정하는 Registration 전용 한도."""
+    shift = _corner_shifts(matrix)
+    a, b = matrix[:, 0]
+    _require(abs(hypot(a, b)-1) <= .005
              and abs(degrees(atan2(b, a))) <= .15 and np.linalg.norm(shift, axis=1).max() <= 6,
              'm3_registration_out_of_range')
     return shift
@@ -50,7 +57,6 @@ def _estimate(gray, points, current):
     matrix, support = cv2.estimateAffinePartial2D(
         source, target, method=cv2.RANSAC, ransacReprojThreshold=.5, maxIters=2000, confidence=.999)
     _require(matrix is not None and support.mean() >= .9, 'm3_registration_consensus')
-    _check_matrix(matrix)
     x, y = source[support.ravel() == 1].T
     counts = np.bincount(2*(x >= 960).astype(int)+(y >= 540), minlength=4)
     _require(counts.min() >= 10, 'm3_registration_coverage')
@@ -79,23 +85,9 @@ class CurrentBackground:
             matrix, stats = _estimate(self.gray, self.points, _gray(image))
         except cv2.error as exc:
             raise ValueError('m3_registration_failed') from exc
-        drift = float(np.linalg.norm(_check_matrix(matrix), axis=1).max())
+        drift = float(np.linalg.norm(_corner_shifts(matrix), axis=1).max())
         _require(drift < .5, 'm3_registration_drift')
         return dict(stats, firstGraySha256=self.sha, cornerDrift=drift)
-
-
-def check_layout(expected, observed):
-    """시작 구도 확인용 두 표식의 상대 위치 검사. 관측 픽셀에 변환을 적용하지 않는다."""
-    def point(p, name):
-        return complex(p[name+'X'], p[name+'Y'])
-    mark = point(expected, 'mark')
-    current = point(observed, 'mark')
-    ratio = (point(observed, 'anchor')-current)/(point(expected, 'anchor')-mark)
-    shift = current-ratio*mark
-    _check_matrix(np.array([[ratio.real, -ratio.imag, shift.real],
-                            [ratio.imag, ratio.real, shift.imag]]))
-    residual = point(observed, 'side')-(ratio*point(expected, 'side')+shift)
-    _require(max(abs(residual.real), abs(residual.imag)) <= 1, 'm3_sample_start_pose_changed')
 
 
 class Registration(FixedAnchor):

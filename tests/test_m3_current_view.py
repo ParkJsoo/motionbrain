@@ -26,8 +26,10 @@ def pair(i):
 
 
 class CurrentViewTests(unittest.TestCase):
-    def fit(self, dy=0, dx=0):
+    def fit(self, dy=0, dx=0, *, anchor_dx=0):
         side, near = textured(dy)
+        if anchor_dx:
+            side.paste(side.crop((1510, 670, 1640, 800)), (1510+anchor_dx, 670))
         if dx:
             side.paste(side.crop((580, 110, 1310, 680)), (580+dx, 110))
         idle = vision.IdleReference('s', NEW, 9., current_view=True)
@@ -55,6 +57,28 @@ class CurrentViewTests(unittest.TestCase):
             verify_reused = dict(entry[0], nearFrameId=idle.pairs[1]['nearFrameId'])
             vision.verify_idle_entry(idle.pairs, [verify_reused]+entry[1:], 's', NEW, 9., current_view=True)
         self.assertEqual(verify(), ref)
+
+    def test_current_view_checks_actual_anchor_without_extrapolating_corners(self):
+        # 고정점이 5px 오른쪽이면 두 점으로 추정한 배율과 모서리는 이전 정합 한도를 모두 넘는다.
+        side, near = textured()
+        shifted = side.copy()
+        shifted.paste(side.crop((1510, 670, 1640, 800)), (1515, 670))
+        with patch('learning.m3_sample_registration._check_matrix', side_effect=AssertionError):
+            idle = self.fit(anchor_dx=5)
+            start = vision.measure(shifted, near, VIEW, idle=idle)
+            entry = [dict(pair(i), features=start) for i in range(4, 8)]
+            ref = vision.verify_idle_entry(idle.pairs, entry, 's', NEW, 9., current_view=True)
+            self.assertAlmostEqual(ref['anchorX'], 1589, delta=.1)
+            anchor = vision.FixedAnchor(shifted, 'submit', start)
+            vision.measure(shifted, near, VIEW, idle=idle, anchor=anchor)
+            with self.assertRaises(ValueError):
+                vision.measure(side, near, VIEW, idle=idle, anchor=anchor)
+        # 탐색 창의 다른 위치에 있는 노란 성분은 고정점으로 채택하지 않는다.
+        with self.assertRaisesRegex(ValueError, 'anchor_identity'):
+            self.fit(anchor_dx=-15)
+        # 개별 좌표가 자세 창 안에 있어도 턱과 끝 표식 사이의 실제 간격은 일치해야 한다.
+        with self.assertRaisesRegex(ValueError, 'start_pose'):
+            vision.baseline([dict(start, idleReference=dict(ref, sideX=770, markX=803.5))]*4)
 
     def test_changed_pose_before_baseline_and_camera_rotation_afterwards_block(self):
         # 합성 장면의 표식은 604px에서 시작하므로 +1이면 603.75px에서 1.25px 벗어난다.

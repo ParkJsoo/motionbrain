@@ -39,7 +39,6 @@ def _start_span(side):
 
 
 def _current_centers(ref, sample):
-    from learning.m3_sample_registration import check_layout
     _require(set(ref) == {'session', 'boot', 'pairsSha256', 'firstFrameId', 'firstGraySha256',
                           'anchorX', 'anchorY', 'span', *_LANDMARKS}
              and all(isinstance(ref[k], str) and ref[k] for k in ('session', 'boot', 'firstFrameId'))
@@ -48,7 +47,10 @@ def _current_centers(ref, sample):
                      for k in (*_LANDMARKS, 'anchorX', 'anchorY'))
              and type(ref['span']) is int and ref['span'] in (67, 68, 69)
              and 'sourceSide' not in sample, 'm3_sample_current_reference')
-    check_layout(dict(_POSE, anchorX=_AX, anchorY=_AY), ref)
+    # 턱과 끝 표식의 실제 간격을 검사한다. 가동부와 고정점으로 카메라 변환을 추정하지 않는다.
+    _require(all(abs((ref['mark'+axis]-ref['side'+axis]) -
+                     (_POSE['mark'+axis]-_POSE['side'+axis])) <= 1 for axis in 'XY'),
+             'm3_sample_start_pose_changed')
     # 시작 전에 움직인 집게를 카메라 변화로 받아들이지 않도록 기존 자세 창도 독립 유지한다.
     if sample['sideMode'] == START:
         _require(all(abs(sample[k]-_POSE[k]) <= 1 for k in _LANDMARKS)
@@ -154,15 +156,18 @@ class FixedAnchor(_Patch):
         super().register(side, sample)
 
 
-def _raw(side, near, view_id):
+def _raw(side, near, view_id, *, identify_anchor=False):
     _require(view_id == LEGACY_SIDE_VIEW and all(
         isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
         for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_sample_view_changed')
-    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET), **_near(np.asarray(near)))
+    # 첫 네 장에서 고정 표식의 지정 픽셀이 검출한 노란 성분 안에 있어야 한다.
+    pixel = (round(_AX), round(_AY)) if identify_anchor else None
+    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=pixel),
+                **_near(np.asarray(near)))
 
 
-def _observation(side, near, view_id, source):
-    sample = _raw(side, near, view_id)
+def _observation(side, near, view_id, source, *, identify_anchor=False):
+    sample = _raw(side, near, view_id, identify_anchor=identify_anchor)
     if source is not None:
         _require(abs(sample['anchorX']-source['mappedX']) <= .5
                  and abs(sample['anchorY']-source['mappedY']) <= .5, 'm3_sample_anchor_projection')
@@ -281,7 +286,7 @@ class IdleReference(_Patch):
 
     def add(self, side, near, view_id, pair, *, clock, source=None):
         _require(not self.ready and len(self.pairs) < 4, 'm3_sample_reference_frozen')
-        features = _observation(side, near, view_id, source)
+        features = _observation(side, near, view_id, source, identify_anchor=self.current_view)
         zone = _anchor_region(side, anchor_offset=_OFFSET)
         if not self.pairs:
             self.template = zone[9:-9, 9:-9].copy()

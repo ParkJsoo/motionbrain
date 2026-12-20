@@ -28,22 +28,26 @@ def _require(ok, reason):
         raise ValueError(reason)
 
 
-def _yellow(patch):
+def _yellow(patch, *, required_pixel=None):
     mask = cv2.inRange(patch, (15, 55, 60), (40, 255, 255))
-    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
     points = []
-    for (x, y, w, h, area), center in zip(stats[1:], centers[1:]):
+    for label, ((x, y, w, h, area), center) in enumerate(zip(stats[1:], centers[1:]), 1):
         if area < 120:
             continue
         _require(12 <= w <= 32 and 12 <= h <= 30 and 160 <= area <= 430 and
                  0 < x and x+w < mask.shape[1] and 0 < y and y+h < mask.shape[0],
                  'm3_yellow_patch_clipped_or_changed')
+        if required_pixel is not None:
+            px, py = required_pixel
+            _require(0 <= px < mask.shape[1] and 0 <= py < mask.shape[0] and labels[py, px] == label,
+                     'm3_anchor_identity_changed')
         points.append(center)
     _require(len(points) == 1, 'm3_yellow_patch_missing_or_ambiguous')
     return points[0]
 
 
-def _side(rgb, *, anchor_offset=(0, 0)):
+def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None):
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     region = _forearm_region(hsv)
     _require(region is not None, 'm3_forearm_pair_missing')
@@ -62,7 +66,8 @@ def _side(rgb, *, anchor_offset=(0, 0)):
     mx, my = _yellow(patch)
     # 화면 우측에 고정된 별도 노란 성분. 가림이나 이동 시 보정으로 계속하지 않는다.
     ax0, ay0 = 1635+anchor_offset[0], 690+anchor_offset[1]
-    ax, ay = _yellow(hsv[ay0:ay0+75, ax0:ax0+55])
+    pixel = None if anchor_pixel is None else (anchor_pixel[0]-ax0, anchor_pixel[1]-ay0)
+    ax, ay = _yellow(hsv[ay0:ay0+75, ax0:ax0+55], required_pixel=pixel)
     return dict(sideX=float(x), sideY=float(y), span=float(region[2]),
                 markX=float(mx+left), markY=float(my+top),
                 anchorX=float(ax+ax0), anchorY=float(ay+ay0))
