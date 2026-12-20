@@ -27,6 +27,11 @@ def main(argv=None):
     modes=ap.add_subparsers(dest='mode',required=True)
     status=modes.add_parser('status',help='read-only offline readiness; no schema migration')
     status.add_argument('--command-id')
+    maintenance=modes.add_parser('inspect-m3',help='check isolated M3 evidence without granting permission or changing the journal')
+    maintenance.add_argument('--before',type=Path,required=True)
+    maintenance.add_argument('--before-sha256',required=True)
+    maintenance.add_argument('--after-controller-url')
+    maintenance.add_argument('--output-dir',type=Path)
     recover=modes.add_parser('recover',help='explicitly retire interrupted proposals, preserving before/after history')
     recover.add_argument('--confirm-snapshot-sha256',required=True)
     prepare=modes.add_parser('prepare',help='GET-only terminal/OFF evidence for human review; journal remains unchanged')
@@ -39,6 +44,19 @@ def main(argv=None):
     resolve.add_argument('--controller-url',required=True)
     args=ap.parse_args(argv)
     path=private_existing(args.journal)
+    if args.mode=='inspect-m3':
+        from learning.m3_maintenance_review import inspect_maintenance, read_before
+        if (bool(args.after_controller_url) != bool(args.output_dir)
+                or args.output_dir and not args.output_dir.resolve().is_relative_to((ROOT/'.local').resolve())):
+            raise ValueError('paired_after_url_and_private_output_required')
+        before=read_before(private_existing(args.before),args.before_sha256)
+        reader=ResolutionReader(args.after_controller_url) if args.after_controller_url else None
+        report=inspect_maintenance(path,before,reader)
+        if reader:
+            ArtifactStore(args.output_dir).write_json('maintenance-evidence.json',report)
+        print(json.dumps(dict(mode='read_only',beforeVerified=True,afterVerified=bool(reader),
+                              reportCanonicalSha256=digest(report),journalChanged=False,executionAuthorized=False)))
+        return 0
     if args.mode=='status':
         result=read_journal(path,command_id=args.command_id)
         print(json.dumps(result,ensure_ascii=False,indent=2))

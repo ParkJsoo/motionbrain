@@ -32,6 +32,12 @@ The [bench build](platformio.ini) requires a disconnected motor supply. It start
 
 Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases with a simulated clock](tests/test_m3_stop_window.py). This test runs without connecting to the device.
 
+### Missing output evidence during M3 descent
+
+If the last of ten ramp steps is missing in a sequential approach, the controller can report both `outcome_unknown` and `outputOff: true`. It keeps `active: true` latched. Disconnect the motor supply cable first. Before restarting, preserve the last command, the output log, two idle readings and evidence that all five outputs were off on the same boot. Verify physical isolation and software stop separately.
+
+The [journal tool](tools/manage_action_journal.py) provides a read-only `inspect-m3` check for this case. Supply the preserved evidence and its digest with `--before` and `--before-sha256`. After authorized maintenance, include both `--after-controller-url` and `--output-dir` to verify the dedicated profile, zero commands and initial five-axis stop on a new boot. The check leaves the unknown history and motion block intact. Never erase the journal or treat a restart alone as resolution.
+
 ### Output and deadlines for autonomous dual-view approach
 
 Ordinary autonomous dual-view approach uses the [supervised collection limits](learning/attended_collection_profile.py) for both directions of all five axes. Plan for 60–100% of 255, normally preferring 70–100%, with a deadline of 1,000–1,500 ms. Output ramps up and may stop early on target arrival, cancellation or a safety stop. Never delay a stop to fill the time budget. Check actual output against driver writes and motion against observations before and after the action.
