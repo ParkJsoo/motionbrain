@@ -21,8 +21,14 @@ from tests.test_m3_trial import NEW, sample as mock_pair
 from tests.test_m3_visual_measurement import _views
 
 
-def scene(dx=0, dy=0, *, ax=1589, ay=739, mark=(32, 3)):
-    return previous_scene(dx-85, dy-16, ax=ax, ay=ay, mark=mark)
+def scene(dx=0, dy=0, *, ax=1584, ay=736, mark=(32, 3)):
+    side, near = previous_scene(dx-90, dy-20, ax=ax, ay=ay, mark=mark)
+    # 합성 전완의 두 녹색 중심 간격을 실측 범위에 맞춘다.
+    region = (1159+dx, 337+dy, 1200+dx, 378+dy)
+    patch = side.crop(region)
+    side.paste((225, 225, 225), region)
+    side.paste(patch, (region[0]-2, region[1]))
+    return side, near
 
 
 class SampleVisionTests(unittest.TestCase):
@@ -37,7 +43,7 @@ class SampleVisionTests(unittest.TestCase):
         return vision.measure(*scene(dx, dy, **kw), VIEW, anchor=self.anchor)
 
     def test_new_start_and_independent_anchor_only(self):
-        self.assertEqual((self.ref['sideX'], self.ref['sideY']), (776, 605))
+        self.assertEqual((self.ref['sideX'], self.ref['sideY']), (771, 601))
         self.assertEqual(self.ref['sideMode'], vision.START)
         vision.check_motion(self.ref, self.before, self.before)
         end = self.registered()
@@ -66,23 +72,24 @@ class SampleVisionTests(unittest.TestCase):
                 with self.subTest(profile=profile.__name__), self.assertRaises(ValueError):
                     fn()
         # 이전 구도와 현재 기준점·턱 위치를 섞어도 승인하지 않는다.
-        for changes in (dict(dx=72, dy=-10, ax=1667, ay=730), dict(dx=72, dy=-10),
+        for changes in (dict(dx=77, dy=-6, ax=1667, ay=730), dict(dx=77, dy=-6),
+                        dict(dx=5, dy=4, ax=1589, ay=739), dict(dx=5, dy=4),
                         dict(ax=1667, ay=730), dict(dx=2), dict(dy=-2), dict(mark=(34, 3)),
-                        dict(ax=1588), dict(ay=740)):
+                        dict(ax=1583), dict(ay=737)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 vision.measure(*scene(**changes), VIEW)
         with self.assertRaisesRegex(ValueError, 'scene_unstable'):
             vision.baseline([vision.measure(*scene(dx=x, mark=(32-x, 3)), VIEW) for x in (-1, 0, 1)])
 
     def test_invisible_marker_or_jaws_and_low_contrast(self):
-        for idx, rect in ((0, (795, 587, 825, 629)), (0, (1577, 724, 1608, 759)),
+        for idx, rect in ((0, (790, 583, 820, 625)), (0, (1572, 720, 1603, 755)),
                           (1, (50, 0, 140, 145)), (1, (212, 55, 261, 129))):
             pair = scene()
             pair[idx].paste((225, 225, 225), rect)
             with self.subTest(rect=rect), self.assertRaises(ValueError):
                 vision.measure(*pair, VIEW, anchor=self.anchor)
         pixels = np.array(self.side)
-        zone = pixels[684:792, 1529:1635]
+        zone = pixels[680:788, 1524:1630]
         zone[zone[:, :, 0] == 225] = 194
         side = Image.fromarray(pixels)
         with self.assertRaisesRegex(ValueError, 'anchor_contrast'):
@@ -90,14 +97,14 @@ class SampleVisionTests(unittest.TestCase):
 
     def test_anchor_fingers_and_marker_must_remain_valid(self):
         s = self.registered()
-        for change in (dict(colorAnchorX=1589.5), dict(anchorX=False), dict(anchorY=740),
+        for change in (dict(colorAnchorX=1584.5), dict(anchorX=False), dict(anchorY=737),
                        dict(anchorScore=.989), dict(anchorMargin=.009), dict(anchorFrameId='other'),
-                       dict(markY=float('nan')), dict(markX=817), dict(span=s['span']+8.01),
+                       dict(markY=float('nan')), dict(markX=812), dict(span=s['span']+8.01),
                        dict(leftY=113), dict(rightY=107), dict(gap=134)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 vision.check_motion(self.ref, dict(s, **change), s)
         with self.assertRaisesRegex(ValueError, 'anchor_replaced'):
-            vision.check_motion(self.ref, dict(s, anchorX=1589.1), self.before)
+            vision.check_motion(self.ref, dict(s, anchorX=1584.1), self.before)
         with self.assertRaisesRegex(ValueError, 'anchor_replaced'):
             vision.summarize(self.ref, [s, s, dict(s, anchorFrameId='other'), s])
 
@@ -108,19 +115,19 @@ class SampleVisionTests(unittest.TestCase):
             with self.subTest(dx=dx, dy=dy), self.assertRaisesRegex(ValueError, reason):
                 vision.check_motion(self.ref, self.registered(dx, dy), s)
         last = self.before
-        for dy in (55, 100, 137):
+        for dy in (55, 100, 133):
             last = vision.check_motion(self.ref, self.registered(dy=dy), last)
         with self.assertRaisesRegex(ValueError, 'range'):
-            vision.check_motion(self.ref, self.registered(dy=138), last)
+            vision.check_motion(self.ref, self.registered(dy=135), last)
 
     def test_reverse_limit_tracks_highest_y_and_rejects_invalid_peak(self):
         last = self.before
         for dy in (40, 38, 37):
             last = vision.check_motion(self.ref, self.registered(dy=dy), last)
-        self.assertEqual(last['peakY'], 645)
+        self.assertEqual(last['peakY'], 641)
         with self.assertRaisesRegex(ValueError, 'reverse_motion'):
             vision.check_motion(self.ref, self.registered(dy=36), last)
-        for bad in (True, float('nan'), 641, 1080):
+        for bad in (True, float('nan'), 637, 1080):
             with self.assertRaisesRegex(ValueError, 'peak_invalid'):
                 vision.check_motion(self.ref, self.registered(dy=37), dict(last, peakY=bad))
         s = self.registered()
@@ -128,7 +135,7 @@ class SampleVisionTests(unittest.TestCase):
             vision.check_motion(self.ref, dict(s, markY=s['markY']-4))
 
     def test_raw_and_anchor_corrected_reversals_each_use_their_own_peak(self):
-        ref = dict(self.ref, markX=807.6, markY=607.4, anchorY=739.25)
+        ref = dict(self.ref, markX=802.85, markY=603.75, anchorY=735.75)
         s = self.registered()
         def moved(y, mark, anchor):
             return dict(s, sideY=ref['sideY']+y, markX=ref['markX'],
@@ -161,7 +168,7 @@ class SampleVisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'scene_unstable'):
             vision.summarize(self.ref, [self.registered()]*3+[self.registered(dy=2)])
         with self.assertRaisesRegex(ValueError, 'tracking_range'):
-            vision.summarize(self.ref, [self.registered(dy=137)]*3+[self.registered(dy=138)])
+            vision.summarize(self.ref, [self.registered(dy=134)]*3+[self.registered(dy=135)])
 
     def test_feedback_checks_fresh_bound_images_and_latches_abort(self):
         req = trial_request(NEW, sampling=True)
@@ -205,7 +212,7 @@ class SampleVisionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'm3_unbound_frame'):
                         loop.collect(failure='normal')
                     continue
-                rows = loop.collect(anchor_box=(1574, 723, 1603, 756))
+                rows = loop.collect(anchor_box=(1569, 719, 1598, 752))
             self.assertEqual(rows[0]['features']['sideMode'], vision.START)
             self.assertEqual(rows[1]['trackingFailure']['commandId'], loop.req['commandId'])
             self.assertTrue(all(v['fault'] and v['evidenceOnly'] and not v['trainingEligible']

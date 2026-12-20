@@ -38,11 +38,11 @@ def review(rows, before, purpose, boot):
 def frame(i, ts, y=554, ack=None):
     pair = sample(i, ts, ack=ack)
     f = pair['features']
-    f.update(sideMode=START, sideX=776., sideY=y+51., span=69., markX=807.6, markY=y+53.4,
-             rightX=223., gap=133., anchorX=1589., anchorY=739.25)
+    f.update(sideMode=START, sideX=771., sideY=y+47., span=67., markX=802.85, markY=y+49.75,
+             rightX=223., gap=133., anchorX=1584., anchorY=735.75)
     if ack is not None:
         pair['activeCommandId'] = trial_request(FRESH, sampling=True)['commandId']
-        f.update(sideMode=REGISTERED, colorAnchorX=1589.)
+        f.update(sideMode=REGISTERED, colorAnchorX=1584.)
     return pair
 
 

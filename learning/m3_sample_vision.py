@@ -1,8 +1,7 @@
 """열린 빈 집게의 독립 M3 하강 관측. 출력 허용과 명령 귀속은 호출부에서 검사한다.
 
-설치 후 정지 확인 뒤 원본 6쌍에서 측면 턱 (776, 604~605), 노란 표식
-(807.40~807.83, 606.80~607.72), 전완 표식 간격 68.57~69.23,
-고정점 (1588.39~1588.92, 739.22~739.38), 개구 132.55~132.97px였다.
+연속 두 촬영의 정지 영상 15쌍에서 턱은 모두 (771, 601)에 검출됐다.
+두 촬영은 각각 저장하고 제출 전의 정합 기준은 같은 촬영에서만 선택한다.
 아래가 +Y다. 이 화면의 변화로 관절각·깊이·접촉·제동거리를 판정하지 않는다.
 """
 from math import hypot
@@ -21,10 +20,10 @@ START = 'm3_sample_start'
 REGISTERED = 'm3_sample_registered'
 _REGISTRATION = ('anchorFrameId', 'colorAnchorX', 'anchorScore', 'anchorMargin')
 _FINGERS = dict(leftX=90, leftY=111, rightX=223, rightY=109, gap=133)
-_POSE = dict(sideX=776, sideY=605, span=68.75, markX=807.6, markY=607.4)
+_POSE = dict(sideX=771, sideY=601, span=67.2, markX=802.85, markY=603.75)
 # 고정점 탐색 창만 이동한다. 좌표를 보정하거나 실행 도중 기준을 다시 잡지 않는다.
-_OFFSET = (-78, 9)
-_AX, _AY = 1588.7, 739.25
+_OFFSET = (-83, 5)
+_AX, _AY = 1584., 735.75
 
 
 def _validate(sample):
