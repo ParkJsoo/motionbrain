@@ -32,9 +32,24 @@ The [bench build](platformio.ini) requires a disconnected motor supply. It start
 
 Run `python3 -m unittest tests.test_m3_stop_window` to check the [boundary cases with a simulated clock](tests/test_m3_stop_window.py). This test runs without connecting to the device.
 
+### Output and deadlines for autonomous dual-view approach
+
+Ordinary autonomous dual-view approach uses the [supervised collection limits](learning/attended_collection_profile.py) for both directions of all five axes. Plan for 60–100% of 255, normally preferring 70–100%, with a deadline of 1,000–1,500 ms. Output ramps up and may stop early on target arrival, cancellation or a safety stop. Never delay a stop to fill the time budget. Check actual output against driver writes and motion against observations before and after the action.
+
+| Axes | [Preflight checks](learning/autonomous_output.py) |
+| --- | --- |
+| M1 gripper, M2 wrist, M3 elbow, M5 base | Require the correct sign and a PWM magnitude of 153–255. Closure stays blocked pending a verified return path. |
+| M4 shoulder | Keep the angle controller's `percent` range of 75–100. The planned PWM, rounded down from `motorDefaultSpeed × percent / 100`, must be at least 153. At a default speed of 100, even 100% means PWM 100. |
+
+Run `python3 tools/run_dual_view_policy.py --plan plan.json` offline. Inspect `autonomousOutput.directions` for registration, planned PWM, deadline and violations. A single incompatible registered command returns exit code 1 and an empty `commissioned` list. The same check stops `--execute` before capture. Historical development pulses remain available for observation and replay. The runner never increases output or substitutes a different direction. A `responsePolicy` prediction applies only to its associated command. Changing it requires response evidence under matching conditions.
+
+For M4, include the integer `motorDefaultSpeed` alongside `command` in the plan entry and, when using `responsePolicy`, in the corresponding model entry. Both directions must use the same speed. For plans registering M4, the host checks the default speed and requires `shoulderSpeedBinding: true` from `/actions` before the first action and again before M4 dispatch. The controller rechecks the three-digit speed encoded in `auto-m4-DDD-<32 hex digits>` at admission. It never changes default speed automatically. Dedicated measurements, manual setup and historical fixed demonstrations retain their separate limits.
+
+The [ordinary timer test](tests/test_bounded_service_native.py) ran the control loop every 1 ms on a simulated clock. All eight directions on M1, M2, M3 and M5 reached PWM magnitude 178 at 851 ms with a 1,200 ms budget. A separate M3 request for +255 over 1,000 ms peaked at +200. These tests cover the driver ramp and cutoff. Physical displacement and grasp performance remain unverified.
+
 ### Sequential approach with the dual-view model
 
-Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. Elbow descent uses PWM +95 for a 550 ms budget. The controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.
+Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.
 
 Manual wrist raising for initial positioning is optional. It requires the controller to report `wristSetupWindow: true` and uses one setup ID per boot. The controller schedules cutoff at 790 ms for PWM +120. Completion requires 12 ramp writes and all five outputs off within 800 ms. The model does not select this setup command automatically. Only virtual clock tests have been run. Actual wrist position and clearance require separate checks.
 

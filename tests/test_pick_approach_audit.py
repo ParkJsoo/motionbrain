@@ -85,7 +85,8 @@ class AccountingTests(unittest.TestCase):
         menu = catalog.eligible_at(219.99)
         self.assertEqual(menu, [close, 'shoulder/up', self.fixture.label])
         boot = self.plan['controllerBootId']
-        self.assertEqual(catalog.request(self.fixture.label, 200, boot, 'w')['motor'], 2)
+        with self.assertRaisesRegex(PoseRejected, 'autonomous_pwm_out_of_range'):
+            catalog.request(self.fixture.label, 200, boot, 'w')
         with self.assertRaisesRegex(PoseRejected, 'return_path_unavailable'):
             catalog.validate(dict(command, bootId=boot, commandId='close'))
         policy = audit.load_policy(self.plan)
@@ -125,19 +126,21 @@ class AccountingTests(unittest.TestCase):
         self.assertIs(item['dispatchAttempted'], False)
         self.assertEqual(item['admissionPairs'], self.event['admissionPairs'])
 
-    def test_live_preflight_does_not_advertise_close_or_suppress_open(self):
+    def test_live_preflight_preserves_close_stop_and_rejects_weak_commands(self):
         self.blocked_close()
         self.plan.update(seconds=10, helper=str(__file__), helperSha256=digest(Path(__file__).read_bytes()))
         self.save()
         with patch.object(runner, 'capture_parent', side_effect=AssertionError), redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(0, runner.main(['--plan', str(self.root/'plan.json')]))
+            self.assertEqual(1, runner.main(['--plan', str(self.root/'plan.json')]))
         info = json.loads(out.getvalue())
-        self.assertEqual(info['executionBlocked'], {'gripper/close':'return_path_unavailable'})
-        self.assertEqual(info['commissioned'], ['shoulder/up', self.fixture.label])
+        self.assertEqual(info['executionBlocked'], {'gripper/close':'return_path_unavailable',
+            'shoulder/up':'shoulder_default_speed_unbound', self.fixture.label:'autonomous_pwm_out_of_range'})
+        self.assertEqual(info['commissioned'], [])
         profiles = self.plan['profiles']
         profiles['gripper/open'] = dict(command=dict(profiles['gripper/close']['command'], pwm=95))
         catalog = runner.LiveApproachCatalog(profiles)
-        self.assertEqual(95, catalog.request('gripper/open', 200, self.plan['controllerBootId'], 'open')['pwm'])
+        with self.assertRaisesRegex(PoseRejected, 'autonomous_pwm_out_of_range'):
+            catalog.request('gripper/open', 200, self.plan['controllerBootId'], 'open')
         with self.assertRaisesRegex(PoseRejected, 'return_path_unavailable'):
             catalog.request('gripper/close', 200, self.plan['controllerBootId'], 'closed')
 

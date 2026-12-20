@@ -36,6 +36,7 @@ class Port {
 public:
   virtual ~Port() {}
   virtual bool allowed() const = 0;
+  virtual uint8_t motorDefaultSpeed() const { return 0; }
   virtual bool idle() const = 0;
   virtual bool start(const Request& request) = 0;
   virtual void stop(const Request& request, Reason reason) = 0;

@@ -181,6 +181,35 @@ int main(int argc, char** argv) {
   request.percent = 100;
   request.targetDegrees = down ? 227.f : 230.f;
   request.durationMs = duration;
+  if (named(mode, "speed-binding")) {
+    String capabilities;
+    BoundedActions::appendStatusJson(capabilities);
+    assert(capabilities.value.find("\"shoulderSpeedBinding\":true") != std::string::npos);
+    const size_t before = writes.size();
+    request.percent = 75;
+    request.durationMs = 1000;
+    std::strcpy(request.commandId, "auto-m4-204-truncated");
+    assert(BoundedActions::submit(request).code == bounded::SubmitCode::Invalid);
+    std::strcpy(request.commandId, "auto-m4-203-0123456789abcdef0123456789abcdef");
+    assert(motorControl.setDefaultSpeed(203));
+    assert(BoundedActions::submit(request).code == bounded::SubmitCode::SafetyBlocked);
+    request.commandId[10] = '4';
+    for (int changed : {100, 205, 255}) {
+      assert(motorControl.setDefaultSpeed(changed));
+      assert(BoundedActions::submit(request).code == bounded::SubmitCode::SafetyBlocked);
+    }
+    assert(writes.size() == before && !BoundedActions::active());
+    assert(BoundedActions::executor()->registry().count() == 0);
+    assert(motorControl.setDefaultSpeed(204));
+    assert(BoundedActions::submit(request).code == bounded::SubmitCode::Accepted);
+    assert(motorControl.setDefaultSpeed(255));
+    const size_t accepted = writes.size();
+    assert(BoundedActions::submit(request).code == bounded::SubmitCode::Duplicate);
+    request.percent = 100;
+    assert(BoundedActions::submit(request).code == bounded::SubmitCode::Conflict);
+    assert(writes.size() == accepted && BoundedActions::executor()->registry().count() == 1);
+    return 0;
+  }
   const uint32_t started = nowMs;
   const auto submitted = BoundedActions::submit(request);
   assert(submitted.code == bounded::SubmitCode::Accepted && submitted.record);

@@ -7,7 +7,7 @@ import unittest
 from learning.action_execution import SEQUENCE_PROFILE, checked_record, selected_output_window
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
-from learning.dual_view_policy import PoseRejected, run_actions, VisualControl
+from learning.dual_view_policy import Catalog, PoseRejected, run_actions, VisualControl
 from tests.test_action_port import status
 from tests.test_bounded_service_native import NativeServiceFixture
 from tests.test_dual_view_policy import pair
@@ -200,6 +200,14 @@ class SequenceTest(NativeServiceFixture, unittest.TestCase):
         def latest():
             return dict(pair('elbow/down', 1., 2), previousPair=pair('elbow/down', .9, 1))
         control = VisualControl(latest,.69,.69,clock=lambda:1.)
+        events = []
+        self.assertEqual(run_actions(control,catalog,executor,'a'*32,lambda:(200,.8),2,
+                                    events.append), 'autonomous_pwm_out_of_range')
+        self.assertFalse(events[0]['dispatchAttempted'])
+        self.assertFalse(executor.mock_calls)
+        # Historical sequence replay still generates the exact ID and command.
+        catalog = Catalog(profiles)
+        catalog.sequence_mode = True
         self.assertEqual(run_actions(control,catalog,executor,'a'*32,lambda:(200,.8),2,
                                     lambda _:None), 'outcome_unknown')
         executor.propose.assert_called_once()

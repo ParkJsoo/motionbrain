@@ -28,6 +28,24 @@ class M4CompactPreflightTest(unittest.TestCase):
         core.propose(self.req)
         return core
 
+    def test_autonomous_speed_requires_firmware_admission_support(self):
+        port = self.port(allow_rolled_history=True)
+        cap = port.reader.capability()
+        cap.update(profile='dual_view_timer_v1')
+        port.reader.capability = Mock(return_value=cap)
+        req = dict(self.req, commandId='auto-m4-204-'+'b'*32, durationMs=1000)
+        self.state['shoulderAngle']['motorDefaultSpeed'] = 204
+        for value in (None, False, 1, True):
+            if value is not None:
+                cap['shoulderSpeedBinding'] = value
+            if value is True:
+                port.preflight(req)
+                self.assertTrue(port.m4_preflight_evidence['verified'])
+            else:
+                with self.assertRaisesRegex(DeviceReadError, 'shoulder_speed_binding_unavailable'):
+                    port.preflight(req)
+        self.assertFalse(any(m == 'POST' for m, _, _ in self.requests))
+
     def test_later_compact_snapshot_keeps_20ms_bound_without_more_gets(self):
         port = self.port(allow_rolled_history=True)
         port.preflight(self.req)

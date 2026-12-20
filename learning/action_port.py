@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 from contextlib import nullcontext
 
-from learning.action_execution import (M3_WINDOW_PROFILE, canonical_request, finite,
+from learning.action_execution import (AUTO_M4_PREFIX, M3_WINDOW_PROFILE, canonical_request, finite,
                                        m3_window_request, output_snapshot_cursor, SEQUENCE_PROFILE, sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
@@ -65,6 +65,10 @@ class BoundedActionHTTP:
         capability = self.reader.capability()
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
+        if r['commandId'].startswith(AUTO_M4_PREFIX) and (
+                capability.get('profile') not in ('dual_view_timer_v1', SEQUENCE_PROFILE)
+                or capability.get('shoulderSpeedBinding') is not True):
+            raise DeviceReadError('shoulder_speed_binding_unavailable')
         sequence = sequence_approach(r)
         wrist = wrist_setup(r)
         if r['commandId'].startswith('cal-m4-') and (

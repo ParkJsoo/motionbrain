@@ -84,6 +84,11 @@ class Catalog:
             raise ValueError('action_outside_catalog')
         return r
 
+    def command_id(self, label, nonce):
+        if label == 'elbow/down' and getattr(self, 'sequence_mode', False) is True:
+            return 'seq-m3-' + nonce
+        return nonce
+
     def request(self, label, angle, boot, cid):
         command = self._command_at(label, angle)
         return self.validate(dict(command, bootId=boot, commandId=cid))
@@ -540,9 +545,7 @@ class _VisualStep:
         self.shoulder_range = [lo, hi] if lo is not None else None
         angle, _ = self._read_pose()
         self.boot = boot
-        self.cid = getattr(self.catalog, 'measurement_id', None) or uuid.uuid4().hex
-        if self.label == 'elbow/down' and getattr(self.catalog, 'sequence_mode', False) is True:
-            self.cid = 'seq-m3-' + self.cid
+        self.cid = getattr(self.catalog, 'measurement_id', None) or self.catalog.command_id(self.label, uuid.uuid4().hex)
         try:
             self.request = self.catalog.request(self.label, angle, boot, self.cid)
         except PoseRejected as exc:

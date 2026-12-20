@@ -28,6 +28,13 @@ bool Executor::validRequest(const Request& r) {
   if (!validId(r.bootId, sizeof(r.bootId)) || !validId(r.commandId, sizeof(r.commandId)) ||
       r.durationMs == 0 || r.durationMs > MAX_DURATION_MS || !isfinite(r.targetDegrees)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
+  if (!strncmp(r.commandId, "auto-m4-", 8)) {
+    // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.
+    if (r.kind != Kind::Shoulder || r.motor != 4 || r.percent < 75 || r.percent > 100 ||
+        r.durationMs < 1000 || r.durationMs > 1500 || strlen(r.commandId) != 44 ||
+        strspn(r.commandId + 8, "0123456789") != 3 || r.commandId[11] != '-' ||
+        strspn(r.commandId + 12, "0123456789abcdef") != 32) return false;
+  }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (!strncmp(r.commandId, "cal-m4-", 7) && !shoulderCalibrationCutoff(r)) return false;
   if (!strncmp(r.commandId, "m3-window-", 10) || !strncmp(r.commandId, "m3-approach-", 12)) return false;
@@ -77,6 +84,13 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
 #endif
   if (active_ || !port_.idle()) return {SubmitCode::Busy, nullptr};
   if (!port_.allowed()) return {SubmitCode::SafetyBlocked, nullptr};
+  if (!strncmp(request.commandId, "auto-m4-", 8)) {
+    // Synchronous admission after duplicate lookup, before reservation or output.
+    const char* digits = request.commandId + 8;
+    const int expected = 100 * (digits[0]-'0') + 10 * (digits[1]-'0') + (digits[2]-'0');
+    if (port_.motorDefaultSpeed() != expected || expected * request.percent / 100 < 153)
+      return {SubmitCode::SafetyBlocked, nullptr};
+  }
   // Reserve the ID before invoking any output-capable operation.
   Record* record = registry_.reserve(request, now);
   if (!record) return {SubmitCode::RegistryFull, nullptr};

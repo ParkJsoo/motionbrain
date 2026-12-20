@@ -268,11 +268,11 @@ static void m2Pilot() {
 #include "wrist_trace_cases.h"
 #endif
 // Run the actual dual-view timer and PWM driver with a synthetic clock.
-static void wristTimer(uint32_t duration, bool late, bool stalled) {
+static void timedPulse(uint32_t duration, bool late, bool stalled, uint8_t motor = 2, int16_t pwm = -119) {
   nowMs = 1000;
-  auto r = request("wrist-timer");
-  r.motor = 2;
-  r.pwm = -119;
+  auto r = request("pulse-timer");
+  r.motor = motor;
+  r.pwm = pwm;
   r.durationMs = duration;
   auto accepted = BoundedActions::submit(r);
   assert(accepted.code == bounded::SubmitCode::Accepted);
@@ -283,11 +283,11 @@ static void wristTimer(uint32_t duration, bool late, bool stalled) {
     afterSafety();
     motorControl.update();
   }
-  assert(duties[1] == 0 && BoundedActions::active());
+  assert(duties[motor-1] == 0 && BoundedActions::active());
   if (late) nowMs += 20;
   BoundedActions::tick();
   motorControl.update();
-  assert(!BoundedActions::active() && accepted.record->outputOff && !duties[1]);
+  assert(!BoundedActions::active() && accepted.record->outputOff && !duties[motor-1]);
   assert(BoundedActions::submit(r).code == bounded::SubmitCode::Duplicate);
   dump(*accepted.record);
 }
@@ -347,10 +347,17 @@ int main(int argc, char** argv) {
     if (!strncmp(argv[1], "m3-", 3)) { m3WindowCase(argv[1]+3); return 0; }
     if (!strncmp(argv[1], "ramp-", 5)) { wristRampCase(argv[1]+5); return 0; }
     if (!strncmp(argv[1], "finish-", 7)) { wristFinishCase(argv[1]+7); return 0; }
-    if (!strcmp(argv[1], "wrist-550")) { wristTimer(550, false, false); return 0; }
-    if (!strcmp(argv[1], "wrist-600")) { wristTimer(600, false, false); return 0; }
-    if (!strcmp(argv[1], "wrist-late")) { wristTimer(550, true, false); return 0; }
-    if (!strcmp(argv[1], "wrist-stalled")) { wristTimer(600, false, true); return 0; }
+    if (!strcmp(argv[1], "wrist-550")) { timedPulse(550, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-600")) { timedPulse(600, false, false); return 0; }
+    if (!strcmp(argv[1], "wrist-late")) { timedPulse(550, true, false); return 0; }
+    if (!strcmp(argv[1], "wrist-stalled")) { timedPulse(600, false, true); return 0; }
+    if (!strncmp(argv[1], "planned-", 8) && strlen(argv[1]) == 10) {
+      const int motor = argv[1][8]-'0';
+      assert(motor >= 1 && motor <= 5 && motor != 4);
+      timedPulse(1200, false, false, motor, argv[1][9] == '+' ? 178 : -178);
+      return 0;
+    }
+    if (!strcmp(argv[1], "short-peak")) { timedPulse(1000, false, false, 3, 255); return 0; }
     if (!strncmp(argv[1], "dual-", 5)) { dual(argv[1][5]-'0', argv[1]+7); return 0; }
 #endif
     if (!strcmp(argv[1], "pilot")) m2Pilot();

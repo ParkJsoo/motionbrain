@@ -37,6 +37,7 @@ public:
   uint64_t admissionUs = 0;
 #endif
   bool deadlineReady = false;
+  uint8_t motorDefaultSpeed() const override { return motorControl.getDefaultSpeed(); }
 #endif
   bool allowed() const override {
     Command command;
@@ -361,6 +362,9 @@ void appendStatusJson(String& json) {
   json += MOTIONBRAIN_M2_VISUAL_PILOT ? "m2_up_pwm180_ms1500" : "general";
 #endif
   json += "\"";
+#if MOTIONBRAIN_DUAL_VIEW_TIMER
+  json += ",\"shoulderSpeedBinding\":true";
+#endif
   json += ",\"bootId\":\"";
   if (core) json += core->bootId();
   json += "\",\"active\":";

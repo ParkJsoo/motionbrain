@@ -25,7 +25,7 @@ from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import ArtifactStore
 from learning import dual_view_capture as views
-from learning.dual_view_policy import VisualControl, run_actions
+from learning.dual_view_policy import Catalog, VisualControl, run_actions
 from learning.grasp_observation import GripperObservationSource
 from learning.gripper_uart import GripperUart
 from learning.live_recorder import LiveRecorder
@@ -36,7 +36,7 @@ from tests.test_bounded_service_native import NativeServiceFixture
 from tests.test_grasp_observation import BOOT, SCENE
 from tests.test_gripper_uart import Camera, CONFIG
 from tests.test_live_recorder import send_frame
-from tools.run_dual_view_policy import IdlePose, live_catalog
+from tools.run_dual_view_policy import IdlePose
 
 
 SESSION = 'test-session'
@@ -75,7 +75,9 @@ class LiveSequenceTest(NativeServiceFixture, unittest.TestCase):
                          external=dict(deviceUniqueId='test-device', viewConfigurationId='test-view',
                                        width=8, height=8, videoMirrored=False, videoRotationAngle=0,
                                        configurationSha256=hashlib.sha256(b'{}').hexdigest()))
-        self.catalog = live_catalog(self.plan, {LABEL: dict(command=COMMAND)})
+        # Exercise the historical firmware waveform in simulation only.
+        self.catalog = Catalog({LABEL: dict(command=COMMAND)})
+        self.catalog.sequence_mode = True
         self.db = self.root/'actions.sqlite'
         self.core = self.executor()
         ctx = multiprocessing.get_context('spawn')

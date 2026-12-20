@@ -24,6 +24,7 @@ from learning.device_adapter import TransientDeviceReadError
 
 SCHEMA = "motionbrain.host_bounded_action.v1"
 FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDegrees", "percent"}
+AUTO_M4_PREFIX = 'auto-m4-'
 
 
 def finite(value):
@@ -58,6 +59,10 @@ def canonical_request(request):
             raise ValueError("invalid_shoulder")
     else:
         raise ValueError("unsupported_action_kind")
+    if r['commandId'].startswith(AUTO_M4_PREFIX):
+        match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])
+        if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
+            raise ValueError('invalid_autonomous_shoulder_id')
     return r
 
 
@@ -474,6 +479,9 @@ class BoundedActionExecutor:
                     "verifiedOffSequence": baseline["verifiedOffSequence"], "dropped": baseline["dropped"]}}
                     if rolled_history else {})
                 baseline_evidence.update(self._m4_preflight_evidence(r))
+                check_output = getattr(self.limits, "validate_preflight_output", None)
+                if check_output is not None:
+                    check_output(r, baseline_evidence.get("m4PreflightEvidence"))
                 fresh()
             except Exception as exc:
                 if row is None:

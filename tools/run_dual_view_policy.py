@@ -19,6 +19,8 @@ from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE
 from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
+from learning.attended_collection_profile import ordinary_output_limits
+from learning.autonomous_output import LiveApproachCatalog
 from learning.device_adapter import _object
 from learning.dual_view_capture import (CaptureActivity, capture, load_policy, publish_candidates,
                                         publish_close_context, side_sample_fps, verified)
@@ -28,25 +30,13 @@ from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
 
-class LiveApproachCatalog(Catalog):
-    """Keep all model votes. The live runner stops at lift and cannot put a load down."""
-
-    def validate(self, request):
-        command = super().validate(request)
-        if command['motor'] == 1 and command['pwm'] < 0:
-            raise PoseRejected('return_path_unavailable')
-        return command
-
-
 def live_catalog(plan, profiles):
     catalog = LiveApproachCatalog(profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE):
         raise ValueError('unsupported_controller_profile')
     if profile == SEQUENCE_PROFILE:
-        command = profiles.get('elbow/down', {}).get('command', {})
-        if ((command.get('pwm'), command.get('durationMs')) != (95, 550)
-                or plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
+        if (plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
                 or plan.get('asyncActionLookup') is not True or 'developmentPick' in plan
                 or 'm3ApproachMeasurement' in plan):
             raise ValueError('invalid_sequence_approach_plan')
@@ -322,6 +312,9 @@ def main(argv=None):
     if args.measure_powered_elbow:
         from learning import powered_elbow_measurement as powered
         catalog = powered.PoweredElbowCatalog(p, profiles)
+    elif args.measure_shoulder_entry or short_joint:
+        # These explicit modes already restrict the catalog to one exact measurement.
+        catalog = Catalog(profiles)
     else:
         catalog = live_catalog(p, profiles)
     verified(Path(p['helper']), p['helperSha256'])
@@ -344,6 +337,13 @@ def main(argv=None):
     control_type = powered.PoweredElbowControl if args.measure_powered_elbow else VisualControl
     control = control_type(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
     blocked = {'gripper/close': 'return_path_unavailable'} if 'gripper/close' in catalog.profiles else {}
+    output = None
+    if isinstance(catalog, LiveApproachCatalog):
+        checks = catalog.review()
+        violations = {label: check['violations'] for label, check in checks.items() if check.get('violations')}
+        for label, reasons in violations.items():
+            blocked.setdefault(label, reasons[0])
+        output = dict(limits=ordinary_output_limits(), directions=checks, compatible=not violations)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,
@@ -351,8 +351,13 @@ def main(argv=None):
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
                           demonstrated=sorted(set(policy.labels)),
-                          commissioned=sorted(catalog.profiles.keys() - blocked.keys()),
+                          autonomousOutput=output,
+                          commissioned=([] if output and not output['compatible'] else
+                                        sorted(catalog.profiles.keys() - blocked.keys())),
                           executionBlocked=blocked)), flush=True)
+    if output and not output['compatible'] and not args.observe:
+        # Never remove one vote and silently execute another. No capture, journal or device I/O.
+        return 1
     if not (args.observe or args.execute):
         return 0
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
@@ -398,6 +403,14 @@ def main(argv=None):
             if (capability['bootId'] != p['controllerBootId'] or not capability['enabled']
                     or capability['active'] or capability.get('profile') != controller_profile):
                 raise ValueError('dual_view_timer_owner_unavailable')
+            if isinstance(catalog, LiveApproachCatalog) and catalog.default_speed is not None:
+                # A mixed plan must not move another axis first on an incompatible controller.
+                if capability.get('shoulderSpeedBinding') is not True:
+                    raise ValueError('shoulder_speed_binding_unavailable')
+                with port._deadline():
+                    speed = port.reader.status().get('shoulderAngle', {}).get('motorDefaultSpeed')
+                if type(speed) is not int or speed != catalog.default_speed:
+                    raise ValueError('shoulder_default_speed_changed')
             pose = IdlePose(port, p['controllerBootId'], shoulder_entry=args.measure_shoulder_entry,
                             boundary_margin=boundary_margin)
             pose()

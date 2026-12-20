@@ -65,6 +65,26 @@ class NativeServiceFixture:
 
 
 class BoundedServiceNativeTest(NativeServiceFixture, unittest.TestCase):
+    def test_planned_output_and_ramp_on_dual_timer_driver(self):
+        # Exercise the driver below the host policy. Closure remains forbidden there.
+        for motor in (1, 2, 3, 5):
+            for sign in (1, -1):
+                case = f"planned-{motor}" + ("+" if sign > 0 else "-")
+                with self.subTest(case=case):
+                    _, record, output = self.run_case(case, enabled="dual")
+                    writes = [e for e in output["entries"] if e["actionOrdinal"] == record["ordinal"]]
+                    driven = [e for e in writes if e["pwm"]]
+                    self.assertEqual({e["motor"] for e in driven}, {motor})
+                    self.assertEqual([sign*e["pwm"] for e in driven], [*range(10, 171, 10), 178])
+                    self.assertEqual(driven[-1]["atMs"] - record["startedAtMs"], 851)
+                    self.assertEqual((record["elapsedMs"], record["outputOff"]), (1200, True))
+                    self.assertEqual([(e["motor"], e["pwm"]) for e in writes[-5:]],
+                                     [(i, 0) for i in range(1, 6)])
+        # Even with regular 1 ms ticks, a 1 s deadline does not guarantee 255.
+        _, record, output = self.run_case("short-peak", enabled="dual")
+        self.assertEqual((record["requestedPwm"], record["elapsedMs"]), (255, 1000))
+        self.assertEqual(max(e["pwm"] for e in output["entries"]), 200)
+
     def test_pending_stop_keeps_ownership_at_each_pulse_deadline(self):
         for motor in (1, 2, 3, 5):
             with self.subTest(motor=motor):

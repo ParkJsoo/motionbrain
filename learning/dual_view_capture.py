@@ -136,6 +136,11 @@ def load_policy(plan):
         for label, profile in plan['profiles'].items():
             if label not in policy.responses or profile['command'] != policy.responses[label]['command']:
                 raise ValueError('response_profile_mismatch')
+            if ACTIONS[label][0] == 4:
+                speed = policy.responses[label].get('motorDefaultSpeed')
+                planned = profile.get('motorDefaultSpeed')
+                if speed != planned or type(speed) is not type(planned):
+                    raise ValueError('response_shoulder_speed_mismatch')
         if 'developmentPick' in plan:
             from learning.wide_pick import WidePickDevelopment
             return WidePickDevelopment(WidePhaseObserver(plan), plan)

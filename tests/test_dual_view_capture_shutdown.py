@@ -122,11 +122,34 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
 
+    def test_mixed_plan_blocks_before_first_pulse_on_incompatible_shoulder(self):
+        plan = json.loads(self.plan.read_bytes())
+        plan['profiles'] = {
+            'wrist/down': dict(command=dict(kind='pulse', motor=2, pwm=-153, durationMs=1000,
+                                            targetDegrees=0, percent=0)),
+            'shoulder/up': dict(motorDefaultSpeed=204, command=dict(
+                kind='shoulder', motor=4, pwm=0, durationMs=1000, targetDegrees=230, percent=75))}
+        self.plan.write_text(json.dumps(plan))
+        digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
+        with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
+                patch.object(runner, 'BoundedActionHTTP') as transport, \
+                patch.object(runner, 'BoundedActionExecutor') as executor:
+            reader = transport.return_value.reader
+            cap = reader.capability.return_value = dict(
+                bootId='0' * 32, enabled=True, active=False, profile='dual_view_timer_v1')
+            for reason in ('shoulder_speed_binding_unavailable', 'shoulder_default_speed_changed'):
+                with self.assertRaisesRegex(ValueError, reason):
+                    runner.main(['--plan', str(self.plan), '--execute', '--confirm-plan-sha256', digest])
+                self.child.start.assert_not_called()
+                executor.assert_not_called()
+                cap['shoulderSpeedBinding'] = True
+                reader.status.return_value = dict(shoulderAngle=dict(motorDefaultSpeed=205))
+
     def execute_with_outcome(self, outcome):
         plan = json.loads(self.plan.read_bytes())
-        pulse = dict(kind='pulse', motor=2, pwm=-120, durationMs=800, targetDegrees=0, percent=0)
+        pulse = dict(kind='pulse', motor=2, pwm=-153, durationMs=1000, targetDegrees=0, percent=0)
         plan['profiles'] = {'wrist/down': dict(command=pulse),
-                            'gripper/close': dict(command=dict(pulse, motor=1, pwm=-95, durationMs=200))}
+                            'gripper/close': dict(command=dict(pulse, motor=1, pwm=-153))}
         self.plan.write_text(json.dumps(plan))
         digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
         handler = signal.getsignal(signal.SIGTERM)

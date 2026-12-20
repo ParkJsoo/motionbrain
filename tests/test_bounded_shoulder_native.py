@@ -55,6 +55,10 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             if result.returncode:
                 raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
 
+    def test_speed_binding_at_admission_without_replaying_existing_ids(self):
+        for binary in (self.binary, self.sequence, self.trace):
+            subprocess.run([str(binary), 'speed-binding'], check=True, timeout=10)
+
     def test_quantized_round_trips_keep_angle_velocity_and_deadlines(self):
         from learning.m4_round_trip import EMPTY_TARGETS, OBSERVED_RAW, sensor_degrees, table_targets
 

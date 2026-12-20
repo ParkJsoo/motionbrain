@@ -32,9 +32,24 @@
 
 `python3 -m unittest tests.test_m3_stop_window`로 [가상 시계의 경계 조건](tests/test_m3_stop_window.py)을 검사한다. 이 검사는 장치에 연결하지 않는다.
 
+### 양안 자율 접근의 출력과 기한
+
+일반 양안 자율 접근은 다섯 축 양방향에 [감독 수집과 같은 계획 기준](learning/attended_collection_profile.py)을 적용한다. 출력은 255 기준 60~100%로 정하고 보통 70~100%를 우선한다. 명령 기한은 1,000~1,500ms다. 출력은 서서히 올라가며 목표 도달·취소·안전 정지로 일찍 꺼질 수 있다. 기한을 채우려고 정지를 늦추지 않는다. 실제 출력과 이동은 드라이버 기록과 동작 전후 관측으로 따로 확인한다.
+
+| 대상 | [실행 전 검사](learning/autonomous_output.py) |
+| --- | --- |
+| M1 집게, M2 손목, M3 팔꿈치, M5 회전 | 방향에 맞는 부호와 PWM 절댓값 153~255를 요구한다. 집게 닫기는 복귀 경로가 검증될 때까지 차단한다. |
+| M4 어깨 | 기존 각도 제어의 `percent` 75~100을 유지한다. `motorDefaultSpeed × percent / 100`에서 소수점을 버린 계획 PWM이 153 이상이어야 한다. 기본 속도 100에서는 100%도 PWM 100이다. |
+
+`python3 tools/run_dual_view_policy.py --plan plan.json`으로 장치에 연결하지 않고 `autonomousOutput.directions`의 등록 여부·계획 PWM·기한·위반 사유를 확인한다. 등록된 명령 하나라도 기준을 벗어나면 종료 코드 1과 빈 `commissioned` 목록을 반환하고 `--execute`도 촬영 전에 중단한다. 과거 개발용 펄스는 관측과 재생에 남긴다. 실행기가 출력을 올리거나 다른 방향으로 대체하지 않는다. `responsePolicy`의 예측은 해당 명령에만 적용한다. 명령을 바꾸면 같은 조건의 반응 근거가 필요하다.
+
+M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한다. `responsePolicy`를 쓰면 모델의 같은 방향에도 동일한 값을 기록한다. 양방향 속도가 같아야 한다. M4가 등록된 계획은 첫 동작 전과 M4 명령 전송 전에 기본 속도와 `/actions`의 `shoulderSpeedBinding: true`를 확인한다. 제어기는 `auto-m4-DDD-<32자리 16진수>` ID의 세 자리 속도를 명령 수락 직전에 다시 확인한다. 기본 속도를 자동 변경하지 않는다. 별도 계측·수동 준비·과거 고정 시연은 각자의 제한을 유지한다.
+
+[일반 타이머 가상 시계 시험](tests/test_bounded_service_native.py)에서 제어 루프를 1ms마다 실행했다. M1·M2·M3·M5 양방향 8건은 1,200ms 명령에서 851ms에 PWM 절댓값 178에 도달했다. M3에 +255를 1,000ms 요청한 별도 1건은 최고 +200이었다. 드라이버의 출력 증가와 차단을 비교한 시험으로, 실물 이동량과 파지 성능은 확인하지 않았다.
+
 ### 양안 모델의 연속 접근 시험
 
-`pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 팔꿈치 하강은 PWM +95, 550ms로 고정한다. 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.
+`pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 이 버전의 팔꿈치 하강은 PWM +95, 550ms 전용이어서 일반 자율 접근 기준과 양립하지 않는다. 해당 방향이 등록된 계획은 차단하며 다른 프로필로 자동 전환하지 않는다. 기존 시험은 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.
 
 수동 시작 자세 조정용 손목 상승은 별도의 선택 기능이다. 제어기가 `wristSetupWindow: true`를 보고할 때만 해당 부팅에 묶인 준비 명령을 한 번 사용할 수 있다. PWM +120의 출력을 790ms에 차단하도록 예약하고, 정상 완료에는 상승 출력 12건과 800ms 이내의 5축 정지 기록이 필요하다. 모델은 이 준비 명령을 자동으로 선택하지 않는다. 가상 시계로만 검증했으며 실제 손목 위치와 이동 여유는 별도로 확인해야 한다.
 

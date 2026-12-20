@@ -10,6 +10,16 @@ ATTENDED_SHOULDER_DOWN_12 = 'attended-shoulder-down-12deg-v1'
 ATTENDED_ELBOW_CONTACT_FINE = 'attended-elbow-contact-fine-60pct-200-250ms-v1'
 
 
+def ordinary_output_limits():
+    """공통 계획값. 계측 예외, 동작 허가, 실제 통전 시간과 구분한다."""
+    return dict(minimumPercent=60, maximumPercent=100,
+                minimumDurationMs=1000, maximumDurationMs=1500)
+
+
+def planned_pwm(percent, default_speed=255):
+    return percent * default_speed // 100
+
+
 def shoulder_down_window():
     return dict(schemaVersion='motionbrain.attended_shoulder_down_window.v1',
                 maximumDecreaseDeg=12., maximumIncreaseDeg=3., beforeRunDriftDeg=3.,
@@ -27,8 +37,7 @@ def collection_profile(name):
     if name not in (ATTENDED_60_1000, ATTENDED_SHOULDER_DOWN_12):
         raise ValueError('unknown_attended_collection_profile')
     profile = dict(schemaVersion='motionbrain.attended_collection_profile.v1', name=name,
-                minimumPercent=60, maximumPercent=100,
-                minimumDurationMs=1000, maximumDurationMs=1500,
+                **ordinary_output_limits(),
                 maximumCommands=1,
                 directions={joint: list(directions) if joint != 'shoulder' else ['down']
                             for joint, (_, directions) in JOINTS.items()},
@@ -55,7 +64,7 @@ def validate_command(name, command):
         raise ValueError('attended_collection_output_limit')
     motor, directions = JOINTS[joint]
     return dict(**command, motor=motor,
-                expectedPwm=directions[command['direction']] * (command['percent'] * 255 // 100))
+                expectedPwm=directions[command['direction']] * planned_pwm(command['percent']))
 
 
 def audit_profile(plan, session, pulse, receipt=None, *, motion_not_started=False):
