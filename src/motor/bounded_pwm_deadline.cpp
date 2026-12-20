@@ -140,7 +140,8 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&
     guard.duration == bounded::M3_CUTOFF_MS && !guard.expired && actionOrdinal_ == 1 &&
-    speed > 0 && speed <= bounded::M3_MEASUREMENT_PWM);
+    bounded::M3_MEASUREMENT_DIRECTION * speed > 0 &&
+    bounded::M3_MEASUREMENT_DIRECTION * speed <= bounded::M3_MEASUREMENT_MAX_PWM);
 #else
   const bool allowed = !speed || !guard.motor || (motor == guard.motor && !guard.expired);
 #endif

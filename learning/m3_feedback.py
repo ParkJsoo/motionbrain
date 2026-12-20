@@ -73,6 +73,15 @@ def stable_samples(latest, session, boundary, count=4, *, clock=time.monotonic, 
     raise ValueError('m3_stable_samples_missing')
 
 
+def _vision(request):
+    from learning.action_execution import M3_RETURN_PREFIX
+    if request['commandId'].startswith(M3_RETURN_PREFIX):
+        from learning import m3_return_vision as vision
+    else:
+        from learning import m3_visual_measurement as vision
+    return vision
+
+
 class MeasurementFeedback:
     def __init__(self, request, session, latest, mailbox, gate, boundary, reference,
                  *, clock=time.monotonic, sleep=time.sleep):
@@ -86,8 +95,8 @@ class MeasurementFeedback:
         self.abort = None
 
     def guard(self, request):
-        from learning.m3_visual_measurement import baseline, check_motion
         require(self.request == request and self.last is None, 'm3_dispatch_changed')
+        vision = _vision(request)
         self.gate.request_pause()
         until = self.clock()+.69
         while not self.gate.paused.is_set():
@@ -98,8 +107,8 @@ class MeasurementFeedback:
         previous = pair['previousPair']
         validate_pair(previous, self.boundary, self.clock(), self.session)
         validate_pair(pair, self.boundary, self.clock(), self.session, previous)
-        baseline([self.reference, previous['features'], pair['features']])
-        check_motion(self.reference, pair['features'], previous['features'])
+        vision.baseline([self.reference, previous['features'], pair['features']])
+        vision.check_motion(self.reference, pair['features'], previous['features'])
         self.last = pair
         self.anchor_id, self.anchor_x = pair['frameId'], pair['features']['anchorX']
         self.deadline = earliest(pair)+.69
@@ -116,7 +125,6 @@ class MeasurementFeedback:
                 'm3_dispatch_reserve_missing')
 
     def __call__(self, request, ack):
-        from learning.m3_visual_measurement import check_motion
         try:
             now = self.clock()
             require(self.request == request and self.last and not self.abort
@@ -139,7 +147,7 @@ class MeasurementFeedback:
                 require(current['features']['anchorFrameId'] == self.anchor_id
                         and current['features']['anchorX'] == self.anchor_x, 'm3_anchor_reference_changed')
                 previous = self.trace[-1]['delta'] if self.trace else self.last['features']
-                delta = check_motion(self.reference, current['features'], previous)
+                delta = _vision(request).check_motion(self.reference, current['features'], previous)
                 require(self.clock() < self.deadline, 'm3_feedback_gap')
                 self.trace.append(dict(acceptedAt=self.clock(), pair=current, delta=delta))
                 self.last = current

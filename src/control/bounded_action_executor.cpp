@@ -30,9 +30,10 @@ bool Executor::validRequest(const Request& r) {
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   return sequenceApproach(r) && r.targetDegrees == 0 && r.percent == 0 &&
          strlen(r.bootId) == 32 && strspn(r.bootId, "0123456789abcdef") == 32 &&
-         strncmp(r.commandId, "measure-m3-", 11) == 0 && strcmp(r.commandId + 11, r.bootId) == 0;
+         strncmp(r.commandId, M3_MEASUREMENT_PREFIX, M3_PREFIX_LENGTH) == 0 &&
+         strcmp(r.commandId + M3_PREFIX_LENGTH, r.bootId) == 0;
 #else
-  if (!strncmp(r.commandId, "measure-m3-", 11)) return false;
+  if (!strncmp(r.commandId, "measure-m3-", 11) || !strncmp(r.commandId, "return-m3-", 10)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
   if (!strncmp(r.commandId, "auto-m4-", 8)) {
     // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.

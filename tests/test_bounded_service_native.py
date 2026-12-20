@@ -33,10 +33,12 @@ class NativeServiceFixture:
             binary = Path(cls.temp.name) / (str(enabled) if enabled else "default")
             flags = ["-DMOTIONBRAIN_ENABLE_BOUNDED_ACTIONS=1"] if enabled else []
             if enabled == "m2": flags += ["-DMOTIONBRAIN_M2_VISUAL_PILOT=1"]
-            dual_timer = enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace", "m3_window", "sequence", "m3_output")
+            measurement = enabled in ("m3_output", "m3_return")
+            dual_timer = measurement or enabled in ("dual", "wrist_probe", "wrist_finish", "wrist_trace", "m3_window", "sequence")
             if dual_timer: flags += ["-DMOTIONBRAIN_DUAL_VIEW_TIMER=1"]
-            if enabled in ("sequence", "m3_output"): flags += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
-            if enabled == "m3_output": flags += ["-DMOTIONBRAIN_M3_OUTPUT_MEASUREMENT=1"]
+            if measurement or enabled == "sequence": flags += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
+            if measurement: flags += ["-DMOTIONBRAIN_M3_OUTPUT_MEASUREMENT=1"]
+            if enabled == "m3_return": flags += ["-DMOTIONBRAIN_M3_RETURN_MEASUREMENT=1"]
             if enabled == "m3_window": flags += ["-DMOTIONBRAIN_M3_STOP_WINDOW=1"]
             if enabled == "wrist_probe": flags += ["-DMOTIONBRAIN_WRIST_RAMP_PROBE=1"]
             if enabled in ("wrist_finish", "wrist_trace"): flags += ["-DMOTIONBRAIN_WRIST_FINISH_PROBE=1"]

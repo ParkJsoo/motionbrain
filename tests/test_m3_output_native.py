@@ -2,8 +2,9 @@
 from copy import deepcopy
 import unittest
 from unittest.mock import Mock
+from urllib.parse import parse_qs
 
-from learning.action_execution import (M3_OUTPUT_PROFILE, canonical_request, checked_record,
+from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, canonical_request, checked_record,
                                        selected_output_window, selected_outputs)
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
@@ -11,34 +12,34 @@ from tests.test_action_port import status as armed_status
 from tests.test_bounded_service_native import NativeServiceFixture
 
 
-def request(boot):
-    return dict(bootId=boot, commandId="measure-m3-" + boot, kind="pulse", pwm=178, motor=3,
+def request(boot, sign=1):
+    prefix = "measure-m3-" if sign == 1 else "return-m3-"
+    return dict(bootId=boot, commandId=prefix + boot, kind="pulse", pwm=sign*178, motor=3,
                 durationMs=1200, percent=0, targetDegrees=0)
 
 
-class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
-    variants = ("m3_output", "sequence", "dual")
-
+class MeasurementCases:
     def check_record(self, case, state="completed", reason="m3_stop_window", elapsed=1100):
-        status, record, output = self.run_case("output-" + case, enabled="m3_output")
-        self.assertEqual(status["profile"], "m3_output_measurement_v1")
+        status, record, output = self.run_case("output-" + case, enabled=self.variant)
+        self.assertEqual(status["profile"], self.profile)
         self.assertTrue(status["enabled"])
         for field in ("wristSetupWindow", "shoulderCalibrationCutoffMs", "shoulderSpeedBinding"):
             self.assertNotIn(field, status)
         self.assertEqual((status["recordCapacity"], status["recordCount"], status["m3CutoffMs"]), (1, 1, 1100))
         self.assertIs(status["stopOverrun"], elapsed > 1200)
         self.assertIs(status["active"], state == "outcome_unknown")
-        self.assertEqual(record["commandId"], "measure-m3-" + status["bootId"])
+        req = request(status["bootId"], self.sign)
+        self.assertEqual(record["commandId"], req["commandId"])
         self.assertEqual((record["bootId"], output["bootId"]), (status["bootId"], status["bootId"]))
         self.assertEqual((record["state"], record["reason"], record["elapsedMs"]), (state, reason, elapsed))
         self.assertEqual(record["overrunMs"], max(0, elapsed - 1200))
-        self.assertEqual((record["motor"], record["requestedPwm"], record["durationMs"]), (3, 178, 1200))
+        self.assertEqual((record["motor"], record["requestedPwm"], record["durationMs"]), (3, self.sign*178, 1200))
         self.assertTrue(record["outputOff"])
         self.assertIsNone(record["taskSuccess"])
         self.assertIsNone(record["visuallySettled"])
         self.assertEqual((output["evidence"], output["dropped"]), ("driver_write", 0))
         entries = output["entries"]
-        verified = checked_record(record, request(status["bootId"]))
+        verified = checked_record(record, req)
         self.assertEqual(verified["state"], state)
         if case == "extra-write":
             with self.assertRaises(ValueError):
@@ -61,27 +62,27 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
         self.assertLessEqual(offsets[-1], elapsed)
         drive = [e for e in writes if e["pwm"]]
         self.assertTrue(all(e["motor"] == 3 and e["reason"] == "driver_write"
-                            and 0 < e["pwm"] <= 178 and e["offset"] < 1100 for e in drive))
+                            and 0 < self.sign*e["pwm"] <= 178 and e["offset"] < 1100 for e in drive))
         if state == "completed":
             self.assertEqual(len(writes), 24)
-            self.assertEqual([e["pwm"] for e in writes[:18]], [*range(10, 171, 10), 178])
+            self.assertEqual([self.sign*e["pwm"] for e in writes[:18]], [*range(10, 171, 10), 178])
             cut = writes[18]
             self.assertEqual((cut["motor"], cut["pwm"], cut["reason"], cut["offset"]), (3, 0, "forced_off", 1100))
         return writes
 
-    def test_original_profiles_reject_the_reserved_id(self):
-        for profile in ("dual", "sequence"):
-            with self.subTest(profile=profile):
-                status, = self.run_case("output-wrong-profile", enabled=profile)
-                self.assertFalse(status["active"])
-                self.assertEqual(status["recordCount"], 0)
-
     def test_host_rejects_relabelled_requests_and_false_completions(self):
-        cap, rec, output = self.run_case("output-normal", enabled="m3_output")
-        req = request(cap["bootId"])
+        cap, rec, output = self.run_case("output-normal", enabled=self.variant)
+        req = request(cap["bootId"], self.sign)
         self.assertEqual(canonical_request(req), req)
-        for edits in (dict(commandId="measure-m3-" + "0"*32), dict(commandId=req["commandId"] + "0"),
-                      dict(motor=2), dict(pwm=-178), dict(pwm=177), dict(durationMs=1199),
+        other = request(cap["bootId"], -self.sign)
+        with self.assertRaises(ValueError):
+            checked_record(rec, other)
+        relabelled = dict(rec, commandId=other['commandId'], requestedPwm=other['pwm'])
+        with self.assertRaisesRegex(ValueError, 'unverified_m3_window_outputs'):
+            selected_output_window(output, relabelled, 5, 0)
+        for edits in (dict(commandId=request("0"*32, self.sign)["commandId"]), dict(commandId=req["commandId"] + "0"),
+                      dict(commandId=other["commandId"]), dict(motor=2), dict(pwm=-self.sign*178),
+                      dict(pwm=self.sign*177), dict(pwm=self.sign*179), dict(durationMs=1199),
                       dict(durationMs=1201), dict(extra=1), dict(percent=70), dict(targetDegrees=1)):
             with self.subTest(edits=edits), self.assertRaises(ValueError):
                 canonical_request(dict(req, **edits))
@@ -92,12 +93,12 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
                 checked_record(dict(rec, **edits), req)
         for case in ("miss", "late-cut", "cancel"):
             with self.subTest(case=case):
-                _, other, log = self.run_case("output-" + case, enabled="m3_output")
+                _, other, log = self.run_case("output-" + case, enabled=self.variant)
                 forged = dict(other, state="completed", reason="m3_stop_window")
                 with self.assertRaises(ValueError):
                     selected_output_window(log, forged, 5, 0)
-        for idx, edits in ((0, dict(motor=True)), (4, dict(atMs=1001)), (5, dict(pwm=-10)), (6, dict(atMs=1049)),
-                           (20, dict(sequence=24)), (22, dict(pwm=179)), (23, dict(atMs=2099)),
+        for idx, edits in ((0, dict(motor=True)), (4, dict(atMs=1001)), (5, dict(pwm=-self.sign*10)), (6, dict(atMs=1049)),
+                           (20, dict(sequence=24)), (22, dict(pwm=self.sign*179)), (23, dict(atMs=2099)),
                            (24, dict(motor=3)), (28, dict(reason="driver_write"))):
             bad = deepcopy(output)
             bad["entries"][idx].update(edits)
@@ -116,8 +117,8 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
             selected_outputs(output, rec, baseline, allow_rolled_history=True)
 
     def test_host_preflight_binds_profile_id_and_original_five_offs(self):
-        capability, _, output = self.run_case("output-normal", enabled="m3_output")
-        req = request(capability["bootId"])
+        capability, _, output = self.run_case("output-normal", enabled=self.variant)
+        req = request(capability["bootId"], self.sign)
         original = dict(capability, recordCount=0)
         baseline = dict(output, entries=output["entries"][:5])
         port = BoundedActionHTTP("http://offline.invalid", writes_enabled=True,
@@ -132,8 +133,27 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
         port.opener.open = Mock(side_effect=AssertionError("no network or POST expected"))
         with self.assertRaises(DeviceReadError):
             port.preflight(req)
-        port.required_profile = M3_OUTPUT_PROFILE
+        port.required_profile = self.profile
+        with self.assertRaises(DeviceReadError):
+            port.preflight(request(req["bootId"], -self.sign))
         self.assertEqual(port.preflight(req)["verifiedOffSequence"], 5)
+        self.assertEqual(port.m3_preflight_status, collection)
+        port._post = Mock()
+        port.submit(req)
+        with self.assertRaises(DeviceReadError):
+            port.submit(req)
+        port.cancel(req)
+        submit, cancel = [call.args[0] for call in port._post.call_args_list]
+        self.assertEqual((submit.selector, cancel.selector), ("/actions", "/actions/cancel"))
+        self.assertEqual(parse_qs(submit.data.decode()), {k: [str(v)] for k, v in req.items()})
+        self.assertEqual(parse_qs(cancel.data.decode()), {k: [req[k]] for k in ("commandId", "bootId")})
+        opposite = M3_RETURN_PROFILE if self.sign > 0 else M3_OUTPUT_PROFILE
+        port.required_profile = opposite
+        port.reader.capability.return_value = dict(original, profile=opposite)
+        with self.assertRaises(DeviceReadError):
+            port.preflight(req)
+        port.required_profile = self.profile
+        port.reader.capability.return_value = original
         collection["shoulderAngle"]["sensorFresh"] = False
         with self.assertRaises(DeviceReadError):
             port.preflight(req)
@@ -172,7 +192,7 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
     def test_extra_off_history_and_unowned_driver_writes(self):
         for case in ("dirty", "idle-driver"):
             with self.subTest(case=case):
-                status, = self.run_case("output-" + case, enabled="m3_output")
+                status, = self.run_case("output-" + case, enabled=self.variant)
                 self.assertEqual((status["active"], status["recordCount"]), (False, 0))
 
     def test_full_wave_one_ms_ticks_and_clock_rollover(self):
@@ -187,12 +207,12 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
         for writes in (regular, missed):
             self.assertEqual([e["offset"] for e in writes[:9]], [27, 76, 130, 180, 232, 288, 343, 393, 475])
         self.assertEqual(regular[17]["offset"], 1015)
-        self.assertEqual([(e["pwm"], e["offset"]) for e in missed if e["pwm"]][-1], (160, 1049))
+        self.assertEqual([(e["pwm"], e["offset"]) for e in missed if e["pwm"]][-1], (self.sign*160, 1049))
 
     def test_cutoff_and_stop_reserve_have_distinct_boundaries(self):
         self.assertEqual(self.check_record("peak-before")[17]["offset"], 1099)
         missed = self.check_record("peak-due", "outcome_unknown", "output_unconfirmed")
-        self.assertEqual(max(e["pwm"] for e in missed), 170)
+        self.assertEqual(max(self.sign*e["pwm"] for e in missed), 170)
         late = self.check_record("late-cut", "outcome_unknown", "output_unconfirmed", 1101)
         self.assertEqual(late[18]["offset"], 1101)
         self.assertEqual(self.check_record("stop-at-limit", elapsed=1200)[-1]["offset"], 1200)
@@ -206,5 +226,24 @@ class M3OutputNativeTest(NativeServiceFixture, unittest.TestCase):
                 self.check_record(case, "cancelled", "operator_override")
         self.check_record("unsafe", "cancelled", "state_changed")
         self.check_record("cancel", "cancelled", "cancelled", 1099)
+        partial = self.check_record("cancel-ramp", "cancelled", "cancelled", 376)
+        self.assertEqual([self.sign*e["pwm"] for e in partial if e["pwm"]], list(range(10, 81, 10)))
         writes = self.check_record("stall", "cancelled", "state_changed", 275)
         self.assertEqual(next(e["offset"] for e in writes if not e["pwm"]), 249)
+
+
+class M3OutputNativeTest(MeasurementCases, NativeServiceFixture, unittest.TestCase):
+    variants = ("m3_output", "sequence", "dual")
+    variant, profile, sign = "m3_output", M3_OUTPUT_PROFILE, 1
+
+    def test_original_profiles_reject_the_reserved_id(self):
+        for profile in ("dual", "sequence"):
+            with self.subTest(profile=profile):
+                status, = self.run_case("output-wrong-profile", enabled=profile)
+                self.assertFalse(status["active"])
+                self.assertEqual(status["recordCount"], 0)
+
+
+class M3ReturnNativeTest(MeasurementCases, NativeServiceFixture, unittest.TestCase):
+    variants = ("m3_return",)
+    variant, profile, sign = "m3_return", M3_RETURN_PROFILE, -1

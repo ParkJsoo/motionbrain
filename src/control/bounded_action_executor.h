@@ -5,11 +5,23 @@
 
 namespace bounded {
 
+#if MOTIONBRAIN_M3_RETURN_MEASUREMENT && !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#error "M3 return requires the single-use M3 output guards"
+#endif
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
 #if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE || !MOTIONBRAIN_DUAL_VIEW_TIMER || !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || MOTIONBRAIN_ENABLE_M4_GOAL_GUARD || MOTIONBRAIN_M4_MOTION_TRACE
 #error "M3 output measurement requires the exclusive dual-view timer and sequence stop checks"
 #endif
-constexpr int16_t M3_MEASUREMENT_PWM = 178;
+#if MOTIONBRAIN_M3_RETURN_MEASUREMENT
+constexpr char M3_MEASUREMENT_PREFIX[] = "return-m3-";
+constexpr int M3_MEASUREMENT_DIRECTION = -1;
+#else
+constexpr char M3_MEASUREMENT_PREFIX[] = "measure-m3-";
+constexpr int M3_MEASUREMENT_DIRECTION = 1;
+#endif
+constexpr size_t M3_PREFIX_LENGTH = sizeof(M3_MEASUREMENT_PREFIX) - 1;
+constexpr int16_t M3_MEASUREMENT_MAX_PWM = 178;
+constexpr int16_t M3_MEASUREMENT_PWM = M3_MEASUREMENT_DIRECTION * M3_MEASUREMENT_MAX_PWM;
 constexpr uint32_t M3_CUTOFF_MS = 1100;
 constexpr uint32_t M3_DEADLINE_MS = 1200;
 #elif MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE

@@ -80,13 +80,31 @@ void esp_timer_delete(esp_timer_handle_t) {}
 #endif
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t, uint8_t) {}
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+static uint8_t m3Ain1, m3Ain2;
+void digitalWrite(uint8_t pin, uint8_t level) {
+  if (pin == 23) m3Ain1 = level;
+  if (pin == 25) m3Ain2 = level;
+}
+#else
 void digitalWrite(uint8_t, uint8_t) {}
+#endif
 void ledcSetup(uint8_t, uint32_t, uint8_t) {}
 void ledcAttachPin(uint8_t, uint8_t) {}
 void ledcWrite(uint8_t channel, uint32_t duty) {
   (void)channel;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   assert(channel<5); duties[channel]=duty;
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+  if (duty) {
+    assert(channel == 2 && duty <= 178);
+#if MOTIONBRAIN_M3_RETURN_MEASUREMENT
+    assert(m3Ain1 == LOW && m3Ain2 == HIGH);
+#else
+    assert(m3Ain1 == HIGH && m3Ain2 == LOW);
+#endif
+  }
+#endif
   if (duty) nowMs += pwmDelay;
   if (!duty && channel == 1) nowMs += wristOffDelay;
 #endif

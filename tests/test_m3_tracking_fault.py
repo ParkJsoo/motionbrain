@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from learning.action_execution import M3_OUTPUT_PROFILE
+from learning.action_execution import M3_OUTPUT_PROFILE, M3_RETURN_PROFILE
 from learning.dual_view_capture import capture, _send_context
 from learning.dual_view_policy import GripperDispatchGate
 from learning.m3_feedback import MeasurementFeedback, stable_samples
@@ -45,15 +45,23 @@ class TrackingFaultTests(unittest.TestCase):
             gripperUrl='http://unused', scene={}, external=dict(deviceUniqueId='id', viewConfigurationId=LEGACY_SIDE_VIEW))
 
     def collect(self, *, failure=None):
-        side, near = _views()
-        hidden, _ = _views()
-        hidden.paste((225, 225, 225), (1645, 713, 1674, 746))
+        if self.plan['controllerProfile'] == M3_RETURN_PROFILE:
+            from learning import m3_return_vision
+            from tests.test_m3_return_vision import scene
+            side, near = scene()
+            hidden, _ = scene(dy=-3)
+            before = m3_return_vision.measure(side, near, LEGACY_SIDE_VIEW)
+            reference = m3_return_vision.baseline([before]*3)
+        else:
+            side, near = _views()
+            hidden, _ = _views()
+            hidden.paste((225, 225, 225), (1645, 713, 1674, 746))
+            before = _read()
+            reference = baseline([before]*3)
         camera = Mock(lock=nullcontext())
         camera.close.return_value = dict(status='partial', clockBridge=True)
         source = Mock(count=0, max_captures=100, _bindings={})
         source.store.root = self.root
-        before = _read()
-        reference = baseline([before]*3)
         self.snapshots = []
         def bind():
             _send_context(self.active, dict(session='s', boot=NEW, commandId=self.req['commandId'],
@@ -100,6 +108,22 @@ class TrackingFaultTests(unittest.TestCase):
             capture(self.plan, self.root, 's', self.stop, self.box, active_mailbox=self.active,
                     gripper_gate=self.gate, measure_m3=True)
         return list(map(json.loads, (self.root/'decisions.jsonl').read_text().splitlines()))
+
+    def test_rise_stops_and_cannot_be_cleared_by_later_still_pairs(self):
+        self.plan['controllerProfile'] = M3_RETURN_PROFILE
+        self.req = trial_request(NEW, returning=True)
+        rows = self.collect()
+        self.assertEqual(rows[0]['features']['sideMode'], 'm3_return_start')
+        for row in rows[1:]:
+            self.assertEqual(row['trackingFailure']['reason'], 'm3_return_rise_observed')
+            self.assertEqual(row['trackingFailure']['commandId'], self.req['commandId'])
+            self.assertFalse(row['controlEligible'] or row['trainingEligible'])
+        self.assertEqual([r['activeCommandId'] for r in rows[3:]], [None]*4)
+
+    def test_descent_binding_cannot_start_return(self):
+        self.plan['controllerProfile'] = M3_RETURN_PROFILE
+        with self.assertRaisesRegex(ValueError, 'm3_'):
+            self.collect(failure='normal')
 
     def test_first_tracking_fault_is_latched_across_new_images_and_context_clear(self):
         rows = self.collect()

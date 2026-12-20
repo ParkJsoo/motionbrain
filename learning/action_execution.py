@@ -27,9 +27,20 @@ FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDe
 AUTO_M4_PREFIX = 'auto-m4-'
 M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
 M3_OUTPUT_PREFIX = 'measure-m3-'
+M3_RETURN_PROFILE = 'm3_return_measurement_v1'
+M3_RETURN_PREFIX = 'return-m3-'
+M3_MEASUREMENT_PREFIXES = (M3_OUTPUT_PREFIX, M3_RETURN_PREFIX)
 M3_OUTPUT_CUTOFF_MS = 1100
 M3_OUTPUT_DEADLINE_MS = 1200
 M3_OUTPUT_PWM = 178
+
+
+def m3_measurement_profile(cid):
+    if cid.startswith(M3_RETURN_PREFIX):
+        return M3_RETURN_PROFILE
+    if cid.startswith(M3_OUTPUT_PREFIX):
+        return M3_OUTPUT_PROFILE
+    return None
 
 
 def finite(value):
@@ -68,12 +79,13 @@ def canonical_request(request):
         match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])
         if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
             raise ValueError('invalid_autonomous_shoulder_id')
-    if r['commandId'].startswith(M3_OUTPUT_PREFIX) and (
-            r['commandId'] != M3_OUTPUT_PREFIX + r['bootId']
-            or (r['kind'], r['motor'], r['pwm'], r['durationMs']) !=
-               ('pulse', 3, M3_OUTPUT_PWM, M3_OUTPUT_DEADLINE_MS)
-            or math.copysign(1, r['targetDegrees']) < 0):
-        raise ValueError('invalid_m3_output_request')
+    if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
+        returning = r['commandId'].startswith(M3_RETURN_PREFIX)
+        prefix, pwm = (M3_RETURN_PREFIX, -M3_OUTPUT_PWM) if returning else (M3_OUTPUT_PREFIX, M3_OUTPUT_PWM)
+        if (r['commandId'] != prefix + r['bootId']
+                or (r['kind'], r['motor'], r['pwm'], r['durationMs']) != ('pulse', 3, pwm, M3_OUTPUT_DEADLINE_MS)
+                or math.copysign(1, r['targetDegrees']) < 0):
+            raise ValueError('invalid_m3_output_request')
     return r
 
 
@@ -149,7 +161,7 @@ def checked_record(record, request):
     wrist = wrist_setup(request)
     sequence = sequence_approach(request)
     bench = m3_window_request(request)
-    measurement = request['commandId'].startswith(M3_OUTPUT_PREFIX)
+    measurement = request['commandId'].startswith(M3_MEASUREMENT_PREFIXES)
     if measurement:
         canonical_request(request)
         if (record['ordinal'] != 1 or record['targetReached'] or record.get('taskSuccess') is not None
@@ -239,7 +251,7 @@ def selected_outputs(log, record, baseline, *, allow_rolled_history=False):
             or type(baseline.get("dropped")) is not int or baseline["dropped"] < 0
             or not isinstance(baseline.get("entries"), list)):
         raise ValueError("baseline_outputs_unverified")
-    if record.get('commandId', '').startswith(M3_OUTPUT_PREFIX):
+    if record.get('commandId', '').startswith(M3_MEASUREMENT_PREFIXES):
         m3_output_initial_off(baseline, record['bootId'])
         if (not allow_rolled_history or len(baseline['entries']) != 5
                 or log['entries'][:5] != baseline['entries']):
@@ -264,7 +276,7 @@ def selected_output_window(log, record, off_cursor, previous_dropped):
             or type(previous_dropped) is not int or type(log.get("dropped")) is not int
             or not 0 <= previous_dropped <= log["dropped"] <= off_cursor):
         raise ValueError("output_window_unverified")
-    if record.get('commandId', '').startswith(M3_OUTPUT_PREFIX):
+    if record.get('commandId', '').startswith(M3_MEASUREMENT_PREFIXES):
         if off_cursor != 5 or previous_dropped != 0 or record.get('state') == 'running':
             raise ValueError('m3_output_window_invalid')
         checked_record(record, {**{k: record.get(k) for k in FIELDS - {'pwm'}}, 'pwm': record.get('requestedPwm')})
@@ -298,7 +310,7 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
             or not any(e["motor"] == record["motor"] and e["pwm"] == 0 for e in entries)
             or next(e for e in reversed(entries) if e["motor"] == record["motor"])["pwm"] != 0):
         raise ValueError("output_coverage_unverified")
-    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-', M3_OUTPUT_PREFIX)):
+    if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-', *M3_MEASUREMENT_PREFIXES)):
         _check_window_outputs(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
@@ -311,7 +323,8 @@ def _check_window_outputs(record, entries):
     zero = next(i for i, e in enumerate(entries) if not e['pwm'])
     drive, stops = entries[:zero], entries[zero:]
     wrist = record['commandId'].startswith('seq-m2-')
-    measurement = record['commandId'].startswith(M3_OUTPUT_PREFIX)
+    measurement = record['commandId'].startswith(M3_MEASUREMENT_PREFIXES)
+    direction = -1 if record['commandId'].startswith(M3_RETURN_PREFIX) else 1
     if measurement:
         motor, peak, limit, count = 3, M3_OUTPUT_PWM, M3_OUTPUT_CUTOFF_MS, 18
     else:
@@ -320,7 +333,7 @@ def _check_window_outputs(record, entries):
     if (not timer and [e['motor'] for e in stops] != [1, 2, 3, 4, 5]
             or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
             or len(drive) > count or any(e['motor'] != motor or e['reason'] != 'driver_write'
-                   or e['pwm'] != min(10*i, peak) for i, e in enumerate(drive, 1))):
+                   or e['pwm'] != direction * min(10*i, peak) for i, e in enumerate(drive, 1))):
         raise ValueError('unverified_wrist_outputs' if wrist else 'unverified_m3_window_outputs')
     if measurement:
         # A cancelled pulse may contain only a prefix and the synchronous five OFFs.
@@ -484,10 +497,11 @@ class BoundedActionExecutor:
             fingerprint = hashlib.sha256(json.dumps(r, sort_keys=True, allow_nan=False).encode()).hexdigest()
             now = self._now()
             proposal = {"executorSchema": SCHEMA, "action": r, "createdMonotonic": now}
-            if r['commandId'].startswith('measure-m3-'):
-                from learning.m3_trial import MeasurementLimits, verify_isolated_trial
+            if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
+                from learning.m3_trial import MeasurementLimits, verify_isolated_trial, verify_return_trial
                 from learning.action_journal import _resolutions
-                if (type(self.limits) is not MeasurementLimits or verify_isolated_trial(
+                verify = verify_return_trial if r['commandId'].startswith(M3_RETURN_PREFIX) else verify_isolated_trial
+                if (type(self.limits) is not MeasurementLimits or verify(
                         self.journal.records(), _resolutions(self.journal.connection), self.limits.proof) != r):
                     raise ValueError('m3_maintenance_required')
                 proposal['m3Review'] = copy.deepcopy(self.limits.proof)
@@ -541,11 +555,11 @@ class BoundedActionExecutor:
                 if lookup_worker is not None and motion_feedback is None:
                     raise ValueError('asynchronous_lookup_requires_active_monitor')
                 r = self.limits.validate(row["request"]["action"])
-                measurement = cid.startswith(M3_OUTPUT_PREFIX)
+                measurement = cid.startswith(M3_MEASUREMENT_PREFIXES)
                 if measurement:
                     from learning.m3_trial import MeasurementLimits
                     if (type(self.limits) is not MeasurementLimits or lookup_worker is None
-                            or recover_cancel_reads or getattr(self.port, 'required_profile', None) != M3_OUTPUT_PROFILE
+                            or recover_cancel_reads or getattr(self.port, 'required_profile', None) != m3_measurement_profile(cid)
                             or getattr(self.port, 'allow_rolled_history', False) is not True):
                         raise ValueError('m3_live_feedback_required')
                     self.limits.verify_monitor(row['request'], motion_feedback, dispatch_guard, feedback_deadline)
@@ -659,7 +673,7 @@ class BoundedActionExecutor:
         try:
             self._save(cid, 'outcome_unknown', result)
         except BaseException:
-            if cid.startswith(M3_OUTPUT_PREFIX) and attempt.started is not None and self.failed:
+            if cid.startswith(M3_MEASUREMENT_PREFIXES) and attempt.started is not None and self.failed:
                 # Dispatch was durably reserved. Keep it unresolved even on a stop ACK.
                 try:
                     self.port.cancel(request)
@@ -715,7 +729,7 @@ class BoundedActionExecutor:
             result['lookupFailure'] = exc.lookup_failure
         if attempt.visual_cancel:
             result.update(cancelAttempted=True, cancelConfirmed=False, **attempt.cancel_timing)
-        elif attempted and cid.startswith(M3_OUTPUT_PREFIX):
+        elif attempted and cid.startswith(M3_MEASUREMENT_PREFIXES):
             # Reserve the stop together with the failed submit/lookup, before any other journal I/O.
             result.update(cancelAttempted=True, cancelConfirmed=False)
             self._reserve_cancel(attempt, result)
@@ -785,7 +799,7 @@ class BoundedActionExecutor:
                 return self._result(cid, "outcome_unknown", "journal_unavailable")
             # Only the live measurement owns this stop. After a disk failure the
             # persisted row cannot tell whether an emergency stop was sent.
-            if isinstance(cid, str) and cid.startswith(M3_OUTPUT_PREFIX):
+            if isinstance(cid, str) and cid.startswith(M3_MEASUREMENT_PREFIXES):
                 return self.result(cid)
             row = self.journal.get(cid)
             if row is None or row["phase"] != "outcome_unknown" or row["result"].get("cancelAttempted"):

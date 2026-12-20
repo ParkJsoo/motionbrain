@@ -11,9 +11,9 @@ import urllib.parse
 import urllib.request
 from contextlib import nullcontext
 
-from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PREFIX, M3_OUTPUT_PROFILE,
+from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
                                        M3_WINDOW_PROFILE, SEQUENCE_PROFILE, canonical_request, finite,
-                                       m3_output_initial_off, m3_window_request, output_snapshot_cursor,
+                                       m3_measurement_profile, m3_output_initial_off, m3_window_request, output_snapshot_cursor,
                                        sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
@@ -68,9 +68,9 @@ class BoundedActionHTTP:
         capability = self.reader.capability()
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
-        measurement = r['commandId'].startswith(M3_OUTPUT_PREFIX)
-        if measurement or capability.get('profile') == M3_OUTPUT_PROFILE:
-            if (not measurement or self.required_profile != M3_OUTPUT_PROFILE or not self.allow_rolled_history
+        measurement = m3_measurement_profile(r['commandId'])
+        if measurement or capability.get('profile') in (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE):
+            if (not measurement or self.required_profile != measurement or not self.allow_rolled_history
                     or capability.get('recordCount') != 0 or capability.get('recordCapacity') != 1
                     or capability.get('stopOverrun') is not False or type(capability.get('m3CutoffMs')) is not int
                     or capability['m3CutoffMs'] != M3_OUTPUT_CUTOFF_MS):

@@ -29,11 +29,13 @@ def _expect(value, error, **fields):
         for key, expected in fields.items()), error)
 
 
-def _capability(first, last, boot, *, before):
+def _capability(first, last, boot, *, before, returning=False):
+    from learning.action_execution import M3_RETURN_PROFILE
+    measurement = M3_RETURN_PROFILE if returning else PROFILE
     _expect(first, 'maintenance_capability_invalid',
             schemaVersion='motionbrain.bounded_action.v1', clockDomain='controller_boot_millis',
             bootId=boot, enabled=True, active=before, stopOverrun=False,
-            profile='dual_view_sequence_v1' if before else PROFILE,
+            profile='dual_view_sequence_v1' if before else measurement,
             recordCount=1 if before else 0, recordCapacity=32 if before else 1)
     if not before:
         _expect(first, 'measurement_cutoff_invalid', m3CutoffMs=1100)
@@ -184,7 +186,7 @@ def collect_after(reader, *, clock=None):
         raise ValueError('maintenance_get_failed') from exc
 
 
-def validate_after(evidence, old_boot):
+def validate_after(evidence, old_boot, *, returning=False):
     """새 부팅의 전용 계측 프로필과 초기 정지 상태를 검증하고 부팅 ID만 반환한다."""
     from learning.action_execution import finite
 
@@ -195,7 +197,7 @@ def validate_after(evidence, old_boot):
         first = evidence['initialCapability']
         boot = first['bootId']
         _require(_hex(old_boot, 32) and _hex(boot, 32) and old_boot != boot, 'maintenance_new_boot_required')
-        _capability(first, evidence['capability'], boot, before=False)
+        _capability(first, evidence['capability'], boot, before=False, returning=returning)
         off = _initial_outputs(evidence['outputs'], boot, 5)
         initial = _idle(evidence['initialStatus'], boot, 5)
         final = _idle(evidence['outputStatus'], boot, 5)

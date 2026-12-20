@@ -153,7 +153,8 @@ public:
 #endif
       if (e.actionOrdinal != owner->activeOrdinal() || e.sequence != startCursor+1+i || offset < previous) return false;
       if (i < ramp) {
-        const int expected = i+1 == ramp ? request.pwm : 10 * (i+1);
+        const int step = request.pwm < 0 ? -10 : 10;
+        const int expected = i+1 == ramp ? request.pwm : step * static_cast<int>(i+1);
         if (e.reason != bounded::OutputReason::DriverWrite || e.motor != request.motor ||
             e.pwm != expected || offset >= cutoff) return false;
       } else if (e.reason != bounded::OutputReason::ForcedOff || e.motor != stops[i-ramp] ||
@@ -372,7 +373,9 @@ void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_M3_RETURN_MEASUREMENT
+  json += "m3_return_measurement_v1";
+#elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += "m3_output_measurement_v1";
 #elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   json += "dual_view_sequence_v1";

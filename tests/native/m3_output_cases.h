@@ -3,9 +3,14 @@ static void m3OutputCase(const char* name) {
   using namespace bounded;
   const auto is = [name](const char* value) { return !strcmp(name, value); };
   auto r = request("");
+#if MOTIONBRAIN_M3_RETURN_MEASUREMENT
+  snprintf(r.commandId, sizeof(r.commandId), "return-m3-%s", r.bootId);
+  r.pwm = -178;
+#else
   snprintf(r.commandId, sizeof(r.commandId), "measure-m3-%s", r.bootId);
-  r.motor = 3;
   r.pwm = 178;
+#endif
+  r.motor = 3;
   r.durationMs = 1200;
   const auto status = [] {
     String json;
@@ -13,6 +18,11 @@ static void m3OutputCase(const char* name) {
     puts(json.c_str());
   };
   assert(writes == 5);
+  auto otherDirection = r;
+  otherDirection.pwm = -r.pwm;
+  snprintf(otherDirection.commandId, sizeof(otherDirection.commandId),
+           r.pwm > 0 ? "return-m3-%s" : "measure-m3-%s", r.bootId);
+  assert(BoundedActions::submit(otherDirection).code == SubmitCode::Invalid);
 #if !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   assert(is("wrong-profile"));
   assert(BoundedActions::submit(r).code == SubmitCode::Invalid);
@@ -30,15 +40,15 @@ static void m3OutputCase(const char* name) {
   for (int i = 0; i < 14; ++i) {
     auto bad = r;
     if (i == 0) bad.motor = 2;
-    if (i == 1) bad.pwm = -178;
+    if (i == 1) bad.pwm = -r.pwm;
     if (i == 2) ++bad.pwm;
     if (i == 3) --bad.pwm;
     if (i == 4) ++bad.durationMs;
     if (i == 5) --bad.durationMs;
     if (i == 6) bad.percent = 70;
     if (i == 7) bad.targetDegrees = 1;
-    if (i == 8) bad.commandId[11] = 'f';
-    if (i == 9) bad.commandId[42] = 0;
+    if (i == 8) bad.commandId[M3_PREFIX_LENGTH] = r.bootId[0] == 'f' ? '0' : 'f';
+    if (i == 9) bad.commandId[strlen(bad.commandId)-1] = 0;
     if (i == 10) strcpy(bad.commandId, "independent");
     if (i == 11) { strcpy(bad.commandId, "seq-m3-0123456789abcdef0123456789abcdef");
                    bad.pwm = 95; bad.durationMs = 550; }
@@ -67,7 +77,7 @@ static void m3OutputCase(const char* name) {
   }
   if (is("idle-driver")) {
     // Even a direct legacy target outside an armed deadline cannot write nonzero PWM.
-    motorControl.setSpeed(3, 178);
+    motorControl.setSpeed(3, r.pwm);
     nowMs = 1000;
     motorControl.update();
     assert(writes == 5 && !duties[2]);
@@ -100,6 +110,7 @@ static void m3OutputCase(const char* name) {
     if ((is("stop-at-limit") || is("stop-late")) && t >= 1100 && t < (is("stop-late") ? 1201u : 1200u))
       continue;
     if (is("extra-write") && t == 1050) motorControl.hardStop(1);
+    if (t == 376 && is("cancel-ramp")) assert(BoundedActions::cancelTarget(rec));
     if (t == 1099 && is("cancel")) assert(BoundedActions::cancelTarget(rec));
     if (t == 1100) {
       if (is("deadman")) teleopAdapter.held = true;

@@ -238,20 +238,22 @@ class BoundedActionJournal(M4CommandJournal):
             if row['phase']!='pending':return row,'proposal_already_consumed'
             resolutions=_resolutions(self.connection)
             rows=self.records()
-            if command_id.startswith('measure-m3-'):
+            reviewed_unknown = None
+            from learning.action_execution import M3_MEASUREMENT_PREFIXES
+            if command_id.startswith(M3_MEASUREMENT_PREFIXES):
                 # No general resolution. Only the last, explicitly reviewed new proposal
                 # on a clean measurement boot can consume its own one-shot ID.
                 from learning.m3_trial import verify_proposal
                 if rows[-1]['commandId'] != command_id:
                     return row,'unresolved_outcome_unknown'
                 try:
-                    verify_proposal(rows,resolutions)
+                    reviewed_unknown = verify_proposal(rows,resolutions)
                 except (ValueError,KeyError,TypeError,IndexError,AttributeError):
                     return row,'unresolved_outcome_unknown'
             for other in rows:
                 validate_row(other)
                 if other['phase']=='outcome_unknown' and not resolution_valid(other,resolutions.get(other['commandId'],{})):
-                    if command_id.startswith('measure-m3-') and other is rows[-2]:
+                    if other is reviewed_unknown:
                         continue  # verify_proposal checked this exact sole unresolved row
                     return row,'unresolved_outcome_unknown'
                 if other['phase'] in ('validating','dispatching'):return row,'executor_busy'

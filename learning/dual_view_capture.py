@@ -448,9 +448,15 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False):
     if measure_m3:
-        from learning.action_execution import M3_OUTPUT_PROFILE
-        from learning.m3_visual_measurement import FixedAnchor, measure, check_motion
-        if (measure_m3 is not True or plan.get('controllerProfile') != M3_OUTPUT_PROFILE
+        from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
+                                                M3_OUTPUT_PREFIX, M3_RETURN_PREFIX)
+        if plan.get('controllerProfile') == M3_RETURN_PROFILE:
+            from learning.m3_return_vision import FixedAnchor, measure, check_motion
+            prefix = M3_RETURN_PREFIX
+        else:
+            from learning.m3_visual_measurement import FixedAnchor, measure, check_motion
+            prefix = M3_OUTPUT_PREFIX
+        if (measure_m3 is not True or plan.get('controllerProfile') not in (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE)
                 or plan.get('maxAge') != .69 or plan.get('maxSkew') != .69
                 or gripper_gate is None or active_mailbox is None or plan.get('maxActions') != 1
                 or any(k in plan for k in ('examples','responsePolicy','developmentPick','phaseObserver',
@@ -564,7 +570,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if measure_m3 and active:
                     # Freeze the original template even when the external frame
                     # is late and this iteration cannot emit a new pair.
-                    if (active['supervisedMotor'] != 3 or active['commandId'] != 'measure-m3-'+plan['controllerBootId']
+                    if (active['supervisedMotor'] != 3 or active['commandId'] != prefix+plan['controllerBootId']
                             or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']):
                         raise ValueError('m3_unbound_frame')
                     anchor = pre_anchor

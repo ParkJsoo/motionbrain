@@ -2402,7 +2402,7 @@ void MotionBrainWebServer::handleAction() {
   // Pulse parsing normally ignores shoulder fields. In this profile bind all
   // eight fields; reject extra/duplicate fields and truncated string aliases.
   const String target = server_.arg("targetDegrees");
-  if (server_.args() != 8 || boot.length() != 32 || id.length() != 43 ||
+  if (server_.args() != 8 || boot.length() != 32 || id.length() != bounded::M3_PREFIX_LENGTH + 32 ||
       server_.arg("kind") != "pulse" || server_.arg("percent") != "0" ||
       (target != "0" && target != "0.0")) {
     sendErrorJson(400, "invalid_m3_measurement_fields"); return;
