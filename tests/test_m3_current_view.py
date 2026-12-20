@@ -14,6 +14,7 @@ from learning.action_execution import M3_SAMPLE_PROFILE
 from learning.action_journal import digest
 from learning.m3_trial import trial_request, verify_current_entry
 from learning.m3_sample_marker import _inside
+from learning.m3_visual_measurement import _anchor_core_x
 from tests import test_m3_sample_trial as trial, test_m3_tracking_fault as faults
 from tests.test_m3_sample_registration import textured
 from tests.test_m3_sample_vision import VIEW
@@ -108,6 +109,41 @@ class CurrentViewTests(unittest.TestCase):
         # 개별 좌표가 자세 창 안에 있어도 턱과 끝 표식 사이의 실제 간격은 일치해야 한다.
         with self.assertRaisesRegex(ValueError, 'start_pose'):
             vision.baseline([dict(start, idleReference=dict(ref, sideX=770, markX=803.5))]*4)
+
+    def test_opening_excludes_detached_speckles_but_rejects_two_candidates(self):
+        mask = np.zeros((45, 55), np.uint8)
+        mask[12:28, 9:25] = 1
+        mask[19, 25:30] = 1
+        mask[18:21, 30:33] = 1
+        self.assertAlmostEqual(_anchor_core_x(mask), 16.5, delta=.05)
+        mask[13:26, 30:42] = 1
+        with self.assertRaisesRegex(ValueError, 'anchor_core_changed'):
+            _anchor_core_x(mask)
+
+    def test_fixed_marker_core_and_raw_coordinates_are_both_checked(self):
+        idle = self.fit()
+        side, near = sloped()
+        start = vision.measure(side, near, VIEW, idle=idle)
+        ref = vision.baseline([start]*4)
+        anchor = vision.FixedAnchor(side, 'submit', start)
+        side.paste((240, 200, 25), (1592, 736, 1598, 737))
+        v = vision.measure(side, near, VIEW, idle=idle, anchor=anchor)
+        self.assertGreater(v['colorAnchorX'], v['anchorCoreX'])
+        self.assertAlmostEqual(v['anchorCoreX'], start['anchorCoreX'], delta=.05)
+        self.assertEqual(vision.summarize(ref, [v]*4)['colorAnchorX'], v['colorAnchorX'])
+        # 제출 직전과 원본끼리 비교하고, 첫 IDLE 묶음과 같은 방식으로 분리한 중심도 대조한다.
+        noise = dict(v, anchorX=1584.08, colorAnchorX=1584.5013, anchorCoreX=1584.22)
+        vision.check_motion(ref, noise)
+        for change in (dict(anchorCoreX=1584.501), dict(anchorCoreX=None), dict(anchorCoreX=1584.),
+                       dict(colorAnchorX=1584.59), dict(anchorY=736.51)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                vision.check_motion(ref, dict(noise, **change))
+        shifted, _ = sloped()
+        shifted.paste(shifted.crop((1510, 670, 1640, 800)), (1511, 670))
+        with self.assertRaises(ValueError):
+            vision.measure(shifted, near, VIEW, idle=idle, anchor=anchor)
+        with self.assertRaises(ValueError):
+            vision.baseline([start, start, dict(start, anchorX=1584.51)])
 
     def test_changed_pose_before_baseline_and_camera_rotation_afterwards_block(self):
         # 합성 표식은 약 603.84px에서 시작해 +1px이면 시작 허용 범위를 벗어난다.
@@ -226,7 +262,7 @@ class CurrentViewTests(unittest.TestCase):
     def test_start_spacing_uses_spatial_evidence_and_keeps_original_readings(self):
         side, near = sloped()
         idle = vision.IdleReference('s', NEW, 9., current_view=True)
-        raw = vision._raw(side, near, VIEW)
+        raw = vision._raw(side, near, VIEW, jaw_detector=vision.start_marker)
         readings = [68.119, 67.375, 68.259, 67.331, 66.890]
         with patch.object(vision, '_raw', side_effect=[dict(raw, span=x) for x in readings]), \
              patch.object(vision, '_start_span', side_effect=[68.15, 68.09, 68.24, 67.97, 68.12]):

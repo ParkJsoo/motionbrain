@@ -41,13 +41,19 @@ def _start_span(side):
 
 def _current_centers(ref, sample):
     _require(set(ref) == {'session', 'boot', 'pairsSha256', 'firstFrameId', 'firstGraySha256',
-                          'anchorX', 'anchorY', 'span', *_LANDMARKS}
+                          'anchorX', 'anchorY', 'anchorCoreX', 'span', *_LANDMARKS}
              and all(isinstance(ref[k], str) and ref[k] for k in ('session', 'boot', 'firstFrameId'))
              and all(isinstance(ref[k], str) and len(ref[k]) == 64 for k in ('pairsSha256', 'firstGraySha256'))
              and all(type(ref[k]) in (int, float) and 0 < ref[k] < 1920
-                     for k in (*_LANDMARKS, 'anchorX', 'anchorY'))
+                     for k in (*_LANDMARKS, 'anchorX', 'anchorY', 'anchorCoreX'))
              and type(ref['span']) is int and ref['span'] in (67, 68, 69)
              and 'sourceSide' not in sample, 'm3_sample_current_reference')
+    # 같은 프레임의 원본 중심을 보존한다. 제출 후에도 원본끼리의 비교는 제출 직전 기준으로 한다.
+    core = sample.get('anchorCoreX')
+    raw = sample.get('colorAnchorX') if sample['sideMode'] == REGISTERED else sample['anchorX']
+    _require(type(core) in (float, int) and type(raw) in (float, int)
+             and abs(ref['anchorCoreX']-ref['anchorX']) < .5
+             and abs(core-ref['anchorCoreX']) <= .5 and abs(core-raw) < .5, 'm3_anchor_core_changed')
     # 턱과 끝 표식의 실제 간격을 검사한다. 가동부와 고정점으로 카메라 변환을 추정하지 않는다.
     _require(all(abs((ref['mark'+axis]-ref['side'+axis]) -
                      (_POSE['mark'+axis]-_POSE['side'+axis])) <= 1 for axis in 'XY'),
@@ -74,7 +80,7 @@ def _centers(sample):
     ref = sample.get('idleReference')
     if isinstance(ref, dict) and 'firstFrameId' in ref:
         return _current_centers(ref, sample)
-    _require('background' not in sample, 'm3_sample_current_reference')
+    _require('background' not in sample and 'anchorCoreX' not in sample, 'm3_sample_current_reference')
     if 'idleReference' not in sample:
         return _AX, _AY, _POSE
     _require(isinstance(ref, dict) and set(ref) == {'session', 'boot', 'pairsSha256', 'x', 'y', 'span'}
@@ -117,7 +123,7 @@ def _validate(sample):
     else:
         raw = sample.get('colorAnchorX')
         _require(isinstance(sample.get('anchorFrameId'), str) and sample['anchorFrameId']
-                 and type(raw) in (int, float) and abs(raw-ax) <= .5
+                 and type(raw) in (int, float) and ('anchorCoreX' in sample or abs(raw-ax) <= .5)
                  and abs(raw-sample['anchorX']) < .5
                  and type(sample.get('anchorScore')) in (int, float) and .99 <= sample['anchorScore'] <= 1
                  and type(sample.get('anchorMargin')) in (int, float) and .01 <= sample['anchorMargin'] <= 2,
@@ -168,7 +174,7 @@ def _raw(side, near, view_id, *, identify_anchor=False, jaw_detector=None):
     # 첫 네 장에서 고정 표식의 지정 픽셀이 검출한 노란 성분 안에 있어야 한다.
     pixel = (round(_AX), round(_AY)) if identify_anchor else None
     return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=pixel,
-                                        jaw_detector=jaw_detector),
+                                        jaw_detector=jaw_detector, anchor_core=jaw_detector is not None),
                 **_near(np.asarray(near)))
 
 
@@ -209,6 +215,7 @@ def _stable(samples, mode):
     if 'idleReference' in samples[0]:
         middle['idleReference'] = dict(samples[0]['idleReference'])
     if 'background' in samples[0]:
+        middle['anchorCoreX'] = float(median(s['anchorCoreX'] for s in samples))
         middle['background'] = max((s['background'] for s in samples), key=lambda b: b['cornerDrift']).copy()
         if mode == START:
             spans = [s['startSpan'] for s in samples]
@@ -269,9 +276,11 @@ def _fit(pairs, session, boot, boundary, *, current_view=False):
     if current_view:
         first = pairs[0]['features'].get('background')
         _require(isinstance(first, dict) and 'firstGraySha256' in first, 'm3_sample_background')
+        _require(all(type(p['features'].get('anchorCoreX')) in (int, float) for p in pairs),
+                 'm3_anchor_core_changed')
         ref.update(firstFrameId=pairs[0]['frameId'], firstGraySha256=first['firstGraySha256'],
                    span=round(center('startSpan')))
-        ref.update({k: center(k) for k in (*_LANDMARKS, 'anchorX', 'anchorY')})
+        ref.update({k: center(k) for k in (*_LANDMARKS, 'anchorX', 'anchorY', 'anchorCoreX')})
     else:
         ref.update(x=center('anchorX'), y=center('anchorY'), span=round(center('span')))
     samples = [dict(p['features'], idleReference=ref) for p in pairs]

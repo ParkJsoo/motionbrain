@@ -28,12 +28,15 @@ def _require(ok, reason):
         raise ValueError(reason)
 
 
+_MIN_YELLOW_AREA = 120
+
+
 def _yellow(patch, *, required_pixel=None, component=False):
     mask = cv2.inRange(patch, (15, 55, 60), (40, 255, 255))
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
     points = []
     for label, ((x, y, w, h, area), center) in enumerate(zip(stats[1:], centers[1:]), 1):
-        if area < 120:
+        if area < _MIN_YELLOW_AREA:
             continue
         _require(12 <= w <= 32 and 12 <= h <= 30 and 160 <= area <= 430 and
                  0 < x and x+w < mask.shape[1] and 0 < y and y+h < mask.shape[0],
@@ -63,7 +66,21 @@ def _distal(hsv, x, y):
     return dict(markX=float(mx+left), markY=float(my+top))
 
 
-def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None, jaw_detector=None):
+def _anchor_core_x(mask):
+    # 선택된 동일 성분에서만 얇은 돌출부를 분리한다. 다른 성분과 합치지 않는다.
+    kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    core = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    _, _, stats, centers = cv2.connectedComponentsWithStats(core)
+    # 원래의 후보 면적 기준을 적용한다. 열린 뒤 떨어진 작은 잡음은 중심에 합산하지 않는다.
+    candidates = np.flatnonzero(stats[1:, 4] >= _MIN_YELLOW_AREA) + 1
+    _require(len(candidates) == 1, 'm3_anchor_core_changed')
+    i = candidates[0]
+    _require(160 <= stats[i, 4] <= 430 and 12 <= stats[i, 2] <= 32 and 12 <= stats[i, 3] <= 30
+             and 2*stats[i, 4] > np.count_nonzero(mask), 'm3_anchor_core_changed')
+    return float(centers[i, 0])
+
+
+def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None, jaw_detector=None, anchor_core=False):
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     region = _forearm_region(hsv)
     _require(region is not None, 'm3_forearm_pair_missing')
@@ -72,7 +89,11 @@ def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None, jaw_detector=None):
     # 화면 우측에 고정된 별도 노란 성분. 가림이나 이동 시 보정으로 계속하지 않는다.
     ax0, ay0 = 1635+anchor_offset[0], 690+anchor_offset[1]
     pixel = None if anchor_pixel is None else (anchor_pixel[0]-ax0, anchor_pixel[1]-ay0)
-    ax, ay = _yellow(hsv[ay0:ay0+75, ax0:ax0+55], required_pixel=pixel)
+    anchor = _yellow(hsv[ay0:ay0+75, ax0:ax0+55], required_pixel=pixel, component=anchor_core)
+    if anchor_core:
+        anchor, mask = anchor
+        mark['anchorCoreX'] = _anchor_core_x(mask) + ax0
+    ax, ay = anchor
     return dict(sideX=float(x), sideY=float(y), span=float(region[2]),
                 anchorX=float(ax+ax0), anchorY=float(ay+ay0), **mark)
 
