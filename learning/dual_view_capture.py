@@ -465,6 +465,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         raise ValueError('decoded_side_callback_requires_observation_only')
     root = Path(root)
     faulted = False
+    tracking_failure = None
 
     def publish(value):
         nonlocal faulted
@@ -479,10 +480,13 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             if faulted and not value.get('fault'):
                 raise ValueError('live_observation_fault')
             mailbox.get_obj().value = packet
-            faulted = live_observation and bool(value.get('fault'))
+            faulted = (live_observation or measure_m3) and bool(value.get('fault'))
 
     def publish_fault():
-        publish(dict(fault=True, action='hold'))
+        closed = dict(fault=True, action='hold')
+        if tracking_failure is not None:
+            closed.update(trackingFailure=tracking_failure)
+        publish(closed)
 
     camera = gripper = None
     emitted = 0
@@ -539,6 +543,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     camera.check()
                 elif not gripper_gate.before_capture(stopping, until, check=camera.check):
                     break
+                # A slow first post-ACK GET can finish after cancellation. Bind
+                # that in-flight exposure before the owner clears its command.
+                if measure_m3:
+                    at_request = _read_context(active_mailbox, session, plan['controllerBootId'])
                 item = gripper.capture(deadline=time.monotonic()+2.)
                 previous_capture_us = gripper.previous_capture_us
                 if live_observation:
@@ -549,6 +557,17 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     near = gripper_image(gripper.store.root/binding['folder'], binding)
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
+                if measure_m3 and at_request is not None:
+                    if active is not None and active != at_request:
+                        raise ValueError('m3_command_changed_during_capture')
+                    active = at_request
+                if measure_m3 and active:
+                    # Freeze the original template even when the external frame
+                    # is late and this iteration cannot emit a new pair.
+                    if (active['supervisedMotor'] != 3 or active['commandId'] != 'measure-m3-'+plan['controllerBootId']
+                            or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']):
+                        raise ValueError('m3_unbound_frame')
+                    anchor = pre_anchor
                 frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
                                       sequence=measure_m3 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
                                       previous_pair=previous_pair)
@@ -561,21 +580,27 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 else:
                     side = side_image(camera.root, frame, config)
                 if measure_m3:
-                    rgb = side.convert('RGB')
-                    if active:
-                        if (active['supervisedMotor'] != 3 or active['commandId'] != 'measure-m3-'+plan['controllerBootId']
-                                or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']
-                                or min(frame['sourceEarliest'], item['sourceEarliest']) <= active['after']):
-                            raise ValueError('m3_unbound_frame')
-                        anchor = pre_anchor
-                    features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor)
-                    if anchor is None:
-                        pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
-                    if active:
-                        last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
-                    vote = dict(action='observe', reason='supervised_m3', features=features,
+                    if active and min(frame['sourceEarliest'], item['sourceEarliest']) <= active['after']:
+                        raise ValueError('m3_unbound_frame')
+                    vote = dict(action='observe', reason='supervised_m3',
                                 activeCommandId=active['commandId'] if active else None,
                                 activeAcknowledgedAt=active['after'] if active else None)
+                    if tracking_failure is None:
+                        rgb = side.convert('RGB')
+                        try:
+                            features = measure(rgb, near, config['viewConfigurationId'], anchor=anchor)
+                            if anchor is None:
+                                pre_anchor = FixedAnchor(rgb, frame['frameId'], features)
+                            if active:
+                                last_m3 = check_motion(active['reference'], features, last_m3 or active['last'])
+                            vote['features'] = features
+                        except ValueError as exc:
+                            # A bad initial observation still blocks admission. After ACK
+                            # keep the raw streams alive without ever resuming control.
+                            if anchor is None:
+                                raise
+                            tracking_failure = dict(reason=str(exc)[:96], frameId=frame['frameId'],
+                                nearFrameId=item['frame']['frameId'], commandId=vote['activeCommandId'])
                 elif 'responsePolicy' in plan:
                     earliest = min(frame['sourceEarliest'], item['sourceEarliest'])
                     boot = plan['controllerBootId']
@@ -615,8 +640,23 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     from learning.powered_elbow_measurement import guard_vote
                     guard_vote(vote)
                 if measure_m3:
-                    if not usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew']):
-                        raise ValueError('m3_expired_observation')
+                    valid = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
+                    if not valid and tracking_failure is None:
+                        if anchor is None:
+                            raise ValueError('m3_expired_observation')
+                        tracking_failure = dict(reason='m3_expired_observation', frameId=vote['frameId'],
+                            nearFrameId=vote['nearFrameId'], commandId=vote['activeCommandId'])
+                    if tracking_failure is not None:
+                        vote.pop('features', None)
+                        vote.update(action='hold', reason='m3_tracking_failed', fault=True,
+                                    trackingFailure=tracking_failure, evidenceOnly=True,
+                                    controlEligible=False, trainingEligible=False)
+                        # The owner must see the fault before any further file I/O.
+                        publish(vote)
+                        log.write(json.dumps(vote, allow_nan=False)+'\n')
+                        log.flush()
+                        emitted += 1
+                        continue
                 else:
                     effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
                 if 'phaseProposal' in vote:
@@ -649,6 +689,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         hasFeatures=vote.get('features') is not None,
                         extClock=vote['extClock'].copy(), nearClock=vote['nearClock'].copy()))
                 emitted += 1
+        if tracking_failure is not None:
+            # The last in-flight pair can fail after the owner has read its
+            # final sample. Report failure on join even if the mailbox is missed.
+            raise ValueError('m3_tracking_failed_evidence_only')
         if emitted == 0 and not stopping.is_set():
             raise ValueError("no_paired_observations")
     finally:

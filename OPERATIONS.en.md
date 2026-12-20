@@ -48,6 +48,8 @@ The [fixed marker check](learning/m3_visual_measurement.py) retains the absolute
 
 In one supervised development descent, the driver reached +178 at 980 ms. The previous marker check triggered cancellation and all five outputs reached zero at 994 ms. Eight image pairs taken about 125 seconds later showed the tip 33 px right and 66 px down from the four starting pairs. The revised check has only been tested offline. This trial could establish neither the automatic 1,100 ms cutoff nor the coasting distance.
 
+If tracking or frame timing fails during motion, the system retains the first failure and both frame IDs and requests cancellation. Recording continues while the cameras and storage remain available. After the stop check, it waits up to six seconds for four fresh pairs. Frames following a tracking failure are for retrospective analysis only. Reacquiring the marker cannot resume motion or turn a failure into a successful measurement. This path has been tested with simulated cameras.
+
 ### Output and deadlines for autonomous dual-view approach
 
 Ordinary autonomous dual-view approach uses the [supervised collection limits](learning/attended_collection_profile.py) for both directions of all five axes. Plan for 60–100% of 255, normally preferring 70–100%, with a deadline of 1,000–1,500 ms. Output ramps up and may stop early on target arrival, cancellation or a safety stop. Never delay a stop to fill the time budget. Check actual output against driver writes and motion against observations before and after the action.

@@ -27,12 +27,42 @@ def validate_pair(pair, boundary, now, session, previous=None, cid=None, ack=Non
             'm3_frame_reused_or_reordered')
 
 
+def _archive_failed_pairs(first, latest, session, boundary, count, until, clock, sleep):
+    """정지 후에도 첫 실패는 유지한다. 새로운 양안 원본을 기다린 뒤 반드시 실패로 끝낸다."""
+    failure = first['trackingFailure']
+    pair, previous = first, None
+    seen = {'frameId': set(), 'nearFrameId': set()}
+    while clock() < until:
+        require(pair and pair.get('fault') is True and pair.get('evidenceOnly') is True
+                and pair.get('controlEligible') is False and pair.get('trainingEligible') is False
+                and pair.get('action') == 'hold' and pair.get('session') == session
+                and pair.get('trackingFailure') == failure, 'm3_fault_archive_interrupted')
+        # Only count independent pairs after the owner has cleared the active
+        # command and both source intervals start after the supplied boundary.
+        if (pair['activeCommandId'] is None and pair['activeAcknowledgedAt'] is None
+                and usable(pair, boundary, pair['decidedAt'], .69, .69)
+                and pair['decidedAt'] <= clock() and usable(pair, boundary, clock(), .69, .69)
+                and all(isinstance(pair[key], str) and pair[key] and pair[key] not in seen[key] for key in seen)
+                and (previous is None or all(
+                    previous[k]['sourceLatest'] < pair[k]['sourceEarliest'] for k in ('extClock', 'nearClock')))):
+            for key in seen:
+                seen[key].add(pair[key])
+            if len(seen['frameId']) == count:
+                raise ValueError('m3_tracking_failed_evidence_only')
+            previous = pair
+        sleep(.01)
+        pair = latest()
+    raise ValueError('m3_fault_archive_incomplete')
+
+
 def stable_samples(latest, session, boundary, count=4, *, clock=time.monotonic, sleep=time.sleep):
     samples = []
     until = clock()+6
     while clock() < until:
         pair = latest()
         if pair:
+            if pair.get('fault') and pair.get('evidenceOnly') and pair.get('trackingFailure'):
+                _archive_failed_pairs(pair, latest, session, boundary, count, until, clock, sleep)
             require(not pair.get('fault'), 'm3_camera_unavailable')
             if earliest(pair) > boundary and (not samples or pair['frameId'] != samples[-1]['frameId']):
                 validate_pair(pair, boundary, clock(), session, samples[-1] if samples else None)
@@ -101,6 +131,8 @@ class MeasurementFeedback:
                 self.gate.resume()
             require(self.ack == ack, 'm3_ack_changed')
             current = self.latest()
+            if current and current.get('fault') and current.get('trackingFailure'):
+                raise ValueError('m3_tracking_failed_' + current['trackingFailure']['reason'])
             require(current and not current.get('fault'), 'm3_camera_lost')
             if current['frameId'] != self.last['frameId']:
                 validate_pair(current, ack, self.clock(), self.session, self.last, cid, ack)
@@ -117,7 +149,7 @@ class MeasurementFeedback:
             require(self.clock() < self.deadline, 'm3_feedback_expired')
             return 'continue'
         except Exception as exc:
-            self.abort = type(exc).__name__ + ' ' + str(exc)[:100]
+            self.abort = self.abort or type(exc).__name__ + ' ' + str(exc)[:100]
             return 'cancel'
 
     def close(self):
