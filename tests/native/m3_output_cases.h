@@ -6,6 +6,9 @@ static void m3OutputCase(const char* name) {
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT
   snprintf(r.commandId, sizeof(r.commandId), "return-m3-%s", r.bootId);
   r.pwm = -178;
+#elif MOTIONBRAIN_M3_SAMPLE_MEASUREMENT
+  snprintf(r.commandId, sizeof(r.commandId), "sample-m3-%s", r.bootId);
+  r.pwm = 178;
 #else
   snprintf(r.commandId, sizeof(r.commandId), "measure-m3-%s", r.bootId);
   r.pwm = 178;
@@ -18,11 +21,16 @@ static void m3OutputCase(const char* name) {
     puts(json.c_str());
   };
   assert(writes == 5);
-  auto otherDirection = r;
-  otherDirection.pwm = -r.pwm;
-  snprintf(otherDirection.commandId, sizeof(otherDirection.commandId),
-           r.pwm > 0 ? "return-m3-%s" : "measure-m3-%s", r.bootId);
-  assert(BoundedActions::submit(otherDirection).code == SubmitCode::Invalid);
+  // The two descent profiles have identical PWM and timing. Their IDs must not mix.
+  for (const auto prefix : {"measure-m3-", "return-m3-", "sample-m3-"}) {
+    auto foreign = r;
+    snprintf(foreign.commandId, sizeof(foreign.commandId), "%s%s", prefix, r.bootId);
+    if (!strcmp(foreign.commandId, r.commandId)) continue;
+    for (const auto pwm : {178, -178}) {
+      foreign.pwm = pwm;
+      assert(BoundedActions::submit(foreign).code == SubmitCode::Invalid);
+    }
+  }
 #if !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   assert(is("wrong-profile"));
   assert(BoundedActions::submit(r).code == SubmitCode::Invalid);

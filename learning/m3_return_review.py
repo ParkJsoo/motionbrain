@@ -1,9 +1,9 @@
-"""미결 원행과 그 뒤의 취소된 M3 하강을 대조한다. 새 구동을 승인하지 않는다."""
+"""미결 원행과 순서대로 이어진 M3 취소 기록을 대조한다. 새 구동을 승인하지 않는다."""
 from learning.action_execution import (M3_OUTPUT_CUTOFF_MS, BoundedActionExecutor, _action_evidence, checked_record,
                                        finite, selected_outputs)
 from learning.action_journal import digest, validate_row
 from learning.m3_maintenance import AFTER_SCHEMA, _expect, _hex, _idle, _require, _uint, _uptime
-from learning.m3_trial import verify_isolated_trial, verify_pose
+from learning.m3_trial import verify_isolated_trial, verify_pose, verify_return_trial
 
 
 def _post_reads(events, request, host):
@@ -30,18 +30,19 @@ def _post_reads(events, request, host):
     return duration, [r['json'] for r in reads]
 
 
-def _cancelled(row, events, request):
+def _cancelled(row, events, request, *, rise):
     """제어기 취소 확인과 영상 계측 실패를 별개의 결과로 보존한다."""
     result = row['result']
-    _expect(events, 'm3_return_disarm_unverified', disarmed=True, verifiedOff=True, cursor=28,
+    abort = 'm3_tracking_failed_m3_return_rise_observed' if rise else 'm3_camera_lost'
+    _expect(events, 'm3_return_disarm_unverified', disarmed=True, verifiedOff=True, cursor=23 if rise else 28,
             autonomous=False, measurementVerified=False, trainingEligible=False,
-            captureExit='capture_process_failed', abort='ValueError m3_camera_lost')
+            captureExit='capture_process_failed', abort='ValueError ' + abort)
     _require(events['error'] == 'ValueError'
              and digest(events['result']) == digest(result), 'm3_return_result_changed')
     action = result['action']
     expected = BoundedActionExecutor._result(
         request['commandId'], 'known_terminal', 'controller_output_off', True, action=action,
-        cancelAttempted=True, cancelConfirmed=True, lookupOutstandingAtCancel=False,
+        cancelAttempted=True, cancelConfirmed=True, lookupOutstandingAtCancel=rise,
         cancelHostBounds=result['cancelHostBounds'])
     _require(digest(result) == digest(expected), 'm3_return_cancellation_unverified')
     record = checked_record(action['record'], request)
@@ -66,10 +67,11 @@ def _cancelled(row, events, request):
     return record, host
 
 
-def _evidence(row, request, events, current):
+def _evidence(row, request, events, current, *, rise=False):
     baseline = row['request']['m3Review']['current']
     boot = request['bootId']
-    record, host = _cancelled(row, events, request)
+    record, host = _cancelled(row, events, request, rise=rise)
+    cursor = events['cursor']
     elapsed, (first, log, cap, terminal, last) = _post_reads(events, request, host)
     _require(digest(terminal) == digest(dict(record, taskSuccess=None, visuallySettled=None))
              and digest(record) == digest(events['postRecord']), 'm3_return_record_changed')
@@ -79,7 +81,7 @@ def _evidence(row, request, events, current):
     expected = digest(dict(baseline['capability'], recordCount=1))
     _require(all(digest(c) == expected for c in (cap, events['postCapability'],
                  current['initialCapability'], current['capability'])), 'm3_return_capability_changed')
-    _require(digest(log) == digest(current['outputs']) and len(log['entries']) == 28
+    _require(digest(log) == digest(current['outputs']) and len(log['entries']) == cursor
              and digest(dict(log, entries=log['entries'][:5])) == digest(baseline['outputs']),
              'm3_return_outputs_changed')
     output = selected_outputs(log, record, dict(baseline['outputs'], verifiedOffSequence=5),
@@ -87,13 +89,13 @@ def _evidence(row, request, events, current):
     action = row['result']['action']
     _require(digest(action) == digest(_action_evidence(request, record, output, action['startHostBounds'],
                                                        action['outputOffHostBounds']))
-             and log['entries'][22]['pwm'] == 178
-             and log['entries'][22]['atMs'] < log['entries'][25]['atMs']
+             and log['entries'][-6]['pwm'] == (-130 if rise else 178)
+             and log['entries'][-6]['atMs'] < log['entries'][-3]['atMs']
              and record['elapsedMs'] < M3_OUTPUT_CUTOFF_MS, 'm3_return_peak_or_stop_unverified')
     armed = events['preflight']
     pre = _idle(armed, boot, 5, state='ARMED')
     statuses = (first, last, current['initialStatus'], current['outputStatus'])
-    post, final, now, end = [_idle(s, boot, 28) for s in statuses]
+    post, final, now, end = [_idle(s, boot, cursor) for s in statuses]
     first_get, last_get = events['after'][0], events['after'][-1]
     # 두 상태 응답은 제출·취소 각각의 왕복 구간과 모두 양립해야 한다.
     for bounds, origin, reason in (
@@ -109,21 +111,31 @@ def _evidence(row, request, events, current):
     _uptime(now, end, duration)
     _require(baseline['outputStatus']['uptimeMs'] < pre <= record['startedAtMs']
              < record['endedAtMs'] <= post and final < now, 'm3_return_epoch_changed')
-    verify_pose(row['request']['m3Review']['before'], armed, *statuses)
+    verify_pose(row['request']['m3Review']['poseReference' if rise else 'before'], armed, *statuses)
 
 
 def verify_return_before(rows, resolutions, before):
     """원장과 같은 부팅의 두 정지 증거를 검사하고 이전 하강 요청의 사본만 반환한다."""
+    return _verify_before(rows, resolutions, before, rise=False)
+
+
+def verify_sample_before(rows, resolutions, before):
+    """이전 상승까지 대조한다. 미결, 하강, 상승 이후 새 제안이 있으면 사용할 수 없다."""
+    return _verify_before(rows, resolutions, before, rise=True)
+
+
+def _verify_before(rows, resolutions, before, *, rise):
     try:
         _require(isinstance(rows, list) and len(rows) >= 2 and isinstance(resolutions, dict)
                  and digest(rows) == before['snapshotSha256']
                  and digest(resolutions) == before['resolutionSnapshotSha256'],
                  'm3_return_snapshot_changed')
         row = rows[-1]
-        request = verify_isolated_trial(rows[:-1], resolutions, row['request']['m3Review'])
+        verify = verify_return_trial if rise else verify_isolated_trial
+        request = verify(rows[:-1], resolutions, row['request']['m3Review'])
         _require(row['phase'] == 'known_terminal' and row['commandId'] not in resolutions
                  and digest(validate_row(row)) == digest(request), 'm3_return_prior_command_changed')
-        _evidence(row, request, before['events'], before['current'])
+        _evidence(row, request, before['events'], before['current'], rise=rise)
         return request
     except (AttributeError, KeyError, TypeError, IndexError, OverflowError) as exc:
         raise ValueError('m3_return_invalid') from exc

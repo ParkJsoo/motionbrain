@@ -1,0 +1,211 @@
+"""독립 하강의 양안 관측·제출·취소를 장비 없이 합성 장면으로 검사한다."""
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from learning import m3_sample_vision as vision
+from learning import m3_visual_measurement as first
+from learning import m3_return_vision as returning
+from learning.action_execution import M3_SAMPLE_PROFILE
+from learning.dual_view_policy import GripperDispatchGate
+from learning.m3_feedback import MeasurementFeedback
+from learning.m3_trial import trial_request
+from learning.open_side_approach import LEGACY_SIDE_VIEW as VIEW, WIDE_SIDE_VIEW
+from tests import test_m3_tracking_fault as faults
+from tests.test_m3_return_vision import scene as previous_scene
+from tests.test_m3_trial import NEW, sample as mock_pair
+from tests.test_m3_visual_measurement import _views
+
+
+def scene(dx=0, dy=0, *, ax=1667, ay=730, mark=(32, 3)):
+    return previous_scene(dx-13, dy-26, ax=ax, ay=ay, mark=mark)
+
+
+class SampleVisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.side, cls.near = scene()
+        cls.before = vision.measure(cls.side, cls.near, VIEW)
+        cls.ref = vision.baseline([cls.before]*4)
+        cls.anchor = vision.FixedAnchor(cls.side, 'a2', cls.before)
+
+    def registered(self, dx=0, dy=0, **kw):
+        return vision.measure(*scene(dx, dy, **kw), VIEW, anchor=self.anchor)
+
+    def test_new_start_and_independent_anchor_only(self):
+        self.assertEqual((self.ref['sideX'], self.ref['sideY']), (848, 595))
+        self.assertEqual(self.ref['sideMode'], vision.START)
+        vision.check_motion(self.ref, self.before, self.before)
+        end = self.registered()
+        self.assertEqual((end['sideMode'], end['anchorFrameId']), (vision.REGISTERED, 'a2'))
+        for fn in (lambda: vision.baseline([self.before]*2),
+                   lambda: vision.baseline([end]*4),
+                   lambda: vision.summarize(self.ref, [self.before]*4),
+                   lambda: vision.summarize(self.ref, [end]*2),
+                   lambda: vision.check_motion(self.before, end),
+                   lambda: vision.check_motion(self.ref, self.before, end),
+                   lambda: vision.measure(self.side, self.near, WIDE_SIDE_VIEW),
+                   lambda: vision.FixedAnchor(self.side, 'x', end)):
+            with self.assertRaises(ValueError):
+                fn()
+
+    def test_previous_starts_and_profiles_are_rejected(self):
+        for profile, source in ((first, _views), (returning, previous_scene)):
+            old, near = source()
+            other = profile.measure(old, near, VIEW)
+            template = profile.FixedAnchor(old, 'prior', other)
+            for fn in (lambda: vision.measure(old, near, VIEW),
+                       lambda: vision.baseline([other]*4),
+                       lambda: profile.baseline([self.before]*4),
+                       lambda: vision.measure(self.side, self.near, VIEW, anchor=template),
+                       lambda: profile.measure(old, near, VIEW, anchor=self.anchor)):
+                with self.subTest(profile=profile.__name__), self.assertRaises(ValueError):
+                    fn()
+        for changes in (dict(dx=2), dict(dy=-2), dict(mark=(34, 3)),
+                        dict(ax=1666), dict(ay=731)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                vision.measure(*scene(**changes), VIEW)
+        with self.assertRaisesRegex(ValueError, 'scene_unstable'):
+            vision.baseline([vision.measure(*scene(dx=x, mark=(32-x, 3)), VIEW) for x in (-1, 0, 1)])
+
+    def test_invisible_marker_or_jaws_and_low_contrast(self):
+        for idx, rect in ((0, (867, 577, 897, 619)), (0, (1655, 715, 1686, 750)),
+                          (1, (50, 0, 140, 145)), (1, (212, 55, 261, 129))):
+            pair = scene()
+            pair[idx].paste((225, 225, 225), rect)
+            with self.subTest(rect=rect), self.assertRaises(ValueError):
+                vision.measure(*pair, VIEW, anchor=self.anchor)
+        pixels = np.array(self.side)
+        zone = pixels[675:783, 1607:1713]
+        zone[zone[:, :, 0] == 225] = 194
+        side = Image.fromarray(pixels)
+        with self.assertRaisesRegex(ValueError, 'anchor_contrast'):
+            vision.FixedAnchor(side, 'low', vision.measure(side, self.near, VIEW))
+
+    def test_anchor_fingers_and_marker_must_remain_valid(self):
+        s = self.registered()
+        for change in (dict(colorAnchorX=1667.5), dict(anchorX=False), dict(anchorY=731),
+                       dict(anchorScore=.989), dict(anchorMargin=.009), dict(anchorFrameId='other'),
+                       dict(markY=float('nan')), dict(markX=889), dict(span=s['span']+8.01),
+                       dict(leftY=113), dict(rightY=107), dict(gap=134)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                vision.check_motion(self.ref, dict(s, **change), s)
+        with self.assertRaisesRegex(ValueError, 'anchor_replaced'):
+            vision.check_motion(self.ref, dict(s, anchorX=1667.1), self.before)
+        with self.assertRaisesRegex(ValueError, 'anchor_replaced'):
+            vision.summarize(self.ref, [s, s, dict(s, anchorFrameId='other'), s])
+
+    def test_single_jump_and_cumulative_limits(self):
+        s = self.registered()
+        for dx, dy, reason in ((0, 70, 'jump'), (69, 0, 'range'), (0, 138, 'range'),
+                               (60, 40, 'jump'), (0, -4, 'reverse_motion')):
+            with self.subTest(dx=dx, dy=dy), self.assertRaisesRegex(ValueError, reason):
+                vision.check_motion(self.ref, self.registered(dx, dy), s)
+        last = self.before
+        for dy in (55, 100, 137):
+            last = vision.check_motion(self.ref, self.registered(dy=dy), last)
+        with self.assertRaisesRegex(ValueError, 'range'):
+            vision.check_motion(self.ref, self.registered(dy=138), last)
+
+    def test_reverse_limit_tracks_highest_y_and_rejects_invalid_peak(self):
+        last = self.before
+        for dy in (40, 38, 37):
+            last = vision.check_motion(self.ref, self.registered(dy=dy), last)
+        self.assertEqual(last['peakY'], 635)
+        with self.assertRaisesRegex(ValueError, 'reverse_motion'):
+            vision.check_motion(self.ref, self.registered(dy=36), last)
+        for bad in (True, float('nan'), 631, 1080):
+            with self.assertRaisesRegex(ValueError, 'peak_invalid'):
+                vision.check_motion(self.ref, self.registered(dy=37), dict(last, peakY=bad))
+        s = self.registered()
+        with self.assertRaisesRegex(ValueError, 'reverse_motion'):
+            vision.check_motion(self.ref, dict(s, markY=s['markY']-4))
+
+    def test_raw_and_anchor_corrected_reversals_each_use_their_own_peak(self):
+        ref = dict(self.ref, markX=880.3, markY=597.6, anchorY=730.25)
+        s = self.registered()
+        def moved(y, mark, anchor):
+            return dict(s, sideY=ref['sideY']+y, markX=ref['markX'],
+                        markY=ref['markY']+mark, anchorY=ref['anchorY']+anchor)
+        peak = vision.check_motion(ref, moved(20, 20, -.3))
+        with self.assertRaisesRegex(ValueError, 'reverse_motion'):
+            vision.check_motion(ref, moved(16.5, 15.5, .3), peak)
+        # 한 값만 정확히 4px 역전한다. 중간 관측으로 누적 최고점이 지워져서도 안 된다.
+        for key, anchor, y, mark in (('peakY', .25, 16, 18), ('peakMarkY', .25, 18, 16),
+                                     ('peakRelativeY', -.25, 16.5, 18),
+                                     ('peakRelativeMarkY', -.25, 18, 16.5)):
+            with self.subTest(key=key):
+                peak = vision.check_motion(ref, moved(20, 20, anchor))
+                middle = vision.check_motion(ref, moved(18, 18, 0), peak)
+                self.assertEqual(middle[key], peak[key])
+                vision.check_motion(ref, moved(y+.01, mark+.01, -anchor), middle)
+                with self.assertRaisesRegex(ValueError, 'reverse_motion'):
+                    vision.check_motion(ref, moved(y, mark, -anchor), middle)
+                del middle[key]
+                with self.assertRaisesRegex(ValueError, 'peak_invalid'):
+                    vision.check_motion(ref, moved(20, 20, 0), middle)
+
+    def test_post_off_comparison_checks_all_pairs_without_arrival_claim(self):
+        for dy in (0, 3, 4, 90):
+            end = vision.summarize(self.ref, [self.registered(dy=dy)]*4)
+            self.assertEqual(end['motion'], 'down' if dy >= 4 else 'unresolved')
+            self.assertEqual((end['deltaX'], end['deltaY']), (0, dy))
+            self.assertFalse(end['physicalArrivalVerified'])
+            self.assertEqual(json.loads(json.dumps(end, allow_nan=False)), end)
+        with self.assertRaisesRegex(ValueError, 'scene_unstable'):
+            vision.summarize(self.ref, [self.registered()]*3+[self.registered(dy=2)])
+        with self.assertRaisesRegex(ValueError, 'tracking_range'):
+            vision.summarize(self.ref, [self.registered(dy=137)]*3+[self.registered(dy=138)])
+
+    def test_feedback_checks_fresh_bound_images_and_latches_abort(self):
+        req = trial_request(NEW, sampling=True)
+        for cause in ('jump', 'stale', 'binding', 'expired'):
+            gate = GripperDispatchGate(threading.Event(), threading.Event())
+            current = dict(mock_pair(2, 10.1), features=self.before,
+                           previousPair=dict(mock_pair(1, 10.), features=self.before))
+            now = 10.2
+            feedback = MeasurementFeedback(req, 's', lambda: current, faults.mailbox(), gate,
+                                           9.2, self.ref, clock=lambda: now, sleep=lambda _: gate.paused.set())
+            feedback.guard(req)
+            self.assertEqual(feedback(req, 10.2), 'continue')
+            now = 10.53
+            current = dict(mock_pair(3, 10.4, ack=10.2), features=self.registered(dy=9),
+                           activeCommandId=req['commandId'])
+            self.assertEqual(feedback(req, 10.2), 'continue')
+            self.assertEqual(feedback.trace[-1]['delta']['deltaY'], 9)
+            now = 11.1 if cause == 'expired' else 10.7
+            current = dict(mock_pair(4, 10.4 if cause == 'stale' else 10.6, ack=10.2),
+                           features=self.registered(dy=90 if cause == 'jump' else 11),
+                           activeCommandId=trial_request(NEW)['commandId'] if cause == 'binding' else req['commandId'])
+            with self.subTest(cause=cause):
+                self.assertEqual(feedback(req, 10.2), 'cancel')
+                original = feedback.abort
+                current = dict(mock_pair(5, 10.62, ack=10.2), features=self.registered(dy=12),
+                               activeCommandId=req['commandId'])
+                self.assertEqual(feedback(req, 10.2), 'cancel')
+                self.assertEqual(feedback.abort, original)
+            feedback.close()
+
+    def test_capture_selects_sample_only_and_preserves_fault(self):
+        # 기존 합성 촬영 루프의 카메라 입력과 제출 기준을 이 자세로만 바꾼다.
+        for matching in (True, False):
+            loop = faults.TrackingFaultTests()
+            loop.setUp()
+            self.addCleanup(loop.doCleanups)
+            loop.plan['controllerProfile'] = M3_SAMPLE_PROFILE
+            loop.req = trial_request(NEW, sampling=matching)
+            with patch.multiple(faults, _views=scene, _read=lambda: self.before, baseline=vision.baseline):
+                if not matching:
+                    with self.assertRaisesRegex(ValueError, 'm3_unbound_frame'):
+                        loop.collect(failure='normal')
+                    continue
+                rows = loop.collect()
+            self.assertEqual(rows[0]['features']['sideMode'], vision.START)
+            self.assertEqual(rows[1]['trackingFailure']['commandId'], loop.req['commandId'])
+            self.assertTrue(all(v['fault'] and v['evidenceOnly'] and not v['trainingEligible']
+                                and not v['controlEligible'] for v in rows[1:]))
+            self.assertEqual([r['activeCommandId'] for r in rows[-4:]], [None]*4)

@@ -81,54 +81,7 @@ class IsolationTest(unittest.TestCase):
 
     def _confirm_measurement(self, on_final_read=None):
         from learning.m3_visual_measurement import baseline
-        clock = self.executor.clock = FakeClock()
-        clock.now = 10.2
-        self.executor.poll_interval = .2
-        fake = FakePort(clock)
-        current = self.executor.limits.proof['current']
-        self.port.required_profile = M3_OUTPUT_PROFILE
-        self.port.allow_rolled_history = True
-        self.port.transport, self.port.host_clock_id = fake.transport, fake.host_clock_id
-        self.port.m3_preflight_status = dict(current['outputStatus'], state='ARMED', uptimeMs=1600)
-        self.port.preflight.return_value = dict(current['outputs'], verifiedOffSequence=5)
-        self.port.submit.side_effect = fake.submit
-
-        def lookup(request):
-            elapsed = round((clock.now - 10.2) * 1000)
-            record = dict(fake.last_record, elapsedMs=elapsed)
-            if elapsed >= 1100:
-                record.update(state='completed', reason='m3_stop_window', outputOff=True,
-                              elapsedMs=1100, endedAtMs=record['startedAtMs'] + 1100)
-            reply = Future()
-            reply.set_result(record)
-            return reply
-
-        worker = LookupWorkerFixture(lookup)
-        worker.check_ready = Mock(wraps=worker.check_ready)
-        pair = dict(sample(2, 10.1), previousPair=sample(1, 10.))
-
-        def latest():
-            # 마지막 영상 조회는 조회 작업자 준비 확인 뒤, 전송 전에만 일어난다.
-            if worker.check_ready.called and not self.port.submit.called and on_final_read:
-                on_final_read(clock)
-            if worker.pending is None:
-                return pair
-            step = round((clock.now - 10.2) / .2)
-            return sample(2 + step, clock.now - .1, 554 + 2*step, ack=10.2)
-
-        gate = GripperDispatchGate(threading.Event(), threading.Event())
-        reference = baseline([sample(i, 9.4+i*.1)['features'] for i in range(3)])
-        feedback = MeasurementFeedback(self.request, 's', latest, multiprocessing.Array('c', 8192),
-            gate, 9.2, reference, clock=clock.monotonic, sleep=lambda _:gate.paused.set())
-        self.addCleanup(feedback.close)
-        self.executor.propose(self.request)
-        result = self.executor.confirm(self.request['commandId'], confirmed_request=self.request,
-            dispatch_guard=feedback.guard, motion_feedback=feedback, lookup_worker=worker,
-            feedback_deadline=feedback.expiry)
-        self.assertEqual(self.j.get(self.original['commandId']), self.original)
-        self.assertFalse(self.j.readiness()['ready'])
-        self.port.cancel.assert_not_called()
-        return result, feedback
+        return confirm_measurement(self, M3_OUTPUT_PROFILE, baseline, sample, on_final_read)
 
     def test_stop_during_final_pair_read_prevents_submit(self):
         result, _ = self._confirm_measurement(lambda _: self.executor.request_stop())
@@ -170,6 +123,57 @@ class IsolationTest(unittest.TestCase):
         self.j.insert(r['commandId'], fingerprint, dict(executorSchema=self.original['request']['executorSchema'],
                                                       action=r, createdMonotonic=2.), 22., {})
         self.assertEqual(self.j.reserve(r['commandId'])[1], 'unresolved_outcome_unknown')
+
+
+def confirm_measurement(self, profile, baseline, frame, on_final_read=None):
+    clock = self.executor.clock = FakeClock()
+    clock.now = 10.2
+    self.executor.poll_interval = .2
+    fake = FakePort(clock)
+    current = self.executor.limits.proof['current']
+    self.port.required_profile = profile
+    self.port.allow_rolled_history = True
+    self.port.transport, self.port.host_clock_id = fake.transport, fake.host_clock_id
+    self.port.m3_preflight_status = dict(current['outputStatus'], state='ARMED', uptimeMs=1600)
+    self.port.preflight.return_value = dict(current['outputs'], verifiedOffSequence=5)
+    self.port.submit.side_effect = fake.submit
+
+    def lookup(request):
+        elapsed = round((clock.now - 10.2) * 1000)
+        record = dict(fake.last_record, elapsedMs=elapsed)
+        if elapsed >= 1100:
+            record.update(state='completed', reason='m3_stop_window', outputOff=True,
+                          elapsedMs=1100, endedAtMs=record['startedAtMs'] + 1100)
+        reply = Future()
+        reply.set_result(record)
+        return reply
+
+    worker = LookupWorkerFixture(lookup)
+    worker.check_ready = Mock(wraps=worker.check_ready)
+    pair = dict(frame(2, 10.1), previousPair=frame(1, 10.))
+
+    def latest():
+        # 마지막 영상 조회는 조회 작업자 준비 확인 뒤, 전송 전에만 일어난다.
+        if worker.check_ready.called and not self.port.submit.called and on_final_read:
+            on_final_read(clock)
+        if worker.pending is None:
+            return pair
+        step = round((clock.now - 10.2) / .2)
+        return frame(2 + step, clock.now - .1, 554 + 2*step, ack=10.2)
+
+    gate = GripperDispatchGate(threading.Event(), threading.Event())
+    reference = baseline([frame(i, 9.4+i*.1)['features'] for i in range(3)])
+    feedback = MeasurementFeedback(self.request, 's', latest, multiprocessing.Array('c', 8192),
+        gate, 9.2, reference, clock=clock.monotonic, sleep=lambda _:gate.paused.set())
+    self.addCleanup(feedback.close)
+    self.executor.propose(self.request)
+    result = self.executor.confirm(self.request['commandId'], confirmed_request=self.request,
+        dispatch_guard=feedback.guard, motion_feedback=feedback, lookup_worker=worker,
+        feedback_deadline=feedback.expiry)
+    self.assertEqual(self.j.get(self.original['commandId']), self.original)
+    self.assertFalse(self.j.readiness()['ready'])
+    self.port.cancel.assert_not_called()
+    return result, feedback
 
 
 def sample(i, ts, y=554, ack=None):

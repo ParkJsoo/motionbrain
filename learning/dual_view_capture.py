@@ -448,16 +448,20 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False):
     if measure_m3:
-        from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
-                                                M3_OUTPUT_PREFIX, M3_RETURN_PREFIX)
-        if plan.get('controllerProfile') == M3_RETURN_PROFILE:
+        from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, M3_SAMPLE_PROFILE,
+                                                M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)
+        if plan.get('controllerProfile') == M3_SAMPLE_PROFILE:
+            from learning.m3_sample_vision import FixedAnchor, measure, check_motion
+            prefix = M3_SAMPLE_PREFIX
+        elif plan.get('controllerProfile') == M3_RETURN_PROFILE:
             from learning.m3_return_vision import FixedAnchor, measure, check_motion
             prefix = M3_RETURN_PREFIX
-        else:
+        elif plan.get('controllerProfile') == M3_OUTPUT_PROFILE:
             from learning.m3_visual_measurement import FixedAnchor, measure, check_motion
             prefix = M3_OUTPUT_PREFIX
-        if (measure_m3 is not True or plan.get('controllerProfile') not in (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE)
-                or plan.get('maxAge') != .69 or plan.get('maxSkew') != .69
+        else:
+            raise ValueError('invalid_m3_observation_mode')
+        if (measure_m3 is not True or plan.get('maxAge') != .69 or plan.get('maxSkew') != .69
                 or gripper_gate is None or active_mailbox is None or plan.get('maxActions') != 1
                 or any(k in plan for k in ('examples','responsePolicy','developmentPick','phaseObserver',
                                            'poweredElbowMeasurement'))

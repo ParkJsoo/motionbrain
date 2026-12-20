@@ -33,7 +33,8 @@ bool Executor::validRequest(const Request& r) {
          strncmp(r.commandId, M3_MEASUREMENT_PREFIX, M3_PREFIX_LENGTH) == 0 &&
          strcmp(r.commandId + M3_PREFIX_LENGTH, r.bootId) == 0;
 #else
-  if (!strncmp(r.commandId, "measure-m3-", 11) || !strncmp(r.commandId, "return-m3-", 10)) return false;
+  if (!strncmp(r.commandId, "measure-m3-", 11) || !strncmp(r.commandId, "return-m3-", 10) ||
+      !strncmp(r.commandId, "sample-m3-", 10)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
   if (!strncmp(r.commandId, "auto-m4-", 8)) {
     // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.

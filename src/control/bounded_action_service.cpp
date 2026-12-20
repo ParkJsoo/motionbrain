@@ -375,6 +375,8 @@ void appendStatusJson(String& json) {
   json += ",\"profile\":\"";
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT
   json += "m3_return_measurement_v1";
+#elif MOTIONBRAIN_M3_SAMPLE_MEASUREMENT
+  json += "m3_sample_measurement_v1";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += "m3_output_measurement_v1";
 #elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE

@@ -4,16 +4,20 @@ import unittest
 from unittest.mock import Mock
 from urllib.parse import parse_qs
 
-from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, canonical_request, checked_record,
-                                       selected_output_window, selected_outputs)
+from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, M3_SAMPLE_PROFILE,
+                                       canonical_request, checked_record, selected_output_window, selected_outputs)
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from tests.test_action_port import status as armed_status
 from tests.test_bounded_service_native import NativeServiceFixture
 
 
-def request(boot, sign=1):
-    prefix = "measure-m3-" if sign == 1 else "return-m3-"
+PROFILES = {M3_OUTPUT_PROFILE: ("measure-m3-", 1), M3_RETURN_PROFILE: ("return-m3-", -1),
+            M3_SAMPLE_PROFILE: ("sample-m3-", 1)}
+
+
+def request(boot, profile):
+    prefix, sign = PROFILES[profile]
     return dict(bootId=boot, commandId=prefix + boot, kind="pulse", pwm=sign*178, motor=3,
                 durationMs=1200, percent=0, targetDegrees=0)
 
@@ -28,7 +32,7 @@ class MeasurementCases:
         self.assertEqual((status["recordCapacity"], status["recordCount"], status["m3CutoffMs"]), (1, 1, 1100))
         self.assertIs(status["stopOverrun"], elapsed > 1200)
         self.assertIs(status["active"], state == "outcome_unknown")
-        req = request(status["bootId"], self.sign)
+        req = request(status["bootId"], self.profile)
         self.assertEqual(record["commandId"], req["commandId"])
         self.assertEqual((record["bootId"], output["bootId"]), (status["bootId"], status["bootId"]))
         self.assertEqual((record["state"], record["reason"], record["elapsedMs"]), (state, reason, elapsed))
@@ -72,15 +76,16 @@ class MeasurementCases:
 
     def test_host_rejects_relabelled_requests_and_false_completions(self):
         cap, rec, output = self.run_case("output-normal", enabled=self.variant)
-        req = request(cap["bootId"], self.sign)
+        req = request(cap["bootId"], self.profile)
         self.assertEqual(canonical_request(req), req)
-        other = request(cap["bootId"], -self.sign)
-        with self.assertRaises(ValueError):
-            checked_record(rec, other)
+        for profile in PROFILES.keys() - {self.profile}:
+            with self.subTest(profile=profile), self.assertRaises(ValueError):
+                checked_record(rec, request(cap["bootId"], profile))
+        other = request(cap["bootId"], M3_RETURN_PROFILE if self.sign > 0 else M3_OUTPUT_PROFILE)
         relabelled = dict(rec, commandId=other['commandId'], requestedPwm=other['pwm'])
         with self.assertRaisesRegex(ValueError, 'unverified_m3_window_outputs'):
             selected_output_window(output, relabelled, 5, 0)
-        for edits in (dict(commandId=request("0"*32, self.sign)["commandId"]), dict(commandId=req["commandId"] + "0"),
+        for edits in (dict(commandId=request("0"*32, self.profile)["commandId"]), dict(commandId=req["commandId"] + "0"),
                       dict(commandId=other["commandId"]), dict(motor=2), dict(pwm=-self.sign*178),
                       dict(pwm=self.sign*177), dict(pwm=self.sign*179), dict(durationMs=1199),
                       dict(durationMs=1201), dict(extra=1), dict(percent=70), dict(targetDegrees=1)):
@@ -118,7 +123,7 @@ class MeasurementCases:
 
     def test_host_preflight_binds_profile_id_and_original_five_offs(self):
         capability, _, output = self.run_case("output-normal", enabled=self.variant)
-        req = request(capability["bootId"], self.sign)
+        req = request(capability["bootId"], self.profile)
         original = dict(capability, recordCount=0)
         baseline = dict(output, entries=output["entries"][:5])
         port = BoundedActionHTTP("http://offline.invalid", writes_enabled=True,
@@ -134,8 +139,9 @@ class MeasurementCases:
         with self.assertRaises(DeviceReadError):
             port.preflight(req)
         port.required_profile = self.profile
-        with self.assertRaises(DeviceReadError):
-            port.preflight(request(req["bootId"], -self.sign))
+        for profile in PROFILES.keys() - {self.profile}:
+            with self.subTest(profile=profile), self.assertRaises(DeviceReadError):
+                port.preflight(request(req["bootId"], profile))
         self.assertEqual(port.preflight(req)["verifiedOffSequence"], 5)
         self.assertEqual(port.m3_preflight_status, collection)
         port._post = Mock()
@@ -147,11 +153,11 @@ class MeasurementCases:
         self.assertEqual((submit.selector, cancel.selector), ("/actions", "/actions/cancel"))
         self.assertEqual(parse_qs(submit.data.decode()), {k: [str(v)] for k, v in req.items()})
         self.assertEqual(parse_qs(cancel.data.decode()), {k: [req[k]] for k in ("commandId", "bootId")})
-        opposite = M3_RETURN_PROFILE if self.sign > 0 else M3_OUTPUT_PROFILE
-        port.required_profile = opposite
-        port.reader.capability.return_value = dict(original, profile=opposite)
-        with self.assertRaises(DeviceReadError):
-            port.preflight(req)
+        for profile in PROFILES.keys() - {self.profile}:
+            port.required_profile = profile
+            port.reader.capability.return_value = dict(original, profile=profile)
+            with self.subTest(profile=profile), self.assertRaises(DeviceReadError):
+                port.preflight(req)
         port.required_profile = self.profile
         port.reader.capability.return_value = original
         collection["shoulderAngle"]["sensorFresh"] = False
@@ -247,3 +253,8 @@ class M3OutputNativeTest(MeasurementCases, NativeServiceFixture, unittest.TestCa
 class M3ReturnNativeTest(MeasurementCases, NativeServiceFixture, unittest.TestCase):
     variants = ("m3_return",)
     variant, profile, sign = "m3_return", M3_RETURN_PROFILE, -1
+
+
+class M3SampleNativeTest(MeasurementCases, NativeServiceFixture, unittest.TestCase):
+    variants = ("m3_sample",)
+    variant, profile, sign = "m3_sample", M3_SAMPLE_PROFILE, 1

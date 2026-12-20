@@ -74,8 +74,10 @@ def stable_samples(latest, session, boundary, count=4, *, clock=time.monotonic, 
 
 
 def _vision(request):
-    from learning.action_execution import M3_RETURN_PREFIX
-    if request['commandId'].startswith(M3_RETURN_PREFIX):
+    from learning.action_execution import M3_RETURN_PREFIX, M3_SAMPLE_PREFIX
+    if request['commandId'].startswith(M3_SAMPLE_PREFIX):
+        from learning import m3_sample_vision as vision
+    elif request['commandId'].startswith(M3_RETURN_PREFIX):
         from learning import m3_return_vision as vision
     else:
         from learning import m3_visual_measurement as vision

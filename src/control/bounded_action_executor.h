@@ -8,6 +8,9 @@ namespace bounded {
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT && !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
 #error "M3 return requires the single-use M3 output guards"
 #endif
+#if MOTIONBRAIN_M3_SAMPLE_MEASUREMENT && (!MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_M3_RETURN_MEASUREMENT)
+#error "M3 sample requires the single-use M3 descent guards and cannot be combined with return"
+#endif
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
 #if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE || !MOTIONBRAIN_DUAL_VIEW_TIMER || !MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS || MOTIONBRAIN_ENABLE_M4_GOAL_GUARD || MOTIONBRAIN_M4_MOTION_TRACE
 #error "M3 output measurement requires the exclusive dual-view timer and sequence stop checks"
@@ -15,6 +18,9 @@ namespace bounded {
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT
 constexpr char M3_MEASUREMENT_PREFIX[] = "return-m3-";
 constexpr int M3_MEASUREMENT_DIRECTION = -1;
+#elif MOTIONBRAIN_M3_SAMPLE_MEASUREMENT
+constexpr char M3_MEASUREMENT_PREFIX[] = "sample-m3-";
+constexpr int M3_MEASUREMENT_DIRECTION = 1;
 #else
 constexpr char M3_MEASUREMENT_PREFIX[] = "measure-m3-";
 constexpr int M3_MEASUREMENT_DIRECTION = 1;

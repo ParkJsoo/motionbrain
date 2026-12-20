@@ -5,6 +5,7 @@ from learning.action_journal import digest, validate_row
 from learning.m3_maintenance_review import verify_after
 
 RETURN_PURPOSE = 'supervised_m3_return_v1'
+SAMPLE_PURPOSE = 'supervised_m3_sample_v1'
 
 
 def verify_pose(before, *statuses):
@@ -16,9 +17,13 @@ def verify_pose(before, *statuses):
             raise ValueError('m3_shoulder_pose_changed')
 
 
-def trial_request(boot, *, returning=False):
-    from learning.action_execution import canonical_request, M3_RETURN_PREFIX, M3_OUTPUT_PREFIX
+def trial_request(boot, *, returning=False, sampling=False):
+    from learning.action_execution import canonical_request, M3_RETURN_PREFIX, M3_OUTPUT_PREFIX, M3_SAMPLE_PREFIX
+    if returning and sampling:
+        raise ValueError('measurement_profile_ambiguous')
     prefix, pwm = (M3_RETURN_PREFIX, -178) if returning else (M3_OUTPUT_PREFIX, 178)
+    if sampling:
+        prefix = M3_SAMPLE_PREFIX
     return canonical_request(dict(bootId=boot, commandId=prefix+boot, kind='pulse',
                                   motor=3, pwm=pwm, durationMs=1200, percent=0, targetDegrees=0))
 
@@ -33,7 +38,12 @@ def verify_return_trial(rows, resolutions, proof):
     return _verify(rows, resolutions, proof, returning=True)
 
 
-def _verify(rows, resolutions, proof, *, returning):
+def verify_sample_trial(rows, resolutions, proof):
+    """두 번의 종료와 새 전용 부팅을 모두 대조한 별도 자세의 표본 한 건."""
+    return _verify(rows, resolutions, proof, returning=False, sampling=True)
+
+
+def _verify(rows, resolutions, proof, *, returning, sampling=False):
     if (not isinstance(proof, dict) or proof.get('operatorReviewed') is not True
             or proof.get('sameControllerVerified') is not True
             or proof.get('trainingEligible') is not False
@@ -45,18 +55,20 @@ def _verify(rows, resolutions, proof, *, returning):
             or report.get('executionAuthorized') is not False or report.get('journalChanged') is not False
             or report.get('originalOutcome') != 'outcome_unknown' or report.get('trainingEligible') is not False):
         raise ValueError('m3_maintenance_review_mismatch')
-    if returning:
-        from learning.m3_return_review import verify_return_before
+    if returning or sampling:
+        from learning.m3_return_review import verify_return_before, verify_sample_before
         from learning.m3_maintenance import validate_after
-        if (proof.get('purpose') != RETURN_PURPOSE or report.get('purpose') != RETURN_PURPOSE
+        purpose = SAMPLE_PURPOSE if sampling else RETURN_PURPOSE
+        if (proof.get('purpose') != purpose or report.get('purpose') != purpose
                 or proof.get('priorCommandChanged') is not False):
             raise ValueError('m3_return_review_required')
-        prior = verify_return_before(rows, resolutions, before)
-        boot = validate_after(report['after'], prior['bootId'], returning=True)
-        current = validate_after(proof['current'], prior['bootId'], returning=True)
+        verify = verify_sample_before if sampling else verify_return_before
+        prior = verify(rows, resolutions, before)
+        boot = validate_after(report['after'], prior['bootId'], returning=returning, sampling=sampling)
+        current = validate_after(proof['current'], prior['bootId'], returning=returning, sampling=sampling)
         if any(validate_row(row)['bootId'] == boot for row in rows):
             raise ValueError('maintenance_boot_already_seen')
-        pose = rows[-1]['request']['m3Review']['before']
+        pose = rows[-1]['request']['m3Review']['poseReference' if sampling else 'before']
         if digest(proof['poseReference']) != digest(pose):
             raise ValueError('m3_return_pose_reference_changed')
     else:
@@ -70,17 +82,28 @@ def _verify(rows, resolutions, proof, *, returning):
     if (current != boot or digest(proof['current']['outputs']) != digest(report['after']['outputs'])
             or proof['current']['initialStatus']['uptimeMs'] <= report['after']['outputStatus']['uptimeMs']):
         raise ValueError('m3_measurement_epoch_changed')
-    return trial_request(boot, returning=returning)
+    return trial_request(boot, returning=returning, sampling=sampling)
+
+
+def verify_measurement(rows, resolutions, proof, command_id):
+    from learning.action_execution import M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX
+    if command_id.startswith(M3_SAMPLE_PREFIX):
+        return verify_sample_trial(rows, resolutions, proof)
+    if command_id.startswith(M3_RETURN_PREFIX):
+        return verify_return_trial(rows, resolutions, proof)
+    if command_id.startswith(M3_OUTPUT_PREFIX):
+        return verify_isolated_trial(rows, resolutions, proof)
+    raise ValueError('m3_unrecognized_measurement')
 
 
 def verify_proposal(rows, resolutions):
-    from learning.action_execution import M3_RETURN_PREFIX
+    from learning.action_execution import M3_RETURN_PREFIX, M3_SAMPLE_PREFIX
     proposal = rows[-1]
-    returning = proposal['commandId'].startswith(M3_RETURN_PREFIX)
-    expected = _verify(rows[:-1], resolutions, proposal['request'].get('m3Review'), returning=returning)
+    cid = proposal['commandId']
+    expected = verify_measurement(rows[:-1], resolutions, proposal['request'].get('m3Review'), cid)
     if proposal['phase'] != 'pending' or validate_row(proposal) != expected:
         raise ValueError('m3_proposal_binding_changed')
-    return rows[-3 if returning else -2]
+    return rows[-4 if cid.startswith(M3_SAMPLE_PREFIX) else -3 if cid.startswith(M3_RETURN_PREFIX) else -2]
 
 
 class MeasurementLimits:
@@ -92,7 +115,8 @@ class MeasurementLimits:
         from learning.action_execution import canonical_request
         value = canonical_request(request)
         if value != trial_request(self.proof['current']['capability']['bootId'],
-                                  returning=self.proof.get('purpose') == RETURN_PURPOSE):
+                                  returning=self.proof.get('purpose') == RETURN_PURPOSE,
+                                  sampling=self.proof.get('purpose') == SAMPLE_PURPOSE):
             raise ValueError('m3_measurement_request_mismatch')
         return value
 
@@ -107,7 +131,7 @@ class MeasurementLimits:
             raise ValueError('m3_monitor_binding_required')
 
     def verify_initial_outputs(self, output, status):
-        if self.proof.get('purpose') == RETURN_PURPOSE:
+        if self.proof.get('purpose') in (RETURN_PURPOSE, SAMPLE_PURPOSE):
             verify_pose(self.proof['poseReference'], status)
         else:
             verify_pose(self.proof['before'], status)

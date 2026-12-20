@@ -14,18 +14,24 @@ from tests.test_m3_trial import NEW, proof
 
 def return_fixture():
     original, review = proof()
-    request = trial_request(NEW)
+    return cancelled_fixture([original], review, NEW, rise=False)
+
+
+def cancelled_fixture(prior, review, boot, *, rise):
+    request = trial_request(boot, returning=rise)
+    count = 13 if rise else 18
+    cursor = 10 + count
     cid = request['commandId']
     record = dict(request, ordinal=1, state='cancelled', reason='cancelled', targetDegrees=0.,
                   startedAtMs=2000, endedAtMs=2940, elapsedMs=940, overrunMs=0,
                   outputOff=True, targetReached=False)
     record['requestedPwm'] = record.pop('pwm')
     log = deepcopy(review['current']['outputs'])
-    for i in range(18):
-        log['entries'].append(dict(sequence=6+i, actionOrdinal=1, motor=3, pwm=min(10*(i+1), 178),
+    for i in range(count):
+        log['entries'].append(dict(sequence=6+i, actionOrdinal=1, motor=3, pwm=(-1 if rise else 1)*min(10*(i+1), 178),
                                    atMs=2020+50*i, reason='driver_write'))
     for motor in range(1, 6):
-        log['entries'].append(dict(sequence=23+motor, actionOrdinal=1, motor=motor, pwm=0,
+        log['entries'].append(dict(sequence=5+count+motor, actionOrdinal=1, motor=motor, pwm=0,
                                    atMs=2939, reason='forced_off'))
     host = 'e'*32
 
@@ -37,32 +43,33 @@ def return_fixture():
     result = dict(schemaVersion=SCHEMA, commandId=cid, executionState='known_terminal', action=action,
                   reason='controller_output_off', dispatchAttempted=True, automaticRetry=False,
                   physicalArrivalVerified=False, trainingEligible=False, cancelAttempted=True, cancelConfirmed=True,
-                  lookupOutstandingAtCancel=False, cancelHostBounds=bounds('cancel_round_trip', 11.12, 11.18))
+                  lookupOutstandingAtCancel=rise, cancelHostBounds=bounds('cancel_round_trip', 11.12, 11.18))
     row = dict(commandId=cid, phase='known_terminal', result=result, expiresAt=30.,
                fingerprint=hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
                request=dict(action=deepcopy(request), executorSchema=SCHEMA, createdMonotonic=10., m3Review=review))
-    rows = [original, row]
+    rows = prior + [row]
     cap = dict(review['current']['capability'], recordCount=1)
     reads = []
     for i, (path, value) in enumerate((
-            ('/collection_status', _status(NEW, 28, 3100)), ('/action_outputs', log), ('/actions', cap),
+            ('/collection_status', _status(boot, cursor, 3100)), ('/action_outputs', log), ('/actions', cap),
             ('/actions', dict(record, taskSuccess=None, visuallySettled=None)),
-            ('/collection_status', _status(NEW, 28, 3300)))):
+            ('/collection_status', _status(boot, cursor, 3300)))):
         body = json.dumps(value).encode()
         start = 11.3 + i*.05
         reads.append(dict(method='GET', device='controller', path=path, status=200, hostClockId=host,
-                          query=dict(commandId=cid, bootId=NEW) if i == 3 else {},
+                          query=dict(commandId=cid, bootId=boot) if i == 3 else {},
                           headers={'content-length': str(len(body)), 'content-type': 'application/json'},
                           bytes=len(body), sha256=hashlib.sha256(body).hexdigest(), json=deepcopy(value),
                           requestStartedMonotonic=start, headersAvailableMonotonic=start+.01,
                           bodyReadCompletedMonotonic=start+.02, receivedMonotonic=start+.03))
     events = dict(after=reads, verifiedOff=True, disarmed=True, trainingEligible=False, autonomous=False,
                   measurementVerified=False, armAttempt=9.8, disarmAttempt=11.2, result=deepcopy(result),
-                  preflight=dict(_status(NEW, 5, 1800), state='ARMED'), postCapability=deepcopy(cap),
-                  postRecord=deepcopy(record), cursor=28, captureExit='capture_process_failed', error='ValueError',
-                  abort='ValueError m3_camera_lost')
+                  preflight=dict(_status(boot, 5, 1800), state='ARMED'), postCapability=deepcopy(cap),
+                  postRecord=deepcopy(record), cursor=cursor, captureExit='capture_process_failed', error='ValueError',
+                  abort=('ValueError m3_tracking_failed_m3_return_rise_observed' if rise
+                         else 'ValueError m3_camera_lost'))
     current = dict(review['current'], initialCapability=deepcopy(cap), capability=deepcopy(cap),
-                   initialStatus=_status(NEW, 28, 3700), outputStatus=_status(NEW, 28, 3800), outputs=log)
+                   initialStatus=_status(boot, cursor, 3700), outputStatus=_status(boot, cursor, 3800), outputs=log)
     return rows, {}, dict(events=events, current=current, snapshotSha256=digest(rows),
                           resolutionSnapshotSha256=digest({}))
 

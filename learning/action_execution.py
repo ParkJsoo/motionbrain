@@ -29,13 +29,17 @@ M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
 M3_OUTPUT_PREFIX = 'measure-m3-'
 M3_RETURN_PROFILE = 'm3_return_measurement_v1'
 M3_RETURN_PREFIX = 'return-m3-'
-M3_MEASUREMENT_PREFIXES = (M3_OUTPUT_PREFIX, M3_RETURN_PREFIX)
+M3_SAMPLE_PROFILE = 'm3_sample_measurement_v1'
+M3_SAMPLE_PREFIX = 'sample-m3-'
+M3_MEASUREMENT_PREFIXES = (M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)
 M3_OUTPUT_CUTOFF_MS = 1100
 M3_OUTPUT_DEADLINE_MS = 1200
 M3_OUTPUT_PWM = 178
 
 
 def m3_measurement_profile(cid):
+    if cid.startswith(M3_SAMPLE_PREFIX):
+        return M3_SAMPLE_PROFILE
     if cid.startswith(M3_RETURN_PREFIX):
         return M3_RETURN_PROFILE
     if cid.startswith(M3_OUTPUT_PREFIX):
@@ -80,8 +84,8 @@ def canonical_request(request):
         if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
             raise ValueError('invalid_autonomous_shoulder_id')
     if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
-        returning = r['commandId'].startswith(M3_RETURN_PREFIX)
-        prefix, pwm = (M3_RETURN_PREFIX, -M3_OUTPUT_PWM) if returning else (M3_OUTPUT_PREFIX, M3_OUTPUT_PWM)
+        prefix = next(p for p in M3_MEASUREMENT_PREFIXES if r['commandId'].startswith(p))
+        pwm = -M3_OUTPUT_PWM if prefix == M3_RETURN_PREFIX else M3_OUTPUT_PWM
         if (r['commandId'] != prefix + r['bootId']
                 or (r['kind'], r['motor'], r['pwm'], r['durationMs']) != ('pulse', 3, pwm, M3_OUTPUT_DEADLINE_MS)
                 or math.copysign(1, r['targetDegrees']) < 0):
@@ -498,11 +502,11 @@ class BoundedActionExecutor:
             now = self._now()
             proposal = {"executorSchema": SCHEMA, "action": r, "createdMonotonic": now}
             if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
-                from learning.m3_trial import MeasurementLimits, verify_isolated_trial, verify_return_trial
+                from learning.m3_trial import MeasurementLimits, verify_measurement
                 from learning.action_journal import _resolutions
-                verify = verify_return_trial if r['commandId'].startswith(M3_RETURN_PREFIX) else verify_isolated_trial
-                if (type(self.limits) is not MeasurementLimits or verify(
-                        self.journal.records(), _resolutions(self.journal.connection), self.limits.proof) != r):
+                if (type(self.limits) is not MeasurementLimits or verify_measurement(
+                        self.journal.records(), _resolutions(self.journal.connection),
+                        self.limits.proof, r['commandId']) != r):
                     raise ValueError('m3_maintenance_required')
                 proposal['m3Review'] = copy.deepcopy(self.limits.proof)
             return self.journal.insert(r["commandId"], fingerprint,
@@ -605,6 +609,11 @@ class BoundedActionExecutor:
                 fresh()
                 if measurement:
                     motion_feedback.verify_dispatch(r)
+                    if cid.startswith(M3_SAMPLE_PREFIX):
+                        # An expired operator confirmation is a refusal before
+                        # transmission. Once submit starts, preserve uncertainty.
+                        if self.port.reserve_sample(copy.deepcopy(r)) is not True:
+                            raise ValueError('m3_sample_confirmation_required')
                     fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)
