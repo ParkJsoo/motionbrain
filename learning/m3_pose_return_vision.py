@@ -5,6 +5,7 @@
 실행할 때는 새 IDLE 네 쌍과 독립 네 쌍으로 확인한다. 이전 높이 602px는
 비교용이다. 2px 첫 변화에서 취소해도 실제 정지 위치나 도착은 알 수 없다.
 """
+from functools import partial
 from math import hypot, isfinite
 from statistics import median
 
@@ -102,7 +103,7 @@ def _start(sample):
 
 def _observe(side, near, view_id, mode):
     # 낮아진 자세에서도 같은 검은 턱의 윤곽과 하트가 모두 보여야 한다.
-    sample = _raw(side, near, view_id, identify_anchor=True, jaw_detector=jaw_marker)
+    sample = _raw(side, near, view_id, identify_anchor=True, jaw_detector=partial(jaw_marker, check_step=True))
     sample['sideMode'] = mode
     # 전역에서 유일한 전완 표식 두 개가 모두 배경 검사 영역 안에 있는지 다시 확인한다.
     patch = np.asarray(side)[246:455, 1010:1280]

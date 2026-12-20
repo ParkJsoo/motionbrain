@@ -106,6 +106,30 @@ class PoseReturnTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             vision.measure(shifted, self.near, VIEW, idle=self.idle)
 
+    def test_one_return_marker_pixel_on_a_diagonal_step(self):
+        from learning.m3_sample_marker import _inside
+        mark = np.zeros((57, 64), bool)
+        mark[35:44, 40:51] = True
+        mark[42, 51] = True
+        contour = np.zeros_like(mark, dtype=np.uint8)
+        contour[:44, :51] = 255
+        contour[:42, 51] = 255
+        jaw = contour.astype(bool)
+        normal = np.array([.8, .6])
+        line = np.array([51, 14]) @ normal
+        self.assertFalse(_inside(mark, contour, line-.45, normal))
+        self.assertTrue(_inside(mark, contour, line-.45, normal, jaw=jaw))
+        self.assertFalse(_inside(mark, contour, line-.71, normal, jaw=jaw))
+        for i, j in ((41, 51), (42, 50)):
+            changed = jaw.copy()
+            changed[i, j] = False
+            self.assertFalse(_inside(mark, contour, line-.45, normal, jaw=changed))
+        mark[41, 51] = True
+        self.assertFalse(_inside(mark, contour, line-.45, normal, jaw=jaw))
+        mark[41, 51] = False
+        mark[43, 51] = True
+        self.assertFalse(_inside(mark, contour, line-.45, normal, jaw=jaw))
+
     def test_no_prior_profile_or_transformed_input(self):
         old = previous.measure(*old_scene(), VIEW)
         for fn in (lambda: vision.measure(self.side, self.near, VIEW),

@@ -52,7 +52,7 @@ def verify_jaw_marker(sample):
              'm3_sample_marker_changed')
 
 
-def _inside(mark, contour, lower, normal):
+def _inside(mark, contour, lower, normal, *, jaw=None):
     outside = mark & (contour == 0)
     if not outside.any():
         return True
@@ -62,9 +62,20 @@ def _inside(mark, contour, lower, normal):
         return False
     kernel = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
     core = cv2.morphologyEx(mark.astype(np.uint8), cv2.MORPH_OPEN, kernel)
-    if core[outside].any() or not cv2.dilate(contour, kernel)[outside].all():
+    if not cv2.dilate(contour, kernel)[outside].all():
         return False
     y, x = np.argwhere(outside)[0]
+    if core[outside].any():
+        # 기울어진 턱에서는 십자 열기 마지막 팽창으로 계단 모서리 한 점이 복원된다.
+        # 두 안쪽 이웃 모두 원래 검은 턱에 속하고 한 쪽만 색이 겹치는 경우만 구분한다.
+        if (jaw is None or x == 0 or y == 0 or x+1 >= mark.shape[1] or y+1 >= mark.shape[0]
+                or not (normal > 0).all() or not jaw[y-1, x] or not jaw[y, x-1]
+                or contour[y+1, x] or contour[y, x+1]
+                or mark[y-1, x] == mark[y, x-1]):
+            return False
+        square = cv2.morphologyEx(mark.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        if square[y, x]:
+            return False
     distance = abs(float(np.array([x, y-28]) @ normal) - lower)
     return distance <= .5 * np.abs(normal).sum()
 
@@ -101,7 +112,7 @@ def _reject_duplicates(yellow, component):
     _require(w <= 30 and h <= 29 and len(x) >= .45*w*h, 'm3_distal_shape_changed')
 
 
-def jaw_marker(hsv, x, y):
+def jaw_marker(hsv, x, y, *, check_step=False):
     left, top = x-4, round(y)-80
     _require(0 <= left <= hsv.shape[1]-100 and 0 <= top <= hsv.shape[0]-136, 'm3_jaw_clipped')
     patch = hsv[top:top+136, left:left+100]
@@ -126,7 +137,8 @@ def jaw_marker(hsv, x, y):
     contours, _ = cv2.findContours(jaw.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     inside = np.zeros(jaw.shape, np.uint8)
     cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
-    _require(_inside(mark, inside[roi], pose['lower'], normal), 'm3_distal_mark_hidden')
+    _require(_inside(mark, inside[roi], pose['lower'], normal, jaw=jaw[roi] if check_step else None),
+             'm3_distal_mark_hidden')
     my, mx = np.nonzero(mark)
     shape = np.column_stack((mx, my)) - center
     u, v = shape @ tangent, shape @ normal
