@@ -28,7 +28,7 @@ def _require(ok, reason):
         raise ValueError(reason)
 
 
-def _yellow(patch, *, required_pixel=None):
+def _yellow(patch, *, required_pixel=None, component=False):
     mask = cv2.inRange(patch, (15, 55, 60), (40, 255, 255))
     _, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
     points = []
@@ -42,16 +42,12 @@ def _yellow(patch, *, required_pixel=None):
             px, py = required_pixel
             _require(0 <= px < mask.shape[1] and 0 <= py < mask.shape[0] and labels[py, px] == label,
                      'm3_anchor_identity_changed')
-        points.append(center)
+        points.append((center, labels == label) if component else center)
     _require(len(points) == 1, 'm3_yellow_patch_missing_or_ambiguous')
     return points[0]
 
 
-def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None):
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    region = _forearm_region(hsv)
-    _require(region is not None, 'm3_forearm_pair_missing')
-    x, y = _paired_marker_tip(rgb, *region)
+def _distal(hsv, x, y):
     # 측면 턱과 연결된 검은 윤곽 안에 자체 노란 표식도 남아 있어야 한다.
     top, left = round(y)-35, x-4
     _require(0 <= left <= 1920-56 and 0 <= top <= 1080-71, 'm3_jaw_clipped')
@@ -64,13 +60,21 @@ def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None):
     _require(np.count_nonzero(jaw[:, 4:9]) >= 20 and
              _has_distal_mark(patch, jaw, 4, 35, width=48), 'm3_distal_mark_hidden')
     mx, my = _yellow(patch)
+    return dict(markX=float(mx+left), markY=float(my+top))
+
+
+def _side(rgb, *, anchor_offset=(0, 0), anchor_pixel=None, jaw_detector=None):
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    region = _forearm_region(hsv)
+    _require(region is not None, 'm3_forearm_pair_missing')
+    x, y = _paired_marker_tip(rgb, *region)
+    mark = (jaw_detector or _distal)(hsv, x, y)
     # 화면 우측에 고정된 별도 노란 성분. 가림이나 이동 시 보정으로 계속하지 않는다.
     ax0, ay0 = 1635+anchor_offset[0], 690+anchor_offset[1]
     pixel = None if anchor_pixel is None else (anchor_pixel[0]-ax0, anchor_pixel[1]-ay0)
     ax, ay = _yellow(hsv[ay0:ay0+75, ax0:ax0+55], required_pixel=pixel)
     return dict(sideX=float(x), sideY=float(y), span=float(region[2]),
-                markX=float(mx+left), markY=float(my+top),
-                anchorX=float(ax+ax0), anchorY=float(ay+ay0))
+                anchorX=float(ax+ax0), anchorY=float(ay+ay0), **mark)
 
 
 def _near(rgb):

@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from learning.m3_sample_marker import jaw_marker, start_marker, verify_jaw_marker
 from learning.m3_visual_measurement import (
     FixedAnchor as _Patch, _FIELDS, _anchor_region, _near, _require, _side,
 )
@@ -127,7 +128,11 @@ def _validate(sample):
     x = sample['markX']-sample['sideX']
     y = sample['markY']-sample['sideY']
     _require(max(sample['sideY'], sample['markY']) < 1080 and 55 <= sample['span'] <= 85
-             and x > 0 and abs(y) <= 22 and 25 <= hypot(x, y) <= 36, 'm3_sample_marker_changed')
+             and x > 0 and abs(y) <= 22 and hypot(x, y) >= 25, 'm3_sample_marker_changed')
+    if sample['sideMode'] == REGISTERED and 'background' in sample:
+        verify_jaw_marker(sample)
+    else:
+        _require('jawPose' not in sample and hypot(x, y) <= 36, 'm3_sample_marker_changed')
 
 
 def _start(sample):
@@ -156,18 +161,19 @@ class FixedAnchor(_Patch):
         super().register(side, sample)
 
 
-def _raw(side, near, view_id, *, identify_anchor=False):
+def _raw(side, near, view_id, *, identify_anchor=False, jaw_detector=None):
     _require(view_id == LEGACY_SIDE_VIEW and all(
         isinstance(image, Image.Image) and image.mode == 'RGB' and image.size == size
         for image, size in ((side, (1920, 1080)), (near, (320, 240)))), 'm3_sample_view_changed')
     # 첫 네 장에서 고정 표식의 지정 픽셀이 검출한 노란 성분 안에 있어야 한다.
     pixel = (round(_AX), round(_AY)) if identify_anchor else None
-    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=pixel),
+    return dict(sideMode=START, **_side(np.asarray(side), anchor_offset=_OFFSET, anchor_pixel=pixel,
+                                        jaw_detector=jaw_detector),
                 **_near(np.asarray(near)))
 
 
-def _observation(side, near, view_id, source, *, identify_anchor=False):
-    sample = _raw(side, near, view_id, identify_anchor=identify_anchor)
+def _observation(side, near, view_id, source, *, identify_anchor=False, jaw_detector=None):
+    sample = _raw(side, near, view_id, identify_anchor=identify_anchor, jaw_detector=jaw_detector)
     if source is not None:
         _require(abs(sample['anchorX']-source['mappedX']) <= .5
                  and abs(sample['anchorY']-source['mappedY']) <= .5, 'm3_sample_anchor_projection')
@@ -176,9 +182,12 @@ def _observation(side, near, view_id, source, *, identify_anchor=False):
 
 
 def measure(side, near, view_id, *, anchor=None, idle=None, source=None):
-    sample = _observation(side, near, view_id, source)
+    _require(idle is None or type(idle) is IdleReference, 'm3_sample_idle_reference')
+    detector = None
+    if idle is not None and idle.current_view:
+        detector = start_marker if anchor is None else jaw_marker
+    sample = _observation(side, near, view_id, source, jaw_detector=detector)
     if idle is not None:
-        _require(type(idle) is IdleReference, 'm3_sample_idle_reference')
         sample['idleReference'] = idle.match(side, sample)
         if idle.current_view and anchor is None:
             sample['startSpan'] = _start_span(side)
@@ -205,6 +214,9 @@ def _stable(samples, mode):
             spans = [s['startSpan'] for s in samples]
             _require(max(spans)-min(spans) < 2, 'm3_sample_scene_unstable')
             middle['startSpan'] = float(median(spans))
+        else:
+            middle['jawPose'] = {k: float(median(s['jawPose'][k] for s in samples))
+                                 for k in samples[0]['jawPose']}
     if 'sourceSide' in samples[0]:
         middle['sourceSide'] = dict(registrationSha256=samples[0]['sourceSide']['registrationSha256'])
         for key in _SIDE:
@@ -286,7 +298,8 @@ class IdleReference(_Patch):
 
     def add(self, side, near, view_id, pair, *, clock, source=None):
         _require(not self.ready and len(self.pairs) < 4, 'm3_sample_reference_frozen')
-        features = _observation(side, near, view_id, source, identify_anchor=self.current_view)
+        features = _observation(side, near, view_id, source, identify_anchor=self.current_view,
+                                jaw_detector=start_marker if self.current_view else None)
         zone = _anchor_region(side, anchor_offset=_OFFSET)
         if not self.pairs:
             self.template = zone[9:-9, 9:-9].copy()

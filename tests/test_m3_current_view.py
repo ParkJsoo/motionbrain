@@ -13,10 +13,39 @@ from learning import m3_sample_vision as vision
 from learning.action_execution import M3_SAMPLE_PROFILE
 from learning.action_journal import digest
 from learning.m3_trial import trial_request, verify_current_entry
+from learning.m3_sample_marker import _inside
 from tests import test_m3_sample_trial as trial, test_m3_tracking_fault as faults
 from tests.test_m3_sample_registration import textured
 from tests.test_m3_sample_vision import VIEW
 from tests.test_m3_trial import NEW, sample
+
+
+def sloped(dy=0, *, steep=False, sticker='heart', shift=(0, 0)):
+    side, near = textured(dy)
+    frame = np.array(side)
+    origin = np.array([771, 601+dy])
+    # 합성 턱의 양 모서리를 같은 방향으로 뻗고 끝면을 수직으로 둔다.
+    frame[565+dy:640+dy, 750:1090] = 225
+    axis = np.array([3., -4.]) if steep else np.array([1., -1.])
+    axis /= np.linalg.norm(axis)
+    normal = np.array([-axis[1], axis[0]])
+    width = 49 if steep else 36
+    corners = [origin, origin + width*normal, origin + width*normal + 235*axis, origin + 235*axis]
+    cv2.fillConvexPoly(frame, np.rint(corners).astype(np.int32), (31, 31, 31))
+    center = origin + ([43, 8] if steep else [33, 4]) + np.array(shift)
+    yellow = (240, 200, 25)
+    if sticker == 'heart':
+        points = [(-11, -3), (-10, -7), (-6, -10), (-3, -9), (0, -5),
+                  (3, -9), (6, -10), (10, -7), (11, -3), (9, 2), (0, 8), (-9, 2)]
+        polygon = np.array([center+u*axis+v*normal for u, v in points])
+        cv2.fillPoly(frame, [np.rint(polygon).astype(np.int32)], yellow)
+    elif sticker == 'trapezoid':
+        points = [(-12, -6), (12, -6), (7, 8), (-7, 8)]
+        polygon = np.array([center+u*axis+v*normal for u, v in points])
+        cv2.fillPoly(frame, [np.rint(polygon).astype(np.int32)], yellow)
+    elif sticker == 'circle':
+        cv2.circle(frame, center, 9, yellow, -1)
+    return Image.fromarray(frame), near
 
 
 def pair(i):
@@ -27,7 +56,7 @@ def pair(i):
 
 class CurrentViewTests(unittest.TestCase):
     def fit(self, dy=0, dx=0, *, anchor_dx=0):
-        side, near = textured(dy)
+        side, near = sloped(dy)
         if anchor_dx:
             side.paste(side.crop((1510, 670, 1640, 800)), (1510+anchor_dx, 670))
         if dx:
@@ -40,7 +69,7 @@ class CurrentViewTests(unittest.TestCase):
 
     def test_current_pairs_only_and_no_cross_session_fallback(self):
         idle = self.fit(-1)
-        side, near = textured(-1)
+        side, near = sloped(-1)
         entry = [dict(pair(i), features=vision.measure(side, near, VIEW, idle=idle)) for i in range(4, 8)]
         def verify():
             return vision.verify_idle_entry(idle.pairs, entry, 's', NEW, 9., current_view=True)
@@ -60,7 +89,7 @@ class CurrentViewTests(unittest.TestCase):
 
     def test_current_view_checks_actual_anchor_without_extrapolating_corners(self):
         # 고정점이 5px 오른쪽이면 두 점으로 추정한 배율과 모서리는 이전 정합 한도를 모두 넘는다.
-        side, near = textured()
+        side, near = sloped()
         shifted = side.copy()
         shifted.paste(side.crop((1510, 670, 1640, 800)), (1515, 670))
         with patch('learning.m3_sample_registration._check_matrix', side_effect=AssertionError):
@@ -81,28 +110,28 @@ class CurrentViewTests(unittest.TestCase):
             vision.baseline([dict(start, idleReference=dict(ref, sideX=770, markX=803.5))]*4)
 
     def test_changed_pose_before_baseline_and_camera_rotation_afterwards_block(self):
-        # 합성 장면의 표식은 604px에서 시작하므로 +1이면 603.75px에서 1.25px 벗어난다.
+        # 합성 표식은 약 603.84px에서 시작해 +1px이면 시작 허용 범위를 벗어난다.
         for dx, dy in ((4, 0), (0, 1), (0, 2), (0, 5), (0, 24), (0, -9)):
             with self.subTest(dx=dx, dy=dy), self.assertRaises(ValueError):
                 self.fit(dy, dx)
         idle = self.fit()
-        side, near = textured()
+        side, near = sloped()
         for degrees in (.1, -.4):
             rot = cv2.getRotationMatrix2D((1584, 736), degrees, 1.)
             moved = Image.fromarray(cv2.warpAffine(np.asarray(side), rot, side.size))
             with self.assertRaises(ValueError):
                 vision.measure(moved, near, VIEW, idle=idle)
         with self.assertRaises(ValueError):
-            vision.measure(*textured(2), VIEW, idle=idle)
+            vision.measure(*sloped(2), VIEW, idle=idle)
 
     def test_movement_is_never_warped_or_refitted(self):
         idle = self.fit()
-        side, near = textured()
+        side, near = sloped()
         start = vision.measure(side, near, VIEW, idle=idle)
         ref = vision.baseline([start]*4)
         anchor = vision.FixedAnchor(side, 'dispatch', start)
         def moved(dy):
-            return vision.measure(*textured(dy), VIEW, idle=idle, anchor=anchor)
+            return vision.measure(*sloped(dy), VIEW, idle=idle, anchor=anchor)
         last = start
         for dy in (12, 44, 80, 79, 78, 77):
             last = vision.check_motion(ref, moved(dy), last)
@@ -115,8 +144,87 @@ class CurrentViewTests(unittest.TestCase):
             self.assertEqual(report['motion'], outcome)
             self.assertNotIn('sourceSide', report)
 
+    def test_pose_follows_visible_jaw_and_rejects_false_yellow(self):
+        idle = self.fit()
+        side, near = sloped()
+        start = vision.measure(side, near, VIEW, idle=idle)
+        ref = vision.baseline([start]*4)
+        anchor = vision.FixedAnchor(side, 'dispatch', start)
+        def observe(**kw):
+            return vision.measure(*sloped(50, steep=True, **kw), VIEW, idle=idle, anchor=anchor)
+        sample = observe()
+        self.assertGreater(sample['markX']-sample['sideX'], 36)
+        self.assertEqual(vision.check_motion(ref, sample, start)['deltaY'], 49)
+        self.assertEqual(vision.summarize(ref, [sample]*4)['motion'], 'down')
+        for change in (dict(sticker='circle'), dict(sticker='trapezoid'),
+                       dict(sticker=None), dict(shift=(-6, 0)),
+                       dict(shift=(0, 6)), dict(shift=(15, -10))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                observe(**change)
+        for change in (dict(jawPose=None), dict(jawPose=dict(sample['jawPose'], upper=float('nan'))),
+                       dict(jawPose=dict(sample['jawPose'], slope=-.1)), dict(markX=sample['markX']-6)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                vision.check_motion(ref, dict(sample, **change), start)
+        # 실제 검은 모서리를 지워도 색 중심은 남는다. 다른 색과 중복될 때도 거부한다.
+        for rect, color in [((824, 615, 835, 681), (220, 220, 220)),
+                            ((781, 630, 798, 646), (240, 200, 25)),
+                            ((803, 650, 825, 658), (31, 31, 31))]:
+            side, near = sloped(50, steep=True)
+            side.paste(color, rect)
+            with self.subTest(rect=rect), self.assertRaises(ValueError):
+                vision.measure(side, near, VIEW, idle=idle, anchor=anchor)
+        with self.assertRaises(ValueError):
+            vision.measure(*sloped(50, steep=True), VIEW, idle=idle)
+
+    def test_new_tracker_must_recognize_the_start_before_arming(self):
+        side, near = sloped(sticker='circle', shift=(-1, -1))
+        # 기존 시작 자세 검사는 통과하지만 하트 표식이 아니다.
+        vision.measure(side, near, VIEW)
+        with self.assertRaisesRegex(ValueError, 'distal_shape'):
+            vision.measure(side, near, VIEW, idle=self.fit())
+        idle = vision.IdleReference('s', NEW, 9., current_view=True)
+        with self.assertRaisesRegex(ValueError, 'distal_shape'):
+            idle.add(side, near, VIEW, pair(0), clock=lambda: 10.)
+        self.assertFalse(idle.pairs)
+
+    def test_secondary_yellow_in_old_or_expanded_window_is_ambiguous(self):
+        idle = self.fit()
+        side, near = sloped()
+        start = vision.measure(side, near, VIEW, idle=idle)
+        anchor = vision.FixedAnchor(side, 'dispatch', start)
+        for box in ((776, 667, 784, 675), (772, 673, 785, 685), (825, 667, 833, 675)):
+            side, near = sloped(50)
+            side.paste((240, 200, 25), box)
+            with self.subTest(box=box), self.assertRaisesRegex(ValueError, 'ambiguous|clipped'):
+                vision.measure(side, near, VIEW, idle=idle, anchor=anchor)
+
+        side, near = sloped(50)
+        # 붙어 있는 얇은 꼬리가 확장 창에서만 보이면 전체 밀도는 떨어진다.
+        for box in ((776, 667, 784, 675), (782, 674, 784, 684), (782, 682, 790, 684)):
+            side.paste((240, 200, 25), box)
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            vision.measure(side, near, VIEW, idle=idle, anchor=anchor)
+
+    def test_only_a_single_fringe_pixel_at_the_measured_edge_can_straddle_it(self):
+        mask = np.zeros((57, 64), bool)
+        mask[17:29, 22:38] = True
+        contour = np.zeros_like(mask, dtype=np.uint8)
+        contour[:29] = 255
+        normal = np.array([0., 1.])
+        mask[29, 22] = True
+        self.assertTrue(_inside(mask, contour, .5, normal))
+        self.assertFalse(_inside(mask, contour, .49, normal))
+        mask[29, 23] = True
+        self.assertFalse(_inside(mask, contour, .5, normal))
+        mask[29, :] = False
+        mask[29, 30] = True
+        self.assertFalse(_inside(mask, contour, .5, normal))
+        mask[29, 30] = False
+        mask[30, 30] = True
+        self.assertFalse(_inside(mask, contour, 2., normal))
+
     def test_start_spacing_uses_spatial_evidence_and_keeps_original_readings(self):
-        side, near = textured()
+        side, near = sloped()
         idle = vision.IdleReference('s', NEW, 9., current_view=True)
         raw = vision._raw(side, near, VIEW)
         readings = [68.119, 67.375, 68.259, 67.331, 66.890]
@@ -155,7 +263,7 @@ class CurrentViewTests(unittest.TestCase):
         start = vision.measure(*textured(), VIEW)
         with patch('learning.m3_sample_registration.Registration.load', side_effect=AssertionError), \
              patch('learning.m3_sample_registration.cv2.warpAffine', side_effect=AssertionError), \
-             patch.multiple(faults, _views=textured, _read=lambda: start, baseline=vision.baseline):
+             patch.multiple(faults, _views=sloped, _read=lambda: start, baseline=vision.baseline):
             rows = loop.collect(anchor_box=(1569, 719, 1598, 752), powered=True)
         self.assertFalse((loop.root/'registration.json').exists())
         calibration = json.loads((loop.root/'idle-reference.json').read_bytes())
