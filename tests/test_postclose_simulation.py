@@ -11,6 +11,7 @@ from learning.postclose_cycle import Catalog, LABELS, STAGES
 from learning.postclose_simulation import CycleSimulationPort, cycle_blockers, simulate_postclose
 from learning.gazebo_action_port import standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
+from learning.m4_round_trip import sensor_degrees, table_targets
 from learning.dual_view_policy import ACTIONS, VisualControl, run_actions
 from tests.test_dual_view_policy import command, pair
 from tests.test_gazebo_action_port import SteppedWorld
@@ -170,6 +171,34 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertEqual(self.port.submit_count, 5)
         self.assertFalse(self.port.cancel_count)
         self.assertEqual(len(out['verdict']['checks']), 5)
+
+    def test_projected_table_round_trip_with_synthetic_hold_and_ideal_stops(self):
+        # 현재 정지각 하나를 닫기 직전이라고 가정한다. 물체 이동·투표와 즉시 정지는 합성이다.
+        initial = round(sensor_degrees(2771), 2)
+        up, table = table_targets(2771)
+        profiles = deepcopy(PROFILES)
+        profiles['shoulder/up']['command'].update(targetDegrees=up, percent=100, durationMs=1150)
+        profiles['shoulder/down']['command'].update(targetDegrees=table, percent=75, durationMs=650)
+        profiles['gripper/open']['command'].update(pwm=80, durationMs=550)
+        profiles['gripper/close']['command'].update(pwm=-80, durationMs=550)
+        self.executor.limits = catalog = Catalog(profiles)
+        port = self.port
+        port.shoulder_zero = initial
+        port.coefficients[4] = math.radians(4) / (.5 * 191)
+        self.assertNotEqual(catalog.eligible_at(initial), catalog.eligible_at(table))
+        for window, angle in zip([port.start, *port.steps], (initial, initial, up, table, table, up)):
+            for key in ('off', 'endOff'):
+                if key in window:
+                    window[key]['state']['shoulderAngle']['angleDeg'] = angle
+            for row in window['pairs']:
+                obj = row['external']['object']
+                y = 643 - (830 - obj['bottom'])
+                obj.update(bbox=[762, y, 57, 184], center=[790.5, y+92], bottom=y+184)
+                row.update(referenceHeight=184, eligibleActions=catalog.eligible_at(angle))
+        result = self.cycle(profiles)
+        self.assertTrue(result['complete'], result['reason'])
+        self.assertFalse(result['controlEligible'])
+        self.assertEqual(port.submit_count, 5)
 
     def test_virtual_shoulder_uses_the_same_integer_limit_as_the_guard(self):
         profiles = deepcopy(PROFILES)

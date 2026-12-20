@@ -126,7 +126,14 @@ static void captureBoundaries() {
 }
 #endif
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#include "shoulder_roundtrip_cases.h"
+#endif
+
 int main(int argc, char** argv) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+  if (argc > 1 && named(argv[1], "round-trip")) return roundTrip(argc, argv);
+#endif
   assert(argc == 2);
   const char* mode = argv[1];
 #if MOTIONBRAIN_M4_MOTION_TRACE

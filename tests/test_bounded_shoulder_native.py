@@ -2,6 +2,7 @@
 
 센서 값·합성 응답·기한은 소프트웨어 분기용 입력이며 실물 응답/새 실행 프로필이 아니다.
 """
+import itertools
 import json
 from pathlib import Path
 import shutil
@@ -53,6 +54,43 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
+
+    def test_quantized_round_trips_keep_angle_velocity_and_deadlines(self):
+        from learning.m4_round_trip import EMPTY_TARGETS, OBSERVED_RAW, sensor_degrees, table_targets
+
+        for mode, goals in (('empty', EMPTY_TARGETS), ('empty', (218.5, 219.25)),
+                            ('empty', (218.75, 219.5)), ('table', None)):
+            first_ok = both_ok = 0
+            for raw, friction, tau_ms, phase in itertools.product(
+                    OBSERVED_RAW, (25, 45, 60), (20, 40, 80, 150), (0, 10)):
+                targets = goals or table_targets(raw)
+                case = [mode, raw, friction, tau_ms, phase, *targets]
+                out = subprocess.run([str(self.sequence), 'round-trip', *map(str, case)],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(out.returncode, 0, (case, out.stderr))
+                rows = [line.split() for line in out.stdout.splitlines()]
+                self.assertTrue(rows, case)
+                self.assertEqual(len(rows), 2 if rows[0][-1] == '1' else 1, case)
+                for i, row in enumerate(rows):
+                    if row == ['hold']:
+                        continue
+                    state, elapsed, first, last, driven, reversed_output, verified = row
+                    if verified == '1':
+                        self.assertEqual((state, driven, reversed_output), ('completed', '1', '0'))
+                        self.assertLess(int(elapsed), 1850 if mode == 'empty' else (1150, 650)[i])
+                        for angle in (float(first), float(last)):
+                            self.assertLessEqual(abs(angle-targets[i]), .4)
+                            if i:
+                                self.assertLessEqual(abs(angle-sensor_degrees(raw)), .5)
+                first_ok += len(rows) == 2
+                both_ok += len(rows) == 2 and rows[-1][-1] == '1'
+            self.assertTrue(0 < first_ok < 48, (mode, goals))
+            if mode == 'table':
+                self.assertEqual((first_ok, both_ok), (10, 0))
+            elif goals == EMPTY_TARGETS:
+                self.assertEqual((first_ok, both_ok), (18, 10))
+            else:
+                self.assertTrue(0 < both_ok < first_ok, goals)
 
     def test_optional_trace_matches_uninstrumented_sequence_and_ledc_writes(self):
         cases = ("up-short", "up-complete", "up-initial-drive", "down-complete", "near-window",
