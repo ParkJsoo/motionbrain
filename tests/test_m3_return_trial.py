@@ -123,6 +123,7 @@ class ReturnTrialTests(unittest.TestCase):
         self.assertFalse(result['cancelConfirmed'])
         self.assertFalse(result['trainingEligible'])
         self.assertIsNotNone(self.journal.reserve(self.req['commandId'])[1])
+        self.port.reserve_sample.assert_not_called()
         self.port.submit.assert_called_once_with(self.req)
         self.port.cancel.assert_called_once_with(self.req)
         self.assertEqual(self.journal.records()[:-1], self.rows)

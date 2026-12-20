@@ -561,7 +561,7 @@ class BoundedActionExecutor:
                 r = self.limits.validate(row["request"]["action"])
                 measurement = cid.startswith(M3_MEASUREMENT_PREFIXES)
                 if measurement:
-                    from learning.m3_trial import MeasurementLimits
+                    from learning.m3_trial import MeasurementLimits, RECOVERY_PURPOSE
                     if (type(self.limits) is not MeasurementLimits or lookup_worker is None
                             or recover_cancel_reads or getattr(self.port, 'required_profile', None) != m3_measurement_profile(cid)
                             or getattr(self.port, 'allow_rolled_history', False) is not True):
@@ -608,12 +608,16 @@ class BoundedActionExecutor:
                     lookup.check_ready(self.port.transport.bases['controller'])
                 fresh()
                 if measurement:
+                    self.limits.verify_dispatch_view(motion_feedback)
                     motion_feedback.verify_dispatch(r)
-                    if cid.startswith(M3_SAMPLE_PREFIX):
+                    if (cid.startswith(M3_SAMPLE_PREFIX)
+                            or row['request']['m3Review'].get('purpose') == RECOVERY_PURPOSE):
                         # An expired operator confirmation is a refusal before
                         # transmission. Once submit starts, preserve uncertainty.
                         if self.port.reserve_sample(copy.deepcopy(r)) is not True:
                             raise ValueError('m3_sample_confirmation_required')
+                        # 예약 중 영상 여유가 줄거나 카메라 오류가 도착할 수 있다.
+                        motion_feedback.verify_dispatch(r)
                     fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)

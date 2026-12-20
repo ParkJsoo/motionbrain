@@ -449,16 +449,24 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
             sample_idle_after=None):
     idle = None
+    pose_return = plan.get('returnCurrentView', False)
+    if type(pose_return) is not bool or (pose_return and (
+            sample_idle_after is None or 'sampleCurrentView' in plan or 'sampleRegistration' in plan)):
+        raise ValueError('invalid_m3_current_view')
     current_view = plan.get('sampleCurrentView', False)
     if type(current_view) is not bool or (current_view and (
             sample_idle_after is None or 'sampleRegistration' in plan)):
         raise ValueError('invalid_m3_current_view')
     if sample_idle_after is not None:
-        from learning.action_execution import M3_SAMPLE_PROFILE
-        from learning.m3_sample_vision import IdleReference
-        if measure_m3 is not True or plan.get('controllerProfile') != M3_SAMPLE_PROFILE:
+        from learning.action_execution import M3_SAMPLE_PROFILE, M3_RETURN_PROFILE
+        if pose_return:
+            from learning.m3_pose_return_vision import IdleReference
+        else:
+            from learning.m3_sample_vision import IdleReference
+        expected = M3_RETURN_PROFILE if pose_return else M3_SAMPLE_PROFILE
+        if measure_m3 is not True or plan.get('controllerProfile') != expected:
             raise ValueError('invalid_m3_observation_mode')
-        idle = IdleReference(session, plan['controllerBootId'], sample_idle_after, current_view=current_view)
+        idle = IdleReference(session, plan['controllerBootId'], sample_idle_after, current_view=pose_return or current_view)
     if measure_m3:
         from learning.action_execution import (M3_OUTPUT_PROFILE, M3_RETURN_PROFILE, M3_SAMPLE_PROFILE,
                                                 M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)
@@ -466,7 +474,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             from learning.m3_sample_vision import FixedAnchor, measure, check_motion
             prefix = M3_SAMPLE_PREFIX
         elif plan.get('controllerProfile') == M3_RETURN_PROFILE:
-            from learning.m3_return_vision import FixedAnchor, measure, check_motion
+            if pose_return:
+                from learning.m3_pose_return_vision import FixedAnchor, measure, check_motion
+            else:
+                from learning.m3_return_vision import FixedAnchor, measure, check_motion
             prefix = M3_RETURN_PREFIX
         elif plan.get('controllerProfile') == M3_OUTPUT_PROFILE:
             from learning.m3_visual_measurement import FixedAnchor, measure, check_motion
@@ -702,8 +713,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         vote.update(action='hold', reason='m3_tracking_failed', fault=True,
                                     trackingFailure=tracking_failure, evidenceOnly=True,
                                     controlEligible=False, trainingEligible=False)
-                        # The owner must see the fault before any further file I/O.
-                        publish(vote)
+                        # 상승은 첫 중단 쌍을 명령 해제까지 유지한다. 후속 원본은 계속 기록하고
+                        # 해제 뒤에는 정지 확인용 새 영상이 다시 전달된다.
+                        if not (pose_return and active and faulted):
+                            publish(vote)
                         log.write(json.dumps(vote, allow_nan=False)+'\n')
                         log.flush()
                         emitted += 1

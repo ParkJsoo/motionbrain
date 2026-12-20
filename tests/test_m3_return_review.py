@@ -17,9 +17,10 @@ def return_fixture():
     return cancelled_fixture([original], review, NEW, rise=False)
 
 
-def cancelled_fixture(prior, review, boot, *, rise):
-    request = trial_request(boot, returning=rise)
-    count = 13 if rise else 18
+def cancelled_fixture(prior, review, boot, *, rise, sampling=False, count=None):
+    request = trial_request(boot, returning=rise, sampling=sampling)
+    if count is None:
+        count = 13 if rise else 18
     cursor = 10 + count
     cid = request['commandId']
     record = dict(request, ordinal=1, state='cancelled', reason='cancelled', targetDegrees=0.,

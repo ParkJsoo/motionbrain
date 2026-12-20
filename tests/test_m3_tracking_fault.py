@@ -45,7 +45,12 @@ class TrackingFaultTests(unittest.TestCase):
             gripperUrl='http://unused', scene={}, external=dict(deviceUniqueId='id', viewConfigurationId=LEGACY_SIDE_VIEW))
 
     def collect(self, *, failure=None, anchor_box=(1645, 713, 1674, 746), powered=False):
-        if self.plan['controllerProfile'] == M3_RETURN_PROFILE:
+        if self.plan.get('returnCurrentView'):
+            from tests.test_m3_pose_return_vision import scene
+            from learning.m3_pose_return_vision import baseline as powered_baseline
+            side, near = scene()
+            hidden, _ = scene(dy=-3)
+        elif self.plan['controllerProfile'] == M3_RETURN_PROFILE:
             from learning import m3_return_vision
             from tests.test_m3_return_vision import scene
             side, near = scene()
@@ -58,6 +63,8 @@ class TrackingFaultTests(unittest.TestCase):
             hidden.paste((225, 225, 225), anchor_box)
             before = _read()
             reference = baseline([before]*3)
+        if not self.plan.get('returnCurrentView'):
+            powered_baseline = baseline
         camera = Mock(lock=nullcontext())
         camera.close.return_value = dict(status='partial', clockBridge=True)
         source = Mock(count=0, max_captures=100, _bindings={})
@@ -68,7 +75,7 @@ class TrackingFaultTests(unittest.TestCase):
             start = json.loads(self.box.value)['features'] if powered else before
             _send_context(self.active, dict(session='s', boot=NEW, commandId=self.req['commandId'],
                 supervisedMotor=3, after=time.monotonic()-.001,
-                reference=baseline([start]*4) if powered else reference, last=start,
+                reference=powered_baseline([start]*4) if powered else reference, last=start,
                 anchorFrameId='wrong' if failure == 'binding' else 'side'+str(1+offset)))
         def camera_check():
             if source.count == 1+offset:
@@ -114,6 +121,34 @@ class TrackingFaultTests(unittest.TestCase):
                     gripper_gate=self.gate, measure_m3=True,
                     sample_idle_after=time.monotonic() if powered else None)
         return list(map(json.loads, (self.root/'decisions.jsonl').read_text().splitlines()))
+
+    def test_current_return_binds_idle_camera_feedback_and_latches_rise(self):
+        from learning import m3_pose_return_vision as vision
+        from learning.m3_feedback import _vision
+
+        self.plan.update(controllerProfile=M3_RETURN_PROFILE, returnCurrentView=True)
+        self.req = trial_request(NEW, returning=True)
+        rows = self.collect(powered=True)
+        ref = vision.baseline([row['features'] for row in rows[:4]])
+        self.assertIs(_vision(self.req, ref), vision)
+        self.assertEqual(ref['idleReference']['firstFrameId'], 'side1')
+        self.assertEqual(rows[4]['trackingFailure']['frameId'], 'side9')
+        # 두 번째 활성 실패도 디스크에 보존하되 첫 중단 원본을 덮어쓰지 않는다.
+        self.assertEqual([p['frameId'] for p in rows[4:7]], ['side9', 'side10', 'side11'])
+        self.assertEqual([p['frameId'] for p in self.snapshots[4:7]], ['side9', 'side9', 'side11'])
+        self.assertIsNone(self.snapshots[6]['activeCommandId'])
+        for pair in rows[4:]:
+            self.assertEqual(pair['trackingFailure']['reason'], 'm3_return_rise_observed')
+            self.assertFalse(pair['trainingEligible'] or pair['controlEligible'])
+
+    def test_current_return_excludes_other_profiles_and_historical_registration(self):
+        for profile, boundary, extra in ((M3_OUTPUT_PROFILE, 1, {}), (M3_RETURN_PROFILE, None, {}),
+                (M3_RETURN_PROFILE, 1, dict(sampleRegistration={})),
+                (M3_RETURN_PROFILE, 1, dict(sampleCurrentView=True))):
+            plan = dict(self.plan, controllerProfile=profile, returnCurrentView=True, **extra)
+            with self.assertRaisesRegex(ValueError, 'invalid_m3_'):
+                capture(plan, self.root, 's', self.stop, self.box, active_mailbox=self.active,
+                        gripper_gate=self.gate, measure_m3=True, sample_idle_after=boundary)
 
     def test_rise_stops_and_cannot_be_cleared_by_later_still_pairs(self):
         self.plan['controllerProfile'] = M3_RETURN_PROFILE
@@ -208,6 +243,10 @@ class TrackingFaultTests(unittest.TestCase):
         self.assertIn('m3_anchor_registration',monitor.abort)
         self.assertEqual(monitor(self.req,10.2),'cancel')
         self.assertEqual(latest.call_count,3)
+        self.assertEqual(monitor.failure_pair, self.fault(3,10.2))
+        self.assertEqual(monitor.failure_received_at, 10.2)
+        self.assertEqual(monitor.last, current)
+        self.assertEqual(monitor.dispatch_pair, current)
         self.assertFalse(monitor.trace)
         monitor.close()
 

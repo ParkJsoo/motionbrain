@@ -73,12 +73,15 @@ def stable_samples(latest, session, boundary, count=4, *, clock=time.monotonic, 
     raise ValueError('m3_stable_samples_missing')
 
 
-def _vision(request):
+def _vision(request, reference):
     from learning.action_execution import M3_RETURN_PREFIX, M3_SAMPLE_PREFIX
     if request['commandId'].startswith(M3_SAMPLE_PREFIX):
         from learning import m3_sample_vision as vision
     elif request['commandId'].startswith(M3_RETURN_PREFIX):
-        from learning import m3_return_vision as vision
+        if reference.get('sideMode') == 'm3_pose_return_start':
+            from learning import m3_pose_return_vision as vision
+        else:
+            from learning import m3_return_vision as vision
     else:
         from learning import m3_visual_measurement as vision
     return vision
@@ -95,10 +98,11 @@ class MeasurementFeedback:
         self.anchor_id = self.anchor_x = None
         self.trace = []
         self.abort = None
+        self.dispatch_pair = self.failure_pair = self.failure_received_at = None
 
     def guard(self, request):
         require(self.request == request and self.last is None, 'm3_dispatch_changed')
-        vision = _vision(request)
+        vision = _vision(request, self.reference)
         self.gate.request_pause()
         until = self.clock()+.69
         while not self.gate.paused.is_set():
@@ -111,7 +115,7 @@ class MeasurementFeedback:
         validate_pair(pair, self.boundary, self.clock(), self.session, previous)
         vision.baseline([self.reference, previous['features'], pair['features']])
         vision.check_motion(self.reference, pair['features'], previous['features'])
-        self.last = pair
+        self.dispatch_pair = self.last = pair
         self.anchor_id, self.anchor_x = pair['frameId'], pair['features']['anchorX']
         self.deadline = earliest(pair)+.69
         self.verify_dispatch(request)
@@ -142,6 +146,8 @@ class MeasurementFeedback:
             require(self.ack == ack, 'm3_ack_changed')
             current = self.latest()
             if current and current.get('fault') and current.get('trackingFailure'):
+                # 취소에 앞서 추가 판독을 하지 않는다. 사후 심사에서 최초 실패의 시각과 명령을 대조한다.
+                self.failure_pair, self.failure_received_at = current, self.clock()
                 raise ValueError('m3_tracking_failed_' + current['trackingFailure']['reason'])
             require(current and not current.get('fault'), 'm3_camera_lost')
             if current['frameId'] != self.last['frameId']:
@@ -149,7 +155,7 @@ class MeasurementFeedback:
                 require(current['features']['anchorFrameId'] == self.anchor_id
                         and current['features']['anchorX'] == self.anchor_x, 'm3_anchor_reference_changed')
                 previous = self.trace[-1]['delta'] if self.trace else self.last['features']
-                delta = _vision(request).check_motion(self.reference, current['features'], previous)
+                delta = _vision(request, self.reference).check_motion(self.reference, current['features'], previous)
                 require(self.clock() < self.deadline, 'm3_feedback_gap')
                 self.trace.append(dict(acceptedAt=self.clock(), pair=current, delta=delta))
                 self.last = current

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from learning.action_execution import BoundedActionExecutor, M3_SAMPLE_PROFILE, canonical_request
 from learning.action_journal import digest
 from learning.m3_sample_vision import REGISTERED, START, baseline
-from learning.m3_trial import (MeasurementLimits, RETURN_PURPOSE, SAMPLE_PURPOSE,
+from learning.m3_trial import (MeasurementLimits, RESAMPLE_PURPOSE, RETURN_PURPOSE, SAMPLE_PURPOSE,
                                trial_request, verify_sample_entry, verify_sample_trial)
 from tests.test_m3_maintenance import NEW, OLD
 from tests.test_m3_return_review import cancelled_fixture, return_fixture
@@ -23,7 +23,7 @@ FRESH = 'c' * 32
 def review(rows, before, purpose, boot):
     def reading(start):
         data = fresh(boot, start)
-        if purpose == SAMPLE_PURPOSE:
+        if purpose in (SAMPLE_PURPOSE, RESAMPLE_PURPOSE):
             for key in ('initialCapability', 'capability'):
                 data[key]['profile'] = M3_SAMPLE_PROFILE
         return data
