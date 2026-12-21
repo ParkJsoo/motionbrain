@@ -48,6 +48,7 @@ def controller(p):
         model['responses'][label].update(delta=[0,0,0,0,delta], progressChannels=[4])
     for label, y in [(UP,-20),(DOWN,20)]:
         model['responses'][label].update(delta=[y/4,y,1,y/2,0], progressChannels=[1,3])
+    model['responses']['shoulder/down'].update(delta=[-2,12,0,.92,-.5], progressChannels=[1])
     policy = RegripPolicy(model, approach_evaluation='close_coordinates')
     policy.configure(p)
     return policy
@@ -240,7 +241,7 @@ class RegripTest(unittest.TestCase):
             self.publish(self.path[len(self.rows)])
 
     def propose(self,request):
-        self.assertIn(request['motor'],(1,2,3))
+        self.assertIn(request['motor'],(1,2,3,4) if self.menu.depth else (1,2,3))
 
     def confirm(self,cid,*,confirmed_request,dispatch_guard,motion_feedback,**kwargs):
         req = confirmed_request
@@ -251,6 +252,8 @@ class RegripTest(unittest.TestCase):
         start = self.frames[-1]['features']
         active = dict(label=label,startFeatures=start)
         self.assertEqual(motion_feedback(req,ack),'continue')
+        if req['motor']==4:
+            active = self.active_context
         index = len(self.rows)+1
         timer = label == OPEN and not self.early
         if timer:
@@ -292,8 +295,8 @@ class RegripTest(unittest.TestCase):
     def run_path(self,path,early=False):
         self.path,self.early = path,early
         control = VisualControl(lambda:self.frames[-1],.69,.69,clock=self.clock.monotonic)
-        return run_actions(control,self.menu,self,self.boot,lambda:(214.5,self.clock.now),self.p['maxActions'],
-                           self.rows.append,sleep=self.clock.sleep,on_off_pose=self.after,on_active=lambda *a:None)
+        return run_actions(control,self.menu,self,self.boot,lambda:(self.angles[len(self.rows)] if self.menu.depth else 214.5,self.clock.now),self.p['maxActions'],
+                           self.rows.append,sleep=self.clock.sleep,on_off_pose=self.after,on_active=self.active if self.menu.depth else lambda *a:None)
 
     def released_start(self):
         f = dict(unbalanced(), sx=36, sy=36, gap=142, ny=32, nx=-6.84, distalDepth=[58]*3,
@@ -441,6 +444,124 @@ class RegripTest(unittest.TestCase):
         del c['completedRelease']
         with self.assertRaises(ValueError):
             controller(dict(self.p,profiles=regrip_profiles(),maxActions=BUDGET))
+
+    def active(self, request, vote, at):
+        from learning.dual_view_capture import publish_active_context, _read_context
+        import multiprocessing
+        if request:
+            mailbox = multiprocessing.Array('c',8192)
+            publish_active_context(mailbox,'depth',self.boot,request,vote,at)
+            self.active_context = _read_context(mailbox,'depth',self.boot)['action']
+
+    def depth_start(self):
+        from learning.table_depth import depth_profile
+        from tools.run_dual_view_policy import live_catalog
+        ref = self.released_start()
+        f = dict(ref, sx=20, sy=15, ny=23, nx=-3.4, distalDepth=[36]*3,
+                 contourDistances=[37,43])
+        c = self.p['tableGrip']
+        c['alignmentPath'] = [dict(commandId='seq-v2-'+'2'*32,label=UP,start=ref,settled=f)]
+        b = dict(f, sx=22,sy=28,ny=22,nx=-4,distalDepth=[49]*3)
+        c['depthRoute'] = dict(releaseBoot='8'*32, releaseCursor=46, maintenanceSha256='9'*64,
+                               samples=[dict(source='sample',before=[f,f],after=[b,b])])
+        self.p['profiles']['shoulder/down'] = depth_profile()
+        self.p['maxActions'] = 9
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return f
+
+    def test_depth_shoulder_updates_target_and_reaches_close(self):
+        f = self.depth_start()
+        self.angles = [214.45,213.6,212.64,211.8,211.8]
+        a = dict(f,sx=21,sy=28,ny=22,nx=-3.6,distalDepth=[49]*3)
+        b = dict(a,sx=22,sy=40,ny=21,nx=-3.8,distalDepth=[61]*3)
+        goal = dict(opened(),sx=23,gap=142)
+        self.assertEqual(self.run_path([f,a,b,goal,held()]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down']*3+[CLOSE])
+        self.assertEqual([r['action']['request']['targetDegrees'] for r in self.rows],
+                         [213.625,212.75,211.875,0])
+        self.assertTrue(self.rows[-1]['commandId'].startswith(V2_RAMP_PREFIX))
+
+    def test_depth_compensates_then_returns_to_shoulder(self):
+        f = self.depth_start()
+        a = dict(f,sx=22,sy=28,ny=22,nx=-4.1,distalDepth=[49]*3)
+        b = dict(a,sx=12,sy=15,ny=17,nx=-3.6,distalDepth=[36]*3)
+        c = dict(b,sx=4,sy=3,ny=12,nx=-3.1,distalDepth=[24]*3)
+        d = dict(c,sx=18,sy=28,ny=21,nx=-1,distalDepth=[49]*3)
+        goal = dict(opened(),gap=142,nx=-2,ny=20)
+        self.angles = [214.45]+[213.6]*4+[212.65]*2
+        self.assertEqual(self.run_path([f,a,b,c,d,goal,held()]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],
+                         ['shoulder/down',UP,UP,DOWN,'shoulder/down',CLOSE])
+
+    def test_depth_preserves_observed_margin_loss_across_other_joints(self):
+        f = self.depth_start()
+        a = dict(f,sx=22,sy=28,ny=22,nx=-4.1,distalDepth=[49]*3,leftMargin=15)
+        b = dict(a,sx=12,sy=15,ny=17,nx=-3.6,distalDepth=[36]*3)
+        c = dict(b,sx=4,sy=3,ny=12,nx=-3.1,distalDepth=[24]*3)
+        d = dict(c,sx=18,sy=28,ny=21,nx=-1,distalDepth=[49]*3)
+        self.angles = [214.45]+[213.6]*4
+        self.assertEqual(self.run_path([f,a,b,c,d]),'depth_clearance_exhausted')
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',UP,UP,DOWN])
+
+    def test_depth_never_starts_a_second_withdrawal(self):
+        f = self.depth_start()
+        a = dict(f,sx=22,sy=28,ny=22,nx=-4.1,distalDepth=[49]*3)
+        b = dict(a,sx=12,sy=15,ny=17,nx=-1.5,distalDepth=[36]*3)
+        c = dict(b,sx=14,sy=28,ny=17,nx=-4.2,distalDepth=[49]*3)
+        self.angles = [214.45,213.6,213.6,212.65]
+        self.run_path([f,a,b,c])
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',UP,'shoulder/down'])
+        self.assertFalse({UP,DOWN}.intersection(self.labels))
+
+    def test_depth_restart_requires_intact_maintenance_and_empty_new_boot(self):
+        from learning.table_depth import restart
+        rows = [dict(commandId='old')]
+        proof = dict(commandCount=1,snapshotSha256=digest(rows),executionAuthorized=False,
+                     motorDisconnected=True,devicesConnected=True)
+        route = dict(maintenanceSha256=digest(proof),releaseBoot='old',releaseCursor=35)
+        records = [('new',digest(proof),json.dumps(proof))]
+        self.assertEqual(restart(route,rows,records,'new',5),('old',35))
+        for args in (([],records,'new',5),(rows,records,'new',6),(rows,records,'other',5),
+                     (rows,[],'new',5),(rows,[('new',digest(proof),'{}')],'new',5)):
+            with self.assertRaises(ValueError):
+                restart(route,*args)
+
+    def test_depth_stalled_angle_blocks_another_step(self):
+        f = self.depth_start()
+        self.angles = [214.45,214.36]
+        after = dict(f,sy=28,ny=22,nx=-3.6,distalDepth=[49]*3)
+        self.assertEqual(self.run_path([f,after]),'shoulder_progress_unverified')
+        self.assertEqual(len(self.rows),1)
+
+    def test_depth_checks_scene_boot_budget_and_angle(self):
+        f = self.depth_start()
+        self.assertEqual(self.menu.menu(None,213),[])
+        self.assertNotIn(CLOSE,self.menu.menu(None,214.45))
+        vote = self.policy.decide(f, eligible=self.menu.menu(None,214.45))
+        self.assertEqual(vote['action'],'shoulder/down')
+        self.assertIsNone(self.menu.transition(None,[vote,vote]))
+        for change in (dict(nearBox=[102,90,44,70]),dict(sx=14),dict(nx=-.2)):
+            changed = dict(vote,features=dict(f,**change))
+            self.assertEqual(self.menu.transition(None,[changed,changed]),'depth_start_changed')
+        self.assertEqual(self.policy.decide(f,eligible=[CLOSE])['action'],'hold')
+        for change in (dict(maxActions=10),dict(controllerBootId='8'*32)):
+            with self.assertRaises(ValueError):
+                controller(dict(self.p,**change))
+        self.p['profiles']['shoulder/down']['command']['percent']=80
+        with self.assertRaises(ValueError):
+            controller(self.p)
+
+    def test_depth_during_requires_active_limits_and_same_direction(self):
+        f = self.depth_start()
+        active = dict(label='shoulder/down',startFeatures=f)
+        self.assertNotIn('motionDecision',self.policy.decide(f,active_action=active))
+        active.update(descentLimits=self.menu.descent_limits)
+        self.assertEqual(self.policy.decide(f,active_action=active)['motionDecision'],'continue')
+        for change in (dict(sy=11),dict(bothVisible=False),dict(leftMargin=4),dict(distalDepth=None)):
+            self.assertNotIn('motionDecision',self.policy.decide(dict(f,**change),active_action=active))
+        for change in (dict(sy=20),dict(nx=-4.4)):
+            self.assertEqual(self.policy.decide(dict(f,**change),active_action=active)['motionDecision'],'planned_stop')
 
     def test_released_start_only_withdraws_then_reenters_and_closes_once(self):
         f = self.released_start()

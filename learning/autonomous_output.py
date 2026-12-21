@@ -34,6 +34,8 @@ def output_check(command, default_speed, sequence):
 class LiveApproachCatalog(Catalog):
     """모델의 표는 유지하고 등록 명령의 출력 조건을 계획 검사와 제출 양쪽에서 확인한다."""
 
+    servo_min = SERVO_MIN
+
     def __init__(self, profiles):
         super().__init__(profiles)
         self.sequence_mode = False
@@ -75,7 +77,7 @@ class LiveApproachCatalog(Catalog):
                 or not finite(limit) or limit != 1. or 'nextTargetDegrees' in timing
                 or self.default_speed != 204 or 'shoulder/down' not in self.profiles
                 or self.profiles['shoulder/down'][0] != dict(kind='shoulder', motor=4, pwm=0,
-                        percent=75, targetDegrees=SERVO_MIN, durationMs=1500)):
+                        percent=75, targetDegrees=self.servo_min, durationMs=1500)):
             raise PoseRejected('visual_descent_profile_mismatch')
         return True
 
@@ -93,7 +95,7 @@ class LiveApproachCatalog(Catalog):
         if label == 'shoulder/down' and self._visual_descent():
             template = super()._command_at(label, angle)
             # 한 번만 양자화한다. 이후 자세 확인에서는 등록된 목표를 그대로 대조한다.
-            target = min(SERVO_MAX, max(SERVO_MIN, round((angle-.8)*8)/8))
+            target = min(SERVO_MAX, max(self.servo_min, round((angle-.8)*8)/8))
             command = dict(template, targetDegrees=target)
         elif ('nextTargetDegrees' in timing and finite(angle)
                 and angle <= timing['nextTargetDegrees'] + timing['maxStartDeltaDeg']):
@@ -134,7 +136,7 @@ class LiveApproachCatalog(Catalog):
             command = canonical_request(request)
             target = command['targetDegrees']
             if (not command['commandId'].startswith(SERVO_PREFIX)
-                    or not SERVO_MIN <= target <= SERVO_MAX or (target*8) % 1
+                    or not self.servo_min <= target <= SERVO_MAX or (target*8) % 1
                     or command != dict(self.profiles['shoulder/down'][0], targetDegrees=target,
                                        bootId=command['bootId'], commandId=command['commandId'])):
                 raise PoseRejected('visual_descent_command_mismatch')

@@ -28,6 +28,12 @@ def regrip_profiles(*, released=False):
 def regrip_contract(plan):
     c = plan['tableGrip']
     released = 'completedRelease' in c
+    depth = 'depthRoute' in c
+    profiles = regrip_profiles(released=released)
+    if depth:
+        from learning.table_depth import depth_profile, check_route
+        check_route(c, plan['controllerBootId'])
+        profiles['shoulder/down'] = depth_profile()
     if released:
         event = c['completedRelease']
         if (not isinstance(event, dict) or set(event) != {'commandId', 'start', 'settled'}
@@ -44,8 +50,8 @@ def regrip_contract(plan):
             raise ValueError('invalid_interrupted_release')
     if (c['action'] != REGRIP or c.get('tableSupported') is not True or 'jointTiming' in plan
             or plan.get('controllerProfile') != SEQUENCE_V2 or 'responsePolicy' not in plan
-            or plan.get('profiles') != regrip_profiles(released=released) or c.get('release') != grip_profile(OPEN)
-            or type(plan.get('maxActions')) is not int or plan['maxActions'] != BUDGET-int(released)
+            or plan.get('profiles') != profiles or c.get('release') != grip_profile(OPEN)
+            or type(plan.get('maxActions')) is not int or plan['maxActions'] != (9 if depth else BUDGET-int(released))
             or not finite(c.get('shoulderDeg')) or not 0 < c['shoulderDeg'] < 360
             or not str(c.get('closeId')).startswith(V2_CLOSE_IDS)
             or not re.fullmatch(r'seq-v2-[0-9a-f]{32}', c['closeId'])
@@ -67,6 +73,12 @@ class RegripCatalog(TableGripCatalog):
         regrip_contract(plan)
         super().__init__(plan)
         self.boot = plan['controllerBootId']
+        self.depth = self.contract.get('depthRoute')
+        if self.depth:
+            from learning.table_depth import FLOOR, SHOULDER
+            from learning.joint_timing import descent_timing
+            self.servo_min = FLOOR
+            self.timings = {SHOULDER: descent_timing()}
         self.released = self.contract.get('completedRelease')
         self.budget = plan['maxActions']
         self.path = self.contract.get('alignmentPath')
@@ -75,6 +87,9 @@ class RegripCatalog(TableGripCatalog):
             from learning.dual_view_capture import load_policy
             self.route = policy or load_policy(plan)
             self.history = checked_history(self.path, self.route.elbow_slope)
+
+            if self.depth:
+                self.descent_limits = self.route.descent_limits
 
     def check_parent(self, journal, boot, cursor):
         # check_entry가 검증한 정비 직전의 닫기·열기 취소와 정비 후 출력을 분리한다.
@@ -88,10 +103,16 @@ class RegripCatalog(TableGripCatalog):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
                 'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
-                (count+1,)
+                (count+1+int(bool(self.depth)),)
             ).fetchall()
         if digest(rows) != c['historySha256']:
             raise ValueError('unverified_regrip_history')
+        if boot != self.boot:
+            raise ValueError('unverified_regrip_boot')
+        if self.depth:
+            from learning.table_depth import restart
+            boot, cursor = restart(self.depth, rows, records, boot, cursor)
+            records = records[1:]
         if self.path:
             rows, cursor = check_outputs(self.path, rows, regrip_profiles(released=True), boot, cursor)
         if self.released:
@@ -105,7 +126,7 @@ class RegripCatalog(TableGripCatalog):
                     or action['outputSequenceBounds']['last'] != cursor):
                 raise ValueError('unverified_release_output')
             rows = rows[:-1]
-        if (not self.released and cursor != 5 or boot != self.boot or len(rows) < count
+        if (not self.released and cursor != 5 or len(rows) < count
                 or any(row['phase'] != 'known_terminal' for row in rows[-count:])
                 or len(records) != count+1
                 or records[0][:2] != (boot, c['maintenanceSha256']) or records[count][0] != c['priorBoot']):
@@ -132,6 +153,9 @@ class RegripCatalog(TableGripCatalog):
                 raise ValueError('unverified_interrupted_release')
 
     def menu(self, previous, angle):
+        if self.depth:
+            from learning.table_depth import depth_menu
+            return depth_menu(self, previous, angle)
         if not self.eligible_at(angle):
             return []
         if self.path is not None:
@@ -153,8 +177,11 @@ class RegripCatalog(TableGripCatalog):
         return ([UP] if counts[UP] < 2 and not counts[DOWN] else []) + (
             [DOWN] if counts[DOWN] < 2 else []) + [CLOSE]
 
-    def transition(self, prior, pairs):
+    def transition(self, prior, pairs, *, eligible=None):
         """선택과 전송 직전 모두 같은 OFF 이후 진전과 정지 장면을 다시 확인한다."""
+        if self.depth:
+            from learning.table_depth import transition
+            return transition(self, prior, pairs, eligible)
         if self.path is not None and (not prior or prior['label'] != CLOSE):
             for p in pairs:
                 f = p['features']
@@ -250,6 +277,9 @@ class RegripPolicy(TableGripPolicy):
                 raise ValueError('invalid_elbow_response')
             self.elbow_slope = float(d[0]/d[1])
             self.history = checked_history(c['alignmentPath'], self.elbow_slope)
+        if 'depthRoute' in c:
+            from learning.table_depth import configure
+            configure(self, c['depthRoute'])
         self.partial = c.get('interruptedRelease', {}).get('lastFeatures')
         if self.partial is not None and not self._partial_scene(self.partial):
             raise ValueError('partial_release_reference_unverified')
@@ -287,6 +317,10 @@ class RegripPolicy(TableGripPolicy):
 
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False,
                alignment_history=None):
+        if 'depthRoute' in self.contract and close_receipt is None and not compare_goal_set:
+            from learning.table_depth import choose
+            if not active_action or active_action['label'] != CLOSE:
+                return choose(self, f, eligible, active_action, alignment_history)
         opening = active_action is not None and active_action['label'] == OPEN
         partial_start = (self.partial is not None and OPEN in self.labels and active_action is None
                          and eligible == [OPEN] and close_receipt is None)

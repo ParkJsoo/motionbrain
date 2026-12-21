@@ -32,7 +32,7 @@ def route_scene(anchor, ref, f):
 
 def path_history(contract, clear):
     path = contract['alignmentPath']
-    if not isinstance(path, list) or len(path) > 4 or 'completedRelease' not in contract:
+    if not isinstance(path, list) or len(path) > (8 if 'depthRoute' in contract else 4) or 'completedRelease' not in contract:
         raise ValueError('invalid_alignment_path')
     ref = last = contract['completedRelease']['settled']
     for item in path:
@@ -158,4 +158,4 @@ def measured_slopes(history, f, slope):
 
 def motion_samples(history):
     # 정지 판단에 필요한 좌표만 별도 관측 프로세스에 전달한다.
-    return [(label, {k: f[k] for k in ('sideBox', 'sx', 'sy', 'distalDepth')}) for label, f in history]
+    return [(label, {k: f[k] for k in ('sideBox', 'sx', 'sy', 'nx', 'distalDepth')}) for label, f in history]

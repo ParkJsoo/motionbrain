@@ -49,6 +49,12 @@ def servo_profiles():
     return profiles
 
 
+def descent_timing():
+    return dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
+                maxStartDeltaDeg=1., quietReviewMs=500,
+                stopReserveMs=STOP_RESERVE_MS, visualServo=True)
+
+
 def check_joint_timing(plan, profiles):
     """기존 계획의 시간을 조용히 바꾸지 않는다. 선택한 버전과 명시된 명령을 대조한다."""
     if 'jointTiming' not in plan:
@@ -65,9 +71,7 @@ def check_joint_timing(plan, profiles):
             timings[k]['visualBrake'] = True
         timings['elbow/down']['nearReviewMs'] = ONSET_MS['elbow/down']
         timings['wrist/up'].update(clearanceReviewMs=ONSET_MS['wrist/up'], alignmentEdgeReviewMs=500)
-        timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
-                                        maxStartDeltaDeg=1., quietReviewMs=500,
-                                        stopReserveMs=STOP_RESERVE_MS, visualServo=True)
+        timings['shoulder/down'] = descent_timing()
         return timings
     centered = plan['jointTiming'] == CENTER_PROFILE
     depth = plan['jointTiming'] == DEPTH_PROFILE or centered

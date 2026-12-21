@@ -621,7 +621,7 @@ class _VisualStep:
         if getattr(self.catalog, 'regrip', False) is True:
             if pairs[1]['action'] != 'hold' and pairs[1]['action'] not in self.menu:
                 return 'grip_context_changed'
-            return self.catalog.transition(prior, pairs)
+            return self.catalog.transition(prior, pairs, eligible=self.menu)
         if prior:
             if pairs[1]['unsafeMotionCommandId'] == prior['commandId']:
                 return 'unsafe_motion_before_off'

@@ -27,7 +27,7 @@ def grip_contract(plan):
     if label == REGRIP:
         from learning.table_regrip import regrip_contract
         return regrip_contract(plan)
-    if (plan.get('controllerProfile') != SEQUENCE_V2 or 'jointTiming' in plan
+    if ('depthRoute' in c or plan.get('controllerProfile') != SEQUENCE_V2 or 'jointTiming' in plan
             or 'responsePolicy' not in plan or c.get('tableSupported') is not True
             or type(plan.get('maxActions')) is not int or plan['maxActions'] != 1
             or plan.get('profiles') != {label: grip_profile(label)}
@@ -53,7 +53,7 @@ class TableGripCatalog(LiveApproachCatalog):
 
     def _command_at(self, label, angle):
         cmd = super()._command_at(label, angle)
-        if abs(self.contract['shoulderDeg']-angle) > .4:
+        if 'depthRoute' not in self.contract and abs(self.contract['shoulderDeg']-angle) > .4:
             raise PoseRejected('table_shoulder_pose_changed')
         return cmd
 
@@ -63,6 +63,8 @@ class TableGripCatalog(LiveApproachCatalog):
         return super().command_id(label, nonce)
 
     def validate(self, request):
+        if request.get('motor') == 4 and getattr(self, 'depth', None):
+            return super().validate(request)
         r = Catalog.validate(self, request)
         if (not self.sequence_v2 or self.sequence_mode or not r['commandId'].startswith(V2_PREFIX)
                 or (r['motor'] == 1 and r['pwm'] < 0) != r['commandId'].startswith(self.close_prefix)

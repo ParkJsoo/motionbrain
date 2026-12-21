@@ -43,7 +43,8 @@ def live_catalog(plan, profiles, *, policy=None):
             catalog = TableGripCatalog(plan)
     else:
         catalog = LiveApproachCatalog(profiles)
-    catalog.timings = check_joint_timing(plan, profiles)
+    if not getattr(catalog, 'depth', None):
+        catalog.timings = check_joint_timing(plan, profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
         raise ValueError('unsupported_controller_profile')
@@ -447,6 +448,8 @@ def main(argv=None):
             if grip and catalog.regrip and capability.get('graspRamp') != 'c105e002':
                 raise ValueError('grasp_ramp_unavailable')
             if isinstance(catalog, LiveApproachCatalog) and catalog.default_speed is not None:
+                if getattr(catalog, 'depth', None) and capability.get('depthDescentMinEighths') != 1684:
+                    raise ValueError('extended_depth_grid_unavailable')
                 if (catalog.timings.get('shoulder/down', {}).get('visualServo')
                         and capability.get('depthDescentGrid') != 'd3e970a1'):
                     raise ValueError('depth_descent_grid_unavailable')
