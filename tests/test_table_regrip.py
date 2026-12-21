@@ -1,0 +1,236 @@
+"""실제 V2 영상 선택·정지 경로, 가상 시계와 모의 드라이버 기록."""
+import json
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from learning.action_execution import V2_CLOSE_PREFIX, V2_RAMP_PREFIX
+from learning.action_journal import digest
+from learning.dual_view_capture import effective_vote, response_vote, verified_close_receipt
+from learning.dual_view_policy import VisualControl, run_actions
+from learning.table_grip import REGRIP, OPEN, CLOSE, stable
+from learning.table_regrip import BUDGET, UP, DOWN, RegripPolicy, regrip_profiles
+from tests.test_action_execution import FakeClock
+from tests.test_dual_view_policy import pair
+from tests.test_relative_response_policy import artifact
+from tests.test_table_grip import opened, held, plan, menu
+
+
+def unbalanced():
+    return dict(opened(), sx=26, nx=-7.3, leftMargin=25, rightMargin=41, contourDistances=[28,41])
+
+
+def partial():
+    return dict(held(), sx=-14, sy=99, nx=-7.1, ny=-20, gap=71, distalDepth=[117]*3,
+                leftMargin=-11, rightMargin=7, contourDistances=[2,12], sideOverlapDepth=[117]*3)
+
+
+def regrip():
+    p = plan()
+    c = dict(p['tableGrip'], action=REGRIP, priorBoot='7'*32, closeId=V2_CLOSE_PREFIX+'1'*24,
+             historySha256='2'*64, maintenanceSha256='3'*64, openReference=unbalanced(),
+             closedReference=partial(), brakeReference=dict(partial(),gap=91,contourDistances=[4,23]))
+    return dict(p, tableGrip=c, profiles=regrip_profiles(), maxActions=BUDGET)
+
+
+def controller(p):
+    model = artifact()
+    model['centeringBandPx'] = 5.71
+    model['closeGoals'] = [dict(point=[.4,.3,-.05,.14], source='open', profile='observed_deep')]
+    model['heldGoals'] = [dict(point=[0,.44,0,0], source='held', gap=60)]
+    for label, delta in [(CLOSE, -74), (OPEN, 74)]:
+        model['responses'][label].update(delta=[0,0,0,0,delta], progressChannels=[4])
+    for label, y in [(UP,-20),(DOWN,20)]:
+        model['responses'][label].update(delta=[0,y,1,y/2,0], progressChannels=[1,3])
+    policy = RegripPolicy(model, approach_evaluation='close_coordinates')
+    policy.configure(p)
+    return policy
+
+
+class RegripTest(unittest.TestCase):
+    def setUp(self):
+        self.p = regrip()
+        self.boot = self.p['controllerBootId']
+        self.policy = controller(self.p)
+        self.menu = menu(self.p)
+        self.clock = FakeClock()
+        self.frames, self.rows, self.events, self.dissent = [], [], {}, {}
+        self.cursor = 5
+
+    def test_reject_other_profiles_and_old_close_id(self):
+        self.assertEqual(self.menu.menu(None, 214.5), [OPEN])
+        self.assertFalse(self.menu.menu(None, 215.1))
+        for change in (dict(maxActions=7), dict(profiles={**self.p['profiles'],'base/left':{}}),
+                       dict(controllerBootId='7'*32)):
+            with self.assertRaises(ValueError):
+                menu(dict(self.p, **change))
+        with self.assertRaises(ValueError):
+            self.menu.request(CLOSE,214.5,self.boot,V2_CLOSE_PREFIX+'2'*24)
+        self.assertEqual(self.menu.command_id(CLOSE,'2'*32),V2_RAMP_PREFIX+'2'*24)
+
+    def test_alignment_and_braking_derived_from_settled_response(self):
+        self.assertEqual(self.policy.decide(partial(),eligible=[OPEN])['action'],OPEN)
+        self.assertEqual(self.policy.decide(unbalanced(),eligible=[OPEN])['action'],'hold')
+        self.assertEqual(self.policy.decide(unbalanced(),eligible=[CLOSE])['action'],'hold')
+        self.assertEqual(self.policy.decide(unbalanced(),eligible=[UP,DOWN,CLOSE])['action'],UP)
+        self.assertEqual(self.policy.decide(dict(opened(),contourDistances=[12,34]),eligible=[CLOSE])['action'],'hold')
+        active = dict(label=CLOSE,startFeatures=opened())
+        vote = self.policy.decide(dict(opened(),gap=80,contourDistances=[9,11]),active_action=active)
+        self.assertEqual(vote['motionDecision'],'planned_stop')
+        vote = self.policy.decide(dict(opened(),gap=84),active_action=active)
+        self.assertNotIn('motionDecision',vote)
+        self.assertFalse(self.policy._held(partial()))
+
+    def test_inflight_pair_remains_motion_evidence_when_off_arrives(self):
+        cid = V2_RAMP_PREFIX+'f'*24
+        active = dict(commandId=cid,after=1.,action=dict(label=CLOSE,startFeatures=opened()))
+        close = dict(receipt=dict(commandId=cid),after=2.)
+        with patch.object(self.policy,'observe',side_effect=[held(),opened()]):
+            for reversed_motion in (False,True):
+                v = response_vote(self.policy,None,None,1.9,active,close)
+                self.assertIsNone(v['closeCommandId'])
+                frame = dict(pair(v['action'],2.,1),**v,decidedAt=2.)
+                effective_vote(frame,{},.69,.69,stops=self.events,sequence_v2=True)
+                self.assertEqual(frame['unsafeMotionCommandId'],cid if reversed_motion else None)
+        self.assertEqual(response_vote(self.policy,None,None,1.9,None,close)['reason'],'await_post_close_pair')
+
+    def test_release_overlap_and_reentry_window(self):
+        a,b = [dict(partial(),sideOverlapDepth=[x]*3) for x in (115,119)]
+        votes = [self.policy.decide(f,eligible=[OPEN]) for f in (a,b)]
+        self.assertEqual([v['action'] for v in votes],[OPEN,OPEN])
+        self.assertFalse(stable(a,b,votes[0]['reason']))
+        start = dict(unbalanced(),sx=6,sy=28,ny=8,nx=-5.2,distalDepth=[48]*3)
+        for f in (dict(start,sx=-20),dict(start,nx=-6.2)):
+            self.assertEqual(self.policy.decide(f,eligible=[DOWN,CLOSE])['action'],'hold')
+            vote = self.policy.decide(f,active_action=dict(label=DOWN,startFeatures=start))
+            self.assertEqual(vote['reason'],'adjustment_motion_unverified')
+
+    def test_restart_binds_close_and_maintenance(self):
+        history = self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
+        self.run_path([partial(),opened(),held()])
+        row = self.rows[-1]
+        bind = self.p['tableGrip']
+        bind.update(closeId=row['commandId'],priorBoot=self.boot)
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = [dict(phase='known_terminal',result=row)]
+        bind['historySha256'] = digest(journal.records())
+        proof = dict(commandCount=1,snapshotSha256=bind['historySha256'],executionAuthorized=False)
+        bind['maintenanceSha256'] = digest(proof)
+        new = '6'*32
+        records = [(new,digest(proof),json.dumps(proof)),(self.boot,'','')]
+        journal.connection.execute.return_value.fetchall.return_value = records
+        catalog = menu(dict(self.p,controllerBootId=new))
+        catalog.check_parent(journal,new,5)
+        history.return_value = [dict(commandCount=1)]
+        with self.assertRaisesRegex(ValueError, 'manual_output_after_close'):
+            catalog.check_parent(journal,new,5)
+        history.return_value = []
+        for boot,cursor in [(self.boot,5),(new,6)]:
+            with self.assertRaises(ValueError):
+                catalog.check_parent(journal,boot,cursor)
+        records[-1] = ('5'*32,'','')
+        with self.assertRaises(ValueError):
+            catalog.check_parent(journal,new,5)
+        records[-1] = (self.boot,'','')
+        journal.records.return_value.append(dict(phase='not_sent'))
+        with self.assertRaises(ValueError):
+            catalog.check_parent(journal,new,5)
+
+    def publish(self,f,active=None,cid=None,ack=None):
+        self.clock.sleep(.1)
+        receipt = None
+        if self.rows and self.rows[-1]['actionLabel'] == CLOSE:
+            receipt = verified_close_receipt(self.boot,self.rows[-1])
+        vote = self.policy.decide(f,eligible=self.labels,active_action=active,close_receipt=receipt)
+        frame = dict(pair(vote['action'],self.clock.now,len(self.frames)),**vote,
+                     activeCommandId=cid,activeAcknowledgedAt=ack,decidedAt=self.clock.now,
+                     closeCommandId=receipt and receipt['commandId'],candidateVerifiedOffAt=self.boundary)
+        effective_vote(frame,self.dissent,.69,.69,stops=self.events,sequence_v2=True)
+        if self.frames:
+            frame['previousPair'] = self.frames[-1]
+        self.frames.append(frame)
+
+    def after(self,labels,boundary):
+        self.labels,self.boundary = labels,boundary
+        for _ in range(2):
+            self.publish(self.path[len(self.rows)])
+
+    def propose(self,request):
+        self.assertIn(request['motor'],(1,2,3))
+
+    def confirm(self,cid,*,confirmed_request,dispatch_guard,motion_feedback,**kwargs):
+        req = confirmed_request
+        dispatch_guard(req)
+        self.clock.sleep(.03)
+        ack = self.clock.now
+        label = self.frames[-1]['action']
+        start = self.frames[-1]['features']
+        active = dict(label=label,startFeatures=start)
+        self.assertEqual(motion_feedback(req,ack),'continue')
+        index = len(self.rows)+1
+        timer = label == OPEN and not self.early
+        if timer:
+            for i in range(13):
+                self.publish(dict(start,gap=71+i*4), active, cid, ack)
+                self.assertEqual(motion_feedback(req,ack),'continue')
+            self.clock.sleep(.1)
+        else:
+            target = opened() if label == OPEN else self.path[index]
+            if label == UP and start == target:
+                # 이격 중 제동했으나 정지 후 원위치로 돌아온 경우
+                target = dict(start, sx=16, sy=40, ny=14, nx=-6.2, distalDepth=[62]*3)
+            self.publish(target,active,cid,ack)
+            self.assertEqual(motion_feedback(req,ack),'planned_stop')
+        start_ms = 2000*index
+        elapsed = 1397 if timer else 100
+        rec = {k:v for k,v in req.items() if k != 'pwm'}
+        rec.update(ordinal=index, requestedPwm=req['pwm'], startedAtMs=start_ms, endedAtMs=start_ms+elapsed,
+                   elapsedMs=elapsed, overrunMs=0, state='completed', targetReached=False, outputOff=True,
+                   reason='duration_elapsed' if timer else 'planned_stop')
+        speeds = list(range(10,151,10))+[153] if timer else [10 if req['pwm']>0 else -10]
+        writes = [dict(atMs=start_ms+(i+1)*50,motor=req['motor'],pwm=speed,reason='driver_write')
+                  for i,speed in enumerate(speeds)]
+        writes.extend(dict(atMs=start_ms+elapsed,motor=i,pwm=0,reason='forced_off')
+                      for i in ([1] if timer else [])+[1,2,3,4,5])
+        for w in writes:
+            self.cursor += 1
+            w.update(sequence=self.cursor,actionOrdinal=index)
+        action = dict(request=req,record=rec,outputLog=dict(entries=writes,dropped=0,bootId=self.boot,
+                      evidence='driver_write'),startHostBounds=dict(clockId='clock',latest=ack),
+                      outputOffHostBounds=dict(clockId='clock',latest=self.clock.now),
+                      outputSequenceBounds=dict(first=writes[0]['sequence'],last=self.cursor))
+        result = dict(commandId=cid,executionState='known_terminal',action=action)
+        if not timer:
+            result.update(plannedStopAttempted=True,plannedStopConfirmed=True)
+        return result
+
+    def run_path(self,path,early=False):
+        self.path,self.early = path,early
+        control = VisualControl(lambda:self.frames[-1],.69,.69,clock=self.clock.monotonic)
+        return run_actions(control,self.menu,self,self.boot,lambda:(214.5,self.clock.now),BUDGET,
+                           self.rows.append,sleep=self.clock.sleep,on_off_pose=self.after,on_active=lambda *a:None)
+
+    def test_open_adjust_reenter_close_then_only_observe(self):
+        first = dict(unbalanced(),sx=16,sy=40,ny=14,nx=-6.2,distalDepth=[62]*3)
+        second = dict(first,sx=6,sy=28,ny=8,nx=-5.2,distalDepth=[48]*3)
+        self.assertEqual(self.run_path([partial(),unbalanced(),first,second,opened(),held()]),'grasp_candidate')
+        self.assertEqual([a['actionLabel'] for a in self.rows],[OPEN,UP,UP,DOWN,CLOSE])
+        self.assertEqual(self.rows[1]['clearanceReviewMs'],500)
+
+    def test_wrist_review_outside_edge_and_no_progress_stops(self):
+        start = dict(unbalanced(),nx=-7.9)
+        self.assertEqual(self.run_path([partial(),start,start]),'adjustment_progress_unverified')
+        self.assertEqual(self.rows[1]['clearanceReviewMs'],680)
+        self.assertEqual(len(self.rows),2)
+
+    def test_open_stop_does_not_permit_reclose(self):
+        self.assertEqual(self.run_path([partial(),opened()],early=True),'table_released_close_locked')
+        self.assertEqual(len(self.rows),1)
+
+    def test_unchanged_after_open_never_retries(self):
+        self.assertEqual(self.run_path([partial(),partial()]),'release_unverified')
+        self.assertEqual(len(self.rows),1)
+
+    def test_partial_closure_is_not_a_grasp(self):
+        self.assertEqual(self.run_path([partial(),opened(),partial()]),'grasp_unverified')
+        self.assertEqual(len(self.rows),2)

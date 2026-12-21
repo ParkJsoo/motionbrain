@@ -15,7 +15,7 @@ from PIL import Image
 from learning.action_recorder import ActionRecorder
 from learning.artifacts import ArtifactStore, _decode_json
 from learning.dual_view_policy import ACTIONS, DualViewPolicy, thumbnail, usable
-from learning.action_execution import SEQUENCE_V2, canonical_request, checked_record, finite
+from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, canonical_request, checked_record, finite
 from learning.grasp_observation import GripperObservationSource
 from learning.gripper_uart import GripperUart
 from learning.lossless_frame import decode
@@ -143,8 +143,11 @@ def load_policy(plan):
                 raise ValueError('sequence_v2_approach_only')
             policy_type = SequenceApproachPolicy
             if 'tableGrip' in plan:
-                from learning.table_grip import TableGripPolicy
+                from learning.table_grip import REGRIP, TableGripPolicy
                 policy_type = TableGripPolicy
+                if plan['tableGrip']['action'] == REGRIP:
+                    from learning.table_regrip import RegripPolicy
+                    policy_type = RegripPolicy
             if timings.get('shoulder/down', {}).get('visualServo'):
                 from learning.visual_servo import VisualServo
                 policy_type = VisualServo
@@ -377,6 +380,12 @@ def verified_close_receipt(boot, result):
 
 def response_vote(policy, side, near, earliest, active, close, *, measure=False, candidates=None,
                   require_candidates=False):
+    # 구동 중 요청한 마지막 쌍은 늦게 도착해도 같은 닫기의 동작 감시에만 쓴다.
+    # OFF 이후 판정은 active가 없는 별도의 새 영상으로 시작한다.
+    if (active and close and active['commandId'].startswith(V2_CLOSE_IDS)
+            and active['commandId'] == close['receipt']['commandId']
+            and active.get('action', {}).get('label') == 'gripper/close'):
+        close = None
     close_ready = close is not None and earliest > close['after']
     active_ready = active is not None and earliest > active['after']
     supervised = active is not None and 'supervisedMotor' in active
@@ -827,7 +836,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     if sequence_v2:
                         previous_pair.update(features=vote.get('features'), reason=vote.get('reason'),
                                              profile=vote.get('profile'))
-                    for key in ('nearObservationMode', 'sideObservationMode'):
+                    for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
                         if key in vote:
                             previous_pair[key] = vote[key]
                 if candidate_mailbox is not None:

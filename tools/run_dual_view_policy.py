@@ -33,10 +33,14 @@ from learning.supervised_transport import SequencePort
 
 def live_catalog(plan, profiles, *, policy=None):
     if 'tableGrip' in plan:
-        from learning.table_grip import TableGripCatalog
+        from learning.table_grip import REGRIP, TableGripCatalog
         if profiles != plan['profiles']:
             raise ValueError('table_grip_contract_mismatch')
-        catalog = TableGripCatalog(plan)
+        if plan['tableGrip']['action'] == REGRIP:
+            from learning.table_regrip import RegripCatalog
+            catalog = RegripCatalog(plan)
+        else:
+            catalog = TableGripCatalog(plan)
     else:
         catalog = LiveApproachCatalog(profiles)
     catalog.timings = check_joint_timing(plan, profiles)
@@ -439,6 +443,8 @@ def main(argv=None):
                 raise ValueError('dual_view_timer_owner_unavailable')
             if grip and capability.get('graspClose') != 'c105e001':
                 raise ValueError('table_grip_firmware_required')
+            if grip and catalog.regrip and capability.get('graspRamp') != 'c105e002':
+                raise ValueError('grasp_ramp_unavailable')
             if isinstance(catalog, LiveApproachCatalog) and catalog.default_speed is not None:
                 if (catalog.timings.get('shoulder/down', {}).get('visualServo')
                         and capability.get('depthDescentGrid') != 'd3e970a1'):
@@ -591,7 +597,7 @@ def main(argv=None):
             return int(viewer_failed or outcome != 'powered_elbow_verified')
         if args.execute and controller_profile == SEQUENCE_V2:
             if grip:
-                expected = 'grasp_candidate' if catalog.label == 'gripper/close' else 'table_released'
+                expected = 'table_released' if catalog.label == 'gripper/open' else 'grasp_candidate'
                 return int(viewer_failed or outcome != expected)
             return int(viewer_failed or outcome != 'preclose_ready')
         return int(viewer_failed or

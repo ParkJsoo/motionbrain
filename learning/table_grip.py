@@ -1,14 +1,17 @@
-"""탁상 지지 상태에서 M1 한 동작만 수행한다. 파지력과 하중 지지는 판정하지 않는다."""
-from learning.action_execution import SEQUENCE_V2, V2_CLOSE_PREFIX, V2_PREFIX, finite
+"""탁상 지지 상태의 단일 동작과 재정렬. 파지력과 하중 지지는 판정하지 않는다."""
+import numpy as np
+
+from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_CLOSE_PREFIX, V2_PREFIX, finite
 from learning.autonomous_output import LiveApproachCatalog, output_check
 from learning.dual_view_policy import Catalog, PoseRejected
-from learning.open_side_approach import LEGACY_SIDE_VIEW
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_table_side
 from learning.relative_response_policy import closed_by_controller, normalized
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _same_scene,
                                         alignment_stable)
 from learning.stationary_pick_policy import _marked_jaw_projection, _near_evidence, UNRESOLVED_PX
 
 CLOSE, OPEN = 'gripper/close', 'gripper/open'
+REGRIP = 'release_align_close'
 
 
 def grip_profile(label):
@@ -21,13 +24,16 @@ def grip_profile(label):
 def grip_contract(plan):
     c = plan['tableGrip']
     label = c['action']
+    if label == REGRIP:
+        from learning.table_regrip import regrip_contract
+        return regrip_contract(plan)
     if (plan.get('controllerProfile') != SEQUENCE_V2 or 'jointTiming' in plan
             or 'responsePolicy' not in plan or c.get('tableSupported') is not True
             or type(plan.get('maxActions')) is not int or plan['maxActions'] != 1
             or plan.get('profiles') != {label: grip_profile(label)}
             or c.get('release') != grip_profile(OPEN)
             or not finite(c.get('shoulderDeg')) or not 0 < c['shoulderDeg'] < 360
-            or (label == OPEN and not str(c.get('closeId')).startswith(V2_CLOSE_PREFIX))
+            or (label == OPEN and not str(c.get('closeId')).startswith(V2_CLOSE_IDS))
             or (label == CLOSE and 'closeId' in c)):
         raise ValueError('table_grip_contract_mismatch')
     return c
@@ -35,6 +41,8 @@ def grip_contract(plan):
 
 class TableGripCatalog(LiveApproachCatalog):
     table_grip = True
+    regrip = False
+    close_prefix = V2_CLOSE_PREFIX
 
     def __init__(self, plan):
         self.contract = grip_contract(plan)
@@ -51,13 +59,13 @@ class TableGripCatalog(LiveApproachCatalog):
 
     def command_id(self, label, nonce):
         if label == CLOSE:
-            return V2_CLOSE_PREFIX + nonce[8:]
+            return self.close_prefix + nonce[8:]
         return super().command_id(label, nonce)
 
     def validate(self, request):
         r = Catalog.validate(self, request)
         if (not self.sequence_v2 or self.sequence_mode or not r['commandId'].startswith(V2_PREFIX)
-                or (self.label == CLOSE) != r['commandId'].startswith(V2_CLOSE_PREFIX)
+                or (r['motor'] == 1 and r['pwm'] < 0) != r['commandId'].startswith(self.close_prefix)
                 or output_check(r, None, False)['violations']):
             raise PoseRejected('invalid_table_grip_command')
         return r
@@ -86,7 +94,7 @@ def stable(a, b, reason='table_close_trial'):
     fields = [('contourDistances', 2)]
     if reason == 'table_close_trial':
         fields.append(('edgeOverlapDepth', 3))
-    if reason == 'grasp_candidate':
+    if reason in ('grasp_candidate', 'regrip_release'):
         fields.append(('sideOverlapDepth', 3))
     return all(len(a.get(k) or []) == len(b.get(k) or []) == size
                and all(abs(x-y) <= JITTER for x, y in zip(a[k], b[k])) for k, size in fields)
@@ -106,6 +114,11 @@ def table_scene(anchor, f):
 
 
 class TableGripPolicy(SequenceApproachPolicy):
+    def observe(self, side, near):
+        rgb = np.asarray(side.convert('RGB'))
+        observed = observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox'])
+        return dict(self._features_from_side(rgb, near, observed), sideTracking=observed['trackingMode'])
+
     def configure(self, plan):
         c = grip_contract(plan)
         self.label = c['action']
@@ -141,6 +154,14 @@ class TableGripPolicy(SequenceApproachPolicy):
                 and max(f['contourDistances']) <= UNRESOLVED_PX
                 and f['gap'] <= f['objectWidth']+20 and bool(self.held_matches(f, normalized(f))))
 
+    def _post_close(self, f, receipt, prefix):
+        if (not closed_by_controller(receipt) or receipt['action']['record']['state'] != 'completed'
+                or receipt['action']['request']['bootId'] != self.boot
+                or not receipt['commandId'].startswith(prefix)):
+            return self.result('hold', 'grip_context_changed', f)
+        return self.result('hold', 'grasp_candidate' if self._held(f) else 'grasp_unverified',
+                           f, forceVerified=False, retentionVerified=False)
+
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
         if compare_goal_set or not table_scene(self.anchor, f):
             return self.result('hold', 'table_or_alignment_lost', f)
@@ -149,24 +170,21 @@ class TableGripPolicy(SequenceApproachPolicy):
                 return self.result('hold', 'grip_context_changed', f)
             return self._moving(active_action['startFeatures'], f)
         if close_receipt is not None:
-            if (self.label != CLOSE or not closed_by_controller(close_receipt)
-                    or close_receipt['action']['record']['state'] != 'completed'
-                    or close_receipt['action']['request']['bootId'] != self.boot
-                    or not close_receipt['commandId'].startswith(V2_CLOSE_PREFIX)):
+            if self.label != CLOSE:
                 return self.result('hold', 'grip_context_changed', f)
-            return self.result('hold', 'grasp_candidate' if self._held(f) else 'grasp_unverified',
-                               f, forceVerified=False, retentionVerified=False)
+            return self._post_close(f, close_receipt, V2_CLOSE_PREFIX)
         if eligible is None or self.label not in eligible:
             return self.result('hold', 'table_action_unavailable', f)
         if self.label == CLOSE:
-            if self._ready(f) and stable(self.anchor, f):
+            if self._ready(f) and centered(f) and stable(self.anchor, f):
                 return self.result(CLOSE, 'table_close_trial', f, forceVerified=False)
         elif self.anchor['gap']-f['gap'] >= 20 and f['bothVisible']:
             return self.result(OPEN, 'table_release', f)
         return self.result('hold', 'table_pose_unverified', f)
 
-    def _moving(self, start, f):
-        closing = self.label == CLOSE
+    def _moving(self, start, f, *, label=None, lead=JITTER):
+        label = label or self.label
+        closing = label == CLOSE
         sign = -1 if closing else 1
         progress = sign*(f['gap']-start['gap'])
         if (not _same_scene(start, f) or progress < self.progress-JITTER
@@ -178,13 +196,19 @@ class TableGripPolicy(SequenceApproachPolicy):
         self.progress = max(self.progress, progress)
         if closing:
             brake = (min(f['contourDistances']) <= UNRESOLVED_PX
-                     or f['gap'] <= max(r['gap'] for r in self.held)+JITTER)
+                     or f['gap'] <= max(r['gap'] for r in self.held)+lead)
         else:
             brake = f['gap'] >= self.anchor['gap']-JITTER
         self.braking |= brake
         if self.braking:
             return self.result('hold', 'visual_brake', f, motionDecision='planned_stop')
-        return self.result(self.label, 'visual_continue', f, motionDecision='continue')
+        return self.result(label, 'visual_continue', f, motionDecision='continue')
+
+
+def centered(f):
+    # 성공 시연의 최대 중심 편차 4.25px와 양쪽 실제 윤곽 거리의 차이를 함께 본다.
+    left, right = f['contourDistances']
+    return abs(f['nx']) <= 4.25 and abs(left-right) <= 10
 
 
 def after_grip(prior, pairs, catalog):

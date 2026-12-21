@@ -577,6 +577,8 @@ class _VisualStep:
         return getattr(self.catalog, 'sequence_v2', False) is True
 
     def _menu_at(self, angle):
+        if getattr(self.catalog, 'regrip', False) is True:
+            return self.catalog.menu(self.previous, angle)
         labels = self.catalog.eligible_at(angle)
         label = 'shoulder/down'
         if self.sequence_v2 and _visual_servo(self.catalog):
@@ -611,6 +613,10 @@ class _VisualStep:
     def _v2_progress_error(self, pairs):
         from learning.sequence_approach import LATERAL, corrective_pair, observed_progress
         prior = self.previous
+        if getattr(self.catalog, 'regrip', False) is True:
+            if pairs[1]['action'] != 'hold' and pairs[1]['action'] not in self.menu:
+                return 'grip_context_changed'
+            return self.catalog.transition(prior, pairs)
         if prior:
             if pairs[1]['unsafeMotionCommandId'] == prior['commandId']:
                 return 'unsafe_motion_before_off'
@@ -693,7 +699,7 @@ class _VisualStep:
         if previous and (not finite(boundary) or boundary < after):
             return 'stale_off_confirmation'
         self._publish_pose(self.starting_angle, boundary)
-        if grip and self.catalog.label not in (self.menu or []):
+        if grip and (not self.menu or not self.catalog.regrip and self.catalog.label not in self.menu):
             return 'table_shoulder_pose_changed'
         control = self.control
         deadline = control.clock() + 3
@@ -709,7 +715,7 @@ class _VisualStep:
                     if not pairs or not self._stable_pair(*pairs):
                         self.sleep(.02)
                         continue
-                    if grip and previous:
+                    if grip and previous and not self.catalog.regrip:
                         from learning.table_grip import after_grip
                         return after_grip(previous, pairs, self.catalog)
                     error = self._v2_progress_error(pairs)
@@ -920,6 +926,13 @@ class _VisualStep:
         options = {'sequence_v2': True} if self.sequence_v2 else {}
         if self.sequence_v2:
             timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
+            if getattr(self.catalog, 'regrip', False) is True and self.label in ('wrist/up', 'elbow/down'):
+                from learning.joint_timing import ONSET_MS
+                options['near_review_ms'] = ONSET_MS[self.label]
+                if self.label == 'wrist/up':
+                    if any(p.get('alignmentEdge') is not False for p in self.admission):
+                        options['near_review_ms'] = min(options['near_review_ms'], 500)
+                    self.timing['clearanceReviewMs'] = options['near_review_ms']
             if timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
                                                or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
@@ -1020,6 +1033,9 @@ def _verify_transition(step, result, previous, closing, intentional):
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
+                if getattr(step.catalog, 'regrip', False) is True:
+                    previous['adjustments'] = {k: (prior or {}).get('adjustments', {}).get(k, 0)
+                                               + int(step.label == k) for k in ('wrist/up', 'elbow/down')}
                 if getattr(step.catalog, 'table_grip', False) is True and step.label == 'gripper/open':
                     previous['releaseOutputVerified'] = (
                         result['action']['record']['reason'] == 'duration_elapsed'
@@ -1132,8 +1148,10 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
     if sequence_v2 and (on_active is None or on_off_pose is None or terminal_pick or finish_after):
         raise ValueError('sequence_v2_requires_approach_context')
-    if getattr(catalog, 'table_grip', False) is True and (not sequence_v2 or max_actions != 1):
-        raise ValueError('single_table_action_required')
+    if getattr(catalog, 'table_grip', False) is True:
+        from learning.table_regrip import BUDGET
+        if not sequence_v2 or max_actions != (BUDGET if catalog.regrip else 1):
+            raise ValueError('invalid_table_action_budget')
     # Observe after the last OFF too. This extra pass cannot submit another command.
     for index in range(max_actions + int(sequence_v2)):
         step = _VisualStep(
