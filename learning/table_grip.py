@@ -91,7 +91,8 @@ class TableGripCatalog(LiveApproachCatalog):
 def stable(a, b, reason='table_close_trial'):
     if not alignment_stable(a, b):
         return False
-    if reason in ('regrip_release', 'table_release', 'partial_release') and not stationary_object(a, b):
+    if (reason in ('regrip_release', 'table_release', 'partial_release', 'realign_with_wrist')
+            and not stationary_object(a, b)):
         return False
     fields = [('contourDistances', 2)]
     if reason == 'table_close_trial':
@@ -107,11 +108,13 @@ def overlap(depths, height):
             and max(depths) < height-4 and max(depths)-min(depths) <= 4)
 
 
-def _table_geometry(anchor, f):
+def _table_geometry(anchor, f, *, withdrawal=None):
     # 4px 이내의 물체 위치, 세 밝기에서 일치한 말단, 탁상과의 영상상 여유.
+    side = f['width']/2+4
+    right = side if withdrawal is None else max(side, withdrawal['sx']+JITTER)
     return (_same_scene(anchor, f) and _depth_verified(f)
             and f['height'] >= 2*f['width'] and f['height'] > max(f['distalDepth'])+4
-            and abs(f['sx']) <= f['width']/2+4
+            and -side <= f['sx'] <= right
             and f['sy'] > 0 and 0 < f['gap'] <= anchor['gap']+5)
 
 
@@ -131,9 +134,9 @@ def stationary_object(start, f):
         for k in ('nearBox', 'sideBox')))
 
 
-def opening_scene(anchor, start, f):
+def opening_scene(anchor, start, f, *, withdrawal=None):
     # 턱이 벌어지면 턱 중심도 조금 바뀐다. 물체와 양쪽 턱의 간격을 따로 확인한다.
-    return (_table_geometry(anchor, f) and f['bothVisible'] and stationary_object(start, f)
+    return (_table_geometry(anchor, f, withdrawal=withdrawal) and f['bothVisible'] and stationary_object(start, f)
             and f['sy'] <= start['sy']+JITTER
             and max(f['distalDepth']) <= max(start['distalDepth'])+JITTER
             and (abs(f['nx']) <= 8 or (abs(f['nx']-start['nx']) <= JITTER and abs(f['nx']) <= 8+JITTER

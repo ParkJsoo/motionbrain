@@ -1,7 +1,7 @@
 """탁상 지지를 유지한 채 열고, 새 정지 관측마다 정렬 또는 닫기 한 번을 선택한다."""
 import re
 
-from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, finite
+from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, finite, verified_release_output
 from learning.action_journal import digest
 from learning.artifacts import _decode_json
 from learning.joint_timing import pulse_timing
@@ -10,14 +10,15 @@ from learning.relative_response_policy import closed_by_controller
 from learning.sequence_approach import (JITTER, _descent_room, _jaw, _same_scene, observed_progress,
                                         side_progress)
 from learning.table_grip import (CLOSE, OPEN, REGRIP, TableGripCatalog, TableGripPolicy, after_grip,
-                                 centered, grip_profile, opening_scene, overlap, stable, table_scene)
+                                 _table_geometry, centered, grip_profile, opening_scene, overlap, stable,
+                                 stationary_object, table_scene)
 
 UP, DOWN = 'wrist/up', 'elbow/down'
 BUDGET = 6  # 열기 1회, 이격과 재진입 각 최대 2회, 닫기 1회
 
 
-def regrip_profiles():
-    profiles = {label: grip_profile(label) for label in (OPEN, CLOSE)}
+def regrip_profiles(*, released=False):
+    profiles = {label: grip_profile(label) for label in ((CLOSE,) if released else (OPEN, CLOSE))}
     for label, motor in ((UP, 2), (DOWN, 3)):
         profiles[label] = dict(command=dict(kind='pulse', motor=motor, pwm=178, percent=0,
                                            durationMs=pulse_timing(label)['durationMs'], targetDegrees=0))
@@ -26,6 +27,13 @@ def regrip_profiles():
 
 def regrip_contract(plan):
     c = plan['tableGrip']
+    released = 'completedRelease' in c
+    if released:
+        event = c['completedRelease']
+        if (not isinstance(event, dict) or set(event) != {'commandId', 'start', 'settled'}
+                or not re.fullmatch(r'seq-v2-[0-9a-f]{32}', event['commandId'])
+                or not all(isinstance(event[k], dict) for k in ('start', 'settled'))):
+            raise ValueError('invalid_completed_release')
     if 'interruptedRelease' in c:
         event = c['interruptedRelease']
         if (not isinstance(event, dict) or set(event) != {'bootId', 'commandId', 'lastFeatures'}
@@ -36,8 +44,8 @@ def regrip_contract(plan):
             raise ValueError('invalid_interrupted_release')
     if (c['action'] != REGRIP or c.get('tableSupported') is not True or 'jointTiming' in plan
             or plan.get('controllerProfile') != SEQUENCE_V2 or 'responsePolicy' not in plan
-            or plan.get('profiles') != regrip_profiles() or c.get('release') != grip_profile(OPEN)
-            or type(plan.get('maxActions')) is not int or plan['maxActions'] != BUDGET
+            or plan.get('profiles') != regrip_profiles(released=released) or c.get('release') != grip_profile(OPEN)
+            or type(plan.get('maxActions')) is not int or plan['maxActions'] != BUDGET-int(released)
             or not finite(c.get('shoulderDeg')) or not 0 < c['shoulderDeg'] < 360
             or not str(c.get('closeId')).startswith(V2_CLOSE_IDS)
             or not re.fullmatch(r'seq-v2-[0-9a-f]{32}', c['closeId'])
@@ -57,29 +65,45 @@ class RegripCatalog(TableGripCatalog):
         regrip_contract(plan)
         super().__init__(plan)
         self.boot = plan['controllerBootId']
+        self.released = self.contract.get('completedRelease')
+        self.budget = plan['maxActions']
 
     def check_parent(self, journal, boot, cursor):
-        # check_entry가 검증한 닫기와 선택적인 단일 열기 취소만 허용한다.
+        # check_entry가 검증한 정비 직전의 닫기·열기 취소와 정비 후 출력을 분리한다.
         c = self.contract
         event = c.get('interruptedRelease')
         count = 2 if event else 1
         with journal.lock:
             rows = journal.records()
-            if any(cp['commandCount'] > len(rows)-count for cp in _manual_history(journal.connection)):
+            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))
+                   for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
                 'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
                 (count+1,)
             ).fetchall()
-        if (cursor != 5 or boot != self.boot or len(rows) < count
+        if digest(rows) != c['historySha256']:
+            raise ValueError('unverified_regrip_history')
+        if self.released:
+            if not rows or rows[-1]['phase'] != 'known_terminal':
+                raise ValueError('missing_release_output')
+            result = rows[-1]['result']
+            action = result['action']
+            if (result['commandId'] != self.released['commandId'] or not verified_release_output(result)
+                    or action['request']['bootId'] != boot or action['record']['ordinal'] != 1
+                    or action['outputSequenceBounds']['first'] != 6
+                    or action['outputSequenceBounds']['last'] != cursor):
+                raise ValueError('unverified_release_output')
+            rows = rows[:-1]
+        if (not self.released and cursor != 5 or boot != self.boot or len(rows) < count
                 or any(row['phase'] != 'known_terminal' for row in rows[-count:])
-                or digest(rows) != c['historySha256'] or len(records) != count+1
+                or len(records) != count+1
                 or records[0][:2] != (boot, c['maintenanceSha256']) or records[count][0] != c['priorBoot']):
             raise ValueError('unverified_regrip_history')
         proof = _decode_json(records[0][2].encode())
         parent = rows[-count]['result']
         if (digest(proof) != c['maintenanceSha256'] or proof['commandCount'] != len(rows)
-                or proof['snapshotSha256'] != c['historySha256'] or proof['executionAuthorized'] is not False
+                or proof['snapshotSha256'] != digest(rows) or proof['executionAuthorized'] is not False
                 or not closed_by_controller(parent) or parent['commandId'] != c['closeId']
                 or parent['action']['request']['bootId'] != c['priorBoot']
                 or parent['action']['record']['state'] != 'completed'):
@@ -101,7 +125,7 @@ class RegripCatalog(TableGripCatalog):
         if not self.eligible_at(angle):
             return []
         if not previous:
-            return [OPEN]
+            return [UP] if self.released else [OPEN]
         label = previous['label']
         if label == CLOSE:
             return [CLOSE]
@@ -114,6 +138,17 @@ class RegripCatalog(TableGripCatalog):
     def transition(self, prior, pairs):
         """선택과 전송 직전 모두 같은 OFF 이후 진전과 정지 장면을 다시 확인한다."""
         if not prior:
+            if self.released:
+                ref = self.released['settled']
+                if (not stationary_object(pairs[0]['features'], pairs[1]['features'])
+                        or not all(p['action'] == UP and p.get('reason') == 'realign_with_wrist'
+                                   and not p.get('activeCommandId') and not p.get('closeCommandId')
+                                   and not p.get('unsafeMotionCommandId')
+                                   and released_scene(self.released, p['features'])
+                                   and stationary_object(ref, p['features'])
+                                   and stable(ref, p['features'], 'realign_with_wrist') for p in pairs)):
+                    return 'released_pose_unverified'
+                return None
             return None if all(p['action'] == OPEN for p in pairs) else 'release_start_unverified'
         label = prior['label']
         if label in (OPEN, CLOSE):
@@ -125,7 +160,7 @@ class RegripCatalog(TableGripCatalog):
                 return 'unsafe_motion_before_off'
             start, f = prior['start'], p['features']
             if (p.get('closeCommandId') or not _same_scene(start, f)
-                    or not table_scene(self.contract['openReference'], f) or not clear(f)):
+                    or not adjustment_scene(self.contract, f, p['action']) or not clear(f)):
                 return 'open_jaws_unverified'
             if label == OPEN:
                 continue
@@ -144,12 +179,30 @@ def clear(f):
             and max(f['distalDepth']) <= 97 and f['sy'] <= 82 and f['ny'] <= 44)
 
 
+def released_scene(event, f):
+    start, ref = event['start'], event['settled']
+    return (clear(f) and abs(f['nx']) <= 8 and f['gap']-start['gap'] >= 20
+            and opening_scene(ref, start, f, withdrawal=ref))
+
+
+def adjustment_scene(contract, f, label):
+    released = contract.get('completedRelease')
+    if not released:
+        return table_scene(contract['openReference'], f)
+    # 열린 턱은 오른쪽에서 이격을 시작할 수 있다. 재진입과 닫기는 원래 측면 창에서만 한다.
+    ref = released['settled']
+    return (_same_scene(contract['openReference'], f)
+            and abs(f['gap']-ref['gap']) <= JITTER and abs(f['nx']) <= 8
+            and _table_geometry(ref, f, withdrawal=ref if label == UP else None))
+
+
 class RegripPolicy(TableGripPolicy):
     def configure(self, plan):
         super().configure(plan)
         c = regrip_contract(plan)
         self.labels = list(plan['profiles'])
         self.closed = c['closedReference']
+        self.contract = c
         self.partial = c.get('interruptedRelease', {}).get('lastFeatures')
         if self.partial is not None and not self._partial_scene(self.partial):
             raise ValueError('partial_release_reference_unverified')
@@ -164,6 +217,19 @@ class RegripPolicy(TableGripPolicy):
                 or not 0 < min(cue['contourDistances']) <= 4
                 or any(self._direction(k) is None or self._direction(k)[2] <= 0 for k in (UP, DOWN))):
             raise ValueError('unverified_grip_response')
+        if 'completedRelease' in c:
+            event = c['completedRelease']
+            start, ref = event['start'], event['settled']
+            if (not (self._partial_scene(start) if self.partial else stable(self.closed, start, 'grasp_candidate'))
+                    or not _same_scene(self.anchor, ref) or not released_scene(event, ref)
+                    or ref['sx'] > ref['width'] or not self._wrist_needed(ref)):
+                raise ValueError('unverified_release_geometry')
+            # 턱 간격 기준만 교체한다. 닫기의 측면 겹침과 깊이는 새 영상으로 다시 검사한다.
+            self.anchor = dict(self.anchor, gap=ref['gap'])
+
+    @staticmethod
+    def _wrist_needed(f):
+        return not centered(f) and f['nx'] < 0 and f['sx'] > 12 and f['sy'] > 20 and f['ny'] > 8
 
     def _partial_scene(self, f):
         # 마지막 구동 중 관측은 출발 자세가 아니다. 정지한 새 두 쌍에서 남은 여유를 확인한다.
@@ -174,8 +240,12 @@ class RegripPolicy(TableGripPolicy):
 
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
         opening = active_action is not None and active_action['label'] == OPEN
-        partial_start = self.partial is not None and active_action is None and eligible == [OPEN] and close_receipt is None
-        if compare_goal_set or not (opening or partial_start or table_scene(self.anchor, f)):
+        partial_start = (self.partial is not None and OPEN in self.labels and active_action is None
+                         and eligible == [OPEN] and close_receipt is None)
+        label = active_action['label'] if active_action else UP if eligible and UP in eligible else None
+        adjusting = (close_receipt is None and label in (UP, DOWN))
+        in_scene = adjustment_scene(self.contract, f, label) if adjusting else table_scene(self.anchor, f)
+        if compare_goal_set or not (opening or partial_start or in_scene):
             return self.result('hold', 'table_or_alignment_lost', f)
         if partial_start:
             if self._partial_scene(f):
@@ -192,7 +262,7 @@ class RegripPolicy(TableGripPolicy):
             return self._moving(start, f, label=label, lead=self.lead)
         if close_receipt is not None:
             return self._post_close(f, close_receipt, V2_RAMP_PREFIX)
-        if eligible == [OPEN]:
+        if eligible == [OPEN] and OPEN in self.labels:
             if (f['bothVisible'] and stable(self.closed, f, 'grasp_candidate')
                     and self.anchor['gap']-f['gap'] >= 20):
                 return self.result(OPEN, 'regrip_release', f)
@@ -203,8 +273,7 @@ class RegripPolicy(TableGripPolicy):
             return self.result(CLOSE, 'table_close_trial', f, forceVerified=False)
         # 근접 상태에서 M5 회전 금지. M2로 측면 여유를 만들고 M3로 다시 접근한다.
         # 시연 방향과 현재 오차가 일치할 때만 선택하고, 이격과 재진입은 섞지 않는다.
-        if (UP in eligible and not centered(f) and f['nx'] < 0
-                and f['sx'] > 12 and f['sy'] > 20 and f['ny'] > 8):
+        if UP in eligible and self._wrist_needed(f):
             return self.result(UP, 'realign_with_wrist', f,
                                alignmentEdge=abs(self.center_band-abs(f['nx'])) <= JITTER)
         if (DOWN in eligible and min(f['distalDepth']) < 70 and f['sx'] <= 12

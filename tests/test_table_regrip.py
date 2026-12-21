@@ -289,8 +289,84 @@ class RegripTest(unittest.TestCase):
     def run_path(self,path,early=False):
         self.path,self.early = path,early
         control = VisualControl(lambda:self.frames[-1],.69,.69,clock=self.clock.monotonic)
-        return run_actions(control,self.menu,self,self.boot,lambda:(214.5,self.clock.now),BUDGET,
+        return run_actions(control,self.menu,self,self.boot,lambda:(214.5,self.clock.now),self.p['maxActions'],
                            self.rows.append,sleep=self.clock.sleep,on_off_pose=self.after,on_active=lambda *a:None)
+
+    def released_start(self):
+        f = dict(unbalanced(), sx=36, sy=36, gap=142, ny=32, nx=-6.84, distalDepth=[58]*3,
+                 edgeOverlapDepth=None, leftMargin=28, rightMargin=44, contourDistances=[33,44])
+        c = self.p['tableGrip']
+        c['completedRelease'] = dict(commandId='seq-v2-'+'4'*32,start=partial(),settled=f)
+        self.p.update(maxActions=BUDGET-1,profiles=regrip_profiles(released=True))
+        self.menu = menu(self.p)
+        self.policy = controller(self.p)
+        return f
+
+    def test_released_start_only_withdraws_then_reenters_and_closes_once(self):
+        f = self.released_start()
+        self.assertEqual(self.menu.menu(None,214.5),[UP])
+        self.assertNotIn(OPEN,self.menu.profiles)
+        for change in (dict(profiles=regrip_profiles()),dict(maxActions=BUDGET)):
+            with self.assertRaises(ValueError):
+                menu(dict(self.p,**change))
+        for label in (OPEN,DOWN,CLOSE):
+            self.assertEqual(self.policy.decide(f,eligible=[label])['action'],'hold')
+        first = dict(f,sx=22,sy=23,nx=-6,ny=24,distalDepth=[45]*3)
+        second = dict(f,sx=9,sy=9,nx=-5,ny=17,distalDepth=[31]*3)
+        target = dict(opened(),gap=142,ny=29)
+        self.assertEqual(self.run_path([f,first,second,target,held()]),'grasp_candidate')
+        self.assertEqual([a['actionLabel'] for a in self.rows],[UP,UP,DOWN,CLOSE])
+        self.assertEqual(self.rows[0]['clearanceReviewMs'],500)
+
+    def test_released_start_blocks_changed_scene_and_outward_motion(self):
+        f = self.released_start()
+        vote = self.policy.decide(f,eligible=[UP])
+        self.assertIsNone(self.menu.transition(None,[vote,vote]))
+        for change in (dict(nearBox=[127,99,48,70]),dict(nx=-3),dict(sx=30),dict(gap=137)):
+            shifted = dict(vote,features=dict(f,**change))
+            self.assertEqual(self.menu.transition(None,[vote,shifted]),'released_pose_unverified')
+        for change in (dict(sx=39),dict(ny=37),dict(leftMargin=10),dict(gap=136)):
+            moving = self.policy.decide(dict(f,**change),active_action=dict(label=UP,startFeatures=f))
+            self.assertNotIn('motionDecision',moving)
+
+    def test_released_parent_binds_timer_to_current_boot_and_last_output(self):
+        self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
+        self.run_path([partial(),opened(),held()])
+        release, close = self.rows
+        old = '7'*32
+        close['action']['request']['bootId'] = old
+        close['action']['record']['bootId'] = old
+        close['action']['outputLog']['bootId'] = old
+        rows = [dict(phase='known_terminal',result=x) for x in (close,release)]
+        self.released_start()
+        c = self.p['tableGrip']
+        c['completedRelease']['commandId'] = release['commandId']
+        proof = dict(commandCount=1,snapshotSha256=digest(rows[:-1]),executionAuthorized=False)
+        c.update(closeId=close['commandId'],maintenanceSha256=digest(proof),historySha256=digest(rows))
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = rows
+        journal.connection.execute.return_value.fetchall.return_value = [
+            (self.boot,digest(proof),json.dumps(proof)),(old,'','')]
+        self.menu.check_parent(journal,self.boot,27)
+        for cursor in (5,26,28):
+            with self.assertRaises(ValueError):
+                self.menu.check_parent(journal,self.boot,cursor)
+        c['completedRelease']['commandId'] = 'seq-v2-'+'5'*32
+        with self.assertRaises(ValueError):
+            self.menu.check_parent(journal,self.boot,27)
+
+    def test_release_checks_new_pair_against_opening_start_without_stacking_tolerance(self):
+        f = self.released_start()
+        self.assertFalse(stable(dict(f,nearBox=[122,99,48,70]),
+                                dict(f,nearBox=[126,99,48,70]),'realign_with_wrist'))
+        event = self.menu.released
+        event['settled'] = dict(f,nearBox=[126,99,48,70])
+        vote = self.policy.decide(dict(f,nearBox=[128,99,48,70]),eligible=[UP])
+        self.assertEqual(vote['action'],UP)
+        self.assertEqual(self.menu.transition(None,[vote,vote]),'released_pose_unverified')
+        event['start'] = dict(event['start'],gap=f['gap']-20)
+        vote = self.policy.decide(dict(f,gap=f['gap']-2),eligible=[UP])
+        self.assertEqual(self.menu.transition(None,[vote,vote]),'released_pose_unverified')
 
     def test_open_adjust_reenter_close_then_only_observe(self):
         first = dict(unbalanced(),sx=16,sy=40,ny=14,nx=-6.2,distalDepth=[62]*3)

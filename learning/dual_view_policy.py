@@ -1146,8 +1146,7 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     if sequence_v2 and (on_active is None or on_off_pose is None or terminal_pick or finish_after):
         raise ValueError('sequence_v2_requires_approach_context')
     if getattr(catalog, 'table_grip', False) is True:
-        from learning.table_regrip import BUDGET
-        if not sequence_v2 or max_actions != (BUDGET if catalog.regrip else 1):
+        if not sequence_v2 or max_actions != (catalog.budget if catalog.regrip else 1):
             raise ValueError('invalid_table_action_budget')
     # Observe after the last OFF too. This extra pass cannot submit another command.
     for index in range(max_actions + int(sequence_v2)):
