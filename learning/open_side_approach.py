@@ -162,6 +162,41 @@ def _sloping_jaw(component, left, tip_y):
     return labels[above-4, 7] != 0 and labels[above-4, 7] == labels[above+3, 15]
 
 
+def _lower_jaw_face(component, left, tip_y):
+    """윗면에 밝은 홈이 난 경우 아래 경사면부터 표식 너머까지 원본 두께를 확인한다."""
+    if tip_y < 28:
+        return None
+    patch = component[tip_y-28:tip_y+29, left:left+52]
+    if patch.shape != (57, 52):
+        return None
+    edge = patch[13:44, :20]
+    top = edge[:, :5].argmax(axis=0)
+    bottom = 30 - edge[::-1, :12].argmax(axis=0)
+    # 첫 두 열이 최소 두 행 겹치고 양쪽 경사면 사이에 빈틈이 없어야 한다.
+    if (not edge[13:15, :5].all() or np.max(abs(top + np.arange(5) - 14)) > 1
+            or np.max(abs(bottom[2:] - np.arange(2, 12) - 17)) > 1):
+        return None
+    for x, minimum in enumerate((2, 5, 7, 9, 10)):
+        if bottom[x]-top[x]+1 < minimum or not edge[top[x]:bottom[x]+1, x].all():
+            return None
+    if (not edge[13:22, 4:].all() or not edge[9:22, 11:].all()
+            or any(not edge[13:bottom[x]+1, x].all() for x in range(5, 12))):
+        return None
+    # 표식 오른쪽까지 6×6 면이 이어져야 한다. 얇은 배선으로 이어진 성분은 제외한다.
+    solid = cv2.erode(patch.astype(np.uint8), np.ones((6, 6), np.uint8),
+                      borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels = cv2.connectedComponents(solid, connectivity=4)
+    face = labels[28, 9]
+    if not face or not np.any(labels[:, 48] == face):
+        return None
+    # 표식 테두리는 더 좁으므로 같은 위치에서 2×2 이상인 면만 따라간다.
+    # 제자리 복원을 위해 침식 기준점 (1,1)을 반전한다.
+    kernel = np.ones((2, 2), np.uint8)
+    rim = cv2.erode(patch.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels = cv2.connectedComponents(rim, connectivity=4)
+    return cv2.dilate(np.uint8(labels == labels[28, 9]), kernel, anchor=(0, 0))
+
+
 def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):
     # 두 탐색 창이 같은 얇은 배선에 닿아도 끝점은 일치할 수 있다.
     # 끝을 읽은 5열 중 4열 이상에서 같은 턱 성분이 6행 이상 이어져야 한다.
@@ -172,8 +207,15 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):
     inner = cv2.erode(edge[:, 5:], np.ones((8, 5), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
     if np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
-        if not check_slope or not _sloping_jaw(component, left, tip_y):
+        if not check_slope:
             raise ValueError('side_jaw_edge_too_thin')
+        if not _sloping_jaw(component, left, tip_y):
+            face = _lower_jaw_face(component, left, tip_y)
+            if face is None:
+                raise ValueError('side_jaw_edge_too_thin')
+            # 표식 위쪽을 지나가는 다른 면과 얇은 선으로만 이어진 표식을 구분한다.
+            hsv = hsv[tip_y-28:tip_y+29, left:left+52]
+            component, left, tip_y = face, 0, 28
     # 기울어진 턱에서는 노란 표식의 오른쪽 끝이 40열을 넘을 수 있다.
     if not _has_distal_mark(hsv, component, left, tip_y, width=48):
         raise ValueError('side_distal_mark_unverified')

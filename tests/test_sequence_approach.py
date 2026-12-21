@@ -11,7 +11,7 @@ import numpy as np
 
 from learning.dual_view_capture import effective_vote, load_policy
 from learning.dual_view_policy import Catalog, VisualControl, _VisualStep, run_actions
-from learning.open_side_approach import LEGACY_SIDE_VIEW, _sloping_jaw, observe_open_side
+from learning.open_side_approach import LEGACY_SIDE_VIEW, _lower_jaw_face, _sloping_jaw, observe_open_side
 from learning.sequence_approach import SequenceApproachPolicy, observed_progress, stable_pair
 from tests.test_action_execution import FakeClock
 from tests.test_forearm_cross_check import approach_frame
@@ -155,6 +155,50 @@ class DirectionTest(unittest.TestCase):
                 changed[region] = 38 if name == 'marker' else 238
                 with self.assertRaisesRegex(ValueError, 'distal_mark' if name == 'marker' else 'edge_too_thin'):
                     checked(changed)
+
+    def test_v2_lower_face_must_connect_past_the_mark_without_a_wire(self):
+        rgb = approach_frame()
+        rgb[890:] = 238
+        cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
+        # 첫 5열의 두께는 2·5·8·10·12행이다. 윗면에 밝은 홈이 나 있다.
+        rgb[620:652, 852:872] = 238
+        for x in range(20):
+            top = max(0, min(13, 14-x))
+            bottom = (14, 17)[x] if x < 2 else min(30, 17+x)
+            rgb[620+top:621+bottom, 852+x] = 38
+            if 5 <= x <= 14:
+                rgb[622+top:624+top, 852+x] = 238
+
+        def checked(image):
+            return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        self.assertEqual(checked(rgb)['toolPoint'], [852, 635.0])
+        component = rgb[607:664, 852:904].max(axis=2) < 90
+        self.assertIsNotNone(_lower_jaw_face(component, 0, 28))
+        for clipped in (component[:-1], component[:, :-1]):
+            self.assertIsNone(_lower_jaw_face(clipped, 0, 28))
+        split = rgb.copy()
+        split[643, 861] = 238
+        with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+            checked(split)
+        for x in (0, 1, 4, 6, 12, 22, 46):
+            with self.subTest(x=x):
+                bridge = rgb.copy()
+                bridge[620:652, 852+x] = 238
+                bridge[634, 852+x] = 38
+                with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                    checked(bridge)
+        # 굵은 면이 표식 위로만 지나가고 실제 표식은 1px 선으로만 연결된다.
+        bypass = rgb.copy()
+        bypass[626:652, 877:879] = 238
+        bypass[626:628, 877:905] = 238
+        bypass[620:628, 903:905] = 238
+        bypass[634, 877:879] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked(bypass)
+        rgb[620:652, 880:901] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked(rgb)
 
     def test_sloped_surface_groove_must_end_inside_jaw_window(self):
         y, x = np.indices((160, 100))
