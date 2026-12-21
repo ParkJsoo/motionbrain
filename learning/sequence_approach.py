@@ -128,7 +128,7 @@ def _wrist_window(f):
             and 110 <= f['gap'] <= 145 and abs(f['nx']) <= 8 and f['ny'] < 44)
 
 
-def _wrist_alignment_jitter(start, now):
+def alignment_stable(start, now):
     # 중심이 그대로여도 물체가 커지면서 양쪽 턱 여유가 동시에 줄 수 있다.
     geometry = ('leftMargin', 'rightMargin', 'objectWidth', 'objectHeight', 'nearTop')
     return (_stable_features(start, now, check_depth=True, check_side=True)
@@ -429,7 +429,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 # 다른 움직임은 정지 근거로 남기고, 정렬 확정은 OFF 뒤에 한다.
                 if abs(start['nx']) - abs(f['nx']) > JITTER:
                     reason = 'visual_alignment'
-                elif not _wrist_alignment_jitter(start, f):
+                elif not alignment_stable(start, f):
                     reason = 'visual_brake'
         elif (timing and timing.get('nearReviewMs') and
               (not _descent_room(f, self.goals, reentry_slope=slope) or

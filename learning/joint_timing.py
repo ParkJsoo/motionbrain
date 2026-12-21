@@ -8,7 +8,9 @@ NEAR_PROFILE = 'approach_near_brake_v3'
 SIDE_PROFILE = 'approach_side_clearance_v4'
 WRIST_PROFILE = 'approach_wrist_clearance_v5'
 SHOULDER_PROFILE = 'approach_shoulder_reentry_v6'
-BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE)
+SHOULDER_ONSET_PROFILE = 'approach_shoulder_onset_v7'
+BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE,
+                    SHOULDER_ONSET_PROFILE)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -38,7 +40,7 @@ def check_joint_timing(plan, profiles):
     if (plan['jointTiming'] not in (PROFILE, *BRAKING_PROFILES) or plan.get('controllerProfile') != SEQUENCE_V2
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
-    shoulder = plan['jointTiming'] == SHOULDER_PROFILE
+    shoulder = plan['jointTiming'] in (SHOULDER_PROFILE, SHOULDER_ONSET_PROFILE)
     timings = {label: pulse_timing(label) for label in profiles if not (shoulder and label == 'shoulder/down')}
     if plan['jointTiming'] in BRAKING_PROFILES:
         for label, pwm in (('base/left', 178), ('base/right', -204)):
@@ -55,7 +57,7 @@ def check_joint_timing(plan, profiles):
         if 'elbow/up' not in profiles or profiles['elbow/up']['command']['pwm'] != -178:
             raise ValueError('joint_timing_clearance_profile_mismatch')
         timings['elbow/up']['clearanceReviewMs'] = ONSET_MS['elbow/up']
-    if plan['jointTiming'] in (WRIST_PROFILE, SHOULDER_PROFILE):
+    if plan['jointTiming'] == WRIST_PROFILE or shoulder:
         descent = 'shoulder/down' if shoulder else 'wrist/down'
         if (set(profiles) != {'base/left', 'base/right', 'wrist/up', descent}
                 or profiles['wrist/up']['command']['pwm'] != 178
@@ -80,4 +82,7 @@ def check_joint_timing(plan, profiles):
         # AS5600 목표 제어. 400ms는 유효한 관측 중 정지 요청 시점이며 기동 보장이 아니다.
         timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
                                         maxStartDeltaDeg=1.)
+        if plan['jointTiming'] == SHOULDER_ONSET_PROFILE:
+            # M4의 50ms 갱신 간격 두 번만 추가로 검토한다. 실제 쓰기 횟수는 보장하지 않는다.
+            timings['shoulder/down'].update(quietReviewMs=500, stopReserveMs=STOP_RESERVE_MS)
     return timings

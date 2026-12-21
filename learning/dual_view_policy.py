@@ -346,8 +346,29 @@ class VisualControl:
             self.require_dispatch_reserve(current, now)
         return first,current
 
+    def _quiet_shoulder_pair(self, start, sample, acknowledged, now, available_by):
+        """같은 M4 명령의 독립된 두 쌍이 시작 장면과 모두 일치할 때만 추가 관찰한다."""
+        from learning.sequence_approach import alignment_stable
+        first = sample.get('previousPair')
+        if (not usable(first, acknowledged, now, self.age, self.skew) or first.get('fault')
+                or not finite(sample.get('decidedAt')) or sample['decidedAt'] > available_by
+                or any(p[k]['availableAt'] > sample['decidedAt']
+                       for p in (first, sample) for k in ('extClock', 'nearClock'))
+                or first.get('activeCommandId') != sample['activeCommandId']
+                or first.get('action') != 'shoulder/down'
+                or first.get('reason') != 'visual_continue' or sample.get('reason') != 'visual_continue'
+                or any(p.get('candidateVerifiedOffAt') != start.get('candidateVerifiedOffAt')
+                       for p in (first, sample))
+                or any(not first.get(k) or not sample.get(k) or first[k] == sample[k]
+                       for k in ('frameId', 'nearFrameId'))
+                or any(first[k]['sourceEarliest'] >= sample[k]['sourceEarliest']
+                       for k in ('extClock', 'nearClock'))):
+            return False
+        return all(alignment_stable(a.get('features'), b.get('features'))
+                   for a, b in ((start, first), (start, sample), (first, sample)))
+
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
-                 near_review_ms=None):
+                 near_review_ms=None, shoulder_timing=None):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -357,11 +378,22 @@ class VisualControl:
         deadline = admitted + self.age
         if sequence_v2:
             from learning.sequence_approach import PLANNED
+        # 전송 전 최종 검사 시각을 기준으로 응답 지연도 추가 관찰 예산에서 뺀다.
+        extend_until = None
+        extended = False
+        if sequence_v2 and label == 'shoulder/down' and shoulder_timing:
+            extend_until = self.clock() + (shoulder_timing['cutoffMs']-shoulder_timing['stopReserveMs'])/1000
         def check(request, acknowledged):
-            nonlocal deadline
+            nonlocal deadline, extended
             sample = self.latest()
             now = self.clock()
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
+            wake = None
+            review_at = None if near_review_ms is None else acknowledged + near_review_ms/1000
+            if extend_until is not None:
+                review_at = min(review_at, extend_until)
+                if now < review_at:
+                    wake = review_at
             if now >= deadline or sample is None or sample.get('fault'):
                 outcome, reason = 'cancel', 'observation_expired_or_camera_stopped'
             elif sequence_v2 and usable(sample, acknowledged, now, self.age, self.skew):
@@ -375,10 +407,19 @@ class VisualControl:
                 elif (sample.get('motionDecision') != 'continue' or sample['action'] != label
                       or sample.get('modelAction') != label or sample['lastDissent'].get(label, 0) > admitted):
                     outcome, reason = 'cancel', 'visual_dissent_latched'
-                elif near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
-                    # 새 영상이 유효할 때만 근접 구간에서 조기 정지한다.
-                    outcome = 'planned_stop'
-                    reason = 'side_clearance_review' if label in ('elbow/up', 'wrist/up') else 'near_descent_review'
+                elif review_at is not None and now >= review_at:
+                    # 첫 검토 시점 이후에 도착한 쌍으로 뒤늦게 연장을 시작하지 않는다.
+                    limit = (min(extend_until, acknowledged + shoulder_timing['quietReviewMs']/1000)
+                             if extend_until is not None else None)
+                    if (limit is not None and now < limit
+                            and self._quiet_shoulder_pair(last, sample, acknowledged, now,
+                                                          now if extended else review_at)):
+                        extended = True
+                        reason = 'shoulder_onset_review'
+                        wake = limit
+                    else:
+                        outcome = 'planned_stop'
+                        reason = 'side_clearance_review' if label in ('elbow/up', 'wrist/up') else 'near_descent_review'
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
@@ -393,12 +434,14 @@ class VisualControl:
                     deadline = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.age
             elif all(sample[k]['sourceEarliest'] > acknowledged for k in ('extClock', 'nearClock')):
                 outcome, reason = 'cancel', 'unusable_pair'
-            elif sequence_v2 and near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
+            elif sequence_v2 and review_at is not None and now >= review_at:
                 outcome = 'cancel'
                 reason = ('clearance_observation_missing' if label in ('elbow/up', 'wrist/up')
                           else 'near_descent_observation_missing')
             if trace is not None:
                 holds = {}
+                if wake is not None and outcome == 'continue':
+                    holds['shoulderReviewBy'] = wake
                 if sample and 'lastUnsafeHold' in sample:
                     holds['unsafeHoldSinceAdmission'] = sample['lastUnsafeHold'] > admitted
                 trace.append(dict(at=now, acknowledged=acknowledged, decision=outcome, reason=reason,
@@ -803,6 +846,8 @@ class _VisualStep:
             if timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
                                                or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
+                if timing.get('quietReviewMs') and self.admission[1].get('reason') == 'shoulder_reentry':
+                    options['shoulder_timing'] = timing
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
                 options['near_review_ms'] = timing['clearanceReviewMs']
                 if timing.get('alignmentEdgeReviewMs'):
@@ -837,12 +882,19 @@ class _VisualStep:
                 return entry['visualDeadline']
         return min(self.admission[1][k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.control.age
 
+    def feedback_wakeup(self):
+        # 정지 검토 시점에 다시 판단하되, 종료 후 검증에는 원래 영상 기한을 쓴다.
+        deadline = self.feedback_deadline()
+        if self.trace and 'shoulderReviewBy' in self.trace[-1]:
+            return min(deadline, self.trace[-1]['shoulderReviewBy'])
+        return deadline
+
     def execute(self, executor, lookup_worker, recover_cancel_reads):
         executor.propose(self.request)
         try:
             return executor.confirm(
                 self.cid, confirmed_request=self.request, dispatch_guard=lambda req: self.guard(executor, req),
-                motion_feedback=self.during, feedback_deadline=self.feedback_deadline,
+                motion_feedback=self.during, feedback_deadline=self.feedback_wakeup,
                 lookup_worker=lookup_worker, recover_cancel_reads=recover_cancel_reads)
         finally:
             if self.gripper_gate is not None:

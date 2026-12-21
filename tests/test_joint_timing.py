@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing
+from learning.joint_timing import (BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
+                                   SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing)
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
 from tests.test_dual_view_policy import pair
@@ -338,6 +339,85 @@ class TimingTest(unittest.TestCase):
         plan['profiles']['wrist/down'] = self.plan['profiles']['wrist/down']
         with self.assertRaises(ValueError):
             load_policy(plan)
+
+    def shoulder_review(self, profile_name=SHOULDER_ONSET_PROFILE, *, submit_ms=65):
+        plan = dict(self.shoulder_plan(), jointTiming=profile_name)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(catalog.timings, load_policy(plan).timings)
+        label = 'shoulder/down'
+        start = dict(scene(sx=18, sy=-4.5, nx=-4.6, ny=24, gap=133), objectHeight=59, distalDepth=[19]*3)
+        before = dict(pair(label, 99.75, 1), reason='shoulder_reentry', features=start)
+        def active(t, i):
+            return dict(pair(label, t, i), modelAction=label, features=dict(start, sy=-5),
+                        reason='visual_continue', motionDecision='continue', activeCommandId='id',
+                        activeAcknowledgedAt=100., lastUnsafeHold=0.)
+        sample = dict(active(100.14, 3), previousPair=active(100.002, 2), decidedAt=100.348)
+        clock = SimpleNamespace(now=100.-submit_ms/1000)
+        control = VisualControl(lambda: sample, .69, .69, clock=lambda: clock.now)
+        step = _VisualStep(control, catalog, lambda: None, None, on_off_pose=None, on_active=None,
+                           gripper_gate=None, side_stop=None, sync_dispatch=False, overlap_pose_with_capture=False,
+                           refresh_expired_dispatch=False, terminal_pick=False, close_id=None)
+        step.label, step.boundary = label, 99.
+        request = dict(kind='shoulder', commandId='id')
+        with patch.object(step, '_check_admission', return_value=(before, before)):
+            step.guard(None, request)
+        def review(ms):
+            clock.now = 100. + ms/1000
+            return step.during(request, 100.)
+        return sample, step, review
+
+    def test_shoulder_review_reserves_stop_time_and_keeps_visual_deadline(self):
+        _, _, old = self.shoulder_review(SHOULDER_PROFILE)
+        self.assertEqual(old(409), 'planned_stop')
+        for delay, stop in ((20, 500), (65, 485), (120, 430)):
+            with self.subTest(delay=delay):
+                sample, step, review = self.shoulder_review(submit_ms=delay)
+                self.assertEqual(review(409), 'continue')
+                self.assertEqual(step.trace[-1]['reason'], 'shoulder_onset_review')
+                self.assertAlmostEqual(step.feedback_wakeup(), 100. + stop/1000)
+                self.assertAlmostEqual(step.feedback_deadline(), 100.14+.69)
+                self.assertEqual(review(stop+1), 'planned_stop')
+                self.assertEqual(step.trace[-1]['reason'], 'near_descent_review')
+        _, _, delayed = self.shoulder_review(submit_ms=160)
+        self.assertEqual(delayed(409), 'planned_stop')
+
+    def test_shoulder_late_second_pair_cannot_reopen_review(self):
+        sample, step, review = self.shoulder_review()
+        second = deepcopy(sample)
+        sample.update(sample.pop('previousPair'))
+        self.assertEqual(review(395), 'continue')
+        self.assertAlmostEqual(step.feedback_wakeup(), 100.4)
+        second['extClock']['availableAt'] = 100.404
+        sample.update(second, decidedAt=100.405)
+        self.assertEqual(review(415), 'planned_stop')
+        _, step, review = self.shoulder_review(submit_ms=170)
+        self.assertEqual(review(350), 'continue')
+        self.assertAlmostEqual(step.feedback_wakeup(), 100.38)
+        self.assertEqual(review(381), 'planned_stop')
+
+    def test_shoulder_extra_review_requires_two_distinct_still_pairs(self):
+        for change in (lambda s: s.pop('previousPair'),
+                       lambda s: s['previousPair'].update(activeCommandId='other'),
+                       lambda s: s['previousPair'].update(nearFrameId=s['nearFrameId']),
+                       lambda s: s['previousPair'].update(reason='visual_brake'),
+                       lambda s: s['previousPair']['extClock'].update(sourceEarliest=99.99),
+                       lambda s: s['previousPair']['features'].update(sx=15),
+                       lambda s: s['features'].update(distalDepth=[22]*3),
+                       lambda s: s['features'].update(objectWidth=49)):
+            with self.subTest(change=change):
+                sample, _, review = self.shoulder_review()
+                change(sample)
+                self.assertEqual(review(409), 'planned_stop')
+
+    def test_shoulder_extra_review_never_masks_brake_or_cancel(self):
+        for change in (dict(fault=True), dict(lastUnsafeHold=100.1), dict(activeCommandId='other'),
+                       dict(lastDissent={'shoulder/down':100.1}), dict(motionDecision='cancel'),
+                       dict(action='hold', modelAction='hold', motionDecision='planned_stop', reason='visual_brake')):
+            with self.subTest(change=change):
+                sample, _, review = self.shoulder_review()
+                self.assertEqual(review(409), 'continue')
+                sample.update(change)
+                self.assertEqual(review(430), 'planned_stop' if 'reason' in change else 'cancel')
 
     def test_shoulder_correction_uses_direction_and_brakes_on_real_drift(self):
         plan = self.shoulder_plan()
