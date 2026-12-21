@@ -72,6 +72,18 @@ def live_catalog(plan, profiles, *, policy=None):
     return catalog
 
 
+def publish_observation_pose(catalog, angle, checked_at, publish):
+    """무구동 관측에도 재파지의 첫 단계 후보와 실제 정렬 이력을 전달한다."""
+    if getattr(catalog, 'regrip', False) is True:
+        labels = catalog.menu(None, angle)
+        if catalog.path is not None:
+            from learning.regrip_path import motion_samples
+            return publish(labels, checked_at, alignment_history=motion_samples(catalog.history))
+    else:
+        labels = catalog.eligible_at(angle)
+    return publish(labels, checked_at)
+
+
 class IdlePose:
     def __init__(self, port, boot, *, shoulder_entry=False, state='ARMED', boundary_margin=4):
         self.port, self.boot, self.cursor = port, boot, None
@@ -420,7 +432,7 @@ def main(argv=None):
                                 boundary_margin=boundary_margin)
             angle, checked_at = read_pose()
             if side_ready is None:
-                on_off_pose(catalog.eligible_at(angle), checked_at)
+                publish_observation_pose(catalog, angle, checked_at, on_off_pose)
         gripper_gate = None
         if args.execute and ack_aligned_capture:
             paused_at = ctx.RawValue('d', 0.) if overlap_pose else None
@@ -506,7 +518,7 @@ def main(argv=None):
             if args.observe:
                 if side_ready is not None:
                     wait_for_side()
-                    on_off_pose(catalog.eligible_at(angle), checked_at)
+                    publish_observation_pose(catalog, angle, checked_at, on_off_pose)
                 # Allow the full requested recording plus camera startup and recorder teardown.
                 child.join(timeout=p['seconds'] + 30)
                 outcome = 'observation_timeout' if child.is_alive() else 'observation_finished'

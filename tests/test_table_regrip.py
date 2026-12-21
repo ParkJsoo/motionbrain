@@ -525,6 +525,21 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
 
+    def test_observation_matches_first_regrip_menu_and_alignment_samples(self):
+        from tools.run_dual_view_policy import publish_observation_pose
+        from learning.regrip_path import motion_samples
+        publish = Mock()
+        publish_observation_pose(self.menu, 214.5, 1., publish)
+        publish.assert_called_once_with([OPEN], 1.)
+        a = self.side_recovery()
+        self.assertIn('shoulder/down', self.menu.eligible_at(212.95))
+        publish_observation_pose(self.menu, 212.95, 2., publish)
+        publish.assert_called_with([UP], 2., alignment_history=motion_samples(self.menu.history))
+        args, kwargs = publish.call_args
+        self.assertEqual(self.policy.decide(a, eligible=args[0], **kwargs)['action'], UP)
+        publish_observation_pose(self.menu, 214.5, 3., publish)
+        self.assertEqual(publish.call_args.args, ([], 3.))
+
     def test_recovery_checks_full_digest_before_tracing_actual_outputs(self):
         import hashlib
         from learning.action_execution import BoundedActionExecutor
