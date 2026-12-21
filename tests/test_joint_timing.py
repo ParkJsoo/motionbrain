@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SIDE_PROFILE, pulse_timing
+from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
 from tests.test_dual_view_policy import pair
@@ -288,6 +288,82 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(policy.decide(clear)['action'], 'base/left')
         self.assertEqual(policy.decide(dict(clear,distalDepth=None))['action'], 'hold')
         self.assertEqual(policy.decide(dict(clear,nx=-3))['action'], 'wrist/down')
+
+    def shoulder_plan(self):
+        plan = deepcopy(self.plan)
+        plan['jointTiming'] = SHOULDER_PROFILE
+        plan['profiles'] = {k: plan['profiles'][k] for k in ('wrist/up','base/left','base/right')}
+        plan['profiles']['shoulder/down'] = dict(motorDefaultSpeed=204, command=dict(
+            kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=218.5, durationMs=1500))
+        path = Path(plan['responsePolicy']['artifact'])
+        model = json.loads(path.read_text())
+        model['centeringBandPx'] = 5.71
+        model['closeGoals'].append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        model['responses']['shoulder/down'].update(profile('shoulder/down', 204, 650),
+                                                  delta=[-2,12,0,.92,-.5], progressChannels=[1])
+        model['responses']['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
+        model['responses']['wrist/down']['delta'] = [6,30,-.03,12.48,-.08]
+        path.write_text(json.dumps(model))
+        plan['responsePolicy']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return plan
+
+    def test_shoulder_correction_requires_bounded_target_and_current_angle(self):
+        plan = self.shoulder_plan()
+        menu = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(menu.timings, load_policy(plan).timings)
+        self.assertNotIn('wrist/down', menu.profiles)
+        for angle in (218.4, 218.95, 219.51, 229.):
+            self.assertNotIn('shoulder/down', menu.eligible_at(angle))
+        self.assertIn('shoulder/down', menu.eligible_at(219.19))
+        cid = menu.command_id('shoulder/down', 'c'*32)
+        request = menu.request('shoulder/down', 219.19, 'a'*32, cid)
+        shoulder = dict(motorDefaultSpeed=204, angleDeg=219.19)
+        current = dict(angleDeg=219.28)
+        evidence = dict(schemaVersion='motionbrain.m4_preflight.v1', verified=True, request=request,
+                        collectionStatusReceipt=dict(status=200, json=dict(shoulderAngle=current)),
+                        fullStatusReceipt=dict(status=200, json=dict(shoulderAngle=shoulder)))
+        menu.validate_preflight_output(request, evidence)
+        current['angleDeg'] = 218.95
+        with self.assertRaisesRegex(ValueError,'insufficient_shoulder_motion'):
+            menu.validate_preflight_output(request, evidence)
+        current['angleDeg'] = 219.28
+        shoulder['angleDeg'] = 219.51
+        with self.assertRaisesRegex(ValueError,'shoulder_reentry_outside_start_range'):
+            menu.validate_preflight_output(request, evidence)
+        for change in (dict(percent=76), dict(durationMs=1400), dict(targetDegrees=213.)):
+            altered = deepcopy(plan)
+            altered['profiles']['shoulder/down']['command'].update(change)
+            with self.assertRaisesRegex(ValueError,'shoulder_reentry'):
+                load_policy(altered)
+        plan['profiles']['wrist/down'] = self.plan['profiles']['wrist/down']
+        with self.assertRaises(ValueError):
+            load_policy(plan)
+
+    def test_shoulder_correction_uses_direction_and_brakes_on_real_drift(self):
+        plan = self.shoulder_plan()
+        p = load_policy(plan)
+        labels = list(plan['profiles'])
+        start = dict(scene(sx=28,sy=8,nx=-5.2,ny=29,gap=133), objectHeight=64, distalDepth=[30]*3)
+        above = dict(start,sx=15,sy=-8,nx=-4.4,ny=22,distalDepth=[15]*3)
+        self.assertEqual(p.decide(start,eligible=labels)['action'],'wrist/up')
+        self.assertEqual(p.decide(above,eligible=labels)['action'],'shoulder/down')
+        self.assertEqual(p.decide(above,eligible=['wrist/up'])['action'],'hold')
+        ctx = dict(label='shoulder/down', startFeatures=above, observedAfterAckMs=210)
+        self.assertEqual(p.decide(above,active_action=ctx)['motionDecision'],'continue')
+        for change in (dict(sx=18),dict(sy=-4,distalDepth=[19]*3)):
+            self.assertEqual(p.decide(dict(above,**change),active_action=ctx)['motionDecision'],'planned_stop')
+        for change in (dict(nx=-7),dict(ny=18),dict(sy=-12),dict(distalDepth=None),
+                       dict(distalDepth=[10]*3),dict(rightMargin=10),dict(sideBox=[769,640,60,180])):
+            vote = p.decide(dict(above,**change),active_action=ctx)
+            self.assertEqual(vote['action'],'hold')
+            self.assertNotIn('motionDecision',vote)
+        spread = dict(above, distalDepth=[15,16,17])
+        self.assertEqual(p.decide(spread, eligible=labels)['action'], 'shoulder/down')
+        vote = p.decide(dict(spread, distalDepth=[11,12,13]), active_action=dict(ctx, startFeatures=spread))
+        self.assertEqual((vote['action'], vote['reason']), ('hold','shoulder_motion_unverified'))
+        self.assertNotIn('motionDecision', vote)
+        p.responses['shoulder/down']['delta'][0] = 2.
+        self.assertEqual(p.decide(above,eligible=labels)['action'],'hold')
 
     def test_wrist_return_to_center_ignores_only_stable_jitter(self):
         from learning.joint_timing import WRIST_PROFILE

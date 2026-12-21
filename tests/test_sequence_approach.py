@@ -513,6 +513,13 @@ class VisualSequenceTest(unittest.TestCase):
                 self.policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
             choices = {k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
                        for k in labels}
+            if scenario.startswith('wrist_shoulder'):
+                from learning.joint_timing import SHOULDER_PROFILE
+                timing = SHOULDER_PROFILE
+                del choices['wrist/down']
+                choices['shoulder/down'] = dict(motorDefaultSpeed=204, command=dict(
+                    kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=218.5, durationMs=1500))
+                self.policy.responses['shoulder/down'].update(delta=[-2,12,0,.92,-.5], progressChannels=[1])
             self.menu = Catalog(choices)
             self.menu.sequence_v2 = True
             self.menu.timings = self.policy.timings = check_joint_timing(
@@ -540,6 +547,12 @@ class VisualSequenceTest(unittest.TestCase):
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
+        if self.scenario.startswith('wrist_shoulder'):
+            if len(self.rows) == 2:
+                self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
+                if self.scenario != 'wrist_shoulder_stall':
+                    return 218.57, self.clock.now
+            return 219.19, self.clock.now
         return 220., self.clock.now
 
     def publish(self, f, active=None, cid=None, ack=None):
@@ -588,6 +601,16 @@ class VisualSequenceTest(unittest.TestCase):
                 state = dict(self.deep(21,4,31), distalDepth=[23]*3)
             if len(self.rows) == 2 and self.scenario == 'wrist_near_reverse':
                 state = self.deep(21,4,23)
+            if len(self.rows) == 2 and self.scenario.startswith('wrist_shoulder'):
+                state = self.deep(21,5,28)
+                if self.scenario == 'wrist_shoulder_drift':
+                    state['sx'] = 26
+                if self.scenario == 'wrist_shoulder_flat':
+                    state['distalDepth'] = [23]*3
+                if self.scenario == 'wrist_shoulder_unstable':
+                    self.publish(dict(state, distalDepth=[28]*3))
+                    self.publish(state)
+                    return
         if self.scenario.startswith('overshoot'):
             # 첫 명령 이후 절대 오차가 커진 중심 통과. 세 번째 구동 전까지 실제 선택 경로를 쓴다.
             x = [13., -29., 0., 0.][len(self.rows)]
@@ -610,6 +633,8 @@ class VisualSequenceTest(unittest.TestCase):
     def propose(self, request):
         if self.scenario.startswith('side_drift'):
             self.assertEqual(request['motor'], (3,3,5,2,2)[len(self.rows)])
+        elif self.scenario.startswith('wrist_shoulder'):
+            self.assertEqual(request['motor'], (2,4)[len(self.rows)])
         else:
             self.assertIn(request['motor'], (2,3) if self.scenario.startswith('side_') else (2,5))
         if self.scenario == 'dispatch_drift' and self.rows:
@@ -663,6 +688,8 @@ class VisualSequenceTest(unittest.TestCase):
             self.publish(scene(gap=60), ctx, cid, ack)
         end = self.clock.now
         writes = [dict(sequence=self.cursor+1, atMs=100, motor=request['motor'], pwm=request['pwm'])]
+        if request['motor'] == 4:
+            writes[0]['pwm'] = -10
         writes += [dict(sequence=self.cursor+i+1, atMs=250, motor=i, pwm=0, reason='forced_off') for i in range(1,6)]
         rec = dict(state='completed' if planned else 'cancelled', ordinal=len(self.rows)+1, startedAtMs=100,
                    reason='planned_stop' if planned else 'cancelled', overrunMs=0)
@@ -672,6 +699,14 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_shoulder_reentry_ends_after_verified_angle_and_two_stable_pairs(self):
+        for suffix, reason in [('', 'shoulder_reentry_observed'), ('_stall', 'shoulder_progress_unverified'),
+                               ('_drift', 'shoulder_reentry_unverified'), ('_flat', 'shoulder_reentry_unverified'),
+                               ('_unstable', 'scene_unstable_or_unobserved')]:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.run_sequence('wrist_shoulder'+suffix), reason)
+                self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up','shoulder/down'])
 
     def test_wrist_review_brakes_earlier_at_edge_and_keeps_late_dissent(self):
         for scenario, ms in [('wrist_review', 500), ('wrist_review_center', 680),

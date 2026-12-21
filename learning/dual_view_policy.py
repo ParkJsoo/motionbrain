@@ -554,6 +554,11 @@ class _VisualStep:
                         return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
+            if prior.get('shoulderReentry'):
+                from learning.sequence_approach import shoulder_reentry_gain
+                if not all(shoulder_reentry_gain(prior['start'], p['features'], band, prior['wristSlope'])
+                           for p in pairs):
+                    return 'shoulder_reentry_unverified'
             if prior.get('wristDescending') and prior['label'] == 'wrist/down':
                 from learning.sequence_approach import wrist_descent_gain
                 if not all(wrist_descent_gain(prior['start'], p['features']) for p in pairs):
@@ -575,8 +580,8 @@ class _VisualStep:
         side = any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up'))
         if side and first.get('reason') != second.get('reason'):
             return False
-        return stable_pair(first, second, check_depth='nearReviewMs' in timings.get('wrist/down', {}),
-                           check_side=side)
+        depth = any('nearReviewMs' in timings.get(label, {}) for label in ('wrist/down', 'shoulder/down'))
+        return stable_pair(first, second, check_depth=depth, check_side=side)
 
     def _shoulder_after(self, angle):
         if self.sequence_v2 and self.previous and self.previous['label'] == 'shoulder/down':
@@ -619,6 +624,13 @@ class _VisualStep:
                             and all(p.get('reason') == 'preclose_ready' and p.get('profile') == sample['profile']
                                     for p in pairs)):
                         return 'preclose_ready'
+                    # The experimental shoulder descent ends with a measured OFF
+                    # result. Never chain another descent or reverse it on a vote.
+                    if previous and previous.get('shoulderReentry'):
+                        if label == 'hold' and sample.get('reason') not in (
+                                'shoulder_reentry_unverified', 'side_path_unavailable'):
+                            return 'hold_or_uncommissioned'
+                        return 'shoulder_reentry_observed'
                 if label not in self.catalog.profiles:
                     return 'hold_or_uncommissioned'
                 if label in cancelled:
@@ -789,7 +801,7 @@ class _VisualStep:
         if self.sequence_v2:
             timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
             if timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
-                                               or self.admission[1].get('reason') == 'wrist_reentry'):
+                                               or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
                 options['near_review_ms'] = timing['clearanceReviewMs']
@@ -879,6 +891,9 @@ def _verify_transition(step, result, previous, closing, intentional):
                         previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if 'clearanceReviewMs' in getattr(step.catalog, 'timings', {}).get('wrist/up', {}):
                     previous['wristDescending'] = step.label == 'wrist/down' or bool(prior and prior['wristDescending'])
+                    if step.label == 'shoulder/down':
+                        previous['shoulderReentry'] = True
+                        previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if getattr(step.catalog, 'brake_band', None) is not None:
                     from learning.sequence_approach import LATERAL
                     # 선택·전송 직전 검사는 여러 번 실행된다. 확인된 출력 전이에서만 갱신한다.

@@ -129,7 +129,8 @@ static int sequenceV2(const char* mode) {
   nowMs = UINT32_MAX - 300;
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
-  shoulderAngleSensor.angle = 220.f;
+  const bool reentry = is("m4-reentry");
+  shoulderAngleSensor.angle = reentry ? 219.19f : 220.f;
   shoulderAngleSensor.sampleAt = nowMs;
   shoulderAngleController.init(&systemState, &robotArm, &motorControl, &safetyMonitor, &shoulderAngleSensor);
   BoundedActions::init();
@@ -166,7 +167,7 @@ static int sequenceV2(const char* mode) {
     if (m4) {
       r.kind = Kind::Shoulder;
       r.motor = 4;
-      r.targetDegrees = i ? 220.f : 216.f;
+      r.targetDegrees = reentry ? 218.5f : (i ? 220.f : 216.f);
       r.percent = 75;
       r.pwm = 0;
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
@@ -195,7 +196,7 @@ static int sequenceV2(const char* mode) {
     std::strcpy(other.commandId, "seq-v2-ffffffffffffffffffffffffffffffff");
     other.motor = 3; other.pwm = 178; other.kind = Kind::Pulse; other.targetDegrees = 0; other.percent = 0;
     assert(BoundedActions::submit(other).code == SubmitCode::Busy);
-    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop");
+    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") || reentry;
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
       nowMs = begin + ms;
@@ -214,7 +215,7 @@ static int sequenceV2(const char* mode) {
         if (!i && ms >= 650) assert(!duty[3]);
       }
       if (is("stall") && ms < 151) continue;
-      if (ms == 250) {
+      if (ms == (reentry ? 400u : 250u)) {
         if (is("cancel")) assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
         if (is("pending")) {

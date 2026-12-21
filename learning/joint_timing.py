@@ -7,7 +7,8 @@ BRAKE_PROFILE = 'approach_m5_brake_v2'
 NEAR_PROFILE = 'approach_near_brake_v3'
 SIDE_PROFILE = 'approach_side_clearance_v4'
 WRIST_PROFILE = 'approach_wrist_clearance_v5'
-BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE)
+SHOULDER_PROFILE = 'approach_shoulder_reentry_v6'
+BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -37,7 +38,8 @@ def check_joint_timing(plan, profiles):
     if (plan['jointTiming'] not in (PROFILE, *BRAKING_PROFILES) or plan.get('controllerProfile') != SEQUENCE_V2
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
-    timings = {label: pulse_timing(label) for label in profiles}
+    shoulder = plan['jointTiming'] == SHOULDER_PROFILE
+    timings = {label: pulse_timing(label) for label in profiles if not (shoulder and label == 'shoulder/down')}
     if plan['jointTiming'] in BRAKING_PROFILES:
         for label, pwm in (('base/left', 178), ('base/right', -204)):
             if label not in profiles or profiles[label]['command']['pwm'] != pwm:
@@ -53,18 +55,29 @@ def check_joint_timing(plan, profiles):
         if 'elbow/up' not in profiles or profiles['elbow/up']['command']['pwm'] != -178:
             raise ValueError('joint_timing_clearance_profile_mismatch')
         timings['elbow/up']['clearanceReviewMs'] = ONSET_MS['elbow/up']
-    if plan['jointTiming'] == WRIST_PROFILE:
-        if (set(profiles) != {'base/left', 'base/right', 'wrist/up', 'wrist/down'}
+    if plan['jointTiming'] in (WRIST_PROFILE, SHOULDER_PROFILE):
+        descent = 'shoulder/down' if shoulder else 'wrist/down'
+        if (set(profiles) != {'base/left', 'base/right', 'wrist/up', descent}
                 or profiles['wrist/up']['command']['pwm'] != 178
-                or profiles['wrist/down']['command']['pwm'] != -178):
+                or not shoulder and profiles['wrist/down']['command']['pwm'] != -178):
             raise ValueError('joint_timing_wrist_profile_mismatch')
         timings['wrist/up']['clearanceReviewMs'] = ONSET_MS['wrist/up']
         # 근접 상승에서 첫 이동이 보인 외부 표본(수락 후 492ms)을 참고한
         # 정지 검토 시점이다. 기동 여유·펄스 상한과 실제 진행 판정은 유지한다.
         timings['wrist/up']['alignmentEdgeReviewMs'] = 500
-        timings['wrist/down']['nearReviewMs'] = ONSET_MS['wrist/down']
+        if not shoulder:
+            timings['wrist/down']['nearReviewMs'] = ONSET_MS['wrist/down']
     for label, timing in timings.items():
         command = profiles[label]['command']
         if command['kind'] != 'pulse' or command['durationMs'] != timing['durationMs']:
             raise ValueError('joint_timing_command_mismatch')
+    if shoulder:
+        profile = profiles['shoulder/down']
+        if (profile.get('motorDefaultSpeed') != 204 or
+                profile['command'] != dict(kind='shoulder', motor=4, pwm=0, percent=75,
+                                           targetDegrees=218.5, durationMs=1500)):
+            raise ValueError('shoulder_reentry_profile_mismatch')
+        # AS5600 목표 제어. 400ms는 유효한 관측 중 정지 요청 시점이며 기동 보장이 아니다.
+        timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
+                                        maxStartDeltaDeg=1.)
     return timings

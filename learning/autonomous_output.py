@@ -55,8 +55,12 @@ class LiveApproachCatalog(Catalog):
         command = super()._command_at(label, angle)
         if self.sequence_v2 and command['motor'] == 4:
             from learning.postclose_cycle import M4_MIN_DELTA
-            if abs(command['targetDegrees']-angle) <= M4_MIN_DELTA:
+            delta = abs(command['targetDegrees']-angle)
+            if delta <= M4_MIN_DELTA:
                 raise PoseRejected('insufficient_shoulder_motion')
+            limit = getattr(self, 'timings', {}).get(label, {}).get('maxStartDeltaDeg')
+            if limit is not None and delta > limit:
+                raise PoseRejected('shoulder_reentry_outside_start_range')
         return command
 
     def command_id(self, label, nonce):
@@ -85,6 +89,11 @@ class LiveApproachCatalog(Catalog):
         self.validate(request)
         if request['motor'] == 4:
             limit = shoulder_drive_limit(request, evidence)
-            speed = evidence['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed']
+            shoulder = evidence['fullStatusReceipt']['json']['shoulderAngle']
+            speed = shoulder['motorDefaultSpeed']
             if speed != self.default_speed or limit != planned_pwm(request['percent'], self.default_speed):
                 raise PoseRejected('shoulder_default_speed_changed')
+            if 'maxStartDeltaDeg' in getattr(self, 'timings', {}).get('shoulder/down', {}):
+                self._command_at('shoulder/down', shoulder.get('angleDeg'))
+                current = evidence['collectionStatusReceipt']['json']['shoulderAngle']
+                self._command_at('shoulder/down', current.get('angleDeg'))

@@ -151,6 +151,17 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         (_, stop, _), = self.v2_case('m4-stop')
         self.assertEqual((stop['reason'], stop['targetReached']), ('planned_stop', False))
 
+    def test_shoulder_reentry_planned_stop_is_not_arrival(self):
+        from learning.action_execution import check_v2_shoulder
+        (_, rec, log), = self.v2_case('m4-reentry')
+        self.assertEqual((rec['state'], rec['reason'], rec['targetReached']),
+                         ('completed', 'planned_stop', False))
+        self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (218.5, 75, 1500))
+        entries = [e for e in log['entries'] if e['actionOrdinal']]
+        self.assertTrue(any(e['pwm'] for e in entries))
+        self.assertTrue(all(-153 <= e['pwm'] <= 0 for e in entries))
+        check_v2_shoulder(rec, entries)
+
     def test_sequence_v2_quantized_round_trips(self):
         from learning.m4_round_trip import OBSERVED_RAW, table_targets
 
