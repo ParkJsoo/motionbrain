@@ -44,6 +44,10 @@ struct Record {
   uint32_t overrunMs;
   bool outputOff;
   bool targetReached;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 출력 로그 순환 뒤에도 보존하는 드라이버 쓰기 근거. 물리적 개방 판정과 구분한다.
+  bool requestedPulsePwmReached = false;
+#endif
   Record() : ordinal(0), state(State::Running), reason(Reason::None),
              startedAtMs(0), endedAtMs(0), elapsedMs(0), overrunMs(0),
              outputOff(false), targetReached(false) {}

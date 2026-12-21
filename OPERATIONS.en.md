@@ -187,6 +187,8 @@ In V2, reload the control page and press ARM to use the motor buttons, joystick 
 
 Each ARM session uses one control path. A manual start during an autonomous movement cancels the movement and rejects manual output. STOP and DISARM remain available. After manual use, DISARM and call [`append_manual_checkpoint`](learning/m3_sequence_maintenance.py) on the host to verify continuous output history and five outputs OFF on the same boot before switching to autonomous control. Missing history blocks re-entry. Use fresh images and separate authorization for the next run.
 
+V2 limits M1 closure to one pulse at −153 PWM for up to 1500 ms with the dedicated identifier and capability `c105e001`. The host journal blocks another close even after reboot. Reset requires a 1500 ms opening command that reached +153 PWM, timer expiry and five verified outputs OFF. This evidence alone cannot establish physical opening or grasp.
+
 M4 default speed remains fixed at 204. Lowering cuts output within 650 ms. Reaching target requires 600 ms of settling within the original command deadline. The [virtual clock tests](tests/test_bounded_shoulder_native.py) used 1,500 ms per leg, three friction levels, four velocity decay constants, two sensor phases and two initial raw readings. Round trips passed in 0/48 cases each at 1° and 2°, 4/48 at 3° and 1/48 at 4°. These trials exclude physical load, transport latency and vision. [Release replay](learning/postclose_cycle.py) rejects a planned stop as evidence of a settled return under load. Autonomous approach keeps gripper closure disabled.
 
 ### Sequential approach with the earlier dual-view model

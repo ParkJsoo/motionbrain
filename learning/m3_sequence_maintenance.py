@@ -2,7 +2,7 @@
 import json
 from itertools import groupby
 
-from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_PREFIX
+from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_PREFIX, V2_PREFIX
 from learning.action_journal import _resolutions, digest, resolution_valid, validate_row
 from learning.artifacts import _decode_json
 from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initial_outputs,
@@ -333,7 +333,7 @@ def _request(row, boot):
         _require(cid.startswith('auto-m4-204-') and not output_check(request, 204, False)['violations'],
                  'v2_shoulder_limits')
     else:
-        # validate_row의 canonical_request가 V2 펄스의 형식·시간·출력·닫기 금지를 검사한다.
+        # canonical_request가 V2 펄스의 형식·시간·출력·닫기 전용 ID를 검사한다.
         _require(cid.startswith(V2_PREFIX), 'v2_approach_only')
     _require(request['bootId'] == boot, 'v2_boot_changed')
     return request
@@ -825,5 +825,22 @@ def verify_proposal(db, rows, resolutions, proposal):
     """예약 트랜잭션에서 이 제안에 한해 건너뛸 미결 원행과 전송 전 대조값을 반환한다."""
     _require(rows[-1] == proposal and proposal['phase'] == 'pending', 'v2_latest_proposal_required')
     boot = proposal['request']['action']['bootId']
-    _request(proposal, boot)
-    return _review(db, rows[:-1], resolutions, boot)
+    request = _request(proposal, boot)
+    prior = rows[:-1]
+    reviewed = _review(db, prior, resolutions, boot)
+    if request['commandId'].startswith(V2_CLOSE_PREFIX):
+        # 이전 부팅도 포함한다. _review가 대조한 정상 열기만 출력 잠금을 해제한다.
+        # 실제 턱 열림과 물체 해제는 다음 명령을 선택하기 전 영상에서 따로 확인한다.
+        for row in reversed(prior):
+            action = row['request']['action']
+            if (row['request'].get('sequenceProfile') != PROFILE or action['motor'] != 1
+                    or row['phase'] == 'not_sent'):
+                continue
+            _require(action['pwm'] > 0, 'v2_gripper_release_required')
+            result = row['result']
+            if (row['phase'] == 'known_terminal' and action['pwm'] == 153 and action['durationMs'] == 1500
+                    and result['action']['record']['reason'] == 'duration_elapsed'
+                    and 'cancelAttempted' not in result and 'plannedStopAttempted' not in result
+                    and any(e['pwm'] == 153 for e in result['action']['outputLog']['entries'])):
+                break
+    return reviewed

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from learning.action_execution import (BoundedActionExecutor, SEQUENCE_V2, canonical_request,
+from learning.action_execution import (BoundedActionExecutor, SEQUENCE_V2, V2_CLOSE_PREFIX, canonical_request,
                                        check_v2_shoulder, selected_output_window)
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
@@ -248,6 +248,20 @@ class SequenceTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
+    def test_close_id_and_exact_pulse_are_exclusive(self):
+        cid = 'seq-v2-c105e001' + 'a'*24
+        self.assertEqual(cid, V2_CLOSE_PREFIX + 'a'*24)
+        req = dict(profile('gripper/close', 153, 1500)['command'], commandId=cid, bootId=BOOT)
+        self.assertEqual(canonical_request(req), req)
+        for changes in (dict(commandId='seq-v2-'+'a'*32), dict(commandId=cid[:-1]),
+                        dict(commandId=cid+'a'), dict(commandId=cid[:-1]+'A'),
+                        dict(motor=2), dict(pwm=153), dict(pwm=-154), dict(durationMs=1499),
+                        dict(motor=4, kind='shoulder', pwm=0, percent=75, targetDegrees=215.)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'invalid_sequence_v2_request'):
+                canonical_request(dict(req, **changes))
+        opened = dict(req, commandId='seq-v2-'+'a'*32, pwm=153)
+        self.assertEqual(canonical_request(opened), opened)
+
     def test_contract(self):
         profiles = {'shoulder/down': profile('shoulder/down', 204, 1500)}
         menu = live_catalog(PLAN, profiles)

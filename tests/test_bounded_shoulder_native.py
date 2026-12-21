@@ -83,6 +83,52 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self.v2_case(mode), [])
 
+    def test_v2_grasp_reserved_close_and_verified_release(self):
+        rows = self.v2_case('grasp-cycle')
+        self.assertEqual(len(rows), 7)
+        for i, (status, record, log) in enumerate(rows):
+            self.assertEqual(status['graspClose'], 'c105e001')
+            self.assertEqual(status['recordCount'], i+1)
+            self.assertFalse(status['sequenceLocked'])
+            self.assertEqual(record['state'], 'completed')
+            self.assertTrue(record['outputOff'])
+            self.assertEqual(record['reason'], 'planned_stop' if i == 2 else 'duration_elapsed')
+            if i not in (0, 5, 6):
+                continue
+            sign = 1 if i == 5 else -1
+            self.assertEqual(record['commandId'].startswith('seq-v2-c105e001'), sign < 0)
+            self.assertEqual((record['motor'], record['requestedPwm'], record['durationMs']), (1, sign*153, 1500))
+            entries = [e for e in log['entries'] if e['actionOrdinal'] == i+1]
+            self.assertEqual([e['pwm'] for e in entries if e['pwm']],
+                             [sign * min(10*k, 153) for k in range(1, 17)])
+            self.assertEqual([e['motor'] for e in entries[-6:]], [1,1,2,3,4,5])
+            self.assertTrue(all(e['pwm'] == 0 and e['reason'] == 'forced_off' for e in entries[-6:]))
+            self.assertEqual((entries[-6]['atMs']-record['startedAtMs']) % 2**32, 1397)
+
+    def test_v2_grasp_planned_stop_cancel_and_missing_drive(self):
+        for mode, state, reason in (
+                ('grasp-stop', 'completed', 'planned_stop'),
+                ('grasp-cancel', 'cancelled', 'cancelled'),
+                ('grasp-no-drive', 'outcome_unknown', 'output_unconfirmed')):
+            with self.subTest(mode=mode):
+                (status, record, log), = self.v2_case(mode)
+                self.assertEqual((record['state'], record['reason']), (state, reason))
+                self.assertEqual(record['cancelApplied'], mode == 'grasp-stop')
+                self.assertTrue(record['outputOff'])
+                self.assertEqual(status['sequenceLocked'], mode != 'grasp-stop')
+                self.assertEqual([e['motor'] for e in log['entries'][-5:]], [1,2,3,4,5])
+                self.assertTrue(all(e['pwm'] == 0 for e in log['entries'][-5:]))
+
+    def test_v2_partial_open_timer_completion_does_not_unlock_close(self):
+        status, record, log = self.v2_case('grasp-partial-open')[-1]
+        self.assertEqual(status['recordCount'], 6)
+        self.assertFalse(status['sequenceLocked'])
+        self.assertEqual((record['requestedPwm'], record['durationMs']), (153, 1500))
+        self.assertEqual((record['state'], record['reason']), ('completed', 'duration_elapsed'))
+        writes = [e for e in log['entries'] if e['actionOrdinal'] == record['ordinal']]
+        self.assertEqual([e['pwm'] for e in writes], [10]+[0]*6)
+        self.assertEqual((writes[1]['atMs']-record['startedAtMs']) % 2**32, 1397)
+
     def test_sequence_v2_pulse_cutoff_jitter(self):
         from learning.action_execution import selected_output_window
         for mode, off in [('base-extended', 1397), ('base-now', 1317), ('base-jitter', 1318), ('base-limit', 1320), ('base-late', 1321)]:

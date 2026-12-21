@@ -191,8 +191,10 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
   auto& lease = guard.manual[motor-1];
   const bool manual = speed && lease.armed && !actionOrdinal_ && !guard.motor &&
                       BoundedActions::manualOutputAllowed(motor, speed > 0);
+  const auto* owner = BoundedActions::executor();
   const bool allowed = !speed || manual || (actionOrdinal_ && guard.motor == motor && !guard.expired &&
-                                  (motor != MOTOR_1 || speed > 0));
+      (motor != MOTOR_1 || (owner && owner->gripperOutputAllowed(
+          actionOrdinal_, guard.start, guard.duration, speed))));
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&
     guard.duration == bounded::M3_CUTOFF_MS && !guard.expired && actionOrdinal_ == 1 &&

@@ -91,7 +91,10 @@ public:
   virtual bool start(const Request& request) = 0;
   virtual void stop(const Request& request, Reason reason) = 0;
   virtual bool outputIsOff(const Request& request) const = 0;
-#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  virtual bool windowOutputVerified(const Request& request, uint32_t startMs, Reason reason,
+                                    bool& requestedPulsePwmReached) const = 0;
+#elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   virtual bool windowOutputVerified(const Request& request, uint32_t startMs, Reason reason) const = 0;
 #endif
   virtual ShoulderResult shoulderResult() const = 0;
@@ -108,6 +111,7 @@ public:
   void cancel(uint32_t now, Reason reason = Reason::Cancelled);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   void plannedStop(uint32_t now);
+  bool gripperOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff, int16_t pwm) const;
   bool sequenceLocked() const {
     if (!registry_.count()) return false;
     const Record& last = *registry_.at(registry_.count()-1);

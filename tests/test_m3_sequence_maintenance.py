@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from learning.action_execution import SCHEMA, BoundedActionExecutor, _action_evidence
+from learning.action_execution import SCHEMA, V2_CLOSE_PREFIX, BoundedActionExecutor, _action_evidence
 from learning.action_journal import BoundedActionJournal, digest, observe_resolution, resolution_valid
 from learning.m3_sequence_maintenance import (PROFILE, _progress, append_maintenance, append_manual_checkpoint,
                                                check_entry, load_prior, verify_cancelled_before, verify_m4_before,
@@ -911,6 +911,68 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual((second['sequenceCursor'], second['sequenceOrdinal']), (11, 2))
         self.assertEqual(self.db.records()[:len(self.rows)], self.rows)
+
+    def gripper(self, i, boot=BOOT, *, pwm=-153, ms=1500, timer=False, send=True, blocked=False, short=False):
+        cid = V2_CLOSE_PREFIX + f'{i:024x}' if pwm < 0 else f'seq-v2-{i:032x}'
+        value = proposal(commandId=cid, motor=1, pwm=pwm, durationMs=ms, bootId=boot)
+        row, error = self.reserve(self.db, value)
+        self.assertEqual(error, 'unresolved_outcome_unknown' if blocked else None)
+        if blocked or not send:
+            self.db.save(cid, 'not_sent', BoundedActionExecutor._result(cid, 'not_sent', error or 'blocked'))
+            return
+        ordinal = row['sequenceOrdinal']
+        result = stopped(value['action'])
+        action = result['action']
+        log, rec = action['outputLog'], action['record']
+        log['bootId'] = boot
+        start = 2000*ordinal
+        elapsed = ms-100 if timer else 80
+        rec.update(ordinal=ordinal, startedAtMs=start, endedAtMs=start+elapsed, elapsedMs=elapsed)
+        if timer:
+            rec['reason'] = 'duration_elapsed'
+            del result['plannedStopAttempted'], result['plannedStopConfirmed']
+        writes = log['entries'] = []
+        steps = (abs(pwm)+9)//10 - int(short) if timer else 1
+        for step in range(1, steps+1):
+            writes.append(dict(motor=1, actionOrdinal=ordinal, atMs=start+50*step, reason='driver_write',
+                               pwm=(1 if pwm > 0 else -1)*min(abs(pwm), step*10)))
+        for motor in ([1] if timer else [])+[1, 2, 3, 4, 5]:
+            writes.append(dict(motor=motor, actionOrdinal=ordinal, atMs=start+elapsed, reason='forced_off', pwm=0))
+        for seq, entry in enumerate(writes, row['sequenceCursor']+1):
+            entry['sequence'] = seq
+        action['outputSequenceBounds'].update(first=writes[0]['sequence'], last=writes[-1]['sequence'])
+        action['outputOffHostBounds']['latest'] = action['startHostBounds']['latest']+elapsed/1000
+        self.db.save(cid, 'known_terminal', result)
+
+    def test_close_requires_full_open_even_across_maintenance_and_new_boot(self):
+        self.maintain()
+        self.gripper(1, send=False)
+        self.gripper(2)
+        self.gripper(3, blocked=True)
+        self.gripper(4, pwm=153, send=False)
+        self.gripper(5, blocked=True)
+        self.maintain(evidence('8'*32))
+        self.gripper(6, '8'*32, blocked=True)
+        self.gripper(7, '8'*32, pwm=153, timer=True)
+        self.maintain(evidence('7'*32))
+        self.gripper(8, '7'*32, timer=True)
+        self.gripper(9, '7'*32, blocked=True)
+
+    def test_partial_open_wrong_pulse_and_manual_checkpoint_never_reset_close(self):
+        self.maintain()
+        self.gripper(1, timer=True)
+        self.manual(cursor=27, count=1, change=lambda d: d['outputs']['entries'][0].update(motor=1, pwm=153))
+        self.gripper(2, pwm=153)
+        self.gripper(3, pwm=178, timer=True)
+        self.gripper(4, pwm=153, ms=1200, timer=True)
+        self.gripper(5, blocked=True)
+        self.gripper(10, pwm=153, timer=True, short=True)
+        self.gripper(11, blocked=True)
+        boot = '8'*32
+        self.maintain(evidence(boot))
+        self.gripper(6, boot, blocked=True)
+        self.gripper(7, boot, pwm=153, timer=True)
+        self.gripper(8, boot)
 
     def test_cancel_failed_confirmation_history_change_or_second_unknown_block_new_id(self):
         for condition in ('cancelled', 'unconfirmed', 'changed', 'unknown', 'interrupted', 'bad_stop'):

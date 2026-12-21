@@ -26,6 +26,7 @@ SCHEMA = "motionbrain.host_bounded_action.v1"
 FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDegrees", "percent"}
 SEQUENCE_V2 = 'dual_view_sequence_v2'
 V2_PREFIX = 'seq-v2-'
+V2_CLOSE_PREFIX = 'seq-v2-c105e001'
 STOP_RESERVE_MS = 100
 PULSE_CUTOFF_LEAD_MS = 3
 AUTO_M4_PREFIX = 'auto-m4-'
@@ -84,9 +85,12 @@ def canonical_request(request):
     else:
         raise ValueError("unsupported_action_kind")
     if r['commandId'].startswith(V2_PREFIX):
+        close = r['commandId'].startswith(V2_CLOSE_PREFIX)
         if (not re.fullmatch(V2_PREFIX + r'[0-9a-f]{32}', r['commandId'])
                 or r['kind'] != 'pulse' or not 153 <= abs(r['pwm']) <= 255
-                or not 1000 <= r['durationMs'] <= 1500 or r['motor'] == 1 and r['pwm'] < 0):
+                or not 1000 <= r['durationMs'] <= 1500
+                or close != (r['motor'] == 1 and r['pwm'] < 0)
+                or close and (r['pwm'], r['durationMs']) != (-153, 1500)):
             raise ValueError('invalid_sequence_v2_request')
     if r['commandId'].startswith(AUTO_M4_PREFIX):
         match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])

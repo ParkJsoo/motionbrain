@@ -17,6 +17,24 @@ bool validId(const char* value, size_t capacity) {
   }
   return false;
 }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+constexpr int16_t GRASP_PWM = 153;
+constexpr uint32_t GRASP_DURATION_MS = 1500;
+
+// 한 부팅의 레지스트리는 지워지지 않는다. 다른 관절의 이동이나 재무장은
+// 해제 근거가 아니다. 부분 열림도 제외하고 물리적 개방은 호스트 영상으로 확인한다.
+bool closeBlocked(const ActionRegistry& registry) {
+  for (size_t i = registry.count(); i > 0; --i) {
+    const Record& record = *registry.at(i - 1);
+    if (record.request.motor != 1) continue;
+    if (record.request.pwm < 0) return true;
+    if (record.request.pwm == GRASP_PWM && record.request.durationMs == GRASP_DURATION_MS &&
+        record.state == State::Completed && record.reason == Reason::DurationElapsed &&
+        record.requestedPulsePwmReached && record.outputOff && !record.overrunMs) return false;
+  }
+  return false;
+}
+#endif
 }
 
 Executor::Executor(Port& port, const char* bootId)
@@ -50,11 +68,13 @@ bool Executor::validRequest(const Request& r) {
   }
   if (r.kind == Kind::Shoulder)
     return !strncmp(r.commandId, "auto-m4-", 8) && !r.pwm;
-  return r.kind == Kind::Pulse && (r.motor == 2 || r.motor == 3 || r.motor == 5 ||
-         (r.motor == 1 && r.pwm > 0)) && !r.percent && !r.targetDegrees &&
+  if (r.kind != Kind::Pulse || r.percent || r.targetDegrees || strlen(r.commandId) != 39 ||
+      strncmp(r.commandId, "seq-v2-", 7) || strspn(r.commandId+7, "0123456789abcdef") != 32) return false;
+  if (!strncmp(r.commandId+7, "c105e001", 8))
+    return r.motor == 1 && r.pwm == -GRASP_PWM && r.durationMs == GRASP_DURATION_MS;
+  return (r.motor == 2 || r.motor == 3 || r.motor == 5 || (r.motor == 1 && r.pwm > 0)) &&
          (r.pwm >= 153 || r.pwm <= -153) && r.pwm >= -255 && r.pwm <= 255 &&
-         r.durationMs >= 1000 && r.durationMs <= 1500 && strlen(r.commandId) == 39 &&
-         !strncmp(r.commandId, "seq-v2-", 7) && strspn(r.commandId+7, "0123456789abcdef") == 32;
+         r.durationMs >= 1000 && r.durationMs <= 1500;
 #else
   if (!strncmp(r.commandId, "seq-v2-", 7)) return false;
   const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
@@ -111,6 +131,10 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
 #endif
   if (active_ || !port_.idle()) return {SubmitCode::Busy, nullptr};
   if (!port_.allowed()) return {SubmitCode::SafetyBlocked, nullptr};
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (request.motor == 1 && request.pwm < 0 && closeBlocked(registry_))
+    return {SubmitCode::SafetyBlocked, nullptr};
+#endif
   if (!strncmp(request.commandId, "auto-m4-", 8)) {
     // Synchronous admission after duplicate lookup, before reservation or output.
     const char* digits = request.commandId + 8;
@@ -132,10 +156,13 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
   port_.stop(record.request, reason);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   const bool verified = state != State::Completed ||
-#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+                        port_.windowOutputVerified(record.request, record.startedAtMs, reason,
+                                                   record.requestedPulsePwmReached);
+#else
                         !sequenceCutoff(record.request) ||
-#endif
                         port_.windowOutputVerified(record.request, record.startedAtMs, reason);
+#endif
   record.outputOff = port_.outputIsOff(record.request);
 #endif
   record.endedAtMs = port_.afterStopTime(now);
@@ -217,6 +244,14 @@ void Executor::tick(uint32_t now) {
 }
 
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool Executor::gripperOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff, int16_t pwm) const {
+  if (!active_ || active_->state != State::Running || active_->ordinal != ordinal ||
+      active_->startedAtMs != start) return false;
+  const auto& r = active_->request;
+  if (r.motor != 1 || !validRequest(r) || sequenceCutoff(r) != cutoff) return false;
+  return r.pwm < 0 ? pwm < 0 && pwm >= r.pwm : pwm > 0 && pwm <= r.pwm;
+}
+
 void Executor::plannedStop(uint32_t now) {
   tick(now);
   if (active_ && active_->state == State::Running)

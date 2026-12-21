@@ -25,6 +25,40 @@ def status():
                                    active=False,ageMs=5,angleDeg=234,softMinDeg=230,softMaxDeg=245))
 
 
+class ClosePreflightTest(unittest.TestCase):
+    def test_only_v2_close_requires_the_advertised_marker(self):
+        from learning.action_execution import SEQUENCE_V2, V2_CLOSE_PREFIX
+        from tests.test_m3_sequence_maintenance import BOOT, evidence
+
+        action = dict(request(V2_CLOSE_PREFIX+'a'*24), bootId=BOOT, pwm=-153, durationMs=1500)
+        port = BoundedActionHTTP('http://unused.invalid', token_provider=lambda: TOKEN, writes_enabled=True,
+                                 required_profile=SEQUENCE_V2, allow_rolled_history=True)
+        data = evidence()
+        port.reader = Mock()
+        port.reader.status.return_value = status()
+        port.reader.outputs.return_value = data['outputs']
+        port.transport.get = Mock(return_value=(dict(status=200, json=dict(data['initialStatus'], state='ARMED')), None))
+        port.opener.open = Mock(side_effect=AssertionError('no HTTP submission'))
+        for changes in ({}, dict(graspClose='c105e002'), dict(graspClose=True),
+                        dict(graspClose='c105e001', profile='dual_view_sequence_v1')):
+            port.reader.capability.return_value = dict(data['capability'], **changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(DeviceReadError, 'grasp_close_unavailable'):
+                port.preflight(action)
+            with self.assertRaises(DeviceReadError):
+                port.submit(action)
+        port.reader.status.assert_not_called()
+        port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001')
+        self.assertEqual(port.preflight(action)['verifiedOffSequence'], 5)
+        port.reader.capability.return_value = data['capability']
+        with self.assertRaises(DeviceReadError):
+            port.preflight(action)
+        with self.assertRaises(DeviceReadError):
+            port.submit(action)
+        opened = dict(action, commandId='seq-v2-'+'b'*32, pwm=153)
+        self.assertEqual(port.preflight(opened)['verifiedOffSequence'], 5)
+        port.opener.open.assert_not_called()
+
+
 class ActionHTTPTest(unittest.TestCase):
     def setUp(self):
         self.clock=FakeClock();self.fake=FakePort(self.clock)

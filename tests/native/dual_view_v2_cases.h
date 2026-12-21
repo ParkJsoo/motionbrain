@@ -142,6 +142,24 @@ static void rejectDepthVariants(const bounded::Request& request) {
   assert(!BoundedActions::executor()->registry().count() && writes.size() == 5);
 }
 
+static void rejectGraspVariants(const bounded::Request& request) {
+  using namespace bounded;
+  for (int i = 0; i < 12; ++i) {
+    auto bad = request;
+    if (i < 4) bad.motor = 2 + i;
+    if (i == 4) bad.pwm = -bad.pwm;
+    if (i == 5) --bad.pwm;
+    if (i == 6) --bad.durationMs;
+    if (i == 7) bad.commandId[14] = '2';
+    if (i == 8) bad.commandId[38] = 0;
+    if (i == 9) bad.commandId[38] = 'G';
+    if (i == 10) bad.percent = 75;
+    if (i == 11) bad.targetDegrees = 1;
+    assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
+  }
+  assert(!BoundedActions::executor()->registry().count() && writes.size() == 5);
+}
+
 // 실제 실행기·모터·M4 제어기. 센서 각도와 시각만 가상 입력이다.
 static int sequenceV2(const char* mode) {
   using namespace bounded;
@@ -196,8 +214,10 @@ static int sequenceV2(const char* mode) {
   assert(writes.size() == 5);
   if (is("manual") || is("manual-conflict")) return manualV2(r, is("manual-conflict"));
   const bool m4 = !std::strncmp(mode, "m4-", 3);
+  const bool grasp = !std::strncmp(mode, "grasp-", 6);
   const Record* first = nullptr;
-  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 : 1;
+  const bool partialOpen = is("grasp-partial-open");
+  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 : is("grasp-cycle") ? 7 : partialOpen ? 6 : 1;
   for (unsigned i = 0; i < rounds; ++i) {
     if (m4) {
       r.kind = Kind::Shoulder;
@@ -229,10 +249,32 @@ static int sequenceV2(const char* mode) {
         r.pwm = is("base-left") ? 204 : -204;
         r.durationMs = is("base-extended") ? 1500 : 1420;
       }
+      if (grasp && (i == 0 || i == 6)) {
+        std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e001%024x", i);
+        r.motor = 1;
+        r.pwm = -153;
+        r.durationMs = 1500;
+        if (!i) rejectGraspVariants(r);
+      }
+      if (grasp && i >= 2 && i <= 5) {
+        r.motor = 1;
+        r.pwm = i == 3 ? 178 : 153;
+        r.durationMs = i == 4 ? 1000 : 1500;
+      }
     }
     const auto begin = nowMs;
     const auto a = BoundedActions::submit(r);
     assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
+    if (grasp) {
+      const auto cutoff = sequenceCutoff(r);
+      const auto ordinal = a.record->ordinal;
+      assert(executor->gripperOutputAllowed(ordinal, begin, cutoff, r.pwm) == (r.motor == 1));
+      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff, -r.pwm));
+      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff, -154));
+      assert(!executor->gripperOutputAllowed(ordinal+1, begin, cutoff, r.pwm));
+      assert(!executor->gripperOutputAllowed(ordinal, begin+1, cutoff, r.pwm));
+      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff+1, r.pwm));
+    }
     if (!first) first = a.record;
     else assert(!BoundedActions::stopTarget(*first) && !BoundedActions::cancelTarget(*first));
     assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
@@ -244,6 +286,7 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(other).code == ((is("m4-reentry-too-close") || depthBlocked)
            ? SubmitCode::SafetyBlocked : SubmitCode::Busy));
     const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") ||
+                         is("grasp-stop") || (grasp && i == 2) ||
                          is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !miss);
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
@@ -273,7 +316,7 @@ static int sequenceV2(const char* mode) {
       }
       if (is("stall") && ms < 151) continue;
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
-        if (is("cancel")) assert(BoundedActions::cancelTarget(*a.record));
+        if (is("cancel") || is("grasp-cancel")) assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
         if (is("pending")) {
           Command stop;
@@ -285,15 +328,26 @@ static int sequenceV2(const char* mode) {
       BoundedActions::tick();
       shoulderAngleController.update();
       if (is("base-gap") && ms >= 200 && ms < 300) continue;
-      if (!is("no-drive")) motorControl.update();
+      if (partialOpen && i == 5 && ms != 50) continue;
+      if (!is("no-drive") && !is("grasp-no-drive")) motorControl.update();
       ms = nowMs - begin;
     }
     assert(a.record->outputOff && a.record->state != State::Running);
+    assert(!executor->gripperOutputAllowed(a.record->ordinal, begin, sequenceCutoff(r), r.pwm));
     for (auto output : duty) assert(output == 0);
     assert(!BoundedActions::stopTarget(*a.record) && !BoundedActions::cancelTarget(*a.record));
     assert(executor->find(first->request.bootId, first->request.commandId).record == first);
     assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
     assert(applied == (planned && (!stepCase || a.record->state == State::Completed)));
+    if (grasp && (i != 5 || partialOpen)) {
+      // 다른 관절, 계획 정지된 열기, 출력·시간이 다른 열기는 해제 근거가 아니다.
+      // 지정된 정상 타이머 열기(i == 5)에서 실제 +153에 도달해야 다음 닫기가 허용된다.
+      auto again = first->request;
+      again.commandId[38] = 'f';
+      const size_t written = writes.size();
+      assert(BoundedActions::submit(again).code == SubmitCode::SafetyBlocked);
+      assert(executor->registry().count() == i+1 && writes.size() == written);
+    }
     if (executor->sequenceLocked()) {
       assert(BoundedActions::submit(other).code == SubmitCode::SafetyBlocked);
       systemState.state = SystemState::IDLE;
@@ -301,7 +355,7 @@ static int sequenceV2(const char* mode) {
       assert(BoundedActions::beforeLegacyCommand(CommandType::STOP));
     }
     if (rounds == 32 && i == 31) assert(BoundedActions::submit(other).code == SubmitCode::RegistryFull);
-    if (!i || i == rounds-1) {
+    if (grasp || !i || i == rounds-1) {
       String status, result, log;
       BoundedActions::appendStatusJson(status);
       BoundedActions::appendRecordJson(result, *a.record, &applied);

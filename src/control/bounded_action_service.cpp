@@ -169,7 +169,7 @@ public:
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   bool windowOutputVerified(const bounded::Request& request, uint32_t startMs,
-                            bounded::Reason reason) const override {
+                            bounded::Reason reason, bool& requestedPulsePwmReached) const override {
     const auto& log = motorControl.outputLog();
     if (!fiveOff(owner->activeOrdinal())) return false;
     const size_t count = log.at(log.count()-1)->sequence - startCursor;
@@ -204,7 +204,9 @@ public:
       }
     }
     // 실제 출력의 하한은 없다. 램프 도중 정지와 전체 요청 PWM 도달을 구별한다.
-    return peak && (pulse ? (planned ? previous < driveLimitMs : off) : off);
+    const bool verified = peak && (pulse ? (planned ? previous < driveLimitMs : off) : off);
+    requestedPulsePwmReached = verified && pulse && peak == limit;
+    return verified;
   }
 #else
   bool windowOutputVerified(const bounded::Request& request, uint32_t startMs, bounded::Reason) const override {
@@ -561,6 +563,7 @@ void appendStatusJson(String& json) {
   json += ",\"shoulderDownCutoffMs\":";
   json += bounded::SHOULDER_DOWN_CUTOFF_MS;
   json += ",\"depthDescentGrid\":\"d3e970a1\"";
+  json += ",\"graspClose\":\"c105e001\"";
   json += ",\"sequenceLocked\":";
   json += !core || core->sequenceLocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
