@@ -353,6 +353,35 @@ def check_v2_shoulder(record, entries):
         raise ValueError('sequence_shoulder_timing_unverified')
 
 
+def timer_won_planned_stop(result):
+    """A matched stop response reported timer completion. Output validation is still required."""
+    if (result.get('plannedStopAttempted') is not True or result.get('plannedStopConfirmed') is not False
+            or result.get('plannedStopApplied') is not False
+            or any(key in result for key in ('cancelAttempted', 'cancelApplied', 'cancelConfirmed',
+                                             'cancelHostBounds', 'cancelRecord', 'cancelError'))):
+        return False
+    action = result['action']
+    record = action['record']
+    if (record['state'] != 'completed' or record['reason'] != 'duration_elapsed'
+            or record['kind'] != 'pulse' or not record['commandId'].startswith(V2_PREFIX)
+            or record['outputOff'] is not True or record['overrunMs'] != 0):
+        return False
+    start, end = action['startHostBounds'], action['outputOffHostBounds']
+    stop = result.get('stopHostBounds')
+    for bounds, method in ((start, 'submit_round_trip'), (stop, 'stop_round_trip'),
+                           (end, 'terminal_round_trip')):
+        if (not isinstance(bounds, dict) or bounds.get('method') != method
+                or bounds.get('evidenceRef') != 'host-journal:causal-http'
+                or not isinstance(bounds.get('clockId'), str) or not bounds['clockId']
+                or bounds['clockId'] != start['clockId']
+                or not all(finite(bounds.get(k)) for k in ('earliest', 'latest'))
+                or not 0 <= bounds['earliest'] <= bounds['latest']):
+            return False
+    return (start['earliest'] == end['earliest'] and start['latest'] <= stop['earliest']
+            and stop['latest'] == end['latest']
+            and (end['latest'] - start['earliest']) * 1000 >= record['elapsedMs'] - 1)
+
+
 def timer_preceded_cancel(result):
     """Classify an already validated V2 pulse. Never infer OFF from host time alone."""
     action = result['action']
@@ -808,8 +837,13 @@ class BoundedActionExecutor:
         attempt.cancel_timing['stopHostBounds'] = self._bounds(started, received, 'stop_round_trip')
         record = checked_record(reply, attempt.request)
         if (received < started or (record['ordinal'], record['startedAtMs']) != attempt.identity
-                or reply.get('cancelApplied') is not True or record['reason'] != 'planned_stop'
                 or record['state'] != 'completed'):
+            raise ValueError('planned_stop_unverified')
+        if (record['reason'] == 'duration_elapsed' and record['commandId'].startswith(V2_PREFIX)
+                and record['kind'] == 'pulse' and reply.get('cancelApplied') is False):
+            # stopTarget checks the timer first. The same ID completed before the stop applied.
+            attempt.cancel_timing['plannedStopApplied'] = False
+        elif reply.get('cancelApplied') is not True or record['reason'] != 'planned_stop':
             raise ValueError('planned_stop_unverified')
         return record, received
 
@@ -839,7 +873,8 @@ class BoundedActionExecutor:
         return record, received
 
     def _finish(self, attempt, record, received):
-        if (record['reason'] == 'planned_stop') != attempt.planned_stop:
+        timer_first = attempt.planned_stop and attempt.cancel_timing.get('plannedStopApplied') is False
+        if (record['reason'] == 'planned_stop') != (attempt.planned_stop and not timer_first):
             raise ValueError('unowned_planned_stop')
         attempt.read_stage = 'terminal_outputs'
         log = self.port.outputs()
@@ -853,7 +888,9 @@ class BoundedActionExecutor:
         result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
                               **self._m4_preflight_evidence(attempt.request))
         if attempt.planned_stop:
-            result.update(plannedStopAttempted=True, plannedStopConfirmed=True, **attempt.cancel_timing)
+            result.update(plannedStopAttempted=True, plannedStopConfirmed=not timer_first, **attempt.cancel_timing)
+            if timer_first and not timer_won_planned_stop(result):
+                raise ValueError('timer_stop_evidence_inconsistent')
         if attempt.visual_cancel:
             confirmed = (attempt.applied_cancel is not None
                          and record['state'] == record['reason'] == 'cancelled')

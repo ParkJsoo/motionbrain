@@ -123,16 +123,21 @@ class SequenceTest(unittest.TestCase):
         self.assertNotIn('plannedStopConfirmed', result)
         self.assertFalse(self.step(2)['dispatchAttempted'])
 
-    def timer_race(self, applied=False):
+    def timer_race(self, applied=False, *, planned=False):
         def feedback(*_):
-            self.port.clock.sleep(1.231)
-            return 'cancel'
+            self.port.clock.sleep(1.078 if planned else 1.231)
+            return 'planned_stop' if planned else 'cancel'
 
         def cancel(request):
-            self.port.cancels.append(request)
+            if planned:
+                self.port.stops += 1
+            else:
+                self.port.cancels.append(request)
             self.port.clock.sleep(.055)
             self.port.last_record.update(state='completed', reason='duration_elapsed', outputOff=True,
                                          elapsedMs=1101, endedAtMs=101101, cancelApplied=applied)
+            if applied is None:
+                del self.port.last_record['cancelApplied']
             return self.port.last_record
 
         def outputs():
@@ -144,8 +149,48 @@ class SequenceTest(unittest.TestCase):
             return log
 
         original = self.port.outputs
-        with patch.object(self.port, 'cancel', cancel), patch.object(self.port, 'outputs', outputs):
+        with patch.object(self.port, 'planned_stop' if planned else 'cancel', cancel), patch.object(self.port, 'outputs', outputs):
             return self.step(1, motion_feedback=feedback)
+
+    def test_timer_during_planned_stop_preserves_off_proof_and_checks_for_next_action(self):
+        result = self.timer_race(planned=True)
+        self.assertEqual(result['executionState'], 'known_terminal')
+        self.assertEqual(result['action']['record']['reason'], 'duration_elapsed')
+        self.assertTrue(result['plannedStopAttempted'])
+        self.assertIs(result['plannedStopConfirmed'], False)
+        self.assertIs(result['plannedStopApplied'], False)
+        self.assertEqual((len(self.port.posts), self.port.stops, self.port.cancels), (1, 1, []))
+        step = Mock(sequence_v2=True, timing={}, label='elbow/up', close_id=None,
+                    trace=[dict(postAckPair=True, decision='planned_stop')])
+        def outcome():
+            return _stop_reason(step, result, closing=False, intentional=False,
+                                finish_after=None, more_actions=True)
+        self.assertIsNone(outcome())
+        step.timing['observationExpiredAt'] = 101.1
+        self.assertEqual(outcome(), 'observation_expired_at_terminal')
+        step.timing.clear()
+        step.trace[-1]['decision'] = 'continue'
+        self.assertEqual(outcome(), 'visual_termination_unverified')
+        check_entry(self.core.journal, BOOT, 12)
+        row = self.core.journal.records()[-1]
+        for mutate in (lambda r: r.update(plannedStopApplied=True),
+                       lambda r: r.update(plannedStopConfirmed=True),
+                       lambda r: r.pop('stopHostBounds'),
+                       lambda r: r['stopHostBounds'].update(clockId='other'),
+                       lambda r: r['action']['outputLog']['entries'][-1].update(pwm=1)):
+            bad = deepcopy(row)
+            mutate(bad['result'])
+            with self.assertRaises(ValueError):
+                _progress([bad], BOOT)
+
+    def test_timer_without_explicit_stop_disposition_is_not_confirmed(self):
+        self.assertEqual(self.timer_race(applied=None, planned=True)['executionState'], 'outcome_unknown')
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+        self.assertEqual((self.port.stops, len(self.port.posts)), (1, 1))
+
+    def test_timer_cannot_also_claim_a_planned_stop(self):
+        self.assertEqual(self.timer_race(applied=True, planned=True)['executionState'], 'outcome_unknown')
+        self.assertFalse(self.step(2)['dispatchAttempted'])
 
     def test_timer_before_cancel_still_ends_episode_but_preserves_next_cursor(self):
         result = self.timer_race()

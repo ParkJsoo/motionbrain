@@ -3,7 +3,7 @@ import json
 from itertools import groupby
 
 from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_PREFIX
-from learning.action_journal import _resolutions, digest, validate_row
+from learning.action_journal import _resolutions, digest, resolution_valid, validate_row
 from learning.artifacts import _decode_json
 from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initial_outputs,
                                      _require, _uptime, collect_after)
@@ -18,21 +18,35 @@ def load_prior(directory, post_sha256):
     return dict(post, events=read_before(directory / 'events.json', post['eventsSha256']))
 
 
+def _prior_resolutions(resolutions, later):
+    # 정비 이후 V2 미결 행에 속한 증거만 분리해 그 행의 부팅에서 별도 검사한다.
+    ids = {r['commandId'] for r in later if r['phase'] == 'outcome_unknown'
+           and r['request'].get('sequenceProfile') == PROFILE}
+    return {cid: value for cid, value in resolutions.items() if cid not in ids}
+
+
 def verify_prior(rows, resolutions, prior):
     """감독 상승 직후의 과거 증거만 검증한다. 당시 자세나 승인을 재사용하지 않는다."""
     from learning.m3_return_review import verify_resample_before
 
     size = next((i for i, row in enumerate(rows) if row['request'].get('sequenceProfile') == PROFILE),
                 len(rows))
-    verify_resample_before(rows[:size], resolutions, prior)
+    verify_resample_before(rows[:size], _prior_resolutions(resolutions, rows[size:]), prior)
     # 정상 종료한 V2 부팅 후 재부팅했을 때도 과거 미결 원행부터 대조한다.
     seen = {row['request']['action']['bootId'] for row in rows[:size]}
     for boot, group in groupby(rows[size:], lambda row: row['request']['action']['bootId']):
         _require(boot not in seen, 'v2_boot_reused')
         seen.add(boot)
-        _progress(group, boot)
+        _progress(group, boot, resolutions)
     # 위 검사가 미결 원행과 이후의 감독 계측 4건을 차례로 검증했다.
     return rows[size-5]
+
+
+def _idle_capability(cap, boot, count):
+    _expect(cap, 'v2_idle_controller_required', schemaVersion='motionbrain.bounded_action.v1',
+            bootId=boot, clockDomain='controller_boot_millis', enabled=True, active=False, profile=PROFILE,
+            recordCount=count, recordCapacity=32, sequenceLocked=False, stopOverrun=False,
+            stopReserveMs=STOP_RESERVE_MS, shoulderSpeedBinding=True, shoulderDownCutoffMs=650)
 
 
 def _boot(after):
@@ -45,10 +59,7 @@ def _boot(after):
     boot = cap['bootId']
     _require(_hex(boot, 32) and digest(cap) == digest(after['capability']),
              'maintenance_capability_changed')
-    _expect(cap, 'v2_idle_controller_required', schemaVersion='motionbrain.bounded_action.v1',
-            clockDomain='controller_boot_millis', enabled=True, active=False, profile=PROFILE,
-            recordCount=0, recordCapacity=32, sequenceLocked=False, stopOverrun=False,
-            stopReserveMs=STOP_RESERVE_MS, shoulderSpeedBinding=True, shoulderDownCutoffMs=650)
+    _idle_capability(cap, boot, 0)
     off = _initial_outputs(after['outputs'], boot, 5)
     initial = _idle(after['initialStatus'], boot, 5)
     _require(off <= initial, 'maintenance_initial_time_invalid')
@@ -97,7 +108,44 @@ def _request(row, boot):
     return request
 
 
-def _progress(rows, boot):
+def _resolved_timer_cursor(row, resolution, cursor, ordinal):
+    """계획 정지 응답이 미결인 V2 펄스만 별도 정비한다. 원행과 동작 결과는 바꾸지 않는다."""
+    from learning.action_execution import BoundedActionExecutor, finite, output_snapshot_cursor
+
+    result, request = row['result'], row['request']['action']
+    _require(request['kind'] == 'pulse' and isinstance(resolution, dict)
+             and resolution_valid(row, resolution), 'v2_resolution_required')
+    stop = result.get('stopHostBounds')
+    _expect(stop, 'v2_stop_receipt_required', method='stop_round_trip', evidenceRef='host-journal:causal-http')
+    _require(isinstance(stop.get('clockId'), str) and stop['clockId']
+             and all(finite(t) for t in (row['request'].get('createdMonotonic'), stop.get('earliest'), stop.get('latest')))
+             and 0 <= row['request']['createdMonotonic'] < stop['earliest'] <= stop['latest']
+             and type(result.get('lookupOutstandingAtStop')) is bool
+             and isinstance(result.get('outputBaseline'), dict), 'v2_stop_receipt_required')
+    expected = BoundedActionExecutor._result(
+        row['commandId'], 'outcome_unknown', 'ValueError', True, plannedStopAttempted=True,
+        plannedStopConfirmed=False, stopHostBounds=stop, lookupOutstandingAtStop=result['lookupOutstandingAtStop'],
+        outputBaseline=dict(verifiedOffSequence=cursor, dropped=result['outputBaseline']['dropped']))
+    _require(digest(result) == digest(expected), 'v2_ambiguous_stop')
+    prepared, fresh = resolution['preparedEvidence'], resolution['freshEvidence']
+    # resolution_valid가 두 관측의 명령, 원행 해시, 출력 구간 및 펄스 차단과 5축 OFF를 검증한다.
+    # 현재 부팅의 다음 ordinal, 잠금과 전체 출력 원본도 모두 같아야 한다.
+    boot = request['bootId']
+    _expect(prepared['terminalRecord'], 'v2_timer_completion_required', ordinal=ordinal, state='completed',
+            reason='duration_elapsed', outputOff=True, targetReached=False, overrunMs=0)
+    _idle_capability(prepared['capability'], boot, ordinal)
+    _require(all(digest(item[key]) == digest(prepared['capability']) for item in (prepared, fresh)
+                 for key in ('initialCapability', 'capability'))
+             and digest(prepared['outputs']) == digest(fresh['outputs'])
+             and digest(prepared['terminalRecord']) == digest(fresh['terminalRecord']),
+             'v2_resolution_changed')
+    last = output_snapshot_cursor(prepared['outputs'])
+    _require(_idle(prepared['outputStatus'], boot, last) < _idle(fresh['outputStatus'], boot, last),
+             'v2_fresh_read_required')
+    return last
+
+
+def _progress(rows, boot, resolutions=None):
     """현재 부팅에서 실제 등록된 명령만 센다. 취소·실패·미결은 새 ID로 넘기지 않는다."""
     from learning.action_execution import (SCHEMA as RESULT_SCHEMA, checked_record, selected_output_window,
                                            check_v2_shoulder, timer_preceded_cancel)
@@ -112,6 +160,10 @@ def _progress(rows, boot):
         if row['phase'] == 'not_sent':
             _expect(result, 'v2_unsent_unverified', dispatchAttempted=False)
             continue
+        if row['phase'] == 'outcome_unknown':
+            cursor = _resolved_timer_cursor(row, (resolutions or {}).get(row['commandId']), cursor, ordinal)
+            ordinal += 1
+            continue
         _require(row['phase'] == 'known_terminal', 'v2_command_interrupted')
         _expect(result, 'v2_dispatch_unverified', reason='controller_output_off', dispatchAttempted=True)
         record = checked_record(result['action']['record'], request)
@@ -121,8 +173,10 @@ def _progress(rows, boot):
         _expect(record, 'v2_completion_required', state='completed', ordinal=ordinal, outputOff=True, overrunMs=0)
         if record['reason'] == 'planned_stop':
             _expect(result, 'v2_planned_stop_unconfirmed', plannedStopAttempted=True, plannedStopConfirmed=True)
-        else:
-            _require('plannedStopAttempted' not in result, 'v2_ambiguous_stop')
+        elif any(k in result for k in ('plannedStopAttempted', 'plannedStopConfirmed', 'plannedStopApplied', 'stopHostBounds',
+                                       'lookupOutstandingAtStop')):
+            from learning.action_execution import timer_won_planned_stop
+            _require(timer_won_planned_stop(result), 'v2_ambiguous_stop')
         delta = request['pwm']
         if request['motor'] == 4:
             check_v2_shoulder(record, log['entries'])
@@ -152,10 +206,10 @@ def _review(db, rows, resolutions, boot, *, restarting=False):
     size = proof['commandCount']
     _require(digest(proof) == record[1] and _boot(proof['after']) == boot
              and type(size) is int and 5 <= size <= len(rows), 'v2_maintenance_changed')
-    original = verify_prior(rows[:size], resolutions, proof['prior'])
+    original = verify_prior(rows[:size], _prior_resolutions(resolutions, rows[size:]), proof['prior'])
     _require(digest(original) == proof['originalRowSha256'] and digest(rows[:size]) == proof['snapshotSha256']
              and all(validate_row(row)['bootId'] != boot for row in rows[:size]), 'v2_prior_changed')
-    cursor, ordinal = _progress(rows[size:], boot)
+    cursor, ordinal = _progress(rows[size:], boot, resolutions)
     _require(restarting or ordinal <= 32, 'v2_registry_full')
     return original, cursor, ordinal
 

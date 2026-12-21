@@ -297,6 +297,13 @@ class BoundedActionJournal(M4CommandJournal):
                             permitFutureNewCommandsOnly=True,originalOutcomeChanged=False,trainingEligible=False)
             if not resolution_valid(row,resolution):raise ValueError('resolution_invalid')
             with self.connection:
+                from learning.action_execution import SEQUENCE_V2, V2_PREFIX
+                if row['commandId'].startswith(V2_PREFIX) or row['request'].get('sequenceProfile') == SEQUENCE_V2:
+                    # Validate the entire candidate history before its immutable append.
+                    from learning.m3_sequence_maintenance import _review
+                    candidate = {**_resolutions(self.connection), row['commandId']: resolution}
+                    _review(self.connection, self.records(), candidate, row['request']['action']['bootId'],
+                            restarting=True)
                 self.connection.execute('INSERT INTO action_resolutions VALUES (?,?)',
                     (row['commandId'],json.dumps(resolution,sort_keys=True,allow_nan=False)))
             return resolution

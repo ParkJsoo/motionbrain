@@ -832,10 +832,12 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
                 return 'timer_completed_before_cancel'
         if result.get('cancelAttempted') or terminal['state'] != 'completed':
             return 'action_cancelled' if terminal['state'] == 'cancelled' else 'device_stopped'
+        from learning.action_execution import timer_won_planned_stop
         planned = terminal['reason'] == 'planned_stop'
+        requested = planned or timer_won_planned_stop(result)
         if (not step.trace or not any(v.get('postAckPair') for v in step.trace)
-                or planned != (step.trace[-1].get('decision') == 'planned_stop')
-                or planned != (result.get('plannedStopAttempted') is True)
+                or requested != (step.trace[-1].get('decision') == 'planned_stop')
+                or requested != (result.get('plannedStopAttempted') is True)
                 or planned != (result.get('plannedStopConfirmed') is True)
                 or any(v.get('decision') == 'cancel' for v in step.trace)):
             return 'visual_termination_unverified'

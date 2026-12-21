@@ -99,6 +99,8 @@ The controller retains up to 32 IDs per boot. Duplicate IDs cannot repeat motion
 
 A late cancellation request still ends the V2 session. A new session may count the pulse as complete only when the full planned duration elapsed between the acceptance receipt and the cancellation request on the same host clock, and the controller recorded normal timer completion and contiguous OFF writes for all five axes. Applied cancellations and uncertain replies remain blocked.
 
+If the pulse timer wins a planned stop race, the matching response must include both `cancelApplied=false` and `completed/duration_elapsed`. The stop is recorded as unapplied. Driver history, five outputs OFF, observation deadlines, two fresh stationary pairs and observed progress are still required. For a previously unresolved pulse, two matching same-boot checks of timer completion and output history are retained separately from the original row. Missing or contradictory evidence blocks continuation.
+
 V2 disables manual drive and sets M4 default speed to 204. Lowering cuts output within 650 ms. Reaching target requires 600 ms of settling within the original command deadline. The [virtual clock tests](tests/test_bounded_shoulder_native.py) used 1,500 ms per leg, three friction levels, four velocity decay constants, two sensor phases and two initial raw readings. Round trips passed in 0/48 cases each at 1° and 2°, 4/48 at 3° and 1/48 at 4°. These trials exclude physical load, transport latency and vision. [Release replay](learning/postclose_cycle.py) rejects a planned stop as evidence of a settled return under load. Physical closure remains disabled.
 
 ### Sequential approach with the earlier dual-view model

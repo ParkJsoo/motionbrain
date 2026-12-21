@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from learning.action_execution import SCHEMA, BoundedActionExecutor, _action_evidence
-from learning.action_journal import BoundedActionJournal
-from learning.m3_sequence_maintenance import PROFILE, append_maintenance, check_entry, load_prior
-from tests.test_m3_maintenance import OLD, after
+from learning.action_journal import BoundedActionJournal, digest, observe_resolution, resolution_valid
+from learning.m3_sequence_maintenance import PROFILE, _progress, append_maintenance, check_entry, load_prior, verify_prior
+from tests.test_m3_maintenance import OLD, after, _status
 from tests.test_m3_recovery_trial import recovered
 
 
@@ -228,3 +228,93 @@ class MaintenanceSequenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.maintain(evidence('7'*32))
         self.assertFalse(self.reader.mock_calls)
+
+    def resolve_timer(self, *, locked_fresh=False):
+        self.maintain()
+        row, error = self.reserve(self.db, proposal())
+        self.assertIsNone(error)
+        cid = row['commandId']
+        result = BoundedActionExecutor._result(
+            cid, 'outcome_unknown', 'ValueError', True, plannedStopAttempted=True,
+            plannedStopConfirmed=False, lookupOutstandingAtStop=False,
+            outputBaseline=dict(verifiedOffSequence=5, dropped=0),
+            stopHostBounds=dict(earliest=31.35, latest=31.4, clockId='host', method='stop_round_trip',
+                                evidenceRef='host-journal:causal-http'))
+        self.db.save(cid, 'outcome_unknown', result)
+        original = self.db.get(cid)
+        with self.assertRaisesRegex(ValueError, 'resolution_required'):
+            check_entry(self.db, BOOT, 12)
+        action = stopped(row['request']['action'])['action']
+        record = dict(action['record'], reason='duration_elapsed', endedAtMs=2105, elapsedMs=1105)
+        log = evidence()['outputs']
+        log['entries'].append(action['outputLog']['entries'][0])
+        for i, motor in enumerate((3, 1, 2, 3, 4, 5)):
+            log['entries'].append(dict(sequence=7+i, motor=motor, actionOrdinal=1, pwm=0,
+                                       atMs=2100 if i == 0 else 2105, reason='forced_off'))
+        reader = Mock(spec=['capability', 'lookup', 'status', 'outputs', 'output_status'])
+        reader.capability.return_value = dict(evidence()['capability'], recordCount=1)
+        reader.lookup.return_value = record
+        reader.outputs.return_value = log
+        reader.status.side_effect = [_status(BOOT, 12, t) for t in (3100, 4100)]
+        reader.output_status.side_effect = [_status(BOOT, 12, t) for t in (3200, 4200)]
+        clock = Mock()
+        clock.monotonic.side_effect = [32., 32.3, 33., 33.3]
+        prepared = observe_resolution(original, reader, clock=clock)
+        if locked_fresh:
+            # 일반 resolution 검사는 통과하는 응답도 V2 잠금이 있으면 INSERT 전에 거부한다.
+            reader.capability.return_value = dict(reader.capability.return_value, sequenceLocked=True)
+            snapshot = self.db.readiness()
+            with self.assertRaises(ValueError):
+                self.db.resolve(prepared, digest(prepared), reader, clock=clock)
+            self.assertEqual(self.db.readiness(), snapshot)
+            self.assertEqual(self.db.get(cid), original)
+            self.assertEqual(self.db.connection.execute('SELECT COUNT(*) FROM action_resolutions').fetchone(), (0,))
+            return
+        resolution = self.db.resolve(prepared, digest(prepared), reader, clock=clock)
+        self.assertTrue(resolution_valid(original, resolution))
+        self.assertEqual(self.db.get(cid), original)
+        return original, resolution
+
+    def test_locked_fresh_resolution_never_consumes_append_only_slot(self):
+        self.resolve_timer(locked_fresh=True)
+
+    def test_resolution_preserves_both_unknown_rows_and_advances_only_new_ids(self):
+        row, resolution = self.resolve_timer()
+        cid = row['commandId']
+        check_entry(self.db, BOOT, 12)
+        self.assertFalse(self.db.readiness()['ready'])
+        self.assertEqual(verify_prior(self.db.records(), {cid:resolution}, self.prior), self.rows[0])
+        with self.assertRaises(ValueError):
+            verify_prior(self.db.records(), {cid:resolution, 'orphan':resolution}, self.prior)
+        self.assertEqual(self.db.reserve(cid)[1], 'proposal_already_consumed')
+        next_row, error = self.reserve(self.db, proposal(2, motor=2))
+        self.assertIsNone(error)
+        self.assertEqual((next_row['sequenceCursor'], next_row['sequenceOrdinal']), (12, 2))
+        self.assertEqual(self.db.records()[:-1], self.rows+[row])
+
+    def test_reject_resolution_without_matching_unlocked_evidence_and_exact_prior_stop(self):
+        row, resolution = self.resolve_timer()
+        cid = row['commandId']
+        for mutate in (lambda e: e['outputs']['entries'][5].update(atMs=1041),
+                       lambda e: e['outputs']['entries'][-1].update(pwm=1),
+                       lambda e: e['initialCapability'].update(sequenceLocked=True),
+                       lambda e: e['outputStatus'].update(uptimeMs=3200),
+                       lambda e: e['outputStatus']['outputProof'].update(sequenceAfter=11),
+                       lambda e: e['terminalRecord'].update(ordinal=2),
+                       lambda e: e['capability'].update(bootId=OLD)):
+            invalid = deepcopy(resolution)
+            mutate(invalid['freshEvidence'])
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                _progress([row], BOOT, {cid:invalid})
+        for mutate in (lambda r: r.update(plannedStopConfirmed=True), lambda r: r.update(cancelAttempted=True),
+                       lambda r: r['stopHostBounds'].update(latest=30.),
+                       lambda r: r['stopHostBounds'].update(method='cancel_round_trip')):
+            changed = deepcopy(row)
+            mutate(changed['result'])
+            invalid = deepcopy(resolution)
+            for item in (invalid, invalid['preparedEvidence'], invalid['freshEvidence']):
+                item['originalRowSha256'] = digest(changed)
+            invalid['confirmedSha256'] = digest(invalid['preparedEvidence'])
+            self.assertTrue(resolution_valid(changed, invalid))
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                _progress([changed], BOOT, {cid:invalid})
