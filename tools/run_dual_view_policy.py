@@ -38,7 +38,7 @@ def live_catalog(plan, profiles, *, policy=None):
             raise ValueError('table_grip_contract_mismatch')
         if plan['tableGrip']['action'] == REGRIP:
             from learning.table_regrip import RegripCatalog
-            catalog = RegripCatalog(plan)
+            catalog = RegripCatalog(plan, policy=policy)
         else:
             catalog = TableGripCatalog(plan)
     else:
@@ -410,8 +410,9 @@ def main(argv=None):
         candidate_context = ctx.Array('c', 8192) if pose_aware else None
         side_ready = (_CaptureStop(ctx) if controller_profile == SEQUENCE_V2 and pose_aware
                       and ack_aligned_capture and 'gripperSerial' not in p else None)
-        def on_off_pose(labels, verified_off_at):
-            publish_candidates(candidate_context, session, p['controllerBootId'], labels, verified_off_at)
+        def on_off_pose(labels, verified_off_at, *, alignment_history=None):
+            publish_candidates(candidate_context, session, p['controllerBootId'], labels, verified_off_at,
+                               alignment_history=alignment_history)
         if pose_aware and args.observe:
             read_port = BoundedActionHTTP(p['controllerUrl'], timeout=.6, total_deadline=True)
             read_pose = IdlePose(read_port, p['controllerBootId'], state='IDLE',

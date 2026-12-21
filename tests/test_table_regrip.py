@@ -47,7 +47,7 @@ def controller(p):
     for label, delta in [(CLOSE, -74), (OPEN, 74)]:
         model['responses'][label].update(delta=[0,0,0,0,delta], progressChannels=[4])
     for label, y in [(UP,-20),(DOWN,20)]:
-        model['responses'][label].update(delta=[0,y,1,y/2,0], progressChannels=[1,3])
+        model['responses'][label].update(delta=[y/4,y,1,y/2,0], progressChannels=[1,3])
     policy = RegripPolicy(model, approach_evaluation='close_coordinates')
     policy.configure(p)
     return policy
@@ -223,7 +223,8 @@ class RegripTest(unittest.TestCase):
         receipt = None
         if self.rows and self.rows[-1]['actionLabel'] == CLOSE:
             receipt = verified_close_receipt(self.boot,self.rows[-1])
-        vote = self.policy.decide(f,eligible=self.labels,active_action=active,close_receipt=receipt)
+        vote = self.policy.decide(f,eligible=self.labels,active_action=active,close_receipt=receipt,
+                                  alignment_history=self.history)
         frame = dict(pair(vote['action'],self.clock.now,len(self.frames)),**vote,
                      activeCommandId=cid,activeAcknowledgedAt=ack,decidedAt=self.clock.now,
                      closeCommandId=receipt and receipt['commandId'],candidateVerifiedOffAt=self.boundary)
@@ -232,7 +233,8 @@ class RegripTest(unittest.TestCase):
             frame['previousPair'] = self.frames[-1]
         self.frames.append(frame)
 
-    def after(self,labels,boundary):
+    def after(self,labels,boundary,*,alignment_history=None):
+        self.history = alignment_history
         self.labels,self.boundary = labels,boundary
         for _ in range(2):
             self.publish(self.path[len(self.rows)])
@@ -260,7 +262,8 @@ class RegripTest(unittest.TestCase):
             target = opened() if label == OPEN else self.path[index]
             if label == UP and start == target:
                 # 이격 중 제동했으나 정지 후 원위치로 돌아온 경우
-                target = dict(start, sx=16, sy=40, ny=14, nx=-6.2, distalDepth=[62]*3)
+                target = dict(start, sx=start['sx']-5, sy=start['sy']-7, ny=start['ny']-4,
+                              distalDepth=[d-7 for d in start['distalDepth']])
             self.publish(target,active,cid,ack)
             self.assertEqual(motion_feedback(req,ack),'planned_stop')
         start_ms = 2000*index
@@ -301,6 +304,143 @@ class RegripTest(unittest.TestCase):
         self.menu = menu(self.p)
         self.policy = controller(self.p)
         return f
+
+    def resume_path(self):
+        from learning.table_regrip import RegripCatalog
+        ref = self.released_start()
+        middle = dict(ref, sx=24, sy=22, ny=27, nx=-6.4, distalDepth=[42]*3)
+        f = dict(middle, sx=19, sy=13, ny=23, nx=-6, distalDepth=[34]*3)
+        self.p['tableGrip']['alignmentPath'] = [
+            dict(commandId='seq-v2-'+str(i)*32, label=UP, start=a, settled=b)
+            for i,(a,b) in enumerate(((ref,middle),(middle,f)), 2)]
+        self.policy = controller(self.p)
+        self.menu = RegripCatalog(self.p, policy=self.policy)
+        return f
+
+    def test_shared_budget_crosses_top_and_rechecks_center_before_close(self):
+        f = self.resume_path()
+        near = dict(f, sx=9, sy=1, ny=18, nx=-5.3, distalDepth=[22]*3)
+        above = dict(near, sx=1, sy=-11, ny=13, nx=-5, distalDepth=[10]*3)
+        entering = dict(above,sx=7,sy=19,ny=21,nx=-4.6,distalDepth=[40]*3)
+        target = dict(opened(),gap=142,ny=30)
+        self.assertEqual(self.run_path([f,near,above,entering,target,held()]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP,UP,DOWN,DOWN,CLOSE])
+
+    def test_same_pose_shifts_action_with_remaining_depth_and_measured_drift(self):
+        f = self.resume_path()
+        labels = self.menu.menu(None,214.5)
+        pose = dict(f, sx=7, nx=-5)
+        self.assertEqual(self.policy.decide(pose,eligible=labels)['action'],DOWN)
+        self.assertEqual(self.policy.decide(dict(pose,sx=8),eligible=labels)['action'],UP)
+        high = dict(pose,sy=-32,distalDepth=[-23]*3)
+        self.assertEqual(self.policy.decide(high,eligible=labels)['action'],UP)
+        for change in (dict(bothVisible=False),dict(gap=137),dict(distalDepth=None),
+                       dict(leftMargin=4),dict(sy=-36,distalDepth=[-15]*3)):
+            self.assertEqual(self.policy.decide(dict(pose,**change),eligible=labels)['action'],'hold')
+        self.assertEqual(self.policy.decide(f,eligible=[DOWN,CLOSE])['action'],'hold')
+        self.assertEqual(self.policy.decide(dict(opened(),nx=-5,gap=142),eligible=[CLOSE])['action'],'hold')
+
+    def test_resumed_path_refuses_changed_stationary_pose_and_cycle(self):
+        from learning.regrip_path import route_error
+        f = self.resume_path()
+        vote = self.policy.decide(f,eligible=[UP,DOWN,CLOSE])
+        self.assertIsNone(self.menu.transition(None,[vote,vote]))
+        moved = dict(vote,features=dict(f,nearBox=[133,95,44,70]))
+        self.assertEqual(self.menu.transition(None,[moved,moved]),'alignment_pose_changed')
+        wrong = dict(vote,action=DOWN)
+        self.assertEqual(self.menu.transition(None,[wrong,wrong]),'alignment_choice_changed')
+        self.assertEqual(route_error([(UP,f)],dict(f,sx=15,distalDepth=[10]*3),.25),
+                         'withdrawal_without_room_gain')
+        raised = dict(f,sx=3,sy=-9,ny=14,distalDepth=[12]*3)
+        self.assertEqual(route_error([(DOWN,raised),(UP,f)],raised,.25),'alignment_cycle_without_gain')
+        self.assertEqual(route_error([(DOWN,raised)],dict(f,sx=28),.25),'elbow_excursion_exceeded')
+        self.assertEqual(self.run_path([f,f]),'withdrawal_without_room_gain')
+        self.assertEqual(len(self.rows),1)
+
+    def test_prior_output_chain_checks_ids_cursor_profile_and_termination(self):
+        from learning.regrip_path import check_outputs
+        f = self.resume_path()
+        raised = dict(f, sx=4, sy=-7, ny=13, nx=-5.3, distalDepth=[14]*3)
+        target = dict(opened(),gap=142,ny=29)
+        self.assertEqual(self.run_path([f,raised,target,held()]), 'grasp_candidate')
+        rows = [dict(phase='known_terminal',request=dict(action=a['action']['request']),result=a)
+                for a in self.rows[:2]]
+        for row in rows:
+            row['result']['action']['record']['ordinal'] += 1
+        path = [dict(label=a['actionLabel'],commandId=a['commandId']) for a in self.rows[:2]]
+        def check(cursor):
+            return check_outputs(path,[{},*rows],self.p['profiles'],self.boot,cursor)
+        cursor = self.rows[1]['action']['outputSequenceBounds']['last']
+        self.assertEqual(check(cursor),([{}],5))
+        with self.assertRaises(ValueError):
+            check(cursor-1)
+        for altered,change in ((rows[0],dict(phase='outcome_unknown')),
+                               (path[0],dict(commandId=path[1]['commandId'])),
+                               (rows[0]['result'],dict(plannedStopConfirmed=False)),
+                               (rows[1]['result'],dict(cancelAttempted=True)),
+                               (rows[1]['result']['action']['record'],dict(ordinal=4))):
+            with patch.dict(altered,change), self.assertRaises(ValueError):
+                check(cursor)
+
+    def test_large_elbow_drift_does_not_spend_the_last_action_blindly(self):
+        f = self.resume_path()
+        middle = dict(f,sx=7.5,sy=-1,ny=17,nx=-5.6,distalDepth=[18]*3)
+        above = dict(f,sx=2,sy=-10,ny=13,nx=-5.1,distalDepth=[10]*3)
+        # 실측 이격 두 건 뒤 과거 M3 변화량을 대입한 반례. 실제 새 궤적은 아니다.
+        wide = dict(f,sx=23,sy=21,ny=22,nx=-4.4,distalDepth=[43]*3)
+        self.assertEqual(self.run_path([f,middle,above,wide]),'alignment_cycle_without_gain')
+        self.assertEqual([a['actionLabel'] for a in self.rows],[UP,UP,DOWN])
+
+    def test_new_elbow_cost_changes_choice_in_camera_and_parent(self):
+        from learning.regrip_path import motion_samples
+        from learning.dual_view_capture import publish_candidates, _read_context
+        import multiprocessing
+        f = self.resume_path()
+        start = dict(f,sx=-4,sy=-18,ny=9,nx=-5.2,distalDepth=[3]*3)
+        landed = dict(f,sx=6,sy=-2,ny=15,nx=-4.9,distalDepth=[19]*3)
+        labels = [UP,DOWN,CLOSE]
+        self.assertEqual(self.policy.decide(landed,eligible=labels)['action'],DOWN)
+        history = self.menu.history+[(DOWN,start)]
+        box = multiprocessing.Array('c',8192)
+        publish_candidates(box,'session',self.boot,labels,1.,alignment_history=motion_samples(history))
+        with patch.object(self.policy,'observe',return_value=landed):
+            v = response_vote(self.policy,None,None,2.,None,None,
+                              candidates=_read_context(box,'session',self.boot))
+        self.assertEqual(v['action'],UP)
+        prior = dict(alignmentHistory=history,label=DOWN,start=start,commandId='id',
+                     adjustments={UP:0,DOWN:1})
+        self.assertIsNone(self.menu.transition(prior,[v,v]))
+        old = self.policy.decide(landed,eligible=labels)
+        self.assertEqual(self.menu.transition(prior,[old,old]),'alignment_choice_changed')
+
+    def test_wrist_gain_uses_the_elbow_slope_measured_before_withdrawal(self):
+        f = self.resume_path()
+        a = dict(f,sx=3,sy=1,ny=13,nx=-5.2,distalDepth=[22]*3)
+        b = dict(f,sx=14,sy=29,ny=24,nx=-4.9,distalDepth=[50]*3)
+        c = dict(f,sx=7,sy=9,ny=15,nx=-4.9,distalDepth=[30]*3)
+        self.assertEqual(self.run_path([f,a,b,c]),'withdrawal_without_room_gain')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP,DOWN,UP])
+
+    def test_cycle_blocked_in_both_directions_and_across_restart(self):
+        from learning.regrip_path import checked_history
+        f = dict(self.resume_path(),nx=-5.3)
+        above = dict(f,sx=3,sy=-4,ny=13,nx=-5.3,distalDepth=[17]*3)
+        self.assertEqual(self.run_path([f,above,f]),'alignment_cycle_without_gain')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP,DOWN])
+        with self.assertRaisesRegex(ValueError,'alignment_cycle_without_gain'):
+            checked_history([dict(label=DOWN,start=above,settled=f),
+                             dict(label=UP,start=f,settled=above)],.25)
+
+    def test_path_requires_verified_step_and_release(self):
+        self.resume_path()
+        c = self.p['tableGrip']
+        for path in (None, c['alignmentPath'][1:], c['alignmentPath']*3,
+                     [dict(c['alignmentPath'][0],label=DOWN)]):
+            with self.assertRaises(ValueError):
+                controller(dict(self.p,tableGrip=dict(c,alignmentPath=path)))
+        del c['completedRelease']
+        with self.assertRaises(ValueError):
+            controller(dict(self.p,profiles=regrip_profiles(),maxActions=BUDGET))
 
     def test_released_start_only_withdraws_then_reenters_and_closes_once(self):
         f = self.released_start()

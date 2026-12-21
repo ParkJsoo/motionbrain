@@ -608,7 +608,12 @@ class _VisualStep:
         self.boundary = boundary
         if self.on_off_pose is not None:
             self.menu = self._menu_at(angle)
-            self.on_off_pose(self.menu, boundary)
+            if getattr(self.catalog, 'regrip', False) is True and self.catalog.path is not None:
+                from learning.regrip_path import motion_samples
+                history = (self.previous or {}).get('alignmentHistory', self.catalog.history)
+                self.on_off_pose(self.menu, boundary, alignment_history=motion_samples(history))
+            else:
+                self.on_off_pose(self.menu, boundary)
 
     def _v2_progress_error(self, pairs):
         from learning.sequence_approach import LATERAL, corrective_pair, observed_progress
@@ -1034,6 +1039,9 @@ def _verify_transition(step, result, previous, closing, intentional):
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
                 if getattr(step.catalog, 'regrip', False) is True:
+                    if getattr(step.catalog, 'path', None) is not None:
+                        previous['alignmentHistory'] = (prior or {}).get('alignmentHistory', step.catalog.history) + [
+                            (step.label, previous['start'])]
                     previous['adjustments'] = {k: (prior or {}).get('adjustments', {}).get(k, 0)
                                                + int(step.label == k) for k in ('wrist/up', 'elbow/down')}
                 if getattr(step.catalog, 'table_grip', False) is True and step.label == 'gripper/open':

@@ -7,13 +7,13 @@ from learning.artifacts import _decode_json
 from learning.joint_timing import pulse_timing
 from learning.m3_sequence_maintenance import _manual_history
 from learning.relative_response_policy import closed_by_controller
-from learning.sequence_approach import (JITTER, _descent_room, _jaw, _same_scene, observed_progress,
-                                        side_progress)
+from learning.regrip_path import (DOWN, UP, adjustment_progress, check_outputs, checked_history,
+                                  path_history, route_choice, route_error, route_scene)
+from learning.sequence_approach import JITTER, _descent_room, _jaw, _same_scene, observed_progress, side_progress
 from learning.table_grip import (CLOSE, OPEN, REGRIP, TableGripCatalog, TableGripPolicy, after_grip,
                                  _table_geometry, centered, grip_profile, opening_scene, overlap, stable,
                                  stationary_object, table_scene)
 
-UP, DOWN = 'wrist/up', 'elbow/down'
 BUDGET = 6  # 열기 1회, 이격과 재진입 각 최대 2회, 닫기 1회
 
 
@@ -54,6 +54,8 @@ def regrip_contract(plan):
             or not re.fullmatch(r'[0-9a-f]{64}', c.get('maintenanceSha256', ''))
             or not re.fullmatch(r'[0-9a-f]{64}', c.get('historySha256', ''))):
         raise ValueError('invalid_table_regrip_contract')
+    if 'alignmentPath' in c:
+        path_history(c, clear)
     return c
 
 
@@ -61,12 +63,18 @@ class RegripCatalog(TableGripCatalog):
     regrip = True
     close_prefix = V2_RAMP_PREFIX
 
-    def __init__(self, plan):
+    def __init__(self, plan, *, policy=None):
         regrip_contract(plan)
         super().__init__(plan)
         self.boot = plan['controllerBootId']
         self.released = self.contract.get('completedRelease')
         self.budget = plan['maxActions']
+        self.path = self.contract.get('alignmentPath')
+        if self.path is not None:
+            self.reference = path_history(self.contract, clear)
+            from learning.dual_view_capture import load_policy
+            self.route = policy or load_policy(plan)
+            self.history = checked_history(self.path, self.route.elbow_slope)
 
     def check_parent(self, journal, boot, cursor):
         # check_entry가 검증한 정비 직전의 닫기·열기 취소와 정비 후 출력을 분리한다.
@@ -75,7 +83,7 @@ class RegripCatalog(TableGripCatalog):
         count = 2 if event else 1
         with journal.lock:
             rows = journal.records()
-            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))
+            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
@@ -84,6 +92,8 @@ class RegripCatalog(TableGripCatalog):
             ).fetchall()
         if digest(rows) != c['historySha256']:
             raise ValueError('unverified_regrip_history')
+        if self.path:
+            rows, cursor = check_outputs(self.path, rows, regrip_profiles(released=True), boot, cursor)
         if self.released:
             if not rows or rows[-1]['phase'] != 'known_terminal':
                 raise ValueError('missing_release_output')
@@ -124,6 +134,14 @@ class RegripCatalog(TableGripCatalog):
     def menu(self, previous, angle):
         if not self.eligible_at(angle):
             return []
+        if self.path is not None:
+            if not previous:
+                return [UP, DOWN] if not self.path else [UP, DOWN, CLOSE]
+            if previous['label'] == CLOSE or sum(previous['adjustments'].values()) >= self.budget-1:
+                return [CLOSE]
+            if sum(previous['adjustments'].values()) == self.budget-2:
+                return [DOWN, CLOSE]
+            return [UP, DOWN, CLOSE]
         if not previous:
             return [UP] if self.released else [OPEN]
         label = previous['label']
@@ -137,6 +155,30 @@ class RegripCatalog(TableGripCatalog):
 
     def transition(self, prior, pairs):
         """선택과 전송 직전 모두 같은 OFF 이후 진전과 정지 장면을 다시 확인한다."""
+        if self.path is not None and (not prior or prior['label'] != CLOSE):
+            for p in pairs:
+                f = p['features']
+                if not (adjustment_scene(self.contract, f, p['action']) and clear(f)):
+                    return 'open_jaws_unverified'
+                if p['action'] != 'hold':
+                    eligible = self.menu(prior, self.contract['shoulderDeg'])
+                    history = prior['alignmentHistory'] if prior else self.history
+                    vote = self.route.decide(f, eligible=eligible, alignment_history=history)
+                    if (p['action'] not in eligible or p['action'] != vote['action']
+                            or p['reason'] != vote['reason'] or p.get('activeCommandId')
+                            or p.get('closeCommandId') or p.get('unsafeMotionCommandId')):
+                        return 'alignment_choice_changed'
+                if not prior:
+                    if not stable(self.reference, f, 'realign_with_wrist'):
+                        return 'alignment_pose_changed'
+                else:
+                    error = route_error(prior['alignmentHistory'], f, self.route.elbow_slope)
+                    if error:
+                        return error
+            if not stationary_object(pairs[0]['features'], pairs[1]['features']):
+                return 'alignment_pose_changed'
+            if not prior and self.path:
+                return None
         if not prior:
             if self.released:
                 ref = self.released['settled']
@@ -164,11 +206,7 @@ class RegripCatalog(TableGripCatalog):
                 return 'open_jaws_unverified'
             if label == OPEN:
                 continue
-            sign = 1 if label == DOWN else -1
-            if (not observed_progress(start, f, label) or sign*(f['ny']-start['ny']) <= JITTER
-                    or min(sign*(b-a) for a,b in zip(start['distalDepth'], f['distalDepth'])) <= JITTER
-                    or abs(f['nx']) > abs(start['nx'])+JITTER
-                    or label == UP and not side_progress(start, f)):
+            if not adjustment_progress(start, f, label):
                 return 'adjustment_progress_unverified'
         return None
 
@@ -191,6 +229,9 @@ def adjustment_scene(contract, f, label):
         return table_scene(contract['openReference'], f)
     # 열린 턱은 오른쪽에서 이격을 시작할 수 있다. 재진입과 닫기는 원래 측면 창에서만 한다.
     ref = released['settled']
+    if 'alignmentPath' in contract and label in (UP, DOWN):
+        return (route_scene(contract['openReference'], ref, f)
+                and (label == UP or f['sx'] <= f['width']/2+4))
     return (_same_scene(contract['openReference'], f)
             and abs(f['gap']-ref['gap']) <= JITTER and abs(f['nx']) <= 8
             and _table_geometry(ref, f, withdrawal=ref if label == UP else None))
@@ -203,6 +244,12 @@ class RegripPolicy(TableGripPolicy):
         self.labels = list(plan['profiles'])
         self.closed = c['closedReference']
         self.contract = c
+        if 'alignmentPath' in c:
+            d = self._direction(DOWN)
+            if d is None or d[0] <= 0 or d[3] <= 0:
+                raise ValueError('invalid_elbow_response')
+            self.elbow_slope = float(d[0]/d[1])
+            self.history = checked_history(c['alignmentPath'], self.elbow_slope)
         self.partial = c.get('interruptedRelease', {}).get('lastFeatures')
         if self.partial is not None and not self._partial_scene(self.partial):
             raise ValueError('partial_release_reference_unverified')
@@ -238,11 +285,15 @@ class RegripPolicy(TableGripPolicy):
                 and f['sy'] >= self.anchor['sy']-JITTER
                 and min(f['contourDistances']) > 4 and overlap(f['sideOverlapDepth'], f['height']))
 
-    def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
+    def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False,
+               alignment_history=None):
         opening = active_action is not None and active_action['label'] == OPEN
         partial_start = (self.partial is not None and OPEN in self.labels and active_action is None
                          and eligible == [OPEN] and close_receipt is None)
         label = active_action['label'] if active_action else UP if eligible and UP in eligible else None
+        if ('alignmentPath' in self.contract and not active_action and eligible
+                and UP not in eligible and DOWN in eligible):
+            label = DOWN
         adjusting = (close_receipt is None and label in (UP, DOWN))
         in_scene = adjustment_scene(self.contract, f, label) if adjusting else table_scene(self.anchor, f)
         if compare_goal_set or not (opening or partial_start or in_scene):
@@ -271,6 +322,8 @@ class RegripPolicy(TableGripPolicy):
             return self.result('hold', 'open_jaws_unverified', f)
         if CLOSE in eligible and centered(f) and self._ready(f):
             return self.result(CLOSE, 'table_close_trial', f, forceVerified=False)
+        if 'alignmentPath' in self.contract:
+            return route_choice(self, f, eligible, self.history if alignment_history is None else alignment_history)
         # 근접 상태에서 M5 회전 금지. M2로 측면 여유를 만들고 M3로 다시 접근한다.
         # 시연 방향과 현재 오차가 일치할 때만 선택하고, 이격과 재진입은 섞지 않는다.
         if UP in eligible and self._wrist_needed(f):
@@ -295,6 +348,9 @@ class RegripPolicy(TableGripPolicy):
                 or all(sign*(y-x) < -JITTER for x,y in zip(a['distalDepth'], f['distalDepth']))
                 or up and max(f['sx']-a['sx'], _jaw(f)[0]-_jaw(a)[0]) > JITTER):
             return self.result('hold', 'adjustment_motion_unverified', f)
+        if 'alignmentPath' in self.contract and (up and f['sx'] <= JITTER
+                or not up and f['sx'] >= f['width']/2-JITTER):
+            return self.result('hold', 'visual_brake', f, motionDecision='planned_stop')
         if (observed_progress(a, f, label) or up and side_progress(a, f)
                 or not up and (f['sx']-a['sx'] > JITTER or max(f['distalDepth']) >= 70)
                 or f['nx']-a['nx'] > JITTER):

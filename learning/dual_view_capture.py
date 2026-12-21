@@ -244,8 +244,11 @@ def _read_context(mailbox, session, boot):
     return value
 
 
-def publish_candidates(mailbox, session, boot, labels, verified_off_at):
-    _send_context(mailbox, dict(session=session, boot=boot, labels=labels, after=verified_off_at))
+def publish_candidates(mailbox, session, boot, labels, verified_off_at, *, alignment_history=None):
+    value = dict(session=session, boot=boot, labels=labels, after=verified_off_at)
+    if alignment_history is not None:
+        value['alignmentHistory'] = alignment_history
+    _send_context(mailbox, value)
 
 
 def publish_active_context(mailbox, session, boot, request, start_vote=None, acknowledged_at=None, *,
@@ -399,6 +402,8 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
         # A supervised action is only a timing boundary. Keep the OFF observer
         # and its candidates unchanged so its dissent still stops the trial.
         kwargs = {'eligible': candidates['labels']} if candidates is not None and (active is None or supervised) else {}
+        if 'eligible' in kwargs and 'alignmentHistory' in candidates and not close_ready:
+            kwargs['alignment_history'] = candidates['alignmentHistory']
         action = active['action'] if active_ready and not measure and not supervised else None
         if action and getattr(policy, 'timings', None):
             # 가장 이른 영상 원시각과 ACK 수신 시각의 차이. 제어기 통전 시간과 구분한다.

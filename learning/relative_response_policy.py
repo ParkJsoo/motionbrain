@@ -177,12 +177,13 @@ class RelativeResponsePolicy:
                 features['shallowColorCoreHeight'] = height
         return features
 
-    def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None):
+    def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None, alignment_history=None):
         try:
             features = self.observe(side, near)
         except (ValueError, cv2.error) as exc:
             return self.result('hold', 'two_view_landmarks_unavailable', None, detail=str(exc))
-        return self.decide(features, close_receipt=close_receipt, active_action=active_action, eligible=eligible)
+        extra = {} if alignment_history is None else dict(alignment_history=alignment_history)
+        return self.decide(features, close_receipt=close_receipt, active_action=active_action, eligible=eligible, **extra)
 
     @staticmethod
     def result(action, reason, features, **details):
