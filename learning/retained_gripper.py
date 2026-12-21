@@ -82,9 +82,19 @@ class _Connection:
                 if attempt:
                     raise
 
-    def _probe(self, store, scene, status):
+    @contextmanager
+    def _channel(self, store, name):
+        require(not self.device.in_waiting, 'unexpected_camera_bytes')
+        with self.relay(self.device, self.boot, store, name) as config:
+            check_config(config, boot=self.boot)
+            require('retainedPty' in config and all(config[k] == v for k, v in self.config.items()),
+                    'retained_camera_binding_changed')
+            yield config
+        require(not self.device.in_waiting, 'unexpected_camera_bytes')
+
+    def _probe(self, store, scene, status, config):
         # 전용 점검 영상은 정책에 전달하지 않는다. 다음 식별 요청은 새 epoch를 받는다.
-        wire = GripperUart(self.config, self.boot, open_device=lambda _: self.device)
+        wire = GripperUart(config, self.boot)
         probe = GripperObservationSource(None, uuid.uuid4().hex, self.boot, scene,
                                         ArtifactStore(store.root/'probe'), uart=wire,
                                         max_captures=1, timeout=2.)
@@ -100,7 +110,7 @@ class _Connection:
                     'retained_camera_frame_changed')
             self.last_epoch, self.last_capture = epoch, probe.previous_capture_us
         finally:
-            probe.close(keep_uart=True)
+            probe.close()
 
     @contextmanager
     def session(self, store, scene):
@@ -108,13 +118,11 @@ class _Connection:
         require(self.available and threading.current_thread() is self.owner, 'retained_camera_unavailable')
         self.available = False
         status = self._pair(store)
-        require(not self.device.in_waiting, 'unexpected_camera_bytes')
-        self._probe(store, scene, status)
-        require(not self.device.in_waiting, 'unexpected_camera_bytes')
-        with self.relay(self.device, self.boot, store, 'relay') as config:
-            check_config(config, boot=self.boot)
-            require('retainedPty' in config and all(config[k] == v for k, v in self.config.items()),
-                    'retained_camera_binding_changed')
+        # pySerial은 timeout 변경 때마다 포트를 재설정한다. 점검도 PTY 안에서 처리해
+        # 물리 USB의 전송 속도와 제한 시간은 첫 설정 이후 건드리지 않는다.
+        with self._channel(store, 'probe-relay') as config:
+            self._probe(store, scene, status, config)
+        with self._channel(store, 'relay') as config:
             yield dict(gripperBootId=self.boot, gripperSerial=config)
         self._status(store, 'end')
         require(not self.device.in_waiting, 'unexpected_camera_bytes')

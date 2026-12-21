@@ -1,5 +1,6 @@
 """물리 장치를 열지 않고 두 시험의 독립된 PTY와 실제 MB1 검사 경로를 확인한다."""
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -24,6 +25,8 @@ class ConnectionTest(unittest.TestCase):
         self.root = Path(directory.name)
         self.device = uart.Camera(Clock())
         self.device.timeout = .1
+        self.device.write_timeout = .1
+        self.channels = []
         self.boot = BOOT
         self.count = 0
         raw = patch('learning.retained_gripper._collect', return_value=RESET*2+READY)
@@ -47,6 +50,7 @@ class ConnectionTest(unittest.TestCase):
         self.assertIs(device, self.device)
         self.assertEqual((boot, device.baudrate), (BOOT, 460800))
         self.camera = device
+        self.channels.append(name)
         with uart.UartTests.relay(self) as pty:
             yield dict(uart.CONFIG, retainedPty=pty)
 
@@ -81,6 +85,10 @@ class ConnectionTest(unittest.TestCase):
                 self.assertEqual(len(self.device.writes), 4*i)
                 self.assertEqual(self.device.epoch, 2*i)
                 self.assertEqual(self.device.close_count, 0)
+                self.assertEqual((self.device.timeout, self.device.write_timeout), (.1, .1))
+                identity = json.loads((self.root/str(i)/'probe/uart-identity.json').read_text())
+                self.assertEqual(identity['retainedPty']['boot'], BOOT)
+                self.assertEqual(self.channels, ['probe-relay', 'relay']*i)
         self.open.assert_called_once()
         self.assertEqual(self.device.close_count, 1)
         with self.assertRaisesRegex(ValueError,'unavailable'),link.session(None, SCENE):
@@ -137,8 +145,19 @@ class ConnectionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'integrity'), link.session(ArtifactStore(self.root/'a'),SCENE):
                 self.fail('bad image')
             self.assertEqual(len(self.device.writes),2)
+            self.assertEqual(self.channels, ['probe-relay'])
             with self.assertRaisesRegex(ValueError,'unavailable'), link.session(None,SCENE):
                 self.fail('retry')
+
+    def test_probe_identity_failure_never_opens_trial_channel(self):
+        self.device.change = 'wrong_mac'
+        with self.connect() as link:
+            with self.assertRaisesRegex(ValueError,'identity_mismatch'), link.session(ArtifactStore(self.root/'a'),SCENE):
+                self.fail('unverified camera')
+            self.assertEqual(self.channels, ['probe-relay'])
+            self.assertEqual(len(self.device.writes), 1)
+            self.assertEqual((self.device.timeout, self.device.write_timeout), (.1, .1))
+            self.assertFalse(link.available)
 
     def test_mid_session_reset_blocks_reuse(self):
         with self.connect() as link:
