@@ -13,7 +13,7 @@ from learning import m3_sample_vision as vision
 from learning.action_execution import M3_SAMPLE_PROFILE
 from learning.action_journal import digest
 from learning.m3_trial import trial_request, verify_current_entry
-from learning.m3_sample_marker import _inside
+from learning.m3_sample_marker import _heart_notch, _inside
 from learning.m3_visual_measurement import _anchor_core_x
 from tests import test_m3_sample_trial as trial, test_m3_tracking_fault as faults
 from tests.test_m3_sample_registration import textured
@@ -56,6 +56,18 @@ def pair(i):
 
 
 class CurrentViewTests(unittest.TestCase):
+    def test_heart_notch_opencv_layouts_keep_two_pixel_threshold(self):
+        mark = np.zeros((16, 16), np.uint8)
+        contour = np.array([[[2, 2]], [[14, 2]], [[8, 4]]], np.int32)
+        with patch.object(cv2, 'findContours', return_value=([contour], None)), \
+                patch.object(cv2, 'convexityDefects') as defects:
+            for shape in ((1, 1, 4), (1, 4), (2, 2)):
+                for depth in (511, 512):
+                    with self.subTest(shape=shape, depth=depth):
+                        defects.return_value = np.array([0, 1, 2, depth], np.int32).reshape(shape)
+                        self.assertEqual(_heart_notch(mark, [8, 8], [1, 0], [0, 1]),
+                                         shape != (2, 2) and depth == 512)
+
     def fit(self, dy=0, dx=0, *, anchor_dx=0):
         side, near = sloped(dy)
         if anchor_dx:

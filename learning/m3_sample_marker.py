@@ -114,12 +114,13 @@ def _heart_notch(mark, center, tangent, normal):
         defects = cv2.convexityDefects(contour, cv2.convexHull(contour, returnPoints=False))
     except cv2.error:
         return False
-    if defects is None:
+    # OpenCV 4는 (N, 1, 4), 5는 (N, 4)로 같은 홈 정보를 반환한다.
+    if defects is None or defects.shape[1:] not in ((1, 4), (4,)):
         return False
     offsets = contour[:, 0] - center
     u, v = offsets @ tangent, offsets @ normal
     return any(depth >= 2*256 and u[start]*u[end] < 0 and abs(u[mid]) <= 3 and v[mid] < 0
-               for start, end, mid, depth in defects[:, 0])
+               for start, end, mid, depth in defects.reshape(-1, 4))
 
 
 def _reject_duplicates(yellow, component):
