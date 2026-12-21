@@ -121,6 +121,97 @@ class OutputLimitsTest(unittest.TestCase):
         self.assertEqual(menu.request(valid, 200, BOOT, 'test')['pwm'], 153)
 
 
+class VisualDescentTest(unittest.TestCase):
+    label = 'shoulder/down'
+
+    def setUp(self):
+        self.entry = profile(self.label, 204, 1500)
+        self.entry['command'].update(percent=75, targetDegrees=214.5)
+        self.menu = LiveApproachCatalog({self.label: self.entry, 'wrist/up': profile('wrist/up', 178, 1200)})
+        self.menu.sequence_v2 = True
+        self.menu.timings = {self.label: dict(visualServo=True, maxStartDeltaDeg=1.)}
+        self.cid = self.menu.command_id(self.label, '01234567' + 'b'*24)
+
+    def request(self, angle):
+        return self.menu.request(self.label, angle, BOOT, self.cid)
+
+    def test_grid_limits_and_measured_start_envelope(self):
+        self.assertEqual(self.cid, 'auto-m4-204-d3e970a1'+'b'*24)
+        for i in range(33):
+            target = 214.5+i/8
+            self.assertEqual(self.request(target+.8)['targetDegrees'], target)
+        for angle, target in ((215., 214.5), (217.7, 216.875), (219.19, 218.375), (219.5, 218.5)):
+            self.assertEqual(self.request(angle)['targetDegrees'], target)
+        self.assertEqual(self.menu.profiles[self.label][0], self.entry['command'])
+        for angle in (True, None, float('nan'), 214.5, 214.99, 219.51):
+            self.assertNotIn(self.label, self.menu.eligible_at(angle))
+            with self.assertRaises(PoseRejected):
+                self.request(angle)
+        self.menu.profiles[self.label] = (self.entry['command'], 216., 218.)
+        for angle in (215.9, 218.1):
+            with self.assertRaisesRegex(PoseRejected, 'outside_demonstrated_start_pose'):
+                self.request(angle)
+
+    def test_fixed_target_until_next_proposal_and_both_preflight_reads(self):
+        request = self.request(217.70)
+        saved = deepcopy(request)
+        for angle in (217.4, 217.8, 217.875):
+            self.assertNotEqual(self.request(angle), request)
+            self.assertEqual(self.menu.request_at_pose(self.label, angle, BOOT, self.cid, request), request)
+        for angle in (216., 216.875, 217.36, 217.88):
+            with self.assertRaises(PoseRejected):
+                self.menu.request_at_pose(self.label, angle, BOOT, self.cid, request)
+        for boot, cid in (('d'*32, self.cid), (BOOT, self.cid[:-1]+'c')):
+            with self.assertRaises(PoseRejected):
+                self.menu.request_at_pose(self.label, 217.7, boot, cid, request)
+        full, compact = dict(motorDefaultSpeed=204, angleDeg=217.8), dict(angleDeg=217.4)
+        evidence = dict(schemaVersion='motionbrain.m4_preflight.v1', verified=True, request=request,
+                        fullStatusReceipt=dict(status=200, json=dict(shoulderAngle=full)),
+                        collectionStatusReceipt=dict(status=200, json=dict(shoulderAngle=compact)))
+        self.menu.validate_preflight_output(request, evidence)
+        for sample in (full, compact):
+            for angle in (216., 217.36, 217.88, None):
+                with patch.dict(sample, angleDeg=angle), self.assertRaises(PoseRejected):
+                    self.menu.validate_preflight_output(request, evidence)
+        self.assertEqual(request, saved)
+
+    def test_dynamic_and_fixed_ids_never_cross_profiles(self):
+        request = self.request(215.)
+        legacy = LiveApproachCatalog({self.label: self.entry})
+        legacy.sequence_v2 = True
+        old_id = legacy.command_id(self.label, 'b'*32)
+        for nonce in ('b'*31, 'b'*33, 'G'*8+'a'*24):
+            with self.assertRaises(ValueError):
+                self.menu.command_id(self.label, nonce)
+        with self.assertRaises(PoseRejected):
+            legacy.command_id(self.label, 'd3e970a1'+'a'*24)
+        with self.assertRaises(PoseRejected):
+            legacy.validate(request)
+        legacy_request = legacy.request(self.label, 215., BOOT, old_id)
+        self.assertEqual(legacy.request_at_pose(self.label, 215., BOOT, old_id, legacy_request), legacy_request)
+        for change in (dict(commandId=old_id), dict(commandId=self.cid[:-1]), dict(commandId=self.cid+'a'),
+                       dict(commandId=self.cid[:-1]+'G'), dict(targetDegrees=214.375), dict(targetDegrees=218.625),
+                       dict(targetDegrees=215.0625), dict(durationMs=1400), dict(percent=76)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.menu.validate(dict(request, **change))
+        wrist_id = self.menu.command_id('wrist/up', 'c'*32)
+        wrist = self.menu.request('wrist/up', 217., BOOT, wrist_id)
+        self.assertEqual(self.menu.request_at_pose('wrist/up', 217., BOOT, wrist_id, wrist), wrist)
+
+    def test_servo_requires_exact_approved_profile(self):
+        request = self.request(216.)
+        for change in (dict(visualServo=1), dict(maxStartDeltaDeg=1.1), dict(maxStartDeltaDeg=True),
+                       dict(nextTargetDegrees=216.125)):
+            with patch.dict(self.menu.timings[self.label], change), self.assertRaises(PoseRejected):
+                self.menu.validate(request)
+        for attr, value in (('sequence_v2', False), ('sequence_mode', True), ('default_speed', 205)):
+            with patch.object(self.menu, attr, value), self.assertRaises(PoseRejected):
+                self.menu.validate(request)
+        for change in (dict(targetDegrees=215.), dict(durationMs=1200), dict(percent=80)):
+            with patch.dict(self.menu.profiles[self.label][0], change), self.assertRaises(PoseRejected):
+                self.menu.validate(request)
+
+
 class PlanTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

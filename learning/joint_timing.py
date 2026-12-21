@@ -11,8 +11,9 @@ SHOULDER_PROFILE = 'approach_shoulder_reentry_v6'
 SHOULDER_ONSET_PROFILE = 'approach_shoulder_onset_v7'
 DEPTH_PROFILE = 'approach_shoulder_depth_v8'
 CENTER_PROFILE = 'approach_centered_depth_v9'
+VISUAL_SERVO = 'dual_view_visual_servo'
 BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE,
-                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE)
+                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE, VISUAL_SERVO)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -35,6 +36,19 @@ def pulse_timing(label):
                 borrowedDirection=label == 'base/right')
 
 
+def servo_profiles():
+    """거리별로 명령을 다시 등록하지 않는다. M4 목표는 격자의 하한을 나타낸다."""
+    from learning.autonomous_output import SERVO_MIN
+    profiles = {}
+    for label, motor, pwm in (('base/left', 5, 178), ('base/right', 5, -204),
+                              ('elbow/down', 3, 178), ('wrist/up', 2, 178)):
+        profiles[label] = dict(command=dict(kind='pulse', motor=motor, pwm=pwm, percent=0,
+                                            targetDegrees=0, durationMs=pulse_timing(label)['durationMs']))
+    profiles['shoulder/down'] = dict(motorDefaultSpeed=204, command=dict(
+        kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=SERVO_MIN, durationMs=1500))
+    return profiles
+
+
 def check_joint_timing(plan, profiles):
     """기존 계획의 시간을 조용히 바꾸지 않는다. 선택한 버전과 명시된 명령을 대조한다."""
     if 'jointTiming' not in plan:
@@ -42,6 +56,19 @@ def check_joint_timing(plan, profiles):
     if (plan['jointTiming'] not in (PROFILE, *BRAKING_PROFILES) or plan.get('controllerProfile') != SEQUENCE_V2
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
+    if plan['jointTiming'] == VISUAL_SERVO:
+        if (profiles != servo_profiles() or type(plan.get('maxActions')) is not int
+                or not 1 <= plan['maxActions'] <= 8):
+            raise ValueError('visual_servo_profile_mismatch')
+        timings = {k: pulse_timing(k) for k in profiles if k != 'shoulder/down'}
+        for k in ('base/left', 'base/right'):
+            timings[k]['visualBrake'] = True
+        timings['elbow/down']['nearReviewMs'] = ONSET_MS['elbow/down']
+        timings['wrist/up'].update(clearanceReviewMs=ONSET_MS['wrist/up'], alignmentEdgeReviewMs=500)
+        timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
+                                        maxStartDeltaDeg=1., quietReviewMs=500,
+                                        stopReserveMs=STOP_RESERVE_MS, visualServo=True)
+        return timings
     centered = plan['jointTiming'] == CENTER_PROFILE
     depth = plan['jointTiming'] == DEPTH_PROFILE or centered
     if centered:

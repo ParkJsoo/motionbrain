@@ -556,7 +556,7 @@ class VisualSequenceTest(unittest.TestCase):
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
-        if self.scenario.startswith('centered'):
+        if self.scenario.startswith(('centered', 'servo')):
             if self.rows and self.rows[-1]['actionLabel'] == 'shoulder/down':
                 self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
             return self.angles[len(self.rows)], self.clock.now
@@ -591,7 +591,7 @@ class VisualSequenceTest(unittest.TestCase):
 
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
-        if self.scenario.startswith('centered'):
+        if self.scenario.startswith(('centered', 'servo')):
             self.menu_at_off = labels
             for _ in range(2):
                 self.publish(self.path[len(self.rows)])
@@ -668,7 +668,9 @@ class VisualSequenceTest(unittest.TestCase):
         self.cursor = row['action']['outputSequenceBounds']['last']
 
     def propose(self, request):
-        if self.scenario.startswith('centered'):
+        if self.scenario == 'servo':
+            self.assertIn(request['motor'], (2, 3, 4, 5))
+        elif self.scenario.startswith('centered'):
             self.assertIn(request['motor'], (2,4))
         elif self.scenario.startswith('side_drift'):
             self.assertEqual(request['motor'], (3,3,5,2,2)[len(self.rows)])
@@ -689,7 +691,11 @@ class VisualSequenceTest(unittest.TestCase):
         ack = self.clock.now
         ctx = dict(label=self.frames[-1]['action'], startFeatures=self.frames[-1]['features'])
         self.assertEqual(motion_feedback(request, ack), 'continue')
-        if self.scenario.startswith('side_drift'):
+        if self.scenario == 'servo':
+            ctx = self.active_context
+        if self.scenario.startswith(('centered', 'servo')):
+            target = self.path[len(self.rows)+1]
+        elif self.scenario.startswith('side_drift'):
             target = [self.deep(43,28,39), self.path[2], self.path[3],
                       self.deep(12,-35,20), self.deep(22,1,31)][len(self.rows)]
         else:
@@ -702,8 +708,6 @@ class VisualSequenceTest(unittest.TestCase):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario.startswith('wrist_shoulder_depth'):
             target = dict(self.deep(22,14,24), distalDepth=[35]*3)
-        if self.scenario.startswith('centered'):
-            target = self.path[len(self.rows)+1]
         if self.scenario.startswith('wrist_review') and not self.rows:
             target = ctx['startFeatures']
             if self.scenario == 'wrist_review_outside':
@@ -744,6 +748,103 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def servo_run(self, path, angles):
+        import multiprocessing
+        from learning.dual_view_capture import _read_context, publish_active_context
+        from learning.joint_timing import VISUAL_SERVO, servo_profiles
+        from tools.run_dual_view_policy import live_catalog
+        from learning.visual_servo import VisualServo
+        self.scenario, self.path, self.angles = 'servo', path, angles
+        self.clock, self.rows, self.frames = FakeClock(), [], []
+        self.cursor, self.boundaries, self.boot = 5, [], 'a'*32
+        self.dissent, self.stops = {}, {}
+        data = artifact()
+        data['centeringBandPx'] = 5.71
+        data['closeGoals'].append(dict(profile='observed_deep', point=[.50,.28,-.02,.24], source='deep'))
+        for k, delta, channels in [('shoulder/down', [-2,12,0,.92,-.5], [1]),
+                                   ('wrist/up', [-5,-26,.36,-11,.27], [1,3]),
+                                   ('elbow/down', [8,31,2.84,8.11,-.17], [1,3])]:
+            data['responses'][k].update(delta=delta, progressChannels=channels)
+        a, b = self.near(18, 0, -4.5), self.near(21, 11, -5.2)
+        data['descentResponses'] = [dict(source='sample', before=[a,a], after=[b,b])]
+        self.policy = VisualServo(data, approach_evaluation='close_coordinates')
+        plan = dict(jointTiming=VISUAL_SERVO, responsePolicy={}, controllerProfile='dual_view_sequence_v2',
+                    maxActions=8, poseAwareCandidates=True, asyncActionLookup=True, useDevicePoseLimits=True,
+                    ackAlignedGripperCapture=True, minDispatchVisualReserve=.4, maxAge=.69, maxSkew=.69)
+        self.menu = live_catalog(plan, servo_profiles(), policy=self.policy)
+        self.policy.timings = self.menu.timings
+        mailbox = multiprocessing.get_context('spawn').Array('c', 8192)
+
+        def active(request, vote, at):
+            publish_active_context(mailbox, 'servo', self.boot, request, vote, at)
+            if request:
+                self.active_context = _read_context(mailbox, 'servo', self.boot)['action']
+
+        return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
+                           self.menu, self, self.boot, self.pose, min(8, len(path)-1), self.record,
+                           sleep=self.clock.sleep, on_off_pose=self.after, on_active=active)
+
+    @staticmethod
+    def near(x, y, nx, ny=23, height=68):
+        return dict(scene(sx=x, sy=y, nx=nx, ny=ny, gap=133), objectHeight=height, distalDepth=[y+20]*3)
+
+    def test_servo_reaches_small_demo_after_lateral_approach_and_repeated_settled_steps(self):
+        f = self.near
+        path = [scene(sy=-70, nx=-12, ny=10), scene(sy=-70, nx=-2, ny=10),
+                f(28,10,-5,30), f(17,-1,-4.5), f(20,11,-5.2), f(22,19,-5.75),
+                f(24,29,-6.2), f(26,39,-6.5), f(29,50,-7,25,43)]
+        angles = [219.19]*4 + [218.32,217.7,216.99,216.22,215.52]
+        self.assertEqual(self.servo_run(path, angles), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows],
+                         ['base/left', 'elbow/down', 'wrist/up'] + ['shoulder/down']*5)
+        self.assertEqual(self.rows[-1]['motionFeedback'][-1]['reason'], 'visual_preclose')
+        targets = [r['action']['request']['targetDegrees'] for r in self.rows[3:]]
+        self.assertEqual(targets, sorted(set(targets), reverse=True))
+
+    def test_servo_measured_drift_also_brakes_running_action(self):
+        f = self.near
+        path = [f(18,0,-4.5), f(20,11,-6), f(22,22,-6.3)]
+        self.assertEqual(self.servo_run(path, [217.7,217,216.3]), 'action_budget')
+        self.assertEqual(self.active_context['descentLimits'][1], 1.5)
+        now = f(20,11,-6.7)
+        vote = self.policy.decide(now, active_action=self.active_context)
+        self.assertEqual(vote['motionDecision'], 'planned_stop')
+        invalid = dict(self.active_context, descentLimits=[0,0,0])
+        self.assertEqual(self.policy.decide(now, active_action=invalid)['reason'], 'descent_limits_unverified')
+
+    def test_servo_small_shallow_target_stops_before_deep_descent(self):
+        path = [self.near(18, 15, -5), self.near(20, 30, -4, height=45)]
+        self.assertEqual(self.servo_run(path, [217.7,216.98]), 'preclose_ready')
+        self.assertEqual(len(self.rows), 1)
+
+    def test_servo_checks_depth_above_rim_even_outside_legacy_wrist_window(self):
+        from learning.visual_servo import fit_limits
+        step = SimpleNamespace(catalog=SimpleNamespace(timings={'shoulder/down': dict(visualServo=True)}))
+        for sx, height in ((-1, 68), (8, 45)):
+            a = dict(self.near(sx, -6, -4, height=height), distalDepth=[7]*3)
+            b = dict(a, distalDepth=[23]*3)
+            def vote(f):
+                return dict(features=f, action='shoulder/down', reason='shoulder_reentry')
+            self.assertFalse(_VisualStep._stable_pair(step, vote(a), vote(b)))
+            self.assertTrue(_VisualStep._stable_pair(step, vote(a), vote(a)))
+            with self.assertRaisesRegex(ValueError, 'unstable_descent_response'):
+                fit_limits([dict(source='sample', before=[a,b], after=[a,b])])
+
+    def test_servo_fails_closed_on_stalled_angle_drift_or_repeated_withdrawal(self):
+        f = self.near
+        for path, angles, expected in (
+            ([f(22,19,-5.75), f(24,29,-6)], [217.7,217.4], 'shoulder_progress_unverified'),
+            ([f(22,19,-5.75), f(27,29,-6)], [217.7,217], 'observed_drift_exceeds_clearance'),
+            ([f(22,19,-5.75), f(24,29,-6.85), f(26,39,-7.15)],
+             [217.7,217,216.3], 'observed_drift_exceeds_clearance'),
+            ([f(18,0,-5.5), f(20,11,-7.5), f(5,-35,-5,14), f(18,3,-6.7)],
+             [218.5,217.7,217.7,217.7], 'observed_drift_exceeds_clearance'),
+            ([f(28,10,-5,30), f(17,0,-4), f(21,11,-7.5)], [219,219,218.3], 'hold_or_uncommissioned'),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.servo_run(path, angles), expected)
+                self.assertEqual(len(self.rows), len(path)-1)
 
     def centered_run(self, scenario):
         from learning.joint_timing import CENTER_PROFILE, check_joint_timing

@@ -545,6 +545,10 @@ def _pair_ids(pairs):
     return [[x['frameId'], x['nearFrameId']] for x in (pairs or ())]
 
 
+def _visual_servo(catalog):
+    return getattr(catalog, 'timings', {}).get('shoulder/down', {}).get('visualServo') is True
+
+
 @dataclass
 class _VisualStep:
     """One command's images and checks. A refresh replaces images, never the command."""
@@ -575,6 +579,14 @@ class _VisualStep:
     def _menu_at(self, angle):
         labels = self.catalog.eligible_at(angle)
         label = 'shoulder/down'
+        if self.sequence_v2 and _visual_servo(self.catalog):
+            prior = self.previous or {}
+            if label in labels and prior.get('lastTarget') is not None:
+                if self.catalog._command_at(label, angle)['targetDegrees'] >= prior['lastTarget']:
+                    labels.remove(label)
+            if prior.get('reentered'):
+                labels = [k for k in labels if k != 'wrist/up']
+            return labels
         second = getattr(self.catalog, 'timings', {}).get(label, {}).get('nextTargetDegrees')
         if not self.sequence_v2 or second is None:
             return labels
@@ -615,6 +627,9 @@ class _VisualStep:
                         return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
+            if _visual_servo(self.catalog):
+                from learning.visual_servo import transition_error
+                return transition_error(prior, pairs, self.catalog.descent_limits)
             if prior.get('shoulderReentry'):
                 from learning.sequence_approach import shoulder_reentry_gain
                 if not all(shoulder_reentry_gain(prior['start'], p['features'], band, prior['wristSlope'],
@@ -643,6 +658,10 @@ class _VisualStep:
                 or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
         if side and first.get('reason') != second.get('reason'):
             return False
+        if timings.get('shoulder/down', {}).get('visualServo'):
+            from learning.sequence_approach import LATERAL, alignment_stable
+            if first['action'] not in (*LATERAL, 'elbow/down'):
+                return alignment_stable(first.get('features'), second.get('features'))
         depth = any('nearReviewMs' in timings.get(label, {}) for label in ('wrist/down', 'shoulder/down'))
         return stable_pair(first, second, check_depth=depth, check_side=side)
 
@@ -702,7 +721,8 @@ class _VisualStep:
                                        for p in pairs):
                                 return 'net_depth_unverified'
                         return 'shoulder_reentry_observed'
-                    if ('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                    if (('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                         or _visual_servo(self.catalog))
                             and label not in (self.menu or [])):
                         return 'hold_or_uncommissioned'
                 if label not in self.catalog.profiles:
@@ -738,7 +758,8 @@ class _VisualStep:
         self.boot = boot
         self.cid = getattr(self.catalog, 'measurement_id', None) or self.catalog.command_id(self.label, uuid.uuid4().hex)
         try:
-            if ('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+            if (('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                 or _visual_servo(self.catalog))
                     and self.label not in self._menu_at(angle)):
                 raise PoseRejected('pose_candidate_menu_changed')
             self.request = self.catalog.request(self.label, angle, boot, self.cid)
@@ -753,7 +774,11 @@ class _VisualStep:
 
     def _verify_pose(self, request, *, check_menu=True):
         angle, proved_at = self._read_pose()
-        if self.catalog.request(self.label, angle, self.boot, self.cid) != request:
+        if _visual_servo(self.catalog):
+            if (request != self.request or self.label not in self._menu_at(angle)
+                    or self.catalog.request_at_pose(self.label, angle, self.boot, self.cid, request) != request):
+                raise ValueError('pose_or_profile_changed')
+        elif self.catalog.request(self.label, angle, self.boot, self.cid) != request:
             raise ValueError('pose_or_profile_changed')
         if self.menu is not None:
             menu = self._menu_at(angle)
@@ -896,12 +921,18 @@ class _VisualStep:
                     if any(abs(band - abs(p['features']['nx'])) <= JITTER for p in self.admission):
                         options['near_review_ms'] = min(options['near_review_ms'], timing['alignmentEdgeReviewMs'])
                 self.timing['clearanceReviewMs'] = options['near_review_ms']
+        if _visual_servo(self.catalog):
+            from learning.visual_servo import updated_limits
+            self.timing['descentLimits'] = updated_limits(self.previous, self.admission, self.catalog.descent_limits)
         self.feedback = self.control.feedback(
             self.label, self.boundary, self.trace, admitted_pair=self.admission[1], **options)
 
     def during(self, request, ack):
         if self.on_active is not None and not self.published:
-            self.on_active(request, self.admission[1], ack)
+            vote = self.admission[1]
+            if 'descentLimits' in self.timing:
+                vote = dict(vote, descentLimits=self.timing['descentLimits'])
+            self.on_active(request, vote, ack)
             self.published = True
         if self.gripper_gate is not None and 'gripperReleaseAfterAckAt' not in self.timing:
             self.timing['gripperReleaseAfterAckAt'] = self.control.clock()
@@ -975,7 +1006,15 @@ def _verify_transition(step, result, previous, closing, intentional):
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
-                if step.admission[1].get('reason') == 'clear_before_descent':
+                servo = _visual_servo(step.catalog)
+                if servo:
+                    previous['starts'] = [p['features'] for p in step.admission]
+                    previous['limits'] = step.timing['descentLimits']
+                    previous['reentered'] = bool(prior and (prior['reentered'] or (
+                        prior['label'] == 'wrist/up' and step.label != 'wrist/up')))
+                    previous['lastTarget'] = (step.request['targetDegrees'] if step.label == 'shoulder/down'
+                                              else (prior or {}).get('lastTarget'))
+                elif step.admission[1].get('reason') == 'clear_before_descent':
                     previous['sideClearance'] = True
                     if step.label == 'wrist/up':
                         previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
@@ -984,7 +1023,7 @@ def _verify_transition(step, result, previous, closing, intentional):
                 shoulder = getattr(step.catalog, 'timings', {}).get('shoulder/down', {})
                 if 'nextTargetDegrees' in shoulder:
                     previous['depthOrigin'] = prior['depthOrigin'] if prior else previous['start']
-                if step.label == 'shoulder/down' and shoulder.get('nearReviewMs'):
+                if not servo and step.label == 'shoulder/down' and shoulder.get('nearReviewMs'):
                     previous['shoulderReentry'] = True
                     if 'nextTargetDegrees' in shoulder:
                         previous['depthTarget'] = step.request['targetDegrees']

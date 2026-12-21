@@ -139,6 +139,9 @@ def load_policy(plan):
             if 'developmentPick' in plan or plan.get('terminalPickVerification'):
                 raise ValueError('sequence_v2_approach_only')
             policy_type = SequenceApproachPolicy
+            if timings.get('shoulder/down', {}).get('visualServo'):
+                from learning.visual_servo import VisualServo
+                policy_type = VisualServo
         policy = policy_type(_decode_json(verified(Path(ref['artifact']), ref['sha256'])),
                                         view_id=plan['external']['viewConfigurationId'],
                                         approach_evaluation=evaluation,
@@ -251,6 +254,8 @@ def publish_active_context(mailbox, session, boot, request, start_vote=None, ack
         raise ValueError('active_context_mismatch')
     context = dict(session=session, boot=boot, commandId=req['commandId'],
         after=acknowledged_at, action=dict(label=label, startFeatures=start_vote['features']))
+    if 'descentLimits' in start_vote:
+        context['action']['descentLimits'] = start_vote['descentLimits']
     if max_age is not None:
         context['firstPairDeadline'] = (min(start_vote[k]['sourceEarliest'] for k in ('extClock','nearClock'))
                                         + max_age)

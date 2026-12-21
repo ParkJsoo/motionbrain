@@ -146,6 +146,8 @@ def alignment_stable(start, now):
     # 중심이 그대로여도 물체가 커지면서 양쪽 턱 여유가 동시에 줄 수 있다.
     geometry = ('leftMargin', 'rightMargin', 'objectWidth', 'objectHeight', 'nearTop')
     return (_stable_features(start, now, check_depth=True, check_side=True)
+            and _depth_verified(start) and _depth_verified(now)
+            and all(abs(a-b) <= JITTER for a,b in zip(start['distalDepth'], now['distalDepth']))
             and all(abs(now[k] - start[k]) <= JITTER for k in geometry))
 
 
@@ -369,7 +371,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             if timing.get('nearReviewMs') or timing.get('clearanceReviewMs'):
                 start = active_action['startFeatures']
                 depth_required |= start['sy'] >= 0 or bool(side_mode and side_window(start))
-        if ((depth_step or wrist_mode or self.timings.get('elbow/down', {}).get('nearReviewMs') and depth_required)
+        servo = self.timings.get('shoulder/down', {}).get('visualServo')
+        if ((depth_step or wrist_mode and not servo or depth_required and (
+                servo or self.timings.get('elbow/down', {}).get('nearReviewMs')))
                 and not _depth_verified(f)):
             return self.result('hold', 'approach_depth_unverified', f)
         matched = None if returning else self._matched(f, q)
@@ -378,6 +382,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         if matched:
             return self.result('hold', 'preclose_ready', f, profile=matched['profile'],
                                source=matched['source'], forceVerified=False)
+        if servo:
+            return self.select_stopped(f, eligible)
         if depth_step:
             return self._depth_step(f, eligible)
         lateral = abs(f['nx']) > self.center_band

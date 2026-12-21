@@ -54,7 +54,10 @@ def live_catalog(plan, profiles, *, policy=None):
                     or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
                 raise ValueError('invalid_v2_approach_plan')
             if plan.get('jointTiming') in BRAKING_PROFILES:
-                catalog.brake_band = (policy or load_policy(plan)).center_band
+                policy = policy or load_policy(plan)
+                catalog.brake_band = policy.center_band
+                if catalog.timings.get('shoulder/down', {}).get('visualServo'):
+                    catalog.descent_limits = policy.descent_limits
     return catalog
 
 
@@ -428,6 +431,9 @@ def main(argv=None):
                     or capability['active'] or capability.get('profile') != controller_profile):
                 raise ValueError('dual_view_timer_owner_unavailable')
             if isinstance(catalog, LiveApproachCatalog) and catalog.default_speed is not None:
+                if (catalog.timings.get('shoulder/down', {}).get('visualServo')
+                        and capability.get('depthDescentGrid') != 'd3e970a1'):
+                    raise ValueError('depth_descent_grid_unavailable')
                 # A mixed plan must not move another axis first on an incompatible controller.
                 if capability.get('shoulderSpeedBinding') is not True:
                     raise ValueError('shoulder_speed_binding_unavailable')
