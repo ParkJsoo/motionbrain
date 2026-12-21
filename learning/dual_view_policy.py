@@ -222,6 +222,12 @@ class VisualControl:
         if (not isinstance(sample, dict) or sample.get('fault')
                 or sample.get('modelAction',sample.get('action')) != label
                 or (oldest is not None and sample['lastDissent'].get(label,0) > oldest)):
+            # 두 영상이 유효한 상태에서 모델이 보류한 경우만 연결 종료 판단과 구분한다.
+            # 명령 전송은 다른 시작 장면 불일치와 똑같이 차단한다.
+            if (isinstance(sample, dict) and not sample.get('fault') and not sample.get('activeCommandId')
+                    and sample.get('modelAction') == sample.get('action') == 'hold'
+                    and sample.get('features') and usable(sample, boundary, now, self.age, self.skew)):
+                raise ValueError('visual_start_changed_model_hold')
             raise ValueError('visual_start_changed')
         if not usable(sample,boundary,now,self.age,self.skew):
             # Diagnose age on this same snapshot, never use the wider test to admit a vote.

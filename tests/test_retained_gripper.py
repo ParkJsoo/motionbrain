@@ -165,6 +165,24 @@ class ConnectionTest(unittest.TestCase):
             logs[0]['finalAdmissionError'] = reason
             verify_unsent_session(rows, sha, start, end, logs)
 
+    def test_only_a_fresh_model_hold_is_distinguished_from_a_dispatch_fault(self):
+        from learning.dual_view_policy import VisualControl
+        from tests.test_dual_view_policy import pair
+        rows, sha, start, end, logs = unsent()
+        del logs[0]['dispatchRefresh']
+        control = VisualControl(lambda: None, .69, .69)
+        sample = dict(pair('hold', 10., 1), modelAction='hold', features=dict(nx=-4.36))
+        for change in ({}, dict(fault='camera'), dict(features=None), dict(activeCommandId='other'),
+                       dict(modelAction='wrist/up'), dict(nearClock=pair('hold', 9.2, 2)['nearClock'])):
+            with self.subTest(change=change), self.assertRaises(ValueError) as caught:
+                control._check_dispatch_vote(dict(sample, **change), 'wrist/up', 9., 10.1)
+            logs[0]['finalAdmissionError'] = str(caught.exception)
+            if change:
+                with self.assertRaisesRegex(ValueError, 'not_visual_hold'):
+                    verify_unsent_session(rows, sha, start, end, logs)
+            else:
+                verify_unsent_session(rows, sha, start, end, logs)
+
     def test_camera_reset_after_visual_hold_still_blocks_reuse(self):
         with self.connect() as link:
             with self.assertRaisesRegex(ValueError, 'camera_changed'):

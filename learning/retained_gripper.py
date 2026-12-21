@@ -33,6 +33,7 @@ def verify_unsent_session(rows, history_sha256, before, after, actions):
     reason = (log['dispatchRefresh'].get('reason') if 'dispatchRefresh' in log
               else log.get('finalAdmissionError'))
     expected = {'model_choice_changed_during_admission_refresh': 'ValueError',
+                'visual_start_changed_model_hold': 'ValueError',
                 'scene_unstable_before_dispatch': 'ValueError',
                 'insufficient_visual_time_before_submit': 'DispatchObservationExpired',
                 'dispatch_observation_expired': 'DispatchObservationExpired'}
