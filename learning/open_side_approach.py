@@ -7,9 +7,11 @@ import numpy as np
 from learning.pink_prism_height import jaw_occluded_prism_candidate, open_scene_prism_candidate
 
 
-def _forearm_regions(hsv):
+def _forearm_regions(hsv, *, green_core=False):
     # 전완에 붙은 녹색 표식 두 개로 탐색 창의 중심·크기를 정한다.
     mask = cv2.inRange(hsv, (45, 24, 50), (90, 180, 230))
+    if green_core:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
     marks = []
@@ -41,6 +43,14 @@ def _forearm_region(hsv):
     return pairs[0] if pairs else None
 
 
+class _NearMarkerEdge(ValueError):
+    """유일한 검은 턱 윤곽이 표식 기준 최소 수평 간격에 걸린 경우."""
+
+    def __init__(self, tip):
+        super().__init__('side_jaw_contour_missing_or_ambiguous')
+        self.tip = tip
+
+
 def _paired_marker_tip(rgb, cx, cy, span):
     x0, x1 = round(cx - 4.7 * span), round(cx + .8 * span)
     y0, y1 = round(cy - 1.3 * span), round(cy + 3.4 * span)
@@ -50,10 +60,13 @@ def _paired_marker_tip(rgb, cx, cy, span):
     mask = np.uint8(rgb[y0:y1, x0:x1].max(axis=2) < 90)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     candidates = []
+    components = 0
+    near_edge = None
     for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
         tip_x = int(x0 + x)
         if w < 1.4 * span or area < .35 * span ** 2 or tip_x + w < cx - .55 * span:
             continue
+        components += 1
         # 보이는 왼쪽 끝 5개 열만 사용한다. 창 경계가 끝점을 가르면 보류한다.
         ys = np.nonzero(labels[y:y+h, x:x+5] == label)[0] + y
         if len(ys) < 4:
@@ -64,11 +77,16 @@ def _paired_marker_tip(rgb, cx, cy, span):
         # Forearm marker pixels can move the estimated center by a few pixels
         # while the same visible jaw edge stays fixed near this boundary.
         if not 1.85 * span < cx - tip_x < 4.45 * span:
+            if (0 < cx-tip_x <= 1.85*span and -.9*span < tip_y-cy < 2.8*span
+                    and ys.min() > 0 and ys.max() < mask.shape[0]-1):
+                near_edge = (tip_x, tip_y)
             continue
         if ys.min() == 0 or ys.max() == mask.shape[0] - 1:
             raise ValueError('side_jaw_tip_clipped')
         if -.9 * span < tip_y - cy < 2.8 * span:
             candidates.append((tip_x, tip_y))
+    if components == 1 and near_edge is not None:
+        raise _NearMarkerEdge(near_edge)
     if len(candidates) != 1:
         raise ValueError('side_jaw_contour_missing_or_ambiguous')
     return candidates[0]
@@ -315,6 +333,17 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_rep
     else:
         try:
             (tip_x, tip_y), mode = observe_side_tip(rgb, view_id=view_id)
+        except _NearMarkerEdge as exc:
+            if check_repeated_tip is not True or view_id != LEGACY_SIDE_VIEW:
+                raise
+            # 같은 프레임의 녹색 표식만 정리한다. 턱은 원본에서 세 번 같은 점이어야 한다.
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            regions = _forearm_regions(hsv, green_core=True)
+            if (len(regions) != 1 or _paired_marker_tip(rgb, *regions[0]) != exc.tip
+                    or _single_marker_tip(rgb, hsv, verify_distal=True) != exc.tip):
+                raise ValueError('side_wrist_forearm_disagree') from exc
+            tip_x, tip_y = exc.tip
+            mode = 'green_core_tip_cross_checked'
         except ValueError as exc:
             if check_repeated_tip is not True or str(exc) != 'side_forearm_pair_missing_or_ambiguous':
                 raise

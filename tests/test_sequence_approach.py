@@ -88,6 +88,32 @@ class DirectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'distal_mark'):
             checked()
 
+    def test_green_edge_requires_same_original_core_and_marked_wrist_tip(self):
+        rgb = approach_frame()
+        rgb[890:] = 238
+        rgb[:600, :-87] = rgb[:600, 87:].copy()
+        rgb[481:483, 1221:1265] = (85, 150, 97)
+        rgb[620:652, 1000:1100] = 38
+        cv2.ellipse(rgb, (1020, 635), (15, 8), 0, 0, 360, (141, 87, 121), -1)
+
+        def checked():
+            return observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        with self.assertRaisesRegex(ValueError, 'jaw_contour'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        self.assertEqual(checked()['trackingMode'], 'green_core_tip_cross_checked')
+        self.assertEqual(checked()['toolPoint'], [852, 635.5])
+        with patch('learning.open_side_approach._single_marker_tip', return_value=(853, 635.5)):
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                checked()
+        rgb[680:712, 852:1110] = 38
+        with self.assertRaisesRegex(ValueError, 'jaw_contour'):
+            checked()
+        rgb[680:712, 852:1110] = 238
+        rgb[620:652, 880:901] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked()
+
     def test_prism_box_jitter_does_not_confirm_arm_progress(self):
         start = scene(sy=-70)
         jitter = dict(start, sideBox=[760,637,60,183], sy=-67)
