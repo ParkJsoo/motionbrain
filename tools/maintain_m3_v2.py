@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning.action_journal import BoundedActionJournal, ResolutionReader, journal_snapshot
-from learning.m3_sequence_maintenance import _review, append_maintenance, load_prior, verify_prior
+from learning.m3_sequence_maintenance import _manual_history, _review, append_maintenance, load_prior, verify_prior
 from tools.manage_action_journal import private_existing
 
 
@@ -38,9 +38,10 @@ def main(argv=None):
                 exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='m3_sequence_maintenance'").fetchone()
                 last = exists and db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
                 locked = json.loads(last[1]).get('lockedBefore') if last else None
-                if locked is not None:
+                checkpoints = _manual_history(db)
+                if locked is not None or checkpoints:
                     _review(db, rows, resolutions, last[0], restarting=True)
-                verify_prior(rows, resolutions, prior, locked_before=locked)
+                verify_prior(rows, resolutions, prior, locked_before=locked, checkpoints=checkpoints)
             finally:
                 db.close()
             result = dict(commandCount=len(rows), priorVerified=True, hardwareCalls=0,

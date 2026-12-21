@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 
 from learning.action_execution import SCHEMA, BoundedActionExecutor, _action_evidence
 from learning.action_journal import BoundedActionJournal, digest, observe_resolution, resolution_valid
-from learning.m3_sequence_maintenance import PROFILE, _progress, append_maintenance, check_entry, load_prior, verify_prior
+from learning.m3_sequence_maintenance import (PROFILE, _progress, append_maintenance, append_manual_checkpoint,
+                                               check_entry, load_prior, verify_prior)
 from tests.test_m3_maintenance import OLD, after, _status
 from tests.test_m3_recovery_trial import recovered
 
@@ -127,6 +128,131 @@ class MaintenanceSequenceTests(unittest.TestCase):
                             atMs=5321 if i == 0 else 5323))
         return before
 
+    def manual(self, cursor=5, count=0, *, change=None, disarm_only=False):
+        data = evidence()
+        for key in ('initialCapability', 'capability'):
+            data[key].update(recordCount=count)
+        entries = [] if disarm_only else [dict(sequence=cursor+1, actionOrdinal=0, motor=2,
+                                               pwm=40, reason='driver_write', atMs=1500)]
+        start = cursor+len(entries)
+        entries.extend(dict(sequence=start+m, actionOrdinal=0, motor=m, pwm=0, reason='forced_off', atMs=1600)
+                       for m in range(1, 6))
+        data['outputs'].update(dropped=cursor, entries=entries)
+        data.update(initialStatus=_status(BOOT, start+5, 1700), outputStatus=_status(BOOT, start+5, 1800))
+        for entry in entries:
+            entry['atMs'] += (cursor-5)*100
+        for key in ('initialStatus', 'outputStatus'):
+            data[key]['uptimeMs'] += (cursor-5)*100
+        if change:
+            change(data)
+        self.reader.capability.side_effect = [data['initialCapability'], data['capability']]
+        self.reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
+        self.reader.outputs.return_value = data['outputs']
+        with patch('learning.m3_maintenance.time') as clock:
+            clock.monotonic.side_effect = [30., 30.3]
+            return append_manual_checkpoint(self.db, self.reader)
+
+    def test_manual_checkpoint_is_explicit_and_preserves_ordinal_across_sessions(self):
+        self.maintain()
+        with self.assertRaisesRegex(ValueError, 'output_changed'):
+            check_entry(self.db, BOOT, 11)
+        first = self.manual()
+        self.assertFalse(first['executionAuthorized'])
+        self.assertEqual(self.db.records(), self.rows)
+        with self.assertRaises(ValueError):
+            self.manual()
+        check_entry(self.db, BOOT, 11)
+        row, error = self.reserve(self.db, proposal())
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (11, 1))
+        result = stopped(row['request']['action'])
+        for item in result['action']['outputLog']['entries']:
+            item['sequence'] += 6
+        result['action']['outputSequenceBounds'].update(first=12, last=17)
+        self.db.save(row['commandId'], 'known_terminal', result)
+        with self.assertRaisesRegex(ValueError, 'manual_time_reversed'):
+            check_entry(self.db, BOOT, 17)
+        for item in result['action']['outputLog']['entries']:
+            item['atMs'] += 1000
+        result['action']['record'].update(startedAtMs=2000, endedAtMs=2080)
+        self.db.save(row['commandId'], 'known_terminal', result)
+        check_entry(self.db, BOOT, 17)
+        self.manual(17, 1)
+        self.manual(23, 1)
+        check_entry(self.db, BOOT, 29)
+        row, error = self.reserve(self.db, proposal(2))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (29, 2))
+        self.db.save(row['commandId'], 'not_sent', BoundedActionExecutor._result(row['commandId'], 'not_sent', 'held'))
+        self.maintain(evidence('8'*32))
+        check_entry(self.db, '8'*32, 5)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'append_only'), self.db.connection:
+            self.db.connection.execute('DELETE FROM v2_manual_checkpoints')
+
+    def test_manual_rejects_gaps_lock_active_and_non_manual_actions(self):
+        self.maintain()
+        for mutate in (lambda d: d['initialCapability'].update(sequenceLocked=True),
+                       lambda d: d['capability'].update(recordCount=1),
+                       lambda d: d['initialStatus'].update(state='ARMED'),
+                       lambda d: d['outputStatus']['outputProof'].update(sequenceAfter=12),
+                       lambda d: d['outputs']['entries'][0].update(actionOrdinal=1),
+                       lambda d: d['outputs']['entries'][0].update(pwm=0),
+                       lambda d: d['outputs']['entries'][-1].update(motor=4),
+                       lambda d: d['outputs']['entries'][-1].update(reason='driver_write')):
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.manual(change=mutate)
+        with self.assertRaises(ValueError):
+            self.manual(6)
+        self.assertEqual(self.db.connection.execute('SELECT COUNT(*) FROM v2_manual_checkpoints').fetchone(), (0,))
+        check_entry(self.db, BOOT, 5)
+
+    def test_manual_release_before_ramp_requires_explicit_five_forced_off(self):
+        self.maintain()
+        with self.assertRaisesRegex(ValueError, 'output_changed'):
+            check_entry(self.db, BOOT, 10)
+        for mutate in (lambda d: d['outputs']['entries'][0].update(actionOrdinal=1),
+                       lambda d: d['outputs']['entries'][0].update(pwm=1),
+                       lambda d: d['outputs']['entries'][-1].update(reason='driver_write'),
+                       lambda d: d['outputs']['entries'].pop()):
+            with self.assertRaises(ValueError):
+                self.manual(disarm_only=True, change=mutate)
+        first = self.manual(disarm_only=True)
+        self.assertEqual((first['cursor'], first['ordinal']), (10, 1))
+        second = self.manual(10, change=lambda d: d['outputs']['entries'][0].update(reason='forced_off', pwm=0))
+        self.assertEqual((second['cursor'], second['ordinal']), (16, 1))
+        check_entry(self.db, BOOT, 16)
+        self.assert_read_only_cli()
+
+    def test_manual_previous_get_must_match_and_time_cannot_reverse(self):
+        self.maintain()
+        self.manual()
+        prior = deepcopy(self.reader.outputs.return_value['entries'])
+        def overlap(data):
+            data['outputs']['dropped'] = 5
+            data['outputs']['entries'][:0] = deepcopy(prior)
+        def changed(data):
+            overlap(data)
+            data['outputs']['entries'][0]['atMs'] += 1
+        with self.assertRaisesRegex(ValueError, 'output_history_changed'):
+            self.manual(11, change=changed)
+        with self.assertRaisesRegex(ValueError, 'manual_output_invalid'):
+            self.manual(11, change=lambda d: d['outputs']['entries'][0].update(atMs=1500))
+        self.manual(11, change=overlap)
+        check_entry(self.db, BOOT, 17)
+
+    def test_manual_millis_rollover_is_forward(self):
+        data = evidence()
+        data['initialStatus']['uptimeMs'] = 2**32-400
+        data['outputStatus']['uptimeMs'] = 2**32-300
+        self.maintain(data)
+        def rollover(d):
+            for e in d['outputs']['entries']:
+                e['atMs'] = 2**32-200
+            d['initialStatus']['uptimeMs'] = 2**32-100
+            d['outputStatus']['uptimeMs'] = 5
+        self.manual(change=rollover)
+        check_entry(self.db, BOOT, 11)
+
     def test_locked_m5_restart_only_and_preserved_across_future_boot(self):
         before = self.locked_m5()
         rows = self.db.records()
@@ -189,9 +315,12 @@ class MaintenanceSequenceTests(unittest.TestCase):
         check_entry(self.db, '8'*32, 5)
 
     def test_read_only_cli_revalidates_persisted_lock_after_restart(self):
+        self.maintain(evidence('8'*32), locked_before=self.locked_m5())
+        self.assert_read_only_cli()
+
+    def assert_read_only_cli(self):
         from tools import maintain_m3_v2
 
-        self.maintain(evidence('8'*32), locked_before=self.locked_m5())
         path = Path(self.db.connection.execute('PRAGMA database_list').fetchone()[2])
         self.db.close()
         original = path.read_bytes()

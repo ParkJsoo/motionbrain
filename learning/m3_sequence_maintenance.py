@@ -25,7 +25,30 @@ def _prior_resolutions(resolutions, later):
     return {cid: value for cid, value in resolutions.items() if cid not in ids}
 
 
-def verify_prior(rows, resolutions, prior, *, locked_before=None):
+def _manual_history(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_manual_checkpoints'").fetchone():
+        return []
+    history = []
+    for expected, raw in db.execute('SELECT sha256, proof_json FROM v2_manual_checkpoints ORDER BY rowid'):
+        proof = _decode_json(raw.encode())
+        _require(digest(proof) == expected, 'manual_checkpoint_changed')
+        history.append(proof)
+    return history
+
+
+def _events(rows, start, checkpoints):
+    """원행은 수정하지 않고 명시적으로 검증한 수동 구간만 행 사이에 끼워 재생한다."""
+    for proof in checkpoints:
+        size = proof['commandCount']
+        _require(type(size) is int and start <= size <= len(rows)
+                 and digest(rows[:size]) == proof['snapshotSha256'], 'manual_checkpoint_position_changed')
+        yield from rows[start:size]
+        yield (proof['bootId'], proof)
+        start = size
+    yield from rows[start:]
+
+
+def verify_prior(rows, resolutions, prior, *, locked_before=None, checkpoints=()):
     """감독 상승 직후의 과거 증거만 검증한다. 당시 자세나 승인을 재사용하지 않는다."""
     from learning.m3_return_review import verify_resample_before
 
@@ -36,11 +59,13 @@ def verify_prior(rows, resolutions, prior, *, locked_before=None):
     seen = {row['request']['action']['bootId'] for row in rows[:size]}
     locked_boot = locked_before['capability']['bootId'] if locked_before is not None else None
     matched = False
-    for boot, group in groupby(rows[size:], lambda row: row['request']['action']['bootId']):
+    events = _events(rows, size, checkpoints)
+    for boot, group in groupby(events, lambda row: row[0] if isinstance(row, tuple) else row['request']['action']['bootId']):
         _require(boot not in seen, 'v2_boot_reused')
         seen.add(boot)
         if boot == locked_boot:
             history = list(group)
+            _require(not any(isinstance(row, tuple) for row in history), 'v2_lock_history_changed')
             cursor, ordinal = _progress(history[:-1], boot, resolutions)
             _require(history[-1]['commandId'] not in resolutions, 'v2_lock_resolution_conflict')
             _verify_locked_m5(history[-1], locked_before, boot, cursor, ordinal)
@@ -144,7 +169,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
             _review(db, prefix, resolutions, previous[0], restarting=True)
         else:
             _require(locked_before is None and digest(rows) == prior['snapshotSha256'], 'v2_history_without_maintenance')
-        unknown = verify_prior(rows, resolutions, prior, locked_before=locked_before)
+        checkpoints = _manual_history(db)
+        unknown = verify_prior(rows, resolutions, prior, locked_before=locked_before, checkpoints=checkpoints)
         after = collect_after(reader)
         boot = _boot(after)
         _require(all(validate_row(row)['bootId'] != boot for row in rows), 'maintenance_boot_already_seen')
@@ -154,6 +180,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
                      prior=prior, after=after)
         if locked_before is not None:
             proof['lockedBefore'] = locked_before
+        if checkpoints:
+            proof['manualHistorySha256'] = digest(checkpoints)
         db.execute('INSERT INTO m3_sequence_maintenance VALUES (?,?,?)',
                    (boot, digest(proof), json.dumps(proof, sort_keys=True, allow_nan=False)))
         return dict(maintenanceSha256=digest(proof), commandCount=len(rows),
@@ -213,14 +241,91 @@ def _resolved_timer_cursor(row, resolution, cursor, ordinal):
     return last
 
 
-def _progress(rows, boot, resolutions=None):
+def _forward(previous, now):
+    # 같은 부팅의 millis()가 한 번 순환해도 반주기보다 짧은 전진만 인정한다.
+    return type(now) is int and 0 <= now < 2**32 and (
+        previous is None or (now - previous) % 2**32 < 2**31)
+
+
+def _remember(history, entries):
+    for entry in entries:
+        seq = entry['sequence']
+        _require(seq not in history or digest(history[seq]) == digest(entry), 'manual_output_history_changed')
+        history[seq] = entry
+
+
+def _manual_cursor(proof, boot, cursor, ordinal, history, previous):
+    from learning.action_execution import finite, output_snapshot_cursor
+
+    _expect(proof, 'manual_checkpoint_invalid', bootId=boot, previousCursor=cursor,
+            executionAuthorized=False, trainingEligible=False)
+    data = proof['evidence']
+    _expect(data, 'manual_reads_invalid', schemaVersion=AFTER_SCHEMA)
+    elapsed = data['readDurationSeconds']
+    _require(finite(elapsed) and 0 < elapsed <= 4, 'maintenance_reads_expired')
+    _idle_capability(data['initialCapability'], boot, ordinal-1)
+    _require(digest(data['initialCapability']) == digest(data['capability']), 'manual_capability_changed')
+    log = data['outputs']
+    _expect(log, 'manual_outputs_invalid', bootId=boot, clockDomain='controller_boot_millis',
+            evidence='driver_write')
+    last = output_snapshot_cursor(log)
+    _require(log['dropped'] <= cursor and last >= cursor+5, 'manual_output_gap')
+    initial = _idle(data['initialStatus'], boot, last)
+    final = _idle(data['outputStatus'], boot, last)
+    _uptime(0, (final-initial) % 2**32, elapsed)
+    _remember(history, log['entries'])
+    entries = log['entries'][cursor-log['dropped']:]
+    for e in entries:
+        _expect(e, 'manual_ordinal_changed', actionOrdinal=0)
+        _require(all(type(e.get(k)) is int for k in ('atMs', 'motor', 'pwm'))
+                 and _forward(previous, e['atMs']) and _forward(e['atMs'], initial)
+                 and 1 <= e['motor'] <= 5 and -255 <= e['pwm'] <= 255
+                 and (e.get('reason') == 'driver_write' or e.get('reason') == 'forced_off' and e['pwm'] == 0),
+                 'manual_output_invalid')
+        previous = e['atMs']
+    # 첫 램프 전에 버튼을 놓거나 DISARM하면 forced_off만 남을 수 있다.
+    _require((any(e['pwm'] for e in entries[:-5]) or all(e['reason'] == 'forced_off' for e in entries))
+             and [e['motor'] for e in entries[-5:]] == [1, 2, 3, 4, 5]
+             and all(e['reason'] == 'forced_off' for e in entries[-5:]), 'manual_stop_unverified')
+    return last, final
+
+
+def append_manual_checkpoint(journal, reader):
+    """수동 운전 후 DISARM 상태에서만 별도로 호출한다. 실행 진입 경로에서는 호출하지 않는다."""
+    with journal.lock, journal.connection:
+        db, rows = journal.connection, journal.records()
+        latest = db.execute('SELECT boot_id FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+        _require(latest, 'v2_maintenance_required')
+        boot = latest[0]
+        resolutions = _resolutions(db)
+        _, cursor, ordinal = _review(db, rows, resolutions, boot)
+        proof = dict(bootId=boot, commandCount=len(rows), snapshotSha256=digest(rows),
+                     executionAuthorized=False, trainingEligible=False, previousCursor=cursor,
+                     evidence=collect_after(reader))
+        _, last, _ = _review(db, rows, resolutions, boot, pending_manual=proof)
+        db.execute('INSERT INTO v2_manual_checkpoints VALUES (?,?)',
+                   (digest(proof), json.dumps(proof, sort_keys=True, allow_nan=False)))
+        return dict(checkpointSha256=digest(proof), cursor=last, ordinal=ordinal, executionAuthorized=False)
+
+
+def _progress(rows, boot, resolutions=None, *, initial=None):
     """현재 부팅에서 실제 등록된 명령만 센다. 취소·실패·미결은 새 ID로 넘기지 않는다."""
     from learning.action_execution import (SCHEMA as RESULT_SCHEMA, checked_record, selected_output_window,
                                            check_v2_shoulder, timer_preceded_cancel)
     from learning.dual_view_policy import ACTIONS, transition_output
 
     cursor, ordinal = 5, 1
+    history = {}
+    previous = None
+    after_manual = False
+    if initial is not None:
+        _remember(history, initial['outputs']['entries'])
+        previous = initial['outputStatus']['uptimeMs']
     for row in rows:
+        if isinstance(row, tuple):
+            cursor, previous = _manual_cursor(row[1], boot, cursor, ordinal, history, previous)
+            after_manual = True
+            continue
         result = row['result']
         request = _request(row, boot)
         _expect(result, 'v2_result_changed', schemaVersion=RESULT_SCHEMA, commandId=row['commandId'],
@@ -229,7 +334,13 @@ def _progress(rows, boot, resolutions=None):
             _expect(result, 'v2_unsent_unverified', dispatchAttempted=False)
             continue
         if row['phase'] == 'outcome_unknown':
-            cursor = _resolved_timer_cursor(row, (resolutions or {}).get(row['commandId']), cursor, ordinal)
+            resolution = (resolutions or {}).get(row['commandId'])
+            cursor = _resolved_timer_cursor(row, resolution, cursor, ordinal)
+            fresh = resolution['freshEvidence']
+            _require(not after_manual or _forward(previous, fresh['terminalRecord']['startedAtMs']),
+                     'manual_time_reversed')
+            _remember(history, fresh['outputs']['entries'])
+            previous, after_manual = fresh['outputStatus']['uptimeMs'], False
             ordinal += 1
             continue
         _require(row['phase'] == 'known_terminal', 'v2_command_interrupted')
@@ -238,6 +349,9 @@ def _progress(rows, boot, resolutions=None):
         log = result['action']['outputLog']
         # 저장된 구간은 선두의 과거 항목을 제외했으므로 현재 커서로 원래 연속 구간을 재구성한다.
         selected_output_window(dict(log, dropped=cursor), record, cursor, cursor)
+        _require(not after_manual or _forward(previous, record['startedAtMs']), 'manual_time_reversed')
+        _remember(history, log['entries'])
+        previous, after_manual = record['endedAtMs'], False
         _expect(record, 'v2_completion_required', state='completed', ordinal=ordinal, outputOff=True, overrunMs=0)
         if record['reason'] == 'planned_stop':
             _expect(result, 'v2_planned_stop_unconfirmed', plannedStopAttempted=True, plannedStopConfirmed=True)
@@ -263,7 +377,7 @@ def _progress(rows, boot, resolutions=None):
     return cursor, ordinal
 
 
-def _review(db, rows, resolutions, boot, *, restarting=False):
+def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=None):
     record = db.execute('SELECT boot_id, sha256, proof_json FROM m3_sequence_maintenance '
                         'ORDER BY rowid DESC LIMIT 1').fetchone()
     _require(record and record[0] == boot, 'v2_maintenance_required')
@@ -275,11 +389,18 @@ def _review(db, rows, resolutions, boot, *, restarting=False):
     _require(digest(proof) == record[1] and _boot(proof['after']) == boot
              and type(size) is int and 5 <= size <= len(rows), 'v2_maintenance_changed')
     locked = proof.get('lockedBefore')
+    checkpoints = _manual_history(db)
+    if pending_manual is not None:
+        checkpoints.append(pending_manual)
+    past = [p for p in checkpoints if p['bootId'] != boot]
+    _require(proof.get('manualHistorySha256') == (digest(past) if past else None),
+             'manual_history_changed')
     original = verify_prior(rows[:size], _prior_resolutions(resolutions, rows[size:]), proof['prior'],
-                            locked_before=locked)
+                            locked_before=locked, checkpoints=past)
     _require(digest(original) == proof['originalRowSha256'] and digest(rows[:size]) == proof['snapshotSha256']
              and all(validate_row(row)['bootId'] != boot for row in rows[:size]), 'v2_prior_changed')
-    cursor, ordinal = _progress(rows[size:], boot, resolutions)
+    active = (p for p in checkpoints if p['bootId'] == boot)
+    cursor, ordinal = _progress(_events(rows, size, active), boot, resolutions, initial=proof['after'])
     _require(restarting or ordinal <= 32, 'v2_registry_full')
     if locked is not None:
         cid = locked['terminalRecord']['commandId']
