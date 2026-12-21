@@ -175,8 +175,11 @@ public:
         if (pulse && actual != (peak+10 < limit ? peak+10 : limit)) return false;
         peak = actual;
       } else {
-        if (e.reason != bounded::OutputReason::ForcedOff || (!off && offset > driveLimitMs)) return false;
-        if (pulse && (planned || off || offset != driveLimitMs)) return false;
+        if (e.reason != bounded::OutputReason::ForcedOff) return false;
+        if (pulse) {
+          if (planned || off || offset < driveLimitMs ||
+              offset > request.durationMs - bounded::STOP_RESERVE_MS) return false;
+        } else if (!off && offset > driveLimitMs) return false;
         off = true;
       }
     }

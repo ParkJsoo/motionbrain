@@ -52,6 +52,11 @@ static int sequenceV2(const char* mode) {
       r.motor = motors[i%7];
       r.pwm = i%7 == 6 ? 153 : i%2 ? 255 : -178;
       r.durationMs = i%2 ? 1000 : 1500;
+      if (!std::strncmp(mode, "base-", 5)) {
+        r.motor = 5;
+        r.pwm = -204;
+        r.durationMs = 1420;
+      }
     }
     const auto begin = nowMs;
     const auto a = BoundedActions::submit(r);
@@ -69,6 +74,9 @@ static int sequenceV2(const char* mode) {
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
       nowMs = begin + ms;
+      // 타이머와 제어 루프가 함께 지연돼도 실제 쓰기 시각을 보존한다.
+      const unsigned delay = is("base-late") ? 4 : is("base-limit") ? 3 : is("base-jitter") ? 1 : 0;
+      if (ms >= 1317 && ms < 1317 + delay) continue;
       timer.callback(nullptr);
       if (m4) {
         shoulderAngleSensor.sampleAt = nowMs;
@@ -90,7 +98,7 @@ static int sequenceV2(const char* mode) {
         }
         if (planned || is("pending") || is("m4-fault")) applied = BoundedActions::stopTarget(*a.record);
       }
-      if (is("race") && ms == r.durationMs-100) applied = BoundedActions::stopTarget(*a.record);
+      if (is("race") && ms == sequenceCutoff(r)) applied = BoundedActions::stopTarget(*a.record);
       BoundedActions::tick();
       shoulderAngleController.update();
       if (!is("no-drive")) motorControl.update();

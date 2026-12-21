@@ -27,6 +27,7 @@ FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDe
 SEQUENCE_V2 = 'dual_view_sequence_v2'
 V2_PREFIX = 'seq-v2-'
 STOP_RESERVE_MS = 100
+PULSE_CUTOFF_LEAD_MS = 3
 AUTO_M4_PREFIX = 'auto-m4-'
 M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
 M3_OUTPUT_PREFIX = 'measure-m3-'
@@ -206,7 +207,7 @@ def checked_record(record, request):
                      and not reached and 0 < elapsed <= request['durationMs'])
         elif state == 'completed' and request['commandId'].startswith(V2_PREFIX):
             valid = (reason == 'duration_elapsed' and not reached
-                     and request['durationMs']-STOP_RESERVE_MS <= elapsed <= request['durationMs'])
+                     and request['durationMs']-STOP_RESERVE_MS-PULSE_CUTOFF_LEAD_MS <= elapsed <= request['durationMs'])
         elif state == "completed" and wrist:
             valid = reason == "wrist_setup_window" and 790 <= elapsed <= 800 and not reached
         elif state == "completed" and (bench or sequence):
@@ -421,8 +422,12 @@ def _check_sequence_pulse(record, entries):
     if (not drive or [e['motor'] for e in stops] != tail
             or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
             or not timer and (stops[-1]['atMs'] - record['startedAtMs']) % 2**32 >= cutoff
-            or timer and (stops[0]['atMs'] - record['startedAtMs']) % 2**32 != cutoff):
+            or timer and not cutoff-PULSE_CUTOFF_LEAD_MS <= (
+                stops[0]['atMs'] - record['startedAtMs']) % 2**32 <= cutoff):
         raise ValueError('sequence_stop_unverified')
+    # 이전 부팅의 출력도 실제 첫 차단 시각을 기준으로 대조한다.
+    if timer:
+        cutoff = (stops[0]['atMs'] - record['startedAtMs']) % 2**32
     for i, e in enumerate(drive, 1):
         if (e['motor'] != motor or e['reason'] != 'driver_write'
                 or (i-1)*10 >= abs(pwm) or e['pwm'] != (1 if pwm > 0 else -1)*min(abs(pwm), 10*i)

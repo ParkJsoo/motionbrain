@@ -152,6 +152,20 @@ class SequenceTest(unittest.TestCase):
         with patch.object(self.port, 'planned_stop' if planned else 'cancel', cancel), patch.object(self.port, 'outputs', outputs):
             return self.step(1, motion_feedback=feedback)
 
+    def test_timer_off_window_never_extends_the_drive_budget(self):
+        action = self.timer_race(planned=True)['action']
+        log, rec = dict(action['outputLog'], dropped=5), action['record']
+        for offset in (1097, 1098, 1099, 1100, 1096, 1101):
+            log['entries'][-6]['atMs'] = rec['startedAtMs'] + offset
+            if 1097 <= offset <= 1100:
+                selected_output_window(log, rec, 5, 0)
+            else:
+                with self.assertRaisesRegex(ValueError, 'sequence_stop'):
+                    selected_output_window(log, rec, 5, 0)
+        log['entries'][-7]['atMs'] = log['entries'][-6]['atMs'] = rec['startedAtMs'] + 1097
+        with self.assertRaisesRegex(ValueError, 'sequence_drive'):
+            selected_output_window(log, rec, 5, 0)
+
     def test_timer_during_planned_stop_preserves_off_proof_and_checks_for_next_action(self):
         result = self.timer_race(planned=True)
         self.assertEqual(result['executionState'], 'known_terminal')

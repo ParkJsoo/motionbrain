@@ -11,6 +11,8 @@ namespace bounded {
 #endif
 // M3 단발에서 쓰던 100ms를 5축 OFF 기록과 종료 처리에 남긴다.
 constexpr uint32_t STOP_RESERVE_MS = 100;
+// 1ms 타이머의 호출 지연과 PWM 쓰기 후 시각 기록을 위해 먼저 차단한다.
+constexpr uint32_t PULSE_CUTOFF_LEAD_MS = 3;
 constexpr uint32_t SHOULDER_DOWN_CUTOFF_MS = 650;
 #endif
 
@@ -65,7 +67,7 @@ inline uint32_t shoulderCalibrationCutoff(const Request& r) {
 }
 inline uint32_t sequenceCutoff(const Request& r) {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  return r.kind == Kind::Pulse ? r.durationMs - STOP_RESERVE_MS : 0;
+  return r.kind == Kind::Pulse ? r.durationMs - STOP_RESERVE_MS - PULSE_CUTOFF_LEAD_MS : 0;
 #else
   return wristSetup(r) ? WRIST_CUTOFF_MS : sequenceApproach(r) ? M3_CUTOFF_MS : 0;
 #endif

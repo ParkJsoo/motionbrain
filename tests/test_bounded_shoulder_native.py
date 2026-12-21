@@ -71,12 +71,27 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                          ('completed', 'planned_stop', 250, True))
         self.assertEqual((last['recordCount'], last['recordCapacity'], last['sequenceLocked']), (32, 32, False))
         self.assertEqual((complete['state'], complete['reason'], complete['elapsedMs']),
-                         ('completed', 'duration_elapsed', 900))
+                         ('completed', 'duration_elapsed', 897))
         self.assertGreater(log['dropped'], 0)
         self.assertEqual([e['motor'] for e in log['entries'][-5:]], [1, 2, 3, 4, 5])
         (_, race, _), = self.v2_case('race')
         self.assertFalse(race['cancelApplied'])
         self.assertEqual(race['reason'], 'duration_elapsed')
+
+    def test_sequence_v2_pulse_cutoff_jitter(self):
+        from learning.action_execution import selected_output_window
+        for mode, off in [('base-now', 1317), ('base-jitter', 1318), ('base-limit', 1320), ('base-late', 1321)]:
+            with self.subTest(mode=mode):
+                (status, record, log), = self.v2_case(mode)
+                rows = log['entries']
+                self.assertEqual((rows[-6]['atMs']-record['startedAtMs']) % 2**32, off)
+                self.assertEqual([e['pwm'] for e in rows[-6:]], [0]*6)
+                self.assertEqual(status['sequenceLocked'], off > 1320)
+                if off > 1320:
+                    self.assertEqual((record['state'], record['reason']), ('outcome_unknown', 'output_unconfirmed'))
+                    continue
+                self.assertEqual(record['reason'], 'duration_elapsed')
+                selected_output_window(log, record, 5, 0)
 
     def test_sequence_v2_faults_block_new_ids(self):
         for mode, state, reason in (
