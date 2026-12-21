@@ -372,8 +372,9 @@ class VisualControl:
                       or sample.get('modelAction') != label or sample['lastDissent'].get(label, 0) > admitted):
                     outcome, reason = 'cancel', 'visual_dissent_latched'
                 elif near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
-                    # 영상 확인이 늦어져도 근접 하강을 명령 기한까지 계속하지 않는다.
-                    outcome, reason = 'planned_stop', 'near_descent_review'
+                    # 새 영상이 유효할 때만 근접 구간에서 조기 정지한다.
+                    outcome = 'planned_stop'
+                    reason = 'side_clearance_review' if label == 'elbow/up' else 'near_descent_review'
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
@@ -389,7 +390,9 @@ class VisualControl:
             elif all(sample[k]['sourceEarliest'] > acknowledged for k in ('extClock', 'nearClock')):
                 outcome, reason = 'cancel', 'unusable_pair'
             elif sequence_v2 and near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
-                outcome, reason = 'cancel', 'near_descent_observation_missing'
+                outcome = 'cancel'
+                reason = ('clearance_observation_missing' if label == 'elbow/up'
+                          else 'near_descent_observation_missing')
             if trace is not None:
                 holds = {}
                 if sample and 'lastUnsafeHold' in sample:
@@ -545,12 +548,20 @@ class _VisualStep:
                         return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
+            if prior.get('sideClearance'):
+                from learning.sequence_approach import side_progress
+                if not all(side_progress(prior['start'], p['features']) for p in pairs):
+                    return 'side_clearance_unverified'
         return None
 
     def _stable_pair(self, first, second):
         from learning.sequence_approach import stable_pair
-        timing = getattr(self.catalog, 'timings', {}).get('elbow/down', {})
-        return stable_pair(first, second, check_depth='nearReviewMs' in timing)
+        timings = getattr(self.catalog, 'timings', {})
+        side = 'clearanceReviewMs' in timings.get('elbow/up', {})
+        if side and first.get('reason') != second.get('reason'):
+            return False
+        return stable_pair(first, second, check_depth='nearReviewMs' in timings.get('elbow/down', {}),
+                           check_side=side)
 
     def _shoulder_after(self, angle):
         if self.sequence_v2 and self.previous and self.previous['label'] == 'shoulder/down':
@@ -753,6 +764,8 @@ class _VisualStep:
             timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
             if timing.get('nearReviewMs') and self.admission[1]['features']['sy'] >= -35:
                 options['near_review_ms'] = timing['nearReviewMs']
+            if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
+                options['near_review_ms'] = timing['clearanceReviewMs']
         self.feedback = self.control.feedback(
             self.label, self.boundary, self.trace, admitted_pair=self.admission[1], **options)
 
@@ -825,6 +838,8 @@ def _verify_transition(step, result, previous, closing, intentional):
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
+                if step.admission[1].get('reason') == 'clear_before_descent':
+                    previous['sideClearance'] = True
                 if getattr(step.catalog, 'brake_band', None) is not None:
                     from learning.sequence_approach import LATERAL
                     # 선택·전송 직전 검사는 여러 번 실행된다. 확인된 출력 전이에서만 갱신한다.

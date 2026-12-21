@@ -440,6 +440,21 @@ class VisualSequenceTest(unittest.TestCase):
             self.menu.brake_band = self.policy.center_band
             self.policy.timings = {label: dict(visualBrake=True, onsetAllowanceMs=1050)
                                    for label in ('base/right', 'base/left')}
+        if scenario.startswith('side_'):
+            from learning.joint_timing import SIDE_PROFILE, check_joint_timing, pulse_timing
+            from tests.test_autonomous_output import profile
+            labels = ('base/right', 'base/left', 'wrist/down', 'elbow/up', 'elbow/down')
+            choices = {k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
+                       for k in labels}
+            self.menu = Catalog(choices)
+            self.menu.sequence_v2 = True
+            self.menu.timings = self.policy.timings = check_joint_timing(
+                dict(jointTiming=SIDE_PROFILE, responsePolicy={}, controllerProfile='dual_view_sequence_v2'), choices)
+            self.menu.brake_band = self.policy.center_band
+            self.policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+            for k, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
+                             ('elbow/down', [8,31,2.84,8.11,-.17])]:
+                self.policy.responses[k].update(delta=delta, progressChannels=[1,3])
         self.cursor = 5
         self.boundaries = []
         self.boot = 'a'*32
@@ -461,11 +476,21 @@ class VisualSequenceTest(unittest.TestCase):
             frame['previousPair'] = self.frames[-1]
         self.frames.append(frame)
 
+    @staticmethod
+    def deep(x, y, ny):
+        return dict(scene(sx=x, sy=y, nx=-3, ny=ny, gap=133), objectHeight=72, distalDepth=[y+27]*3)
+
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
         pos = [scene(), scene(sy=-35, ny=9, nx=12), scene(sy=-35, ny=9, nx=1),
                dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
         state = pos[len(self.rows)]
+        if self.scenario.startswith('side_'):
+            state = [self.deep(47,34,41), self.deep(23,1,30), self.deep(31,45,42)][len(self.rows)]
+            if self.scenario == 'side_stall' and self.rows:
+                state = self.deep(46,23,38)
+            if self.scenario == 'side_jitter' and self.rows:
+                state = dict(self.deep(44,23,38), sideBox=[763,640,60,180])
         if self.scenario.startswith('overshoot'):
             # 첫 명령 이후 절대 오차가 커진 중심 통과. 세 번째 구동 전까지 실제 선택 경로를 쓴다.
             x = [13., -29., 0., 0.][len(self.rows)]
@@ -486,7 +511,7 @@ class VisualSequenceTest(unittest.TestCase):
         self.cursor = row['action']['outputSequenceBounds']['last']
 
     def propose(self, request):
-        self.assertIn(request['motor'], (2,5))
+        self.assertIn(request['motor'], (2,3) if self.scenario.startswith('side_') else (2,5))
         if self.scenario == 'dispatch_drift' and self.rows:
             for _ in range(2):
                 self.publish(scene(sy=-35, ny=9, nx=12, sx=12))
@@ -501,6 +526,8 @@ class VisualSequenceTest(unittest.TestCase):
         target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
         if self.scenario.startswith('overshoot') and not self.rows:
             target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
+        if self.scenario.startswith('side_'):
+            target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)
         self.publish(target, ctx, cid, ack)
@@ -521,6 +548,15 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_side_clearance_requires_post_off_gain_before_wrist_reentry(self):
+        self.assertEqual(self.run_sequence('side_reentry'), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows], ['elbow/up', 'wrist/down'])
+        self.assertEqual(len(self.boundaries), 3)
+        self.assertEqual(self.run_sequence('side_stall'), 'side_clearance_unverified')
+        self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.run_sequence('side_jitter'), 'side_clearance_unverified')
+        self.assertEqual(len(self.rows), 1)
 
     def test_post_off_lateral_error_changes_next_action_then_returns_to_approach(self):
         self.assertEqual(self.run_sequence('normal'), 'preclose_ready')

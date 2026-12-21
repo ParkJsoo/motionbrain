@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, pulse_timing
+from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SIDE_PROFILE, pulse_timing
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
 from tests.test_dual_view_policy import pair
@@ -196,6 +196,64 @@ class TimingTest(unittest.TestCase):
         self.assertTrue(_VisualStep._stable_pair(step, vote([45]*3), vote([47]*3)))
         step.catalog = live_catalog(self.plan, execution_profiles(self.plan))
         self.assertTrue(_VisualStep._stable_pair(step, vote([45]*3), vote([66]*3)))
+
+    def test_side_profile_uses_direction_ratios_and_preserves_holds(self):
+        plan = dict(self.plan, jointTiming=SIDE_PROFILE)
+        policy = load_policy(plan)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(policy.timings, catalog.timings)
+        self.assertEqual(catalog.timings['elbow/up']['clearanceReviewMs'], 440)
+        self.assertEqual(policy.center_band, catalog.brake_band)
+        invalid = deepcopy(plan)
+        del invalid['profiles']['elbow/up']
+        with self.assertRaisesRegex(ValueError, 'clearance_profile'):
+            load_policy(invalid)
+        policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        start = dict(scene(sx=47, sy=34, nx=-3, ny=41.5, gap=133), objectHeight=77, distalDepth=[63]*3)
+        self.assertEqual(policy.decide(start)['reason'], 'side_direction_unverified')
+        policy.responses['elbow/up'].update(delta=[-4,-17,-1.84,-3.72,.15], progressChannels=[1,3])
+        for scale in (.1, 1., 10.):
+            policy.responses['wrist/down']['delta'] = [scale*x for x in (6,30,-.03,12.48,-.08)]
+            self.assertEqual(policy.decide(start)['action'], 'elbow/up')
+            self.assertEqual(policy.decide(dict(start, sx=32, sy=13, distalDepth=[40]*3))['action'], 'elbow/up')
+            for y in (-4, 1):
+                ready = dict(start, sx=21, sy=y, ny=30, distalDepth=[y+27]*3)
+                self.assertEqual(policy.decide(ready)['action'], 'wrist/down')
+                for change in (dict(ny=44), dict(leftMargin=11), dict(distalDepth=None)):
+                    self.assertEqual(policy.decide(dict(ready, **change))['action'], 'hold')
+                self.assertEqual(policy.decide(ready, eligible=['elbow/down'])['action'], 'hold')
+                ctx = dict(label='wrist/down', startFeatures=ready)
+                self.assertEqual(policy.decide(ready, active_action=ctx)['motionDecision'], 'continue')
+                for change in (dict(ny=44), dict(leftMargin=11), dict(gap=146), dict(sx=26)):
+                    vote = policy.decide(dict(ready, **change), active_action=ctx)
+                    self.assertEqual(vote['motionDecision'], 'planned_stop')
+                self.assertNotIn('motionDecision', policy.decide(dict(ready, distalDepth=None),
+                                                                 active_action=ctx))
+        self.assertEqual(policy.decide(start, eligible=['wrist/up'])['action'], 'hold')
+        active = dict(label='elbow/up', startFeatures=start)
+        self.assertEqual(policy.decide(start, active_action=active)['motionDecision'], 'continue')
+        for change in (dict(sx=50), dict(sideBox=[763,640,60,180]), dict(ny=45), dict(distalDepth=None), dict(nx=10)):
+            self.assertNotIn('motionDecision', policy.decide(dict(start, **change), active_action=active))
+        self.assertEqual(policy.decide(dict(start, nx=9))['reason'], 'clear_before_centering')
+        policy.responses['wrist/down']['delta'][0] = 120
+        self.assertEqual(policy.decide(start)['reason'], 'side_direction_unverified')
+
+    def test_clearance_review_preserves_dissent_and_missing_observation(self):
+        label = 'elbow/up'
+        start = pair(label, 99.95, 1)
+        good = dict(pair(label, 100.1, 2), motionDecision='continue', reason='visual_continue',
+                    activeCommandId='id', activeAcknowledgedAt=100., decidedAt=100.15)
+        effective_vote(good, {}, .69, .69, stops={}, sequence_v2=True)
+        for sample, expected in ((good, 'planned_stop'), (start, 'cancel'),
+                                 (dict(good, lastUnsafeHold=100.1), 'cancel')):
+            now = 100.
+            control = VisualControl(lambda: sample, .69, .69, clock=lambda: now)
+            trace = []
+            check = control.feedback(label, 99., trace, admitted_pair=start, sequence_v2=True, near_review_ms=440)
+            now += .45
+            self.assertEqual(check(dict(commandId='id'), 100.), expected)
+            if expected == 'planned_stop':
+                self.assertEqual(trace[-1]['reason'], 'side_clearance_review')
 
     def test_near_review_never_turns_dissent_or_expiry_into_planned_stop(self):
         label = 'elbow/down'

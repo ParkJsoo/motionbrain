@@ -28,9 +28,20 @@ def _jaw(f):
     return np.array([x+w/2+f['sx'], y+f['sy']])
 
 
-def stable_pair(first, second, *, check_depth=False):
+def side_progress(start, after):
+    """물체 상자가 움직인 것만으로 측면 여유가 생겼다고 판정하지 않는다."""
+    return start['sx']-after['sx'] > JITTER and _jaw(start)[0]-_jaw(after)[0] > JITTER
+
+
+def side_window(f):
+    """깊은 목표에서 윗변을 잠깐 벗어나도 같은 재진입 경로를 유지한다."""
+    return f['objectHeight'] > 50 and f['sy'] >= -35 and f['sx'] >= 0
+
+
+def stable_pair(first, second, *, check_depth=False, check_side=False):
     a, b = first.get('features'), second.get('features')
-    if check_depth and a and b and max(a['sy'], b['sy']) >= 0:
+    if check_depth and a and b and (max(a['sy'], b['sy']) >= 0
+                                  or check_side and (side_window(a) or side_window(b))):
         if (not _depth_verified(a) or not _depth_verified(b)
                 or max(abs(x-y) for x, y in zip(a['distalDepth'], b['distalDepth'])) > JITTER):
             return False
@@ -68,9 +79,17 @@ def _depth_verified(f):
             and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= 35 and max(depth)-min(depth) <= 4)
 
 
-def _descent_room(f, goals):
+def _side_room(f, slope):
+    # 남은 깊이에 대한 여유를 평가한다. 명령 길이나 실제 도달량으로 쓰지 않는다.
+    return 35-f['sx']-slope*max(0, 70-f['distalDepth'][1])
+
+
+def _descent_room(f, goals, *, reentry_slope=None):
     """턱끝이 기둥 윗변을 지난 뒤에는 관측된 광학 창에 하강 여유가 있어야 한다."""
-    if f['sy'] < 0:
+    if reentry_slope is not None:
+        if not side_window(f) or _side_room(f, reentry_slope) < JITTER:
+            return False
+    elif f['sy'] < 0:
         return True
     depth = f['distalDepth']
     margin = min(f['leftMargin'], f['rightMargin'])
@@ -160,6 +179,35 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         return next((g for g in self.goals if profile == g['profile'] and
                      np.linalg.norm((q-g['point'])/[.65, .22, .10, .24]) <= 1), None)
 
+    def _side_clearance(self, f, eligible):
+        """깊은 목표의 오른쪽 경계에서 이격과 재진입 방향만 비교한다."""
+        if (not self.timings.get('elbow/up', {}).get('clearanceReviewMs') or not side_window(f)
+                or not any(g['profile'] == 'observed_deep' for g in self.goals)):
+            return None
+        depth = f['distalDepth'][1]
+        if depth >= 70 and f['sx'] <= 35:
+            return None
+        # 시연 한 번의 변위 대신 하강 높이당 측면 이동 방향을 비교한다.
+        # M3가 더 오른쪽으로 향할 때만 M3로 물러나 M2로 내려가는 경로를 쓴다.
+        slopes = {}
+        for label in ('elbow/up', 'wrist/down', 'elbow/down'):
+            direction = self._direction(label)
+            if (direction is None or direction[1]*direction[3] <= 0
+                    or 3 not in self.responses[label]['progressChannels']):
+                return self.result('hold', 'side_direction_unverified', f)
+            slopes[label] = float(direction[0]/direction[1])
+        wrist = slopes['wrist/down']
+        if not 0 <= wrist < min(slopes['elbow/up'], slopes['elbow/down']):
+            return self.result('hold', 'side_direction_unverified', f)
+        room = _side_room(f, wrist)
+        withdraw = room < JITTER
+        label = 'elbow/up' if withdraw else 'wrist/down'
+        if ((eligible is not None and label not in eligible)
+                or not withdraw and not _descent_room(f, self.goals, reentry_slope=wrist)):
+            return self.result('hold', 'side_path_unavailable', f)
+        return self.result(label, 'clear_before_descent' if withdraw else 'wrist_reentry', f,
+                           sideRoomPx=room, directionSlopes=slopes)
+
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
         if self.view_id != LEGACY_SIDE_VIEW or self.calibrated_view != self.view_id:
             return self.result('hold', 'response_model_view_mismatch', f)
@@ -180,9 +228,13 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                     return self.result('hold', 'visual_motion_context_changed', f)
         if min(f['leftMargin'], f['rightMargin']) < 3 or f['sy'] >= f['height']*.45:
             return self.result('hold', 'approach_clearance_unverified', f)
-        depth_required = f['sy'] >= 0
-        if active_action and self.timings.get(active_action['label'], {}).get('nearReviewMs'):
-            depth_required |= active_action['startFeatures']['sy'] >= 0
+        side_mode = self.timings.get('elbow/up', {}).get('clearanceReviewMs')
+        depth_required = f['sy'] >= 0 or bool(side_mode and side_window(f))
+        if active_action:
+            timing = self.timings.get(active_action['label'], {})
+            if timing.get('nearReviewMs') or timing.get('clearanceReviewMs'):
+                start = active_action['startFeatures']
+                depth_required |= start['sy'] >= 0 or bool(side_mode and side_window(start))
         if (self.timings.get('elbow/down', {}).get('nearReviewMs') and depth_required
                 and not _depth_verified(f)):
             return self.result('hold', 'approach_depth_unverified', f)
@@ -193,6 +245,10 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'preclose_ready', f, profile=matched['profile'],
                                source=matched['source'], forceVerified=False)
         lateral = abs(f['nx']) > self.center_band
+        if not lateral and not returning:
+            path = self._side_clearance(f, eligible)
+            if path is not None:
+                return path
         retreat = lateral and not self._sweep_clear(f)
         residual = self._residual(f)
         if retreat:
@@ -226,9 +282,12 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         direction = self._direction(label) if label in DIRECTIONS else None
         retreat = (label in ('wrist/up', 'elbow/up') and abs(start['nx']) > self.center_band
                    and not self._sweep_clear(start))
+        reentry = (label == 'wrist/down' and self.timings.get('elbow/up', {}).get('clearanceReviewMs')
+                   and side_window(start))
         if (direction is None or not _same_scene(start, f) or lateral and not self._sweep_clear(f)
-                or not retreat and abs(f['nx']) > self.center_band and f['sy'] >= 0 and not matched):
+                or not retreat and abs(f['nx']) > self.center_band and (f['sy'] >= 0 or reentry) and not matched):
             return self.result('hold', 'visual_motion_context_changed', f)
+        slope = direction[0]/direction[1] if reentry else None
         movement = feature_vector(f)-feature_vector(start)
         if ((not lateral and (_jaw(f)[1]-_jaw(start)[1])*np.sign(direction[1]) < -JITTER)
                 or any(movement[i]*np.sign(direction[i]) < -JITTER
@@ -245,8 +304,13 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             evidence.update(observedAfterAckMs=elapsed, onsetPhase=phase)
         if matched:
             reason = 'visual_preclose'
+        elif timing and timing.get('clearanceReviewMs') and side_window(start) and not retreat:
+            # 상승 중에는 깊이 부족을 하강 신호로 해석하지 않는다.
+            if movement[0] > JITTER or _jaw(f)[0]-_jaw(start)[0] > JITTER:
+                return self.result('hold', 'visual_motion_reversed', f)
+            reason = 'visual_brake' if progressed or side_progress(start, f) else None
         elif (timing and timing.get('nearReviewMs') and
-              (not _descent_room(f, self.goals) or
+              (not _descent_room(f, self.goals, reentry_slope=slope) or
                (start['sy'] >= -start['height']/2 and progressed and movement[3] >= 1))):
             # 정지 후 처음부터 재관측한다. 턱끝·기둥 상대 높이와 집게 영상 변화가 함께 보여야 한다.
             reason = 'visual_brake'

@@ -26,7 +26,7 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
-from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, check_joint_timing
+from learning.joint_timing import BRAKING_PROFILES, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
@@ -53,7 +53,7 @@ def live_catalog(plan, profiles, *, policy=None):
                     or any(not finite(plan.get(k)) or not 0 < plan[k] <= .69 for k in ('maxAge', 'maxSkew'))
                     or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
                 raise ValueError('invalid_v2_approach_plan')
-            if plan.get('jointTiming') in (BRAKE_PROFILE, NEAR_PROFILE):
+            if plan.get('jointTiming') in BRAKING_PROFILES:
                 catalog.brake_band = (policy or load_policy(plan)).center_band
     return catalog
 
@@ -306,7 +306,7 @@ def main(argv=None):
         from learning.gripper_uart import check_config
         check_config(p['gripperSerial'], boot=p.get('gripperBootId'))
     # 제어기 조회 주기는 유지하고, 그 사이 도착한 영상 정지 판단을 먼저 읽는다.
-    braking = p.get('jointTiming') in (BRAKE_PROFILE, NEAR_PROFILE)
+    braking = p.get('jointTiming') in BRAKING_PROFILES
     fast_feedback = async_lookup and (short_joint == 'wrist' or
                                       (ack_aligned_capture and ('gripperSerial' in p or braking)))
     feedback_interval = .02 if fast_feedback else None
