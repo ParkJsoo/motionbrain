@@ -74,11 +74,15 @@ class RegripCatalog(TableGripCatalog):
         super().__init__(plan)
         self.boot = plan['controllerBootId']
         self.depth = self.contract.get('depthRoute')
+        self.resuming = bool(self.depth and 'settledDescent' in self.depth)
         if self.depth:
             from learning.table_depth import FLOOR, SHOULDER
             from learning.joint_timing import descent_timing
             self.servo_min = FLOOR
             self.timings = {SHOULDER: descent_timing()}
+            if self.resuming:
+                # 근접 재진입은 영상에 움직임이 늦게 나타나도 검토 기한을 연장하지 않는다.
+                self.timings[SHOULDER].update(nearReviewMs=350, quietReviewMs=350)
         self.released = self.contract.get('completedRelease')
         self.budget = plan['maxActions']
         self.path = self.contract.get('alignmentPath')
@@ -90,6 +94,8 @@ class RegripCatalog(TableGripCatalog):
 
             if self.depth:
                 self.descent_limits = self.route.descent_limits
+                if self.resuming:
+                    self.reference = self.depth['settledDescent']['after'][-1]
 
     def check_parent(self, journal, boot, cursor):
         # check_entry가 검증한 정비 직전의 닫기·열기 취소와 정비 후 출력을 분리한다.
@@ -98,12 +104,12 @@ class RegripCatalog(TableGripCatalog):
         count = 2 if event else 1
         with journal.lock:
             rows = journal.records()
-            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])
+            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
                 'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
-                (count+1+int(bool(self.depth)),)
+                (-1 if self.resuming else count+1+int(bool(self.depth)),)
             ).fetchall()
         if digest(rows) != c['historySha256']:
             raise ValueError('unverified_regrip_history')
@@ -112,7 +118,12 @@ class RegripCatalog(TableGripCatalog):
         if self.depth:
             from learning.table_depth import restart
             boot, cursor = restart(self.depth, rows, records, boot, cursor)
-            records = records[1:]
+            if self.resuming:
+                from learning.table_depth import resume_descent
+                rows, records = resume_descent(self, rows, records)
+                records = records[:count+1]
+            else:
+                records = records[1:]
         if self.path:
             rows, cursor = check_outputs(self.path, rows, regrip_profiles(released=True), boot, cursor)
         if self.released:

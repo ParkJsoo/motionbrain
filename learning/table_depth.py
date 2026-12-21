@@ -1,7 +1,11 @@
 """탁상 정렬을 유지한 채 M4로 깊이를 얻는다. 닫기는 실제 정지 영상으로만 허용한다."""
 import re
 
+from learning.action_execution import checked_record, finite
 from learning.action_journal import digest
+from learning.autonomous_output import SERVO_PREFIX
+from learning.dual_view_policy import transition_output
+from learning.postclose_cycle import M4_MIN_DELTA
 from learning.artifacts import _decode_json
 from learning.regrip_path import UP, DOWN, SIDE_EXCURSION, adjustment_progress, route_scene
 from learning.sequence_approach import JITTER, _jaw, _same_scene, observed_progress
@@ -19,12 +23,58 @@ def depth_profile():
 
 def check_route(c, boot):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r) != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
             or not c.get('alignmentPath') or not isinstance(r['samples'], list) or not r['samples']):
         raise ValueError('invalid_table_depth_route')
+
+    if 'settledDescent' in r:
+        step = r['settledDescent']
+        if (not isinstance(step, dict) or set(step) != {'source', 'before', 'after'}
+                or not re.fullmatch(SERVO_PREFIX+'[a-f0-9]{24}', step['source'])):
+            raise ValueError('invalid_settled_descent')
+
+
+def resume_descent(catalog, rows, records):
+    """새 부팅만 실행 근거로 쓴다. 이전 부팅에서는 명령·각도·출력 이력만 읽는다."""
+    step = catalog.depth['settledDescent']
+    row = rows[-1]
+    result = row['result']
+    req = row['request']['action']
+    old = req['bootId']
+    if (row['phase'] != 'known_terminal' or req['commandId'] != step['source']
+            or old in (catalog.boot, catalog.depth['releaseBoot'])
+            or result.get('plannedStopConfirmed') is not True or result.get('plannedStopAttempted') is not True
+            or result.get('cancelAttempted') or result.get('automaticRetry') is not False):
+        raise ValueError('unverified_descent_terminal')
+    # 중간의 빈 부팅도 같은 원장인지 대조한다. 실제 출력이 추가된 구간은 건너뛰지 않는다.
+    snapshots = {True: digest(rows), False: digest(rows[:-1])}
+    for i, (boot, checksum, raw) in enumerate(records):
+        proof = _decode_json(raw.encode())
+        if (digest(proof) != checksum or proof['commandCount'] != len(rows)-int(boot == old)
+                or proof['snapshotSha256'] != snapshots[boot != old]
+                or proof['after']['capability']['bootId'] != boot):
+            raise ValueError('descent_history_changed')
+        angle = proof['after']['outputStatus']['shoulderAngle']['angleDeg']
+        if not finite(angle):
+            raise ValueError('descent_angle_missing')
+        if boot == old:
+            break
+        if abs(angle-catalog.contract['shoulderDeg']) > .4:
+            raise ValueError('descent_pose_changed')
+    else:
+        raise ValueError('descent_boot_missing')
+    if (angle-catalog.contract['shoulderDeg'] <= M4_MIN_DELTA
+            or req != catalog.request(SHOULDER, angle, old, step['source'])):
+        raise ValueError('descent_command_changed')
+    rec = checked_record(result['action']['record'], req)
+    if (rec['ordinal'] != 1 or rec['state'] != 'completed' or rec['reason'] != 'planned_stop'
+            or not rec['outputOff']):
+        raise ValueError('unverified_descent_stop')
+    transition_output(result, SHOULDER, req, 5, None)
+    return rows[:-1], records[i+1:]
 
 
 def restart(route, rows, records, boot, cursor):
@@ -54,6 +104,26 @@ def configure(policy, route):
             or not all(x['after'] == y['before'] for x, y in zip(samples, samples[1:]))):
         raise ValueError('discontinuous_depth_samples')
     policy.depth_cost = (max(0., b['sx']-a['sx'])/gain, (b['nx']-a['nx'])/gain)
+
+    if 'settledDescent' in route:
+        from learning.table_regrip import clear
+        step = route['settledDescent']
+        policy.descent_limits = fit_limits(samples+[step])
+        start = policy.contract['alignmentPath'][-1]['settled']
+        ref = policy.contract['completedRelease']['settled']
+        if (not all(stable(start, f, 'realign_with_wrist') and centered(f) for f in step['before'])
+                or not stable(*step['after'], 'realign_with_wrist')
+                or not all(clear(f) and route_scene(policy.anchor, ref, f)
+                           for f in step['before']+step['after'])):
+            raise ValueError('descent_scene_changed')
+        # 양안 갱신 시차에 따른 차이도 포함해 남은 깊이에 대한 중심 여유를 추정한다.
+        side, center = policy.depth_cost
+        for x in step['before']:
+            for y in step['after']:
+                gain = min(y['distalDepth'])-max(x['distalDepth'])
+                side = max(side, (y['sx']-x['sx'])/gain)
+                center = min(center, (y['nx']-x['nx'])/gain)
+        policy.depth_cost = side, center
 
 
 def depth_menu(catalog, prior, angle):
@@ -136,7 +206,9 @@ def choose(policy, f, eligible, active, history):
     correcting = moves and moves[-1][0] == UP
     if (room['depthRemainingPx'] and centered(f) and policy._room(f)
             and min(reserves(f, policy.descent_limits)) >= 0 and room['sideRoomPx'] > 0
-            and (room['centerRoomPx'] >= 0 or not moves and abs(f['nx'])+room['stepDriftPx'] <= policy.center_band
+            and (room['centerRoomPx'] >= 0
+                 or not moves and 'settledDescent' not in policy.contract['depthRoute']
+                 and abs(f['nx'])+room['stepDriftPx'] <= policy.center_band
                  or not correcting and abs(f['nx'])+room['stepDriftPx'] <= 4.25)):
         return policy.result(SHOULDER, 'shoulder_reentry', f, **room)
     if f['nx'] < 0 and (room['centerRoomPx'] < 0 or not centered(f) or room['sideRoomPx'] <= 0):

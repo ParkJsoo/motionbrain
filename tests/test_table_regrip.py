@@ -470,6 +470,116 @@ class RegripTest(unittest.TestCase):
         self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
         return f
 
+    def resume_descent(self):
+        from learning.autonomous_output import SERVO_PREFIX
+        from tools.run_dual_view_policy import live_catalog
+        f = self.depth_start()
+        a = dict(f,sx=22,sy=33,ny=22,nx=-4.3,distalDepth=[54]*3)
+        c = self.p['tableGrip']
+        c['shoulderDeg'] = 212.95
+        c['depthRoute']['settledDescent'] = dict(source=SERVO_PREFIX+'a'*24,
+                                                   before=[f,f],after=[a,a])
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return a
+
+    def test_settled_descent_recovers_center_before_descending_and_closing(self):
+        a = self.resume_descent()
+        self.assertAlmostEqual(self.menu.descent_limits[1], .9)
+        labels = self.menu.menu(None,212.95)
+        self.assertFalse(self.menu.menu(None,214.45))
+        for nx in (-4.3,-4.18,-4.23):
+            vote = self.policy.decide(dict(a,nx=nx),eligible=labels)
+            self.assertEqual(vote['action'],UP)
+            self.assertIsNone(self.menu.transition(None,[vote,vote]))
+        b = dict(a,sx=14,sy=20,ny=18,nx=-3.9,distalDepth=[41]*3)
+        c = dict(b,sx=5,sy=7,ny=14,nx=-3.4,distalDepth=[28]*3)
+        d = dict(c,sx=20,sy=33,ny=21,nx=-1.5,distalDepth=[54]*3)
+        e = dict(d,sx=21,sy=44,ny=20,nx=-2,distalDepth=[65]*3)
+        goal = dict(opened(),sx=22,nx=-2.5,gap=142)
+        self.angles = [212.95]*4+[212.12,211.35,211.35]
+        self.assertEqual(self.run_path([a,b,c,d,e,goal,held()]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],
+                         [UP,UP,DOWN,'shoulder/down','shoulder/down',CLOSE])
+
+    def test_settled_descent_rejects_scene_changes_and_keeps_overshoot_limit(self):
+        a = self.resume_descent()
+        vote = self.policy.decide(dict(a,sx=16),eligible=self.menu.menu(None,212.95))
+        self.assertEqual(self.menu.transition(None,[vote,vote]),'depth_start_changed')
+        prior = dict(label='shoulder/down',lastTarget=212.125)
+        self.assertEqual(self.menu.menu(prior,211.70),[])
+        step = self.p['tableGrip']['depthRoute']['settledDescent']
+        for change in (dict(source='missing'),dict(after=[a]),dict(before=[a,a]),
+                       dict(after=[a,dict(a,nearBox=[105,99,48,70])])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.p['tableGrip']['depthRoute']['settledDescent'] = dict(step,**change)
+                controller(self.p)
+
+    def test_resumed_descent_requires_exact_last_output_and_continuous_boot_history(self):
+        from learning.table_depth import resume_descent
+        self.resume_descent()
+        old = '6'*32
+        cid = self.menu.depth['settledDescent']['source']
+        req = self.menu.request('shoulder/down',214.45,old,cid)
+        row = dict(phase='known_terminal',request=dict(action=req))
+        record = dict(req,ordinal=1,startedAtMs=1000,endedAtMs=1610,elapsedMs=610,overrunMs=0,
+                      state='completed',targetReached=False,outputOff=True,reason='planned_stop')
+        record['requestedPwm'] = record.pop('pwm')
+        writes = [dict(atMs=1050,motor=4,pwm=-10,sequence=6,reason='driver_write')]
+        writes += [dict(atMs=1600,motor=m,pwm=0,sequence=6+m,reason='forced_off') for m in range(1,6)]
+        action = dict(request=req,record=record,outputLog=dict(entries=writes),
+                      startHostBounds=dict(clockId='clock',latest=1.),
+                      outputOffHostBounds=dict(clockId='clock',latest=1.7),
+                      outputSequenceBounds=dict(first=6,last=11))
+        evidence = dict(verified=True,schemaVersion='motionbrain.m4_preflight.v1',request=req,
+                        fullStatusReceipt=dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=204))))
+        row['result'] = dict(action=action,commandId=cid,plannedStopConfirmed=True,
+                             plannedStopAttempted=True,automaticRetry=False,m4PreflightEvidence=evidence)
+        def saved(boot,angle,rows):
+            proof = dict(commandCount=len(rows),snapshotSha256=digest(rows),
+                         after=dict(capability=dict(bootId=boot),
+                                    outputStatus=dict(shoulderAngle=dict(angleDeg=angle))))
+            return boot,digest(proof),json.dumps(proof)
+        cur = saved(self.boot,212.95,[row])
+        middle = saved('5'*32,212.95,[row])
+        past = saved(old,214.45,[])
+        self.assertEqual(resume_descent(self.menu,[row],[cur,middle,past]),([],[]))
+        for bad in ([cur,middle],[cur,saved('5'*32,212.95,[]),past],
+                    [cur,saved('5'*32,214.45,[row]),past],[cur,saved(old,215.,[])]):
+            with self.assertRaises(ValueError):
+                resume_descent(self.menu,[row],bad)
+        writes[-1]['pwm'] = 10
+        with self.assertRaises(ValueError):
+            resume_descent(self.menu,[row],[saved(self.boot,212.95,[row]),past])
+
+    def test_reentry_stops_at_first_review_even_when_quiet(self):
+        from learning.dual_view_policy import _VisualStep
+        self.resume_descent()
+        label = 'shoulder/down'
+        before = dict(pair(label,99.92,1),reason='shoulder_reentry',features=self.menu.reference)
+        active = dict(pair(label,100.08,2),modelAction=label,reason='visual_continue',
+                      motionDecision='continue',activeCommandId='id',activeAcknowledgedAt=100.,
+                      features=self.menu.reference,lastUnsafeHold=0.)
+        sample = dict(active,**pair(label,100.21,3),previousPair=active,decidedAt=100.3)
+        request = dict(kind='shoulder',commandId='id')
+        for current, expected in ((sample,'planned_stop'),(before,'cancel'),
+                                  (dict(sample,lastUnsafeHold=100.1),'cancel'),
+                                  (dict(sample,activeCommandId='other'),'cancel')):
+            self.clock.now = 99.95
+            control = VisualControl(lambda:current,.69,.69,clock=self.clock.monotonic)
+            step = _VisualStep(control,self.menu,lambda:None,None,on_off_pose=None,on_active=None,
+                               gripper_gate=None,side_stop=None,sync_dispatch=False,overlap_pose_with_capture=False,
+                               refresh_expired_dispatch=False,terminal_pick=False,close_id=None)
+            step.label, step.boundary, step.previous = label,99.,None
+            with patch.object(step,'_check_admission',return_value=(before,before)):
+                step.guard(None,request)
+            if expected == 'planned_stop':
+                self.clock.now = 100.34
+                self.assertEqual(step.during(request,100.),'continue')
+                self.assertAlmostEqual(step.feedback_wakeup(),100.35)
+            self.clock.now = 100.351
+            self.assertEqual(step.during(request,100.),expected)
+
     def test_depth_shoulder_updates_target_and_reaches_close(self):
         f = self.depth_start()
         self.angles = [214.45,213.6,212.64,211.8,211.8]
