@@ -151,14 +151,15 @@ def _sloping_jaw(component, left, tip_y):
     if not (edge[17:23, 9:12].all()
             and any(edge[11:19, x:x+5].all() and edge[15:23, 11:x+5].all() for x in range(12, 16))):
         return False
-    # 턱 표면의 밝은 홈은 돌아갈 수 있지만, 한 픽셀 배선만 남는 연결은 거부한다.
-    # 표식 검사 영역 안에서 경사면과 안쪽 블록 사이에 연속한 2×2 면이 필요하다.
+    # 밝은 홈이 노란 표식 창을 가로지를 수 있다. 턱 안쪽으로 전완 표식 간격
+    # 상한(85px)까지만 따라가며, 경사면에서 내부 블록까지 2×2 면이 이어져야 한다.
     if tip_y < 28:
         return False
-    patch = component[tip_y-28:tip_y+29, left:left+48].astype(np.uint8)
+    above = min(tip_y, 85)
+    patch = component[tip_y-above:tip_y+29, left:left+85].astype(np.uint8)
     solid = cv2.erode(patch, np.ones((2, 2), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
     _, labels = cv2.connectedComponents(solid, connectivity=4)
-    return labels[28-4, 7] != 0 and labels[28-4, 7] == labels[28+3, 15]
+    return labels[above-4, 7] != 0 and labels[above-4, 7] == labels[above+3, 15]
 
 
 def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):

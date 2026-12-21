@@ -7,10 +7,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import cv2
+import numpy as np
 
 from learning.dual_view_capture import effective_vote, load_policy
 from learning.dual_view_policy import Catalog, VisualControl, _VisualStep, run_actions
-from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
+from learning.open_side_approach import LEGACY_SIDE_VIEW, _sloping_jaw, observe_open_side
 from learning.sequence_approach import SequenceApproachPolicy, observed_progress, stable_pair
 from tests.test_action_execution import FakeClock
 from tests.test_forearm_cross_check import approach_frame
@@ -154,6 +155,14 @@ class DirectionTest(unittest.TestCase):
                 changed[region] = 38 if name == 'marker' else 238
                 with self.assertRaisesRegex(ValueError, 'distal_mark' if name == 'marker' else 'edge_too_thin'):
                     checked(changed)
+
+    def test_sloped_surface_groove_must_end_inside_jaw_window(self):
+        y, x = np.indices((160, 100))
+        # 밝은 대각선 홈이 표식 창 밖까지 이어지고, 그 위에서만 두 면이 연결된다.
+        jaw = (y >= 99-x) & (y <= 102+x) & (y <= 120)
+        for length, expected in ((68, True), (95, False)):
+            split = jaw & ~((x+y == 108) & (x < length))
+            self.assertEqual(bool(_sloping_jaw(split, 0, 100)), expected)
 
     def test_prism_box_jitter_does_not_confirm_arm_progress(self):
         start = scene(sy=-70)
