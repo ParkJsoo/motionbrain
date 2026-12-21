@@ -99,6 +99,8 @@ V2 HTTP approach starts the external camera and action lookup worker in parallel
 
 After checking the first HTTP gripper image and timestamps following command acknowledgment, V2 can request the next gripper frame while waiting for the external image and evaluating the first pair. Only one camera HTTP request runs at a time. Each pair retains the command and candidate context at request time. The first decision is published before evaluating the next pair. Acquisition or decision failures stop the run. The original freshness deadlines still apply.
 
+During a V2 pre-dispatch refresh, if only the older pair expires during the final pose check, the host verifies that the two pairs are unchanged and the scene is stable before resuming capture. Within the original three seconds, two new pairs captured after the latest five-axis OFF confirmation must support the same action. The host rechecks pose and freshness and withholds the command if the decision changes or time runs out. Submitted commands are never retried.
+
 V2 pulses start automatic cutoff 103 ms before the command deadline. The timestamp recorded after writing zero duty must fall between 103 and 100 ms before the deadline. Even a 1 ms overrun leaves the outcome unknown.
 
 V2 schedules M5 ramp updates at 25 ms intervals. Other axes retain 50 ms intervals. Each update changes PWM by at most 10 toward the target, with no catch-up bursts. Check peak duty duration in the controller log and rotation in the images separately.

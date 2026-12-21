@@ -3,14 +3,16 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
 from learning.dual_view_capture import effective_vote, load_policy
-from learning.dual_view_policy import Catalog, VisualControl, _VisualStep, run_actions
+from learning.dual_view_policy import Catalog, GripperDispatchGate, VisualControl, _VisualStep, run_actions
 from learning.open_side_approach import LEGACY_SIDE_VIEW, _lower_jaw_face, _sloping_jaw, observe_open_side
 from learning.sequence_approach import SequenceApproachPolicy, observed_progress, stable_pair
 from tests.test_action_execution import FakeClock
@@ -33,6 +35,66 @@ def policy():
 
 
 class DirectionTest(unittest.TestCase):
+    def test_first_vote_expires_during_final_off_check(self):
+        for case in ('fresh', 'changed', 'dissent', 'unstable', 'timeout', 'pose'):
+            with self.subTest(case=case):
+                clock = FakeClock()
+                start, label = clock.monotonic(), 'wrist/up'
+                gate = GripperDispatchGate(threading.Event(), threading.Event(),
+                    paused_at=SimpleNamespace(value=0.), refreshing=threading.Event())
+
+                def frame(stamp, index):
+                    return dict(pair(label, start+stamp, index), features=scene(), candidateVerifiedOffAt=start)
+
+                # At the final OFF request the older pair has 22 ms left.
+                old = dict(frame(.758, 2), previousPair=frame(.332, 1))
+                new = dict(frame(1.35, 4), previousPair=frame(1.17, 3))
+                if case == 'unstable':
+                    old['features'] = scene(sx=40)
+                if case == 'dissent':
+                    new['lastDissent'][label] = start+1.1
+
+                def latest():
+                    if not gate.requested.is_set():
+                        gate.paused.clear()
+                    if clock.now < start+.999:
+                        return None
+                    if clock.now < start+1.5 or case == 'timeout':
+                        if case == 'changed' and gate.paused.is_set():
+                            return dict(old, nearFrameId='other')
+                        return old
+                    return new
+
+                def pose():
+                    if gate.requested.is_set():
+                        gate.paused_at.value = clock.now
+                        gate.paused.set()
+                        clock.sleep(.044)
+                        if case == 'pose':
+                            raise ValueError('pose_or_profile_changed')
+                    return 210., clock.now
+
+                control = VisualControl(latest, .69, .69, clock=clock.monotonic, dispatch_reserve=.4)
+                catalog = SimpleNamespace(sequence_v2=True, request=lambda *args: {}, eligible_at=lambda a: [label])
+                step = _VisualStep(control,catalog,pose,clock.sleep,Mock(),None,gate,None,False,True,True,False,None)
+                step.previous, step.admission, step.selected_scene = None, (), frame(-.1, 0)
+                step.label, step.boot, step.cid = label, 1, 'reserved'
+                if case == 'fresh':
+                    step._refresh({})
+                    dropped, = step.timing['dispatchRefresh']['expiredAfterPose']
+                    self.assertAlmostEqual(dropped['offConfirmedAt'], start+1.044)
+                    self.assertEqual(step.admission, (new['previousPair'], new))
+                    self.assertGreaterEqual(step.timing['dispatchVisualRemainingMs'], 400)
+                    self.assertEqual(len(step.pose_checks), 3)
+                else:
+                    reason = dict(changed='dispatch_observation_expired', dissent='model_choice_changed',
+                                  unstable='scene_unstable', timeout='fresh_pair_timeout', pose='pose_or_profile')
+                    with self.assertRaisesRegex(ValueError, reason[case]):
+                        step._refresh({})
+                    self.assertIsNone(step.admission)
+                self.assertLess(clock.now-start, 3.021)
+                self.assertFalse(gate.refreshing.is_set())
+
     def test_profile_binding_for_new_output_and_old_direction(self):
         model = artifact()
         commands = profiles()

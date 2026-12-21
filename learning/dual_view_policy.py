@@ -307,12 +307,16 @@ class VisualControl:
                 else:
                     ready = paused if overlap_pose_with_capture else gripper_gate.paused.is_set()
                 pairs = self.admission(sample, boundary, candidate_boundary=candidate_boundary) if ready else None
+                if ready and overlap_pose_with_capture:
+                    paused_at = gripper_gate.paused_at.value
+                    if not finite(paused_at) or not started <= paused_at <= self.clock():
+                        raise ValueError('gripper_pause_time_unverified')
+                    reuse_pose = reuse_pose and paused_at <= received
+                    # A paused writer cannot replace an expired first vote. Diagnose
+                    # it now, while the second vote still has its dispatch reserve.
+                    if not pairs and gripper_gate.refreshing is not None and gripper_gate.refreshing.is_set():
+                        self._check_dispatch_vote(sample.get('previousPair'), label, boundary, self.clock())
                 if pairs:
-                    if overlap_pose_with_capture:
-                        paused_at = gripper_gate.paused_at.value
-                        if not finite(paused_at) or not started <= paused_at <= self.clock():
-                            raise ValueError('gripper_pause_time_unverified')
-                        reuse_pose = reuse_pose and paused_at <= received
                     if before_aligned_pose is not None:
                         before_aligned_pose(pairs)
                     break
@@ -699,15 +703,18 @@ class _VisualStep:
                 pair.get('closeCommandId') != self.close_id for pair in checked):
             raise ValueError('terminal_pick_context_changed')
         if self.sequence_v2:
-            if not self._stable_pair(*checked) or not all(self._stable_pair(self.selected_scene, p) for p in checked):
-                raise ValueError('scene_unstable_before_dispatch')
-            error = self._v2_progress_error(checked)
-            if error:
-                raise ValueError(error)
+            self._check_sequence_scene(checked)
         if self.control.dispatch_reserve:
             self.timing['dispatchVisualRemainingMs'] = 1000 * self.control.require_dispatch_reserve(
                 checked[1], self.control.clock())
         return checked
+
+    def _check_sequence_scene(self, checked):
+        if not self._stable_pair(*checked) or not all(self._stable_pair(self.selected_scene, p) for p in checked):
+            raise ValueError('scene_unstable_before_dispatch')
+        error = self._v2_progress_error(checked)
+        if error:
+            raise ValueError(error)
 
     def _refresh(self, request):
         refreshing = None
@@ -736,13 +743,21 @@ class _VisualStep:
                     checked = self._check_admission(request)
                     break
                 except DispatchObservationExpired as exc:
-                    if (not bounded or str(exc) != 'insufficient_visual_time_before_submit'
-                            or len(self.pose_checks) <= before or not self.gripper_gate.paused.is_set()
+                    if (not bounded or len(self.pose_checks) <= before or not self.gripper_gate.paused.is_set()
                             or self.control.clock() >= deadline):
+                        raise
+                    if str(exc) == 'dispatch_observation_expired' and self.sequence_v2:
+                        # Only replace the exact two votes admitted while OFF. A
+                        # different mailbox, fault or changed scene still vetoes.
+                        if (self.control.latest() != fresh[1] or not usable(
+                                fresh[1], after, self.control.clock(), self.control.age, self.control.skew)):
+                            raise
+                        self._check_sequence_scene(fresh)
+                    elif str(exc) != 'insufficient_visual_time_before_submit':
                         raise
                     after = self.pose_checks[-1]['offConfirmedAt']
                     refresh.setdefault('expiredAfterPose', []).append(
-                        dict(pairs=refresh['pairs'], offConfirmedAt=after))
+                        dict(pairs=refresh['pairs'], offConfirmedAt=after, reason=str(exc)))
                     self.gripper_gate.resume()
             if bounded and self.control.clock() >= deadline:
                 raise ValueError('fresh_pair_timeout_during_admission_refresh')
