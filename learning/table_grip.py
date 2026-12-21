@@ -90,7 +90,40 @@ class TableGripCatalog(LiveApproachCatalog):
                 raise ValueError('table_close_parent_unverified')
 
 
+def pink_bottom(image, box):
+    """기둥 중앙에서 분홍색이 끝나는 행을 찾는다. 단일 HSV 마스크의 마지막 픽셀과 구분한다."""
+    x, y, w, h = box
+    bottom = y+h
+    # 하단 부근에서만 찾는다. 양쪽 턱이나 바닥의 다른 경계까지 확장하지 않는다.
+    if w < 20 or h < 12 or bottom+13 > image.height:
+        return None
+    strip = np.asarray(image.crop((x+3*w//10, bottom-6, x+7*w//10, bottom+13)).convert('RGB'),
+                       dtype=np.int16)
+    pink = strip[:, :, 0]-strip[:, :, 1]
+    drop = pink[:-1]-pink[1:]
+    edge = np.argmax(drop, axis=0)
+    col = np.arange(len(edge))
+    # 위쪽의 분홍 영역과 아래쪽의 약한 색을 모두 확인한다.
+    strong = ((edge >= 2) & (edge <= len(pink)-4) & (drop[edge, col] >= 16)
+              & (pink[np.maximum(0, edge-2), col] >= 70)
+              & (pink[np.minimum(len(pink)-1, edge+3), col] <= 50))
+    center = int(np.median(edge))
+    if np.count_nonzero(strong & (np.abs(edge-center) <= 1))*4 < len(edge)*3:
+        return None
+    return bottom-6+center+1
+
+
+def _wrist_view(f):
+    x, y, w, _ = f['nearBox']
+    height = f['pinkBottom']-y
+    return dict(f, nearBox=[x, y, w, height], objectHeight=height)
+
+
 def stable(a, b, reason='table_close_trial'):
+    if reason == 'realign_with_wrist' and a and b and ('pinkBottom' in a or 'pinkBottom' in b):
+        if 'pinkBottom' not in a or 'pinkBottom' not in b:
+            return False
+        a, b = _wrist_view(a), _wrist_view(b)
     if not alignment_stable(a, b):
         return False
     if (reason in ('regrip_release', 'table_release', 'partial_release', 'realign_with_wrist')
@@ -169,7 +202,7 @@ class TableGripPolicy(SequenceApproachPolicy):
                 or any(4 not in self.responses[k]['progressChannels'] for k in (OPEN, CLOSE))):
             raise ValueError('invalid_table_grip_reference')
 
-    def grip_geometry(self, rgb, encoded, near, f, tip):
+    def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
         evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
         if not evidence or not _near_evidence(evidence, encoded, near).get('nearContourDistancesPx'):
             raise ValueError('unverified_jaw_contours')
@@ -177,6 +210,11 @@ class TableGripPolicy(SequenceApproachPolicy):
                  bothVisible=near['nearClosingVisibilityGate']['passed'],
                  edgeOverlapDepth=evidence['edgeOverlapDepthPx'],
                  sideOverlapDepth=evidence['sideOverlapDepthPx'])
+        if ('pinkBottom' in getattr(self, 'recovery_reference', {}) and f['bothVisible']
+                and near.get('objectFragments', {}).get('mode') == 'single_visible_component'):
+            bottom = pink_bottom(near_image, f['nearBox'])
+            if bottom is not None:
+                f['pinkBottom'] = bottom
 
     def _ready(self, f):
         return (table_scene(self.anchor, f) and f['bothVisible'] is True

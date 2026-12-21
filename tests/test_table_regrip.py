@@ -525,6 +525,44 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
 
+    def test_wrist_comparison_tracks_color_edge_without_changing_closing_geometry(self):
+        from PIL import Image
+        from learning.table_grip import pink_bottom
+        a = self.side_recovery()
+        def measure(height, bottom):
+            image = Image.new('RGB', (320,240), (150,150,150))
+            image.paste((225,130,155), (127,104,176,bottom))
+            box = [127,104,49,height]
+            return dict(a, nearBox=box, objectHeight=height, pinkBottom=pink_bottom(image,box))
+        first, last = measure(60,168), measure(56,168)
+        self.assertEqual(first['pinkBottom'],168)
+        self.assertEqual(last['pinkBottom'],168)
+        self.assertTrue(stable(first,last,'realign_with_wrist'))
+        self.assertFalse(stable(first,last,'table_close_trial'))
+        self.assertEqual(last['nearBox'],[127,104,49,56])
+        self.menu.reference = self.policy.recovery_reference = first
+        votes = [self.policy.decide(f,eligible=[UP]) for f in (first,last)]
+        self.assertEqual([p['action'] for p in votes],[UP,UP])
+        self.assertIsNone(self.menu.transition(None,votes))
+        for changed in (measure(60,165), dict(last,nearBox=[130,104,49,56]),
+                        dict(last,sideBox=[763,640,60,180]),dict(last,nx=last['nx']+3),
+                        {k:v for k,v in last.items() if k!='pinkBottom'}):
+            self.assertFalse(stable(first,changed,'realign_with_wrist'))
+        moved = self.policy.decide(measure(60,165),eligible=[UP])
+        self.assertEqual(moved['action'],'hold')
+        self.assertIsNotNone(self.menu.transition(None,[votes[0],moved]))
+
+    def test_pink_bottom_needs_a_shared_visible_edge(self):
+        from PIL import Image
+        from learning.table_grip import pink_bottom
+        image = Image.new('RGB', (320,240), (180,150,150))
+        box = [127,104,49,60]
+        self.assertIsNone(pink_bottom(image,box))
+        image.paste((225,130,155), (127,104,152,163))
+        image.paste((225,130,155), (152,104,176,168))
+        self.assertIsNone(pink_bottom(image,box))
+        self.assertIsNone(pink_bottom(image,[127,180,49,58]))
+
     def test_recovery_stops_with_no_room_or_unverified_pose(self):
         a = self.side_recovery()
         changed = self.policy.decide(dict(a,sx=25),eligible=[UP])

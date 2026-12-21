@@ -270,7 +270,11 @@ def choose(policy, f, eligible, active, history):
 def transition(catalog, prior, pairs, eligible):
     if prior and prior['label'] == CLOSE:
         return after_grip(prior, pairs, catalog)
-    if not stationary_object(pairs[0]['features'], pairs[1]['features']):
+    first, second = (p['features'] for p in pairs)
+    if all(p.get('action') == UP for p in pairs) and 'sideRecovery' in catalog.depth:
+        if not stable(first, second, 'realign_with_wrist'):
+            return 'depth_scene_changed'
+    elif not stationary_object(first, second):
         return 'depth_scene_changed'
     history = prior['alignmentHistory'] if prior else catalog.history
     try:

@@ -168,7 +168,7 @@ class RelativeResponsePolicy:
         if fallback:
             features['nearObservationMode'] = 'open_start'
         if hasattr(self, 'grip_geometry'):
-            self.grip_geometry(rgb, encoded.tobytes(), g, features, observed['toolPoint'])
+            self.grip_geometry(rgb, encoded.tobytes(), g, features, observed['toolPoint'], near)
         if observed['trackingMode'] == 'open_start_paired_markers':
             features['sideObservationMode'] = 'open_start'
         if self.check_shallow_color_core and not fallback and 50 < bh <= 53:
