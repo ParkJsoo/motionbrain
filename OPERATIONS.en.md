@@ -265,6 +265,10 @@ For wired gripper-camera capture, build the camera app with `pio run -d firmware
 
 For an adapter that reboots the camera when USB opens, have the relay keep the physical port open exclusively and confirm that video has resumed. To use the relay's pseudo-terminal (PTY), keep the physical device path in `gripperSerial.port`. Set `gripperSerial.retainedPty.path` to the PTY path, `device` to its device number (`os.stat(path).st_rdev`), and `boot` to the boot ID observed after opening USB. Set `gripperBootId` to the same value. The physical USB link runs at 460800 baud and the PTY uses a nominal 9600 baud.
 
+To keep the port open across trials, verify the device path and adapter, then use `learning.retained_gripper.retain_camera(config, store, status, relay)` as a context manager. Pass only the physical port and MAC in `config`. The `status(store, name)` callback checks and records camera settings and health within a deadline. The `relay(device, boot, store, name)` context manager supplies a dedicated PTY per trial. Startup accepts up to two power-on reset indications before the server is ready. Watchdog, brownout and post-ready resets block use.
+
+For each authorized capture session, enter `link.session(trial_store, scene)` on the same thread and update the plan with the returned `gripperBootId` and `gripperSerial`. Two consecutive status responses and one new wired JPEG verify the link. The test frame is excluded from control. Only the PTY closes between trials. Connection errors do not trigger automatic reopening. Each trial still requires its own motion authorization, fresh observations and output checks. This path has been tested with a simulated camera and PTYs.
+
 The STM32 project is under `firmware/stm32/MotionBrainSensor/`. Configure local STM32CubeIDE and build with `tools/stm32_build.sh`. Upload helpers are separate from building.
 
 In a ROS2 Jazzy environment:

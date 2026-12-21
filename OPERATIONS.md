@@ -265,6 +265,10 @@ pio run -d firmware/esp32cam
 
 USB를 열 때 카메라가 재부팅되는 어댑터에서는 중계 프로세스가 물리 포트를 단독으로 연 채 영상 복귀를 확인한다. 이 프로세스가 제공하는 가상 터미널(PTY)을 사용하려면 `gripperSerial.port`에 물리 경로를 두고, `gripperSerial.retainedPty`에 PTY 경로 `path`, 해당 장치 번호 `device`(`os.stat(path).st_rdev`), USB를 연 뒤 확인한 `boot`를 지정한다. `gripperBootId`에도 같은 값을 넣는다. 실제 USB는 460800baud로 통신하고 PTY의 명목 속도는 9600baud다.
 
+여러 시험에서 포트를 유지하려면 장치 경로와 어댑터를 확인한 뒤 `learning.retained_gripper.retain_camera(config, store, status, relay)`를 컨텍스트 관리자로 사용한다. `config`에는 물리 포트와 MAC만 넣는다. `status(store, name)`은 기한 안에 카메라 설정과 상태를 검증·기록한다. `relay(device, boot, store, name)`는 시험별 전용 PTY를 제공하는 컨텍스트 관리자다. 개방 시 서버 준비 전 전원 리셋 표시는 최대 두 건까지 구분한다. 감시 타이머·저전압·준비 후 재부팅은 차단한다.
+
+촬영이 허용된 각 시험마다 같은 스레드에서 `link.session(trial_store, scene)`을 열고 반환한 `gripperBootId`와 `gripperSerial`로 계획을 갱신한다. 연속 상태 응답 두 건과 새 유선 JPEG 한 장으로 연결을 검사한다. 점검 영상은 제어에 쓰지 않는다. 시험 종료 시 PTY만 닫는다. 연결 오류가 나면 자동 재개방하지 않는다. 각 시험의 별도 구동 허용과 새 영상·출력 검사는 유지한다. 이 경로는 모의 카메라와 PTY로 검증했다.
+
 STM32 프로젝트는 `firmware/stm32/MotionBrainSensor/`에 있다. 로컬 STM32CubeIDE 설정 후 `tools/stm32_build.sh`로 빌드한다. 업로드 스크립트는 빌드와 별개다.
 
 ROS2 Jazzy 환경의 빌드·테스트:
