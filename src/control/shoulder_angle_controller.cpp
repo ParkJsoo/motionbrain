@@ -182,7 +182,8 @@ void ShoulderAngleController::settleAtCutoff() {
 #endif
 
 bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent,
-                                            char* message, size_t messageSize, uint32_t sequenceDurationMs) {
+                                            char* message, size_t messageSize, uint32_t sequenceDurationMs,
+                                            bool depthDescent) {
   if (!FiniteProfileLegacy::allowed(CommandType::SHOULDER_ANGLE_RUN)) {
     if (message != nullptr && messageSize > 0)
       snprintf(message, messageSize, "Finite-profile output owner holds control");
@@ -244,8 +245,10 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   const float initialError = targetDegrees - currentDegrees_;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   const bool reentryProfile = sequenceDurationMs == 1500 && percent == 75;
-  const bool depthStep = reentryProfile &&
-                         (targetDegrees == 217.5f || targetDegrees == 216.875f || targetDegrees == 216.125f);
+  // 예전 프로필은 명령 ID에 하강 표식이 없으므로 종전 조건으로만 식별한다.
+  const bool legacyDepth = reentryProfile &&
+                           (targetDegrees == 217.5f || targetDegrees == 216.875f || targetDegrees == 216.125f);
+  const bool depthStep = depthDescent || legacyDepth;
   const bool shortReentry = (depthStep || (reentryProfile && targetDegrees == 218.5f)) &&
                             initialError < 0 && initialError >= -1.0f;
   // 호스트의 최종 OFF 확인과 실제 시작 사이에도 한 표본이 바뀔 수 있다.
@@ -256,6 +259,7 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   }
 #else
   (void)sequenceDurationMs;
+  (void)depthDescent;
   const bool shortReentry = false;
 #endif
   if (fabsf(initialError) <= SETTLED_SUCCESS_TOLERANCE_DEGREES) {

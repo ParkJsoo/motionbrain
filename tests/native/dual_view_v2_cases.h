@@ -121,6 +121,27 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   return 0;
 }
 
+static void rejectDepthVariants(const bounded::Request& request) {
+  using namespace bounded;
+  for (int i = 0; i < 9; ++i) {
+    auto bad = request;
+    if (i == 0) bad.targetDegrees = 214.375f;
+    if (i == 1) bad.targetDegrees = 218.625f;
+    if (i == 2) bad.targetDegrees = 216.0625f;
+    if (i == 3) bad.targetDegrees = 219.f;
+    if (i == 4) bad.percent = 76;
+    if (i == 5) bad.durationMs = 1499;
+    if (i == 6) bad.pwm = -153;
+    if (i == 7) bad.motor = 3;
+    if (i == 8) bad.kind = Kind::Pulse;
+    assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
+  }
+  auto wrongSpeed = request;
+  wrongSpeed.commandId[10] = '5';
+  assert(BoundedActions::submit(wrongSpeed).code == SubmitCode::SafetyBlocked);
+  assert(!BoundedActions::executor()->registry().count() && writes.size() == 5);
+}
+
 // 실제 실행기·모터·M4 제어기. 센서 각도와 시각만 가상 입력이다.
 static int sequenceV2(const char* mode) {
   using namespace bounded;
@@ -131,8 +152,12 @@ static int sequenceV2(const char* mode) {
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
   const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);
+  int eighths = 0;
+  float gridStart = 0;
+  const bool grid = std::sscanf(mode, "m4-reentry-grid-%d-%f", &eighths, &gridStart) == 2;
   const bool depthBlocked = is("m4-reentry-depth-close") || is("m4-reentry-depth-far") ||
-                            is("m4-reentry-depth-reverse");
+                            is("m4-reentry-depth-reverse") || (grid && std::strstr(mode, "-blocked"));
+  const bool miss = is("m4-reentry-miss") || (grid && std::strstr(mode, "-miss"));
   const int initialRaw = is("m4-reentry-depth-first") ? 2754 : is("m4-reentry-depth-next") ? 2745 :
                          is("m4-reentry-depth-far") ? 2764 : is("m4-reentry-depth-reverse") ? 2740 :
                          is("m4-reentry-depth-close") ? 2756 : depthStep ? 2761 :
@@ -140,6 +165,7 @@ static int sequenceV2(const char* mode) {
                          is("m4-reentry-too-close") ? 2768 : 2772;
   const auto angle = [](int raw) { return raw * (360.f / 4096.f) - 24.35f; };
   shoulderAngleSensor.angle = stepCase ? angle(initialRaw) : is("m4-reentry") ? 219.19f : 220.f;
+  if (grid) shoulderAngleSensor.angle = gridStart;
   shoulderAngleSensor.sampleAt = nowMs;
   shoulderAngleController.init(&systemState, &robotArm, &motorControl, &safetyMonitor, &shoulderAngleSensor);
   BoundedActions::init();
@@ -187,6 +213,11 @@ static int sequenceV2(const char* mode) {
       if (is("m4-reentry-speed")) r.percent = 76;
       if (is("m4-reentry-duration")) r.durationMs = 1400;
       std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
+      if (grid) {
+        r.targetDegrees = eighths / 8.f;
+        std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-d3e970a1%024x", i);
+        rejectDepthVariants(r);
+      }
     } else {
       std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-%032x", i);
       const uint8_t motors[] = {3,3,2,2,5,5,1};
@@ -213,7 +244,7 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(other).code == ((is("m4-reentry-too-close") || depthBlocked)
            ? SubmitCode::SafetyBlocked : SubmitCode::Busy));
     const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") ||
-                         is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !is("m4-reentry-miss"));
+                         is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !miss);
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
       nowMs = begin + ms;
@@ -226,7 +257,9 @@ static int sequenceV2(const char* mode) {
       if (stepCase && ms < 32) continue;
       if (m4) {
         shoulderAngleSensor.sampleAt = nowMs;
-        if (stepCase && ms == 32)
+        if (grid && ms == 32)
+          shoulderAngleSensor.angle = gridStart - 360.f / 4096.f;
+        else if (stepCase && ms == 32)
           shoulderAngleSensor.angle = angle(is("m4-reentry-threshold") ? 2767 :
                                              is("m4-reentry-depth-threshold") ? 2755 : initialRaw - 1);
         if (is("m4-reentry-arrive") && ms == 232) shoulderAngleSensor.angle = angle(2767);

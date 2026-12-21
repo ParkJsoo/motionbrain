@@ -69,6 +69,9 @@ class BoundedActionHTTP:
         prepared = self._request("/actions", r, token)
         prepared_cancel = self._request("/actions/cancel", {k:r[k] for k in ("bootId", "commandId")}, token)
         capability = self.reader.capability()
+        if r['commandId'].startswith('auto-m4-204-d3e970a1') and (
+                capability.get('profile') != SEQUENCE_V2 or capability.get('depthDescentGrid') != 'd3e970a1'):
+            raise DeviceReadError('depth_descent_grid_unavailable')
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")
         measurement = m3_measurement_profile(r['commandId'])

@@ -14,6 +14,11 @@ constexpr uint32_t STOP_RESERVE_MS = 100;
 // 1ms 타이머의 호출 지연과 PWM 쓰기 후 시각 기록을 위해 먼저 차단한다.
 constexpr uint32_t PULSE_CUTOFF_LEAD_MS = 3;
 constexpr uint32_t SHOULDER_DOWN_CUTOFF_MS = 650;
+// 기존 왕복과 같은 각도라도 근접 하강은 명령 ID에서 구분한다.
+inline bool isDepthDescent(const Request& r) {
+  constexpr char prefix[] = "auto-m4-204-d3e970a1";
+  return !strncmp(r.commandId, prefix, sizeof(prefix) - 1);
+}
 #endif
 
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT && !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT

@@ -138,7 +138,8 @@ public:
       char message[96];
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
       return shoulderAngleController.startAbsolute(request.targetDegrees, request.percent,
-                                                    message, sizeof(message), request.durationMs);
+                                                    message, sizeof(message), request.durationMs,
+                                                    bounded::isDepthDescent(request));
 #else
       return shoulderAngleController.startAbsolute(request.targetDegrees, request.percent,
                                                     message, sizeof(message));
@@ -559,6 +560,7 @@ void appendStatusJson(String& json) {
   json += bounded::STOP_RESERVE_MS;
   json += ",\"shoulderDownCutoffMs\":";
   json += bounded::SHOULDER_DOWN_CUTOFF_MS;
+  json += ",\"depthDescentGrid\":\"d3e970a1\"";
   json += ",\"sequenceLocked\":";
   json += !core || core->sequenceLocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT

@@ -178,6 +178,47 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                 self.assertEqual([e['pwm'] for e in entries], list(range(-10, -101, -10)) + [0]*6)
                 check_v2_shoulder(rec, entries)
 
+    def test_v2_depth_descent_grid_and_direction(self):
+        from learning.action_execution import check_v2_shoulder
+        from learning.m4_round_trip import STEP, sensor_degrees
+
+        # 격자의 모든 목표에 대해 실제 센서가 표현 가능한 시작점과 첫 한 단계 변동을 쓴다.
+        for eighths in range(1716, 1749):
+            target = eighths / 8
+            start = sensor_degrees(round((target + .75 + 24.35) / STEP))
+            with self.subTest(target=target):
+                (status, rec, log), = self.v2_case(f'm4-reentry-grid-{eighths}-{start:.8f}')
+                self.assertFalse(status['sequenceLocked'])
+                self.assertTrue(rec['commandId'].startswith('auto-m4-204-d3e970a1'))
+                self.assertEqual(status['depthDescentGrid'], 'd3e970a1')
+                self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 75, 1500))
+                self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached']),
+                                 ('planned_stop', 502, False))
+                entries = [e for e in log['entries'] if e['actionOrdinal']]
+                self.assertEqual([e['pwm'] for e in entries], list(range(-10, -101, -10)) + [0]*6)
+                check_v2_shoulder(rec, entries)
+
+    def test_v2_depth_descent_admission_edges_and_cutoff(self):
+        # 216°는 기존 220→216° 왕복과 겹친다. 새 표식에서만 짧은 하강을 엄격히 검사한다.
+        for start in (220, 217.001, 216.492, 216, 215.25):
+            with self.subTest(start=start):
+                (status, rec, log), = self.v2_case(f'm4-reentry-grid-1728-{start}-blocked')
+                self.assertTrue(status['sequenceLocked'])
+                self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
+                self.assertFalse(any(e['pwm'] for e in log['entries']))
+        for start in (216.493, 217):
+            with self.subTest(start=start):
+                (status, rec, log), = self.v2_case(f'm4-reentry-grid-1728-{start}-miss')
+                self.assertTrue(status['sequenceLocked'])
+                self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'controller_failed', True))
+                entries = [e for e in log['entries'] if e['actionOrdinal']]
+                first_off = next(i for i, e in enumerate(entries) if not e['pwm'])
+                self.assertGreater(first_off, 0)
+                self.assertTrue(all(-153 <= e['pwm'] < 0 for e in entries[:first_off]))
+                self.assertFalse(any(e['pwm'] for e in entries[first_off:]))
+                self.assertEqual((entries[first_off]['atMs']-rec['startedAtMs']) % 2**32, 650)
+                self.assertGreaterEqual(rec['elapsedMs'], 650 + 600)
+
     def test_v2_reentry_first_sample_can_stop_without_drive_and_other_commands_keep_lead(self):
         for case in ('too-close', 'depth-close', 'depth-far', 'depth-reverse'):
             (status, rec, log), = self.v2_case('m4-reentry-' + case)

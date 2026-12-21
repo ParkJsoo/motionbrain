@@ -43,6 +43,11 @@ bool Executor::validRequest(const Request& r) {
         strspn(r.commandId + 12, "0123456789abcdef") != 32) return false;
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (isDepthDescent(r)) {
+    const float eighths = r.targetDegrees * 8.f;
+    return !r.pwm && r.percent == 75 && r.durationMs == 1500 &&
+           r.targetDegrees >= 214.5f && r.targetDegrees <= 218.5f && eighths == floorf(eighths);
+  }
   if (r.kind == Kind::Shoulder)
     return !strncmp(r.commandId, "auto-m4-", 8) && !r.pwm;
   return r.kind == Kind::Pulse && (r.motor == 2 || r.motor == 3 || r.motor == 5 ||
