@@ -148,7 +148,7 @@ def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
             and np.all(inside[patch][yellow[patch] != 0]))
 
 
-def _sloping_jaw(component, left, tip_y):
+def _sloping_jaw(component, left, tip_y, *, steeper=False):
     """두 전완 창과 손목이 같은 점을 읽었을 때만 기울어진 턱의 원본 픽셀을 대조한다."""
     edge = component[tip_y-15:tip_y+16, left:left+20]
     if edge.shape != (31, 20):
@@ -156,7 +156,15 @@ def _sloping_jaw(component, left, tip_y):
     # 가로로 한 열씩 들어갈 때 윗변이 약 한 행씩 올라오는 모서리만 검사한다.
     # 열별 첫 픽셀부터 끊김 없이 두꺼워져야 하며 보간하거나 빈틈을 메우지 않는다.
     top = edge[:, :12].argmax(axis=0)
-    if abs(top[0]-15) > 3 or np.max(np.abs(top + np.arange(12) - top[0])) > 1:
+    offset = top + np.arange(12) - top[0]
+    if abs(top[0]-15) > 3 or np.max(np.abs(offset[:-1])) > 1:
+        return False
+    if steeper:
+        # 가까워진 턱의 윗변이 마지막 열에서 한 행 더 올라간 경우다.
+        # 첫 11열은 같은 경사 범위에 있고 윗변이 끊기거나 되돌아가면 안 된다.
+        if offset[-1] != -2 or np.any(np.diff(top) > 0) or np.any(np.diff(top) < -2):
+            return False
+    elif abs(offset[-1]) > 1:
         return False
     # 45°에서 세로 9행은 가장자리 법선 방향 약 6픽셀이다.
     for x, y in enumerate(top):
@@ -174,7 +182,8 @@ def _sloping_jaw(component, left, tip_y):
         return False
     above = min(tip_y, 85)
     patch = component[tip_y-above:tip_y+29, left:left+85].astype(np.uint8)
-    solid = cv2.erode(patch, np.ones((2, 2), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    size = 4 if steeper else 2
+    solid = cv2.erode(patch, np.ones((size, size), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
     _, labels = cv2.connectedComponents(solid, connectivity=4)
     return labels[above-4, 7] != 0 and labels[above-4, 7] == labels[above+3, 15]
 
@@ -210,11 +219,17 @@ def _lower_jaw_face(component, left, tip_y, *, hsv=None):
                 or not 90 <= hsv[tip_y+row-15, left+col, 2] <= 92
                 or np.count_nonzero(edge[row-1:row+2, col-1:col+2]) != 8):
             return None
+    return _connected_face(patch, 28, 9)
+
+
+def _connected_face(patch, row, col):
     # 표식 오른쪽까지 6×6 면이 이어져야 한다. 얇은 배선으로 이어진 성분은 제외한다.
+    if patch.shape != (57, 52):
+        return None
     solid = cv2.erode(patch.astype(np.uint8), np.ones((6, 6), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
     _, labels = cv2.connectedComponents(solid, connectivity=4)
-    face = labels[28, 9]
+    face = labels[row, col]
     if not face or not np.any(labels[:, 48] == face):
         return None
     # 표식 테두리는 더 좁으므로 같은 위치에서 2×2 이상인 면만 따라간다.
@@ -222,7 +237,7 @@ def _lower_jaw_face(component, left, tip_y, *, hsv=None):
     kernel = np.ones((2, 2), np.uint8)
     rim = cv2.erode(patch.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     _, labels = cv2.connectedComponents(rim, connectivity=4)
-    return cv2.dilate(np.uint8(labels == labels[28, 9]), kernel, anchor=(0, 0))
+    return cv2.dilate(np.uint8(labels == labels[row, col]), kernel, anchor=(0, 0))
 
 
 def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=False, require_lower=False):
@@ -239,6 +254,11 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=F
             raise ValueError('side_jaw_edge_too_thin')
         if require_lower or not _sloping_jaw(component, left, tip_y):
             face = _lower_jaw_face(component, left, tip_y, hsv=hsv)
+            dy, dx = 0, 9
+            if face is None and not require_lower and _sloping_jaw(component, left, tip_y, steeper=True):
+                # 위 경사면과 4×4로 연결된 같은 내부 블록에서 표식과 손목까지 추적한다.
+                dy, dx = 3, 15
+                face = _connected_face(component[tip_y-28:tip_y+29, left:left+52], 28+dy, dx)
             if face is None:
                 raise ValueError('side_jaw_edge_too_thin')
             # 표식 위쪽을 지나가는 다른 면과 얇은 선으로만 이어진 표식을 구분한다.
@@ -252,7 +272,7 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=F
             solid = cv2.erode(component.astype(np.uint8), kernel,
                               borderType=cv2.BORDER_CONSTANT, borderValue=0)
             _, labels = cv2.connectedComponents(solid, connectivity=4)
-            jaw = labels[tip_y, left+9]
+            jaw = labels[tip_y+dy, left+dx]
             contact = cv2.dilate(np.uint8(labels == jaw), kernel, anchor=(2, 2))
             if not jaw or np.count_nonzero(contact[window][rim]) < 8:
                 raise ValueError('side_jaw_edge_too_thin')

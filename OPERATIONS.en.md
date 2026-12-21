@@ -117,7 +117,7 @@ After a confirmed planned stop and all five outputs off, two fresh, stable pairs
 
 Replaying one recorded rightward movement at its original feedback cadence advanced the stop decision by one pair (120 ms). The new stopping position and correction remain unverified on hardware.
 
-When multiple forearm marker pairs are visible, they must all agree with the wrist on the jaw tip. If a bright groove interrupts the upper surface, V2 checks the lower slope and the yellow marker. This check requires a continuous path of 6×6 pixel patches inside the dark jaw past the marker. Clipped candidates and thin wire connections are rejected.
+When multiple forearm marker pairs are visible, they must all agree with the wrist on the jaw tip. If a bright groove interrupts the upper surface, V2 checks the lower slope and the yellow marker. This check requires a continuous path of 6×6 pixel patches inside the dark jaw past the marker. Clipped candidates and thin wire connections are rejected. If only the twelfth column of the upper edge rises two rows above the expected slope, V2 checks the first eleven columns and the slope. The original image must show the yellow marker and a continuous jaw surface with 4×4 pixel patches from the edge to the interior and 6×6 patches from there to the wrist.
 
 If thin projections along the green markers prevent wrist detection, V2 applies a 3×3 morphological opening to the marker mask only. Both checks must agree on one unclipped pair and the same jaw tip, with a continuous thick surface reaching the wrist rim. A single interior pixel near the brightness threshold on the lower face is tolerated only when all eight neighbors belong to the same jaw. Thickness and connectivity are checked on the original image.
 

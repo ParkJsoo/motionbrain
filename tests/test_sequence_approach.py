@@ -156,6 +156,40 @@ class DirectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'distal_mark' if name == 'marker' else 'edge_too_thin'):
                     checked(changed)
 
+    def test_v2_steeper_last_column_requires_connected_face_and_wrist(self):
+        rgb = approach_frame()
+        rgb[890:] = 238
+        cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
+        # 12번째 열만 45° 기준보다 두 행 위에 있고 중간에 밝은 홈이 있다.
+        rgb[620:652, 852:872] = 238
+        for x in range(20):
+            top = max(0, 14-x-int(x >= 4)-int(x >= 11))
+            bottom = (14, 15, 18, 19)[x] if x < 4 else min(30, 19+x)
+            rgb[620+top:621+bottom, 852+x] = 38
+            if x >= 6:
+                rgb[644-x, 852+x] = 238
+
+        def checked(image):
+            return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        self.assertEqual(checked(rgb)['toolPoint'], [852, 635.0])
+        with self.assertRaisesRegex(ValueError, 'side_forearm_pair'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        for x, y in ((10, 2), (11, 0)):
+            changed = rgb.copy()
+            changed[620+y, 852+x] = 38
+            with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                checked(changed)
+        for x in (5, 12, 22, 55):
+            wire = rgb.copy()
+            wire[620:652, 852+x] = 238
+            wire[634, 852+x] = 38
+            with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                checked(wire)
+        rgb[620:652, 880:901] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked(rgb)
+
     @staticmethod
     def lower_face_frame():
         rgb = approach_frame()
