@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
                                        M3_SAMPLE_PROFILE,
                                        M3_WINDOW_PROFILE, SEQUENCE_PROFILE, SEQUENCE_V2, STOP_RESERVE_MS,
-                                       V2_CLOSE_PREFIX, V2_PREFIX, canonical_request, finite,
+                                       V2_CLOSE_IDS, V2_RAMP_PREFIX, V2_PREFIX, canonical_request, finite,
                                        m3_measurement_profile, m3_output_initial_off, m3_window_request, output_snapshot_cursor,
                                        sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
@@ -69,7 +69,9 @@ class BoundedActionHTTP:
         prepared = self._request("/actions", r, token)
         prepared_cancel = self._request("/actions/cancel", {k:r[k] for k in ("bootId", "commandId")}, token)
         capability = self.reader.capability()
-        if r['commandId'].startswith(V2_CLOSE_PREFIX) and (
+        if r['commandId'].startswith(V2_RAMP_PREFIX) and capability.get('graspRamp') != 'c105e002':
+            raise DeviceReadError('grasp_ramp_unavailable')
+        if r['commandId'].startswith(V2_CLOSE_IDS) and (
                 capability.get('profile') != SEQUENCE_V2 or capability.get('graspClose') != 'c105e001'):
             raise DeviceReadError('grasp_close_unavailable')
         if r['commandId'].startswith('auto-m4-204-d3e970a1') and (
@@ -126,7 +128,7 @@ class BoundedActionHTTP:
                 or type(capability.get("recordCapacity")) is not int
                 or not 0 <= capability["recordCount"] < capability["recordCapacity"]):
             raise DeviceReadError("controller_not_ready")
-        if (r['commandId'].startswith(V2_CLOSE_PREFIX)
+        if (r['commandId'].startswith(V2_CLOSE_IDS)
                 and capability['recordCapacity'] - capability['recordCount'] < 2):
             raise DeviceReadError('no_gripper_release_slot')
         compact_m4 = self.allow_rolled_history and r['kind'] == 'shoulder'

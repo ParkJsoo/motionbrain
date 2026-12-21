@@ -27,6 +27,8 @@ FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDe
 SEQUENCE_V2 = 'dual_view_sequence_v2'
 V2_PREFIX = 'seq-v2-'
 V2_CLOSE_PREFIX = 'seq-v2-c105e001'
+V2_RAMP_PREFIX = 'seq-v2-c105e002'
+V2_CLOSE_IDS = (V2_CLOSE_PREFIX, V2_RAMP_PREFIX)
 STOP_RESERVE_MS = 100
 PULSE_CUTOFF_LEAD_MS = 3
 AUTO_M4_PREFIX = 'auto-m4-'
@@ -85,7 +87,7 @@ def canonical_request(request):
     else:
         raise ValueError("unsupported_action_kind")
     if r['commandId'].startswith(V2_PREFIX):
-        close = r['commandId'].startswith(V2_CLOSE_PREFIX)
+        close = r['commandId'].startswith(V2_CLOSE_IDS)
         if (not re.fullmatch(V2_PREFIX + r'[0-9a-f]{32}', r['commandId'])
                 or r['kind'] != 'pulse' or not 153 <= abs(r['pwm']) <= 255
                 or not 1000 <= r['durationMs'] <= 1500

@@ -564,6 +564,7 @@ void appendStatusJson(String& json) {
   json += bounded::SHOULDER_DOWN_CUTOFF_MS;
   json += ",\"depthDescentGrid\":\"d3e970a1\"";
   json += ",\"graspClose\":\"c105e001\"";
+  json += ",\"graspRamp\":\"c105e002\"";
   json += ",\"sequenceLocked\":";
   json += !core || core->sequenceLocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT

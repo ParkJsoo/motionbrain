@@ -111,6 +111,7 @@ public:
   void cancel(uint32_t now, Reason reason = Reason::Cancelled);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   void plannedStop(uint32_t now);
+  bool graspRampActive(uint32_t ordinal) const;
   bool gripperOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff, int16_t pwm) const;
   bool sequenceLocked() const {
     if (!registry_.count()) return false;

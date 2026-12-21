@@ -52,6 +52,14 @@ class ClosePreflightTest(unittest.TestCase):
             port.preflight(action)
         port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001')
         self.assertEqual(port.preflight(action)['verifiedOffSequence'], 5)
+        ramp = dict(action, commandId='seq-v2-c105e002'+'a'*24)
+        with self.assertRaisesRegex(DeviceReadError, 'grasp_ramp_unavailable'):
+            port.preflight(ramp)
+        port.reader.capability.return_value.update(graspRamp='c105e002')
+        self.assertEqual(port.preflight(ramp)['verifiedOffSequence'], 5)
+        port.reader.capability.return_value.update(recordCount=31)
+        with self.assertRaisesRegex(DeviceReadError, 'no_gripper_release_slot'):
+            port.preflight(ramp)
         port.reader.capability.return_value = data['capability']
         with self.assertRaises(DeviceReadError):
             port.preflight(action)

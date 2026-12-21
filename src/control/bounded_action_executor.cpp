@@ -20,6 +20,11 @@ bool validId(const char* value, size_t capacity) {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 constexpr int16_t GRASP_PWM = 153;
 constexpr uint32_t GRASP_DURATION_MS = 1500;
+constexpr char GRASP_RAMP_PREFIX[] = "seq-v2-c105e002";
+
+bool hasGraspRampId(const Request& r) {
+  return !strncmp(r.commandId, GRASP_RAMP_PREFIX, sizeof(GRASP_RAMP_PREFIX)-1);
+}
 
 // 한 부팅의 레지스트리는 지워지지 않는다. 다른 관절의 이동이나 재무장은
 // 해제 근거가 아니다. 부분 열림도 제외하고 물리적 개방은 호스트 영상으로 확인한다.
@@ -72,7 +77,7 @@ bool Executor::validRequest(const Request& r) {
     return !strncmp(r.commandId, "auto-m4-", 8) && !r.pwm;
   if (r.kind != Kind::Pulse || r.percent || r.targetDegrees || strlen(r.commandId) != 39 ||
       strncmp(r.commandId, "seq-v2-", 7) || strspn(r.commandId+7, "0123456789abcdef") != 32) return false;
-  if (!strncmp(r.commandId+7, "c105e001", 8))
+  if (!strncmp(r.commandId+7, "c105e001", 8) || hasGraspRampId(r))
     return r.motor == 1 && r.pwm == -GRASP_PWM && r.durationMs == GRASP_DURATION_MS;
   return (r.motor == 2 || r.motor == 3 || r.motor == 5 || (r.motor == 1 && r.pwm > 0)) &&
          (r.pwm >= 153 || r.pwm <= -153) && r.pwm >= -255 && r.pwm <= 255 &&
@@ -246,6 +251,12 @@ void Executor::tick(uint32_t now) {
 }
 
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool Executor::graspRampActive(uint32_t ordinal) const {
+  if (!active_ || active_->state != State::Running || active_->ordinal != ordinal) return false;
+  const auto& r = active_->request;
+  return r.motor == 1 && r.pwm == -GRASP_PWM && r.durationMs == GRASP_DURATION_MS && hasGraspRampId(r);
+}
+
 bool Executor::gripperOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff, int16_t pwm) const {
   if (!active_ || active_->state != State::Running || active_->ordinal != ordinal ||
       active_->startedAtMs != start) return false;

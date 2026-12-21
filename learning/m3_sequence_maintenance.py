@@ -2,7 +2,7 @@
 import json
 from itertools import groupby
 
-from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_PREFIX, V2_PREFIX
+from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_IDS, V2_PREFIX
 from learning.action_journal import _resolutions, digest, resolution_valid, validate_row
 from learning.artifacts import _decode_json
 from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initial_outputs,
@@ -828,7 +828,7 @@ def verify_proposal(db, rows, resolutions, proposal):
     request = _request(proposal, boot)
     prior = rows[:-1]
     reviewed = _review(db, prior, resolutions, boot)
-    if request['commandId'].startswith(V2_CLOSE_PREFIX):
+    if request['commandId'].startswith(V2_CLOSE_IDS):
         # 이전 부팅도 포함한다. _review가 대조한 정상 열기만 출력 잠금을 해제한다.
         # 실제 턱 열림과 물체 해제는 다음 명령을 선택하기 전 영상에서 따로 확인한다.
         for row in reversed(prior):

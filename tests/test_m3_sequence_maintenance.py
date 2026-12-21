@@ -912,8 +912,9 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.assertEqual((second['sequenceCursor'], second['sequenceOrdinal']), (11, 2))
         self.assertEqual(self.db.records()[:len(self.rows)], self.rows)
 
-    def gripper(self, i, boot=BOOT, *, pwm=-153, ms=1500, timer=False, send=True, blocked=False, short=False):
-        cid = V2_CLOSE_PREFIX + f'{i:024x}' if pwm < 0 else f'seq-v2-{i:032x}'
+    def gripper(self, i, boot=BOOT, *, pwm=-153, ms=1500, timer=False, send=True, blocked=False, short=False,
+                prefix=V2_CLOSE_PREFIX):
+        cid = prefix + f'{i:024x}' if pwm < 0 else f'seq-v2-{i:032x}'
         value = proposal(commandId=cid, motor=1, pwm=pwm, durationMs=ms, bootId=boot)
         row, error = self.reserve(self.db, value)
         self.assertEqual(error, 'unresolved_outcome_unknown' if blocked else None)
@@ -957,6 +958,16 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.maintain(evidence('7'*32))
         self.gripper(8, '7'*32, timer=True)
         self.gripper(9, '7'*32, blocked=True)
+
+    def test_ramp_and_original_share_the_same_lock(self):
+        from learning.action_execution import V2_RAMP_PREFIX
+        self.maintain()
+        self.gripper(1, timer=True)
+        self.maintain(evidence('8'*32))
+        self.gripper(2, '8'*32, prefix=V2_RAMP_PREFIX, blocked=True)
+        self.gripper(3, '8'*32, pwm=153, timer=True)
+        self.gripper(4, '8'*32, prefix=V2_RAMP_PREFIX)
+        self.gripper(5, '8'*32, blocked=True)
 
     def test_partial_open_wrong_pulse_and_manual_checkpoint_never_reset_close(self):
         self.maintain()

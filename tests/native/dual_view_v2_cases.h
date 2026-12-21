@@ -150,7 +150,7 @@ static void rejectGraspVariants(const bounded::Request& request) {
     if (i == 4) bad.pwm = -bad.pwm;
     if (i == 5) --bad.pwm;
     if (i == 6) --bad.durationMs;
-    if (i == 7) bad.commandId[14] = '2';
+    if (i == 7) bad.commandId[14] = '3';
     if (i == 8) bad.commandId[38] = 0;
     if (i == 9) bad.commandId[38] = 'G';
     if (i == 10) bad.percent = 75;
@@ -165,6 +165,7 @@ static int sequenceV2(const char* mode) {
   using namespace bounded;
   const auto is = [mode](const char* name) { return named(mode, name); };
   if (is("base-gap")) baseWriteDelayMs = 24;
+  if (is("grasp-ramp-delay")) gripWriteDelayMs = 24;
   nowMs = UINT32_MAX - 300;
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
@@ -215,9 +216,11 @@ static int sequenceV2(const char* mode) {
   if (is("manual") || is("manual-conflict")) return manualV2(r, is("manual-conflict"));
   const bool m4 = !std::strncmp(mode, "m4-", 3);
   const bool grasp = !std::strncmp(mode, "grasp-", 6);
+  const bool ramp = !std::strncmp(mode, "grasp-ramp", 10);
   const Record* first = nullptr;
   const bool partialOpen = is("grasp-partial-open");
-  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 : is("grasp-cycle") ? 7 : partialOpen ? 6 : 1;
+  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 :
+                          (is("grasp-cycle") || is("grasp-ramp-cycle")) ? 7 : partialOpen ? 6 : 1;
   for (unsigned i = 0; i < rounds; ++i) {
     if (m4) {
       r.kind = Kind::Shoulder;
@@ -251,6 +254,7 @@ static int sequenceV2(const char* mode) {
       }
       if (grasp && (i == 0 || i == 6)) {
         std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e001%024x", i);
+        if (ramp && !i) r.commandId[14] = '2';
         r.motor = 1;
         r.pwm = -153;
         r.durationMs = 1500;
@@ -269,11 +273,15 @@ static int sequenceV2(const char* mode) {
       close.pwm = -153;
       close.durationMs = 1500;
       assert(BoundedActions::submit(close).code == SubmitCode::SafetyBlocked);
+      close.commandId[14] = '2';
+      assert(BoundedActions::submit(close).code == SubmitCode::SafetyBlocked);
       assert(executor->registry().count() == 31);
     }
     const auto begin = nowMs;
     const auto a = BoundedActions::submit(r);
     assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
+    assert(executor->graspRampActive(i+1) == (ramp && !i));
+    assert(!executor->graspRampActive(i+2));
     if (grasp) {
       const auto cutoff = sequenceCutoff(r);
       const auto ordinal = a.record->ordinal;
@@ -295,7 +303,7 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(other).code == ((is("m4-reentry-too-close") || depthBlocked)
            ? SubmitCode::SafetyBlocked : SubmitCode::Busy));
     const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") ||
-                         is("grasp-stop") || (grasp && i == 2) ||
+                         is("grasp-stop") || is("grasp-ramp-stop") || (grasp && i == 2) ||
                          is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !miss);
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
@@ -325,7 +333,8 @@ static int sequenceV2(const char* mode) {
       }
       if (is("stall") && ms < 151) continue;
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
-        if (is("cancel") || is("grasp-cancel")) assert(BoundedActions::cancelTarget(*a.record));
+        if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel"))
+          assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
         if (is("pending")) {
           Command stop;
@@ -342,6 +351,7 @@ static int sequenceV2(const char* mode) {
       ms = nowMs - begin;
     }
     assert(a.record->outputOff && a.record->state != State::Running);
+    assert(!executor->graspRampActive(a.record->ordinal));
     assert(!executor->gripperOutputAllowed(a.record->ordinal, begin, sequenceCutoff(r), r.pwm));
     for (auto output : duty) assert(output == 0);
     assert(!BoundedActions::stopTarget(*a.record) && !BoundedActions::cancelTarget(*a.record));
@@ -354,6 +364,8 @@ static int sequenceV2(const char* mode) {
       auto again = first->request;
       again.commandId[38] = 'f';
       const size_t written = writes.size();
+      assert(BoundedActions::submit(again).code == SubmitCode::SafetyBlocked);
+      again.commandId[14] = ramp ? '1' : '2';
       assert(BoundedActions::submit(again).code == SubmitCode::SafetyBlocked);
       assert(executor->registry().count() == i+1 && writes.size() == written);
     }

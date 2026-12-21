@@ -253,6 +253,11 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(cid, V2_CLOSE_PREFIX + 'a'*24)
         req = dict(profile('gripper/close', 153, 1500)['command'], commandId=cid, bootId=BOOT)
         self.assertEqual(canonical_request(req), req)
+        ramp = dict(req, commandId='seq-v2-c105e002'+'a'*24)
+        self.assertEqual(canonical_request(ramp), ramp)
+        for change in [dict(pwm=-154), dict(pwm=153), dict(motor=2), dict(durationMs=1499)]:
+            with self.assertRaises(ValueError):
+                canonical_request(dict(ramp, **change))
         for changes in (dict(commandId='seq-v2-'+'a'*32), dict(commandId=cid[:-1]),
                         dict(commandId=cid+'a'), dict(commandId=cid[:-1]+'A'),
                         dict(motor=2), dict(pwm=153), dict(pwm=-154), dict(durationMs=1499),

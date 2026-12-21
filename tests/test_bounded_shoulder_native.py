@@ -108,16 +108,41 @@ class BoundedShoulderNativeTest(unittest.TestCase):
     def test_v2_grasp_planned_stop_cancel_and_missing_drive(self):
         for mode, state, reason in (
                 ('grasp-stop', 'completed', 'planned_stop'),
+                ('grasp-ramp-stop', 'completed', 'planned_stop'),
                 ('grasp-cancel', 'cancelled', 'cancelled'),
+                ('grasp-ramp-cancel', 'cancelled', 'cancelled'),
                 ('grasp-no-drive', 'outcome_unknown', 'output_unconfirmed')):
             with self.subTest(mode=mode):
                 (status, record, log), = self.v2_case(mode)
                 self.assertEqual((record['state'], record['reason']), (state, reason))
-                self.assertEqual(record['cancelApplied'], mode == 'grasp-stop')
+                self.assertEqual(record['cancelApplied'], reason == 'planned_stop')
                 self.assertTrue(record['outputOff'])
-                self.assertEqual(status['sequenceLocked'], mode != 'grasp-stop')
+                self.assertEqual(status['sequenceLocked'], reason != 'planned_stop')
                 self.assertEqual([e['motor'] for e in log['entries'][-5:]], [1,2,3,4,5])
                 self.assertTrue(all(e['pwm'] == 0 for e in log['entries'][-5:]))
+
+    def test_v2_grasp_ramp_only_on_reserved_close_and_no_catchup(self):
+        for mode in ('grasp-ramp-cycle', 'grasp-ramp-delay'):
+            rows = self.v2_case(mode)
+            self.assertEqual(len(rows), 7 if mode == 'grasp-ramp-cycle' else 1)
+            for i, (status, record, log) in enumerate(rows):
+                self.assertEqual((status['graspClose'], status['graspRamp']), ('c105e001', 'c105e002'))
+                self.assertFalse(status['sequenceLocked'])
+                self.assertEqual(record['commandId'].startswith('seq-v2-c105e002'), i == 0)
+                entries = [e for e in log['entries'] if e['actionOrdinal'] == i+1]
+                times = [(e['atMs']-record['startedAtMs']) % 2**32 for e in entries if e['pwm']]
+                gaps = [b-a for a, b in zip(times, times[1:])]
+                self.assertTrue(gaps)
+                expected = [35 if i == 0 else 50] * len(gaps)
+                if mode == 'grasp-ramp-delay':
+                    expected[2] += 24
+                self.assertEqual(gaps, expected)
+                if i:
+                    continue
+                self.assertEqual((record['requestedPwm'], record['durationMs']), (-153, 1500))
+                self.assertEqual([e['pwm'] for e in entries], [-10*k for k in range(1,16)]+[-153]+[0]*6)
+                self.assertEqual((entries[-6]['atMs']-record['startedAtMs']) % 2**32, 1397)
+                self.assertEqual([e['motor'] for e in entries[-6:]], [1,1,2,3,4,5])
 
     def test_v2_partial_open_timer_completion_does_not_unlock_close(self):
         status, record, log = self.v2_case('grasp-partial-open')[-1]
