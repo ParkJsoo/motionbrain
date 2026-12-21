@@ -574,7 +574,10 @@ class VisualSequenceTest(unittest.TestCase):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario.startswith('wrist_review') and not self.rows:
             target = ctx['startFeatures']
+            if self.scenario == 'wrist_review_outside':
+                target = dict(target, nx=-5.66)
             self.publish(target, ctx, cid, ack)
+            self.assertEqual(motion_feedback(request, ack), 'continue')
             self.clock.sleep(.25)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)

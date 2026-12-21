@@ -289,6 +289,34 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(policy.decide(dict(clear,distalDepth=None))['action'], 'hold')
         self.assertEqual(policy.decide(dict(clear,nx=-3))['action'], 'wrist/down')
 
+    def test_wrist_return_to_center_ignores_only_stable_jitter(self):
+        from learning.joint_timing import WRIST_PROFILE
+        profiles = {k:v for k,v in self.plan['profiles'].items() if not k.startswith('elbow/')}
+        policy = load_policy(dict(self.plan, jointTiming=WRIST_PROFILE, profiles=profiles))
+        policy.center_band = 5.71
+        policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
+        start = dict(scene(sx=28.5, sy=10, nx=-5.817, ny=30.61, gap=133.62),
+                     objectHeight=66, distalDepth=[34]*3)
+        for sign in (-1, 1):
+            active = dict(label='wrist/up', startFeatures=dict(start, nx=sign*5.817))
+            def vote(x, **change):
+                return policy.decide(dict(start, nx=sign*x, **change), active_action=active)
+            for x in (5.71, 5.659, 3.817):
+                self.assertEqual(vote(x)['motionDecision'], 'continue')
+            aligned = vote(3.8)
+            self.assertEqual((aligned['motionDecision'], aligned['reason']), ('planned_stop', 'visual_alignment'))
+            for change in (dict(sx=25), dict(sy=7), dict(ny=27), dict(distalDepth=[31]*3),
+                           dict(sideBox=[757,640,60,180]), dict(gap=130),
+                           dict(objectWidth=57, leftMargin=19, rightMargin=19),
+                           dict(nearTop=5), dict(objectHeight=62), dict(rightMargin=22)):
+                moved = vote(5.659, **change)
+                self.assertEqual((moved['motionDecision'], moved['reason']), ('planned_stop', 'visual_brake'))
+            for change in (dict(ny=34), dict(sx=32), dict(sy=13), dict(distalDepth=None),
+                           dict(leftMargin=11), dict(sideBox=[763,640,60,180])):
+                self.assertNotIn('motionDecision', vote(5.659, **change))
+            active['startFeatures']['nx'] = sign*5.57
+            self.assertEqual(vote(5.93)['reason'], 'visual_motion_context_changed')
+
     def test_center_exit_requires_two_view_withdrawal_and_only_brakes(self):
         policy = load_policy(dict(self.plan, jointTiming=SIDE_PROFILE))
         policy.responses['elbow/up'].update(delta=[-4,-17,-1.84,-3.72,.15], progressChannels=[1,3])

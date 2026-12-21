@@ -50,7 +50,11 @@ def _withdrawal_brake(start, f, band, label):
 
 
 def stable_pair(first, second, *, check_depth=False, check_side=False):
-    a, b = first.get('features'), second.get('features')
+    return _stable_features(first.get('features'), second.get('features'),
+                            check_depth=check_depth, check_side=check_side)
+
+
+def _stable_features(a, b, *, check_depth, check_side):
     if check_depth and a and b and (max(a['sy'], b['sy']) >= 0
                                   or check_side and (side_window(a) or side_window(b))):
         if (not _depth_verified(a) or not _depth_verified(b)
@@ -111,6 +115,13 @@ def wrist_descent_gain(start, after):
 def _wrist_window(f):
     return (side_window(f) and min(f['leftMargin'], f['rightMargin']) >= 12
             and 110 <= f['gap'] <= 145 and abs(f['nx']) <= 8 and f['ny'] < 44)
+
+
+def _wrist_alignment_jitter(start, now):
+    # 중심이 그대로여도 물체가 커지면서 양쪽 턱 여유가 동시에 줄 수 있다.
+    geometry = ('leftMargin', 'rightMargin', 'objectWidth', 'objectHeight', 'nearTop')
+    return (_stable_features(start, now, check_depth=True, check_side=True)
+            and all(abs(now[k] - start[k]) <= JITTER for k in geometry))
 
 
 def _descent_room(f, goals, *, reentry_slope=None):
@@ -375,8 +386,15 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             if movement[0] > JITTER or _jaw(f)[0]-_jaw(start)[0] > JITTER:
                 return self.result('hold', 'visual_motion_reversed', f)
             reason = 'visual_brake' if progressed or side_progress(start, f) else None
-            if retreat and (self._sweep_clear(f) or abs(f['nx']) <= self.center_band):
-                reason = 'visual_alignment'
+            if retreat and self._sweep_clear(f):
+                reason = 'visual_brake'
+            elif retreat and abs(f['nx']) <= self.center_band:
+                # M2 이격 중 경계 안으로 돌아온 한 쌍을 시작 장면과 비교한다.
+                # 다른 움직임은 정지 근거로 남기고, 정렬 확정은 OFF 뒤에 한다.
+                if abs(start['nx']) - abs(f['nx']) > JITTER:
+                    reason = 'visual_alignment'
+                elif not _wrist_alignment_jitter(start, f):
+                    reason = 'visual_brake'
         elif (timing and timing.get('nearReviewMs') and
               (not _descent_room(f, self.goals, reentry_slope=slope) or
                (start['sy'] >= -start['height']/2 and progressed and movement[3] >= 1))):
