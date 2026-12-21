@@ -7,10 +7,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from learning.dual_view_capture import load_policy, response_vote
-from learning.joint_timing import BRAKE_PROFILE, PROFILE, pulse_timing
+from learning.dual_view_capture import effective_vote, load_policy, response_vote
+from learning.dual_view_policy import VisualControl, _VisualStep
+from learning.joint_timing import BRAKE_PROFILE, NEAR_PROFILE, PROFILE, pulse_timing
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
+from tests.test_dual_view_policy import pair
 from tests.test_relative_response_policy import artifact
 from tests.test_sequence_approach import scene
 from tests.test_v2_execution import PLAN
@@ -23,6 +25,7 @@ class TimingTest(unittest.TestCase):
                       'elbow/down': 1100, 'base/left': 1500, 'base/right': 1500}
         profiles = {k: profile(k, 204 if k == 'base/right' else 178, ms) for k, ms in self.times.items()}
         model = artifact()
+        model['responses']['elbow/down'].update(delta=[8,31,2.84,8.11,-.17], progressChannels=[1,3])
         for label in profiles:
             model['responses'][label].update(profile(label, 105, 950))
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))/'model.json'
@@ -124,6 +127,99 @@ class TimingTest(unittest.TestCase):
         for other in ('shoulder/down', 'gripper/close'):
             with self.assertRaisesRegex(ValueError, 'unsupported_joint_timing'):
                 pulse_timing(other)
+
+    def test_near_descent_limits_and_first_confirmed_motion(self):
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE)
+        policy = load_policy(plan)
+        menu = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(policy.timings, menu.timings)
+        self.assertTrue(menu.timings['base/left']['visualBrake'])
+        start = scene(sy=-70, nx=-4, ny=13.7)
+        for label, ms in [('elbow/down', 590), ('wrist/down', 510)]:
+            self.assertEqual(menu.timings[label]['nearReviewMs'], ms)
+            bad = deepcopy(plan)
+            bad['profiles'][label]['command']['pwm'] += 2
+            with self.assertRaisesRegex(ValueError, 'joint_timing_descent'):
+                load_policy(bad)
+            ctx = dict(label=label, startFeatures=start)
+            first = dict(start, sy=-65, ny=15.1)
+            stop = policy.decide(first, active_action=ctx)
+            self.assertEqual((stop['reason'], stop['motionDecision']), ('visual_brake', 'planned_stop'))
+            for change in (dict(ny=14.), dict(sy=-69.), dict(sy=-66, sideBox=[760,636,60,180])):
+                self.assertEqual(policy.decide(dict(first, **change), active_action=ctx)['action'], label)
+            self.assertEqual(policy.decide(dict(first, sy=-74), active_action=ctx)['reason'],
+                             'visual_motion_reversed')
+            self.assertEqual(load_policy(self.plan).decide(first, active_action=ctx)['action'], label)
+
+    def test_near_descent_needs_room_and_full_optical_goal(self):
+        policy = load_policy(dict(self.plan, jointTiming=NEAR_PROFILE))
+        f = dict(scene(sx=30, sy=10, nx=-2.6, ny=34.5, gap=133), objectHeight=69,
+                 distalDepth=[36]*3, leftMargin=33, rightMargin=39)
+        active = dict(label='elbow/down', startFeatures=f)
+        self.assertEqual(policy.decide(f)['action'], 'hold')
+        policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        self.assertEqual(policy.decide(f)['action'], 'elbow/down')
+        self.assertEqual(policy.decide(f)['residualPx'][1], 34)
+        for depth in (None, [], [36], [42,36,36], [48]*3, [36,float('nan'),36]):
+            invalid = dict(f, distalDepth=depth)
+            self.assertEqual(policy.decide(invalid)['action'], 'hold')
+            vote = policy.decide(invalid, active_action=active)
+            self.assertEqual(vote['reason'], 'approach_depth_unverified')
+            self.assertNotIn('motionDecision', vote)
+            vote.update(pair('hold', 100.1, 1), activeCommandId='id', decidedAt=100.2)
+            effective_vote(vote, {}, .69, .69, stops={}, sequence_v2=True)
+            self.assertEqual(vote['unsafeMotionCommandId'], 'id')
+        for change in (dict(sx=36), dict(ny=45), dict(rightMargin=11)):
+            altered = dict(f, **change)
+            self.assertEqual(policy.decide(altered, eligible=['elbow/down','wrist/down'])['action'], 'hold')
+            self.assertEqual(policy.decide(altered, active_action=active)['motionDecision'], 'planned_stop')
+        almost = dict(f, sx=32, sy=36, ny=40, distalDepth=[62]*3)
+        self.assertEqual(policy.decide(almost)['action'], 'elbow/down')
+        goal = dict(almost, sy=50, distalDepth=[76]*3)
+        self.assertEqual(policy.decide(goal)['reason'], 'preclose_ready')
+        self.assertEqual(policy.decide(goal, active_action=active)['reason'], 'visual_preclose')
+        edge = dict(f, sy=0, distalDepth=[26]*3)
+        for label in ('wrist/down', 'elbow/down'):
+            ctx = dict(label=label, startFeatures=edge)
+            for depth, reason in ((None, 'approach_depth_unverified'), ([25]*3, 'visual_continue')):
+                self.assertEqual(policy.decide(dict(edge, sy=-1, distalDepth=depth),
+                                               active_action=ctx)['reason'], reason)
+
+    def test_near_depth_must_settle_even_if_tip_coordinates_match(self):
+        from types import SimpleNamespace
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE)
+        step = SimpleNamespace(catalog=live_catalog(plan, execution_profiles(plan)))
+        def vote(depth):
+            return dict(features=dict(scene(sy=36), distalDepth=depth))
+        for depth in ([66]*3, None, [45, 47, 48]):
+            self.assertFalse(_VisualStep._stable_pair(step, vote([45]*3), vote(depth)))
+        self.assertTrue(_VisualStep._stable_pair(step, vote([45]*3), vote([47]*3)))
+        step.catalog = live_catalog(self.plan, execution_profiles(self.plan))
+        self.assertTrue(_VisualStep._stable_pair(step, vote([45]*3), vote([66]*3)))
+
+    def test_near_review_never_turns_dissent_or_expiry_into_planned_stop(self):
+        label = 'elbow/down'
+        ack = 100.
+        start = pair(label, 99.95, 1)
+        for delta, changes, expected in [
+            (.58, {}, 'continue'), (.60, {}, 'planned_stop'), (.8, {}, 'cancel'),
+            (.60, dict(fault=True), 'cancel'), (.60, dict(activeCommandId='other'), 'cancel'),
+            (.60, dict(lastUnsafeHold=100.1), 'cancel'), (.60, dict(lastDissent={label:100.1}), 'cancel'),
+        ]:
+            sample = dict(pair(label, 100.1, 2), motionDecision='continue', reason='visual_continue',
+                          activeCommandId='id', activeAcknowledgedAt=ack, decidedAt=100.15)
+            effective_vote(sample, {}, .69, .69, stops={}, sequence_v2=True)
+            sample.update(changes)
+            now = ack
+            control = VisualControl(lambda: sample, .69, .69, clock=lambda: now)
+            trace = []
+            check = control.feedback(label, 99., trace, admitted_pair=start, sequence_v2=True, near_review_ms=590)
+            now += delta
+            self.assertEqual(check(dict(commandId='id'), ack), expected)
+            if expected == 'planned_stop':
+                self.assertEqual(trace[-1]['reason'], 'near_descent_review')
+                sample = start
+                self.assertEqual(check(dict(commandId='id'), ack), 'cancel')
 
     def test_late_or_early_progress_never_masks_reversal_or_alignment(self):
         policy = load_policy(self.plan)

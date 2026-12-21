@@ -342,7 +342,8 @@ class VisualControl:
             self.require_dispatch_reserve(current, now)
         return first,current
 
-    def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False):
+    def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
+                 near_review_ms=None):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -370,6 +371,9 @@ class VisualControl:
                 elif (sample.get('motionDecision') != 'continue' or sample['action'] != label
                       or sample.get('modelAction') != label or sample['lastDissent'].get(label, 0) > admitted):
                     outcome, reason = 'cancel', 'visual_dissent_latched'
+                elif near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
+                    # 영상 확인이 늦어져도 근접 하강을 명령 기한까지 계속하지 않는다.
+                    outcome, reason = 'planned_stop', 'near_descent_review'
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
@@ -384,6 +388,8 @@ class VisualControl:
                     deadline = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.age
             elif all(sample[k]['sourceEarliest'] > acknowledged for k in ('extClock', 'nearClock')):
                 outcome, reason = 'cancel', 'unusable_pair'
+            elif sequence_v2 and near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
+                outcome, reason = 'cancel', 'near_descent_observation_missing'
             if trace is not None:
                 holds = {}
                 if sample and 'lastUnsafeHold' in sample:
@@ -541,6 +547,11 @@ class _VisualStep:
                 return 'visual_progress_unverified'
         return None
 
+    def _stable_pair(self, first, second):
+        from learning.sequence_approach import stable_pair
+        timing = getattr(self.catalog, 'timings', {}).get('elbow/down', {})
+        return stable_pair(first, second, check_depth='nearReviewMs' in timing)
+
     def _shoulder_after(self, angle):
         if self.sequence_v2 and self.previous and self.previous['label'] == 'shoulder/down':
             # 0.4° settle tolerance, one AS5600 step and displayed rounding.
@@ -570,9 +581,8 @@ class _VisualStep:
                     and (self.on_off_pose is None or sample.get('candidateVerifiedOffAt') == boundary)):
                 label = sample['action']
                 if self.sequence_v2:
-                    from learning.sequence_approach import stable_pair
                     pairs = control.admission(sample, boundary)
-                    if not pairs or not stable_pair(*pairs):
+                    if not pairs or not self._stable_pair(*pairs):
                         self.sleep(.02)
                         continue
                     error = self._v2_progress_error(pairs)
@@ -667,8 +677,7 @@ class _VisualStep:
                 pair.get('closeCommandId') != self.close_id for pair in checked):
             raise ValueError('terminal_pick_context_changed')
         if self.sequence_v2:
-            from learning.sequence_approach import stable_pair
-            if not stable_pair(*checked) or not all(stable_pair(self.selected_scene, p) for p in checked):
+            if not self._stable_pair(*checked) or not all(self._stable_pair(self.selected_scene, p) for p in checked):
                 raise ValueError('scene_unstable_before_dispatch')
             error = self._v2_progress_error(checked)
             if error:
@@ -739,9 +748,13 @@ class _VisualStep:
             self._refresh(request)
         if self.gripper_gate is not None:
             self.timing['gripperPauseConfirmedAt'] = self.control.clock()
+        options = {'sequence_v2': True} if self.sequence_v2 else {}
+        if self.sequence_v2:
+            timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
+            if timing.get('nearReviewMs') and self.admission[1]['features']['sy'] >= -35:
+                options['near_review_ms'] = timing['nearReviewMs']
         self.feedback = self.control.feedback(
-            self.label, self.boundary, self.trace, admitted_pair=self.admission[1],
-            **({'sequence_v2': True} if self.sequence_v2 else {}))
+            self.label, self.boundary, self.trace, admitted_pair=self.admission[1], **options)
 
     def during(self, request, ack):
         if self.on_active is not None and not self.published:

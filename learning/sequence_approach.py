@@ -28,8 +28,12 @@ def _jaw(f):
     return np.array([x+w/2+f['sx'], y+f['sy']])
 
 
-def stable_pair(first, second):
+def stable_pair(first, second, *, check_depth=False):
     a, b = first.get('features'), second.get('features')
+    if check_depth and a and b and max(a['sy'], b['sy']) >= 0:
+        if (not _depth_verified(a) or not _depth_verified(b)
+                or max(abs(x-y) for x, y in zip(a['distalDepth'], b['distalDepth'])) > JITTER):
+            return False
     return bool(a and b and _same_scene(a, b)
                 and np.max(np.abs(feature_vector(a)-feature_vector(b))) <= JITTER
                 and np.max(np.abs(_object(a)-_object(b))) <= JITTER
@@ -55,6 +59,29 @@ def _brake_cue(start, now, label):
     left = sign * (now['leftMargin'] - start['leftMargin'])
     right = sign * (start['rightMargin'] - now['rightMargin'])
     return shift > JITTER or (shift >= .5 and min(left, right) >= 0 and left + right >= 1)
+
+
+def _depth_verified(f):
+    """세 밝기 기준의 측정이 일치하고 같은 턱끝을 가리키는지 확인한다."""
+    depth = f.get('distalDepth')
+    return (depth is not None and len(depth) == 3 and np.isfinite(depth).all()
+            and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= 35 and max(depth)-min(depth) <= 4)
+
+
+def _descent_room(f, goals):
+    """턱끝이 기둥 윗변을 지난 뒤에는 관측된 광학 창에 하강 여유가 있어야 한다."""
+    if f['sy'] < 0:
+        return True
+    depth = f['distalDepth']
+    margin = min(f['leftMargin'], f['rightMargin'])
+    profiles = {g['profile'] for g in goals}
+    shallow = ('observed_shallow' in profiles and abs(f['sx']) <= f['width']/2-2
+               and 38 <= f['objectHeight'] <= 50 and f['height']-max(depth)-4 >= 100
+               and 38 <= f['objectWidth'] <= 52 and margin >= 20 and f['gap'] <= 135
+               and f['sy'] < 42 and max(depth) < 61)
+    deep = ('observed_deep' in profiles and -6 <= f['sx'] < 35 and margin >= 12 and f['gap'] <= 145
+            and f['sy'] < 82 and max(depth) < 97)
+    return (shallow or deep) and f['gap'] >= 110 and f['ny'] < 44 and f['height'] > max(depth)+4
 
 
 def corrective_pair(prior, pairs, band):
@@ -118,6 +145,14 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         windows = dict(observed_shallow=([-half, 20, -8, 14, 110], [half, 42, 8, 44, 135]),
                        observed_deep=([-6, 22, -8, 8, 110], [35, 82, 8, 44, 145]))
         point = feature_vector(f)
+        # 가까워져 얕은 창의 물체 높이를 넘으면 깊은 창의 말단 깊이도 비교한다.
+        # sy만 창 안에 들어가도 말단이 부족할 수 있다. 성공은 _matched에서만 판정한다.
+        if (self.timings.get('elbow/down', {}).get('nearReviewMs') and f['sy'] >= 0
+                and f['objectHeight'] > 50 and f.get('distalDepth')
+                and any(g['profile'] == 'observed_deep' for g in self.goals)):
+            diff = np.clip(point, *windows['observed_deep'])-point
+            diff[1] = max(diff[1], 70-f['distalDepth'][1])
+            return diff
         return min((np.clip(point, *windows[g['profile']])-point for g in self.goals), key=np.linalg.norm)
 
     def _matched(self, f, q):
@@ -145,6 +180,12 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                     return self.result('hold', 'visual_motion_context_changed', f)
         if min(f['leftMargin'], f['rightMargin']) < 3 or f['sy'] >= f['height']*.45:
             return self.result('hold', 'approach_clearance_unverified', f)
+        depth_required = f['sy'] >= 0
+        if active_action and self.timings.get(active_action['label'], {}).get('nearReviewMs'):
+            depth_required |= active_action['startFeatures']['sy'] >= 0
+        if (self.timings.get('elbow/down', {}).get('nearReviewMs') and depth_required
+                and not _depth_verified(f)):
+            return self.result('hold', 'approach_depth_unverified', f)
         matched = None if returning else self._matched(f, q)
         if active_action is not None:
             return self._during(f, active_action, matched)
@@ -164,6 +205,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             menu = ('base/left',)
         for label in menu:
             if eligible is not None and label not in eligible:
+                continue
+            if self.timings.get(label, {}).get('nearReviewMs') and not _descent_room(f, self.goals):
                 continue
             direction = self._direction(label)
             if direction is not None:
@@ -202,6 +245,11 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             evidence.update(observedAfterAckMs=elapsed, onsetPhase=phase)
         if matched:
             reason = 'visual_preclose'
+        elif (timing and timing.get('nearReviewMs') and
+              (not _descent_room(f, self.goals) or
+               (start['sy'] >= -start['height']/2 and progressed and movement[3] >= 1))):
+            # 정지 후 처음부터 재관측한다. 턱끝·기둥 상대 높이와 집게 영상 변화가 함께 보여야 한다.
+            reason = 'visual_brake'
         elif retreat:
             reason = 'visual_alignment' if self._sweep_clear(f) or abs(f['nx']) <= self.center_band else None
         elif lateral:
@@ -220,7 +268,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             # 남은 오차의 절반을 재관측 지점으로 삼는다. 관성량이나 통전시간을 외삽하지 않는다.
             initial = float(self._residual(start) @ direction)
             left = float(remaining @ direction)
-            reason = 'visual_waypoint' if left <= initial*.5 else None
+            # 근접 광학 창이 바뀌면서 잔차만 줄어든 경우를 실제 이동으로 간주하지 않는다.
+            require_progress = timing and timing.get('nearReviewMs')
+            reason = 'visual_waypoint' if left <= initial*.5 and (not require_progress or progressed) else None
         if reason:
             return self.result('hold', reason, f, motionDecision='planned_stop', **evidence)
         return self.result(label, 'visual_continue', f, motionDecision='continue', **evidence)
