@@ -440,16 +440,21 @@ class VisualSequenceTest(unittest.TestCase):
             self.menu.brake_band = self.policy.center_band
             self.policy.timings = {label: dict(visualBrake=True, onsetAllowanceMs=1050)
                                    for label in ('base/right', 'base/left')}
-        if scenario.startswith('side_'):
-            from learning.joint_timing import SIDE_PROFILE, check_joint_timing, pulse_timing
+        if scenario.startswith(('side_', 'wrist_')):
+            from learning.joint_timing import SIDE_PROFILE, WRIST_PROFILE, check_joint_timing, pulse_timing
             from tests.test_autonomous_output import profile
             labels = ('base/right', 'base/left', 'wrist/down', 'elbow/up', 'elbow/down')
+            timing = SIDE_PROFILE
+            if scenario.startswith('wrist_'):
+                timing = WRIST_PROFILE
+                labels = ('base/right', 'base/left', 'wrist/down', 'wrist/up')
+                self.policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
             choices = {k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
                        for k in labels}
             self.menu = Catalog(choices)
             self.menu.sequence_v2 = True
             self.menu.timings = self.policy.timings = check_joint_timing(
-                dict(jointTiming=SIDE_PROFILE, responsePolicy={}, controllerProfile='dual_view_sequence_v2'), choices)
+                dict(jointTiming=timing, responsePolicy={}, controllerProfile='dual_view_sequence_v2'), choices)
             self.menu.brake_band = self.policy.center_band
             self.policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
             for k, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
@@ -503,6 +508,20 @@ class VisualSequenceTest(unittest.TestCase):
                 state = self.deep(46,23,38)
             if self.scenario == 'side_jitter' and self.rows:
                 state = dict(self.deep(44,23,38), sideBox=[763,640,60,180])
+        if self.scenario.startswith('wrist_'):
+            state = [self.deep(39,22,38), self.deep(21,-4,27), self.deep(31,45,42)][len(self.rows)]
+            if self.rows and self.scenario == 'wrist_no_gain':
+                state = self.deep(34,-4,27)
+            if self.rows and self.scenario == 'wrist_near_still':
+                state = self.deep(21,-4,38)
+            if self.rows and self.scenario == 'wrist_stall':
+                state = self.deep(39,22,38)
+            if len(self.rows) == 2 and self.scenario == 'wrist_cycle':
+                state = self.deep(39,22,38)
+            if len(self.rows) == 2 and self.scenario == 'wrist_depth_still':
+                state = dict(self.deep(21,4,31), distalDepth=[23]*3)
+            if len(self.rows) == 2 and self.scenario == 'wrist_near_reverse':
+                state = self.deep(21,4,23)
         if self.scenario.startswith('overshoot'):
             # 첫 명령 이후 절대 오차가 커진 중심 통과. 세 번째 구동 전까지 실제 선택 경로를 쓴다.
             x = [13., -29., 0., 0.][len(self.rows)]
@@ -547,6 +566,8 @@ class VisualSequenceTest(unittest.TestCase):
             target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
         if self.scenario.startswith('side_') and not self.scenario.startswith('side_drift'):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
+        if self.scenario.startswith('wrist_'):
+            target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)
         self.publish(target, ctx, cid, ack)
@@ -573,6 +594,19 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_wrist_reentry_requires_real_gain_and_never_cycles(self):
+        self.assertEqual(self.run_sequence('wrist_gain'), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up', 'wrist/down'])
+        for scenario, reason, count in [('wrist_no_gain','wrist_clearance_unverified',1),
+                                         ('wrist_near_still','wrist_clearance_unverified',1),
+                                         ('wrist_stall','visual_progress_unverified',1),
+                                         ('wrist_depth_still','wrist_descent_unverified',2),
+                                         ('wrist_near_reverse','wrist_descent_unverified',2),
+                                         ('wrist_cycle','wrist_reentry_reversed',2)]:
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.run_sequence(scenario), reason)
+                self.assertEqual(len(self.rows), count)
 
     def test_center_exit_then_clear_and_realign_before_wrist_reentry(self):
         self.assertEqual(self.run_sequence('side_drift'), 'preclose_ready')

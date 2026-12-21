@@ -374,7 +374,7 @@ class VisualControl:
                 elif near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
                     # 새 영상이 유효할 때만 근접 구간에서 조기 정지한다.
                     outcome = 'planned_stop'
-                    reason = 'side_clearance_review' if label == 'elbow/up' else 'near_descent_review'
+                    reason = 'side_clearance_review' if label in ('elbow/up', 'wrist/up') else 'near_descent_review'
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
@@ -391,7 +391,7 @@ class VisualControl:
                 outcome, reason = 'cancel', 'unusable_pair'
             elif sequence_v2 and near_review_ms is not None and now >= acknowledged + near_review_ms/1000:
                 outcome = 'cancel'
-                reason = ('clearance_observation_missing' if label == 'elbow/up'
+                reason = ('clearance_observation_missing' if label in ('elbow/up', 'wrist/up')
                           else 'near_descent_observation_missing')
             if trace is not None:
                 holds = {}
@@ -537,6 +537,8 @@ class _VisualStep:
         if prior:
             if pairs[1]['unsafeMotionCommandId'] == prior['commandId']:
                 return 'unsafe_motion_before_off'
+            if prior.get('wristDescending') and pairs[1]['action'] == 'wrist/up':
+                return 'wrist_reentry_reversed'
             band = getattr(self.catalog, 'brake_band', None)
             if band is not None and pairs[1]['action'] in LATERAL:
                 last = prior['lastLateral']
@@ -548,19 +550,28 @@ class _VisualStep:
                         return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
+            if prior.get('wristDescending') and prior['label'] == 'wrist/down':
+                from learning.sequence_approach import wrist_descent_gain
+                if not all(wrist_descent_gain(prior['start'], p['features']) for p in pairs):
+                    return 'wrist_descent_unverified'
             if prior.get('sideClearance'):
                 from learning.sequence_approach import side_progress
                 if not all(side_progress(prior['start'], p['features']) for p in pairs):
                     return 'side_clearance_unverified'
+                if prior['label'] == 'wrist/up':
+                    from learning.sequence_approach import wrist_clearance_gain
+                    if not all(wrist_clearance_gain(prior['start'], p['features'], prior['wristSlope'])
+                               for p in pairs):
+                        return 'wrist_clearance_unverified'
         return None
 
     def _stable_pair(self, first, second):
         from learning.sequence_approach import stable_pair
         timings = getattr(self.catalog, 'timings', {})
-        side = 'clearanceReviewMs' in timings.get('elbow/up', {})
+        side = any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up'))
         if side and first.get('reason') != second.get('reason'):
             return False
-        return stable_pair(first, second, check_depth='nearReviewMs' in timings.get('elbow/down', {}),
+        return stable_pair(first, second, check_depth='nearReviewMs' in timings.get('wrist/down', {}),
                            check_side=side)
 
     def _shoulder_after(self, angle):
@@ -841,6 +852,10 @@ def _verify_transition(step, result, previous, closing, intentional):
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
                 if step.admission[1].get('reason') == 'clear_before_descent':
                     previous['sideClearance'] = True
+                    if step.label == 'wrist/up':
+                        previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
+                if 'clearanceReviewMs' in getattr(step.catalog, 'timings', {}).get('wrist/up', {}):
+                    previous['wristDescending'] = step.label == 'wrist/down' or bool(prior and prior['wristDescending'])
                 if getattr(step.catalog, 'brake_band', None) is not None:
                     from learning.sequence_approach import LATERAL
                     # 선택·전송 직전 검사는 여러 번 실행된다. 확인된 출력 전이에서만 갱신한다.

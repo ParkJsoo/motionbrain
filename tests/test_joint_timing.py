@@ -248,6 +248,47 @@ class TimingTest(unittest.TestCase):
         policy.responses['wrist/down']['delta'][0] = 120
         self.assertEqual(policy.decide(start)['reason'], 'side_direction_unverified')
 
+    def test_wrist_clearance_requires_both_views_and_excludes_elbow(self):
+        from learning.joint_timing import WRIST_PROFILE
+        profiles = {k:v for k,v in self.plan['profiles'].items() if not k.startswith('elbow/')}
+        plan = dict(self.plan, jointTiming=WRIST_PROFILE, profiles=profiles)
+        policy = load_policy(plan)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(catalog.timings, policy.timings)
+        self.assertEqual(catalog.timings['wrist/up']['clearanceReviewMs'], 680)
+        self.assertEqual(catalog.timings['wrist/down']['nearReviewMs'], 510)
+        self.assertEqual(set(catalog.profiles), {'wrist/up','wrist/down','base/left','base/right'})
+        with self.assertRaisesRegex(ValueError, 'wrist_profile'):
+            load_policy(dict(self.plan, jointTiming=WRIST_PROFILE))
+        changed = deepcopy(plan)
+        changed['profiles']['wrist/up']['command']['pwm'] = 204
+        with self.assertRaisesRegex(ValueError, 'wrist_profile'):
+            load_policy(changed)
+        policy.center_band = 5.71
+        policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        start = dict(scene(sx=39,sy=22,nx=-5.5,ny=38,gap=133), objectHeight=75, distalDepth=[49]*3)
+        self.assertEqual(policy.decide(start)['reason'], 'side_direction_unverified')
+        policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
+        policy.responses['wrist/down']['delta'] = [6,30,-.03,12.48,-.08]
+        self.assertAlmostEqual(policy.decide(start)['sideRoomPx'], -8.2)
+        self.assertEqual(policy.decide(start)['action'], 'wrist/up')
+        self.assertEqual(policy.decide(dict(start,nx=-6))['action'], 'wrist/up')
+        self.assertEqual(policy.decide(start, eligible=['wrist/down','base/left'])['action'], 'hold')
+        active = dict(label='wrist/up', startFeatures=start)
+        self.assertEqual(policy.decide(start,active_action=active)['motionDecision'], 'continue')
+        raised = dict(start,sx=35,sy=15,ny=34,distalDepth=[42]*3)
+        self.assertEqual(policy.decide(raised,active_action=active)['motionDecision'], 'planned_stop')
+        for change in (dict(leftMargin=10),dict(distalDepth=None),dict(gap=149),dict(objectHeight=48)):
+            self.assertEqual(policy.decide(dict(start,**change))['action'], 'hold')
+            self.assertNotIn('motionDecision', policy.decide(dict(raised,**change),active_action=active))
+        for change in (dict(ny=42),dict(sx=43),dict(sy=26,distalDepth=[53]*3)):
+            self.assertEqual(policy.decide(dict(raised,**change),active_action=active)['reason'],
+                             'visual_motion_reversed')
+        clear = dict(start, sx=8, sy=-38, nx=-7, ny=12, distalDepth=[-11]*3)
+        self.assertEqual(policy.decide(clear)['action'], 'base/left')
+        self.assertEqual(policy.decide(dict(clear,distalDepth=None))['action'], 'hold')
+        self.assertEqual(policy.decide(dict(clear,nx=-3))['action'], 'wrist/down')
+
     def test_center_exit_requires_two_view_withdrawal_and_only_brakes(self):
         policy = load_policy(dict(self.plan, jointTiming=SIDE_PROFILE))
         policy.responses['elbow/up'].update(delta=[-4,-17,-1.84,-3.72,.15], progressChannels=[1,3])

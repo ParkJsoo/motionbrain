@@ -6,7 +6,8 @@ PROFILE = 'approach_onset_v1'
 BRAKE_PROFILE = 'approach_m5_brake_v2'
 NEAR_PROFILE = 'approach_near_brake_v3'
 SIDE_PROFILE = 'approach_side_clearance_v4'
-BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE)
+WRIST_PROFILE = 'approach_wrist_clearance_v5'
+BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -52,6 +53,13 @@ def check_joint_timing(plan, profiles):
         if 'elbow/up' not in profiles or profiles['elbow/up']['command']['pwm'] != -178:
             raise ValueError('joint_timing_clearance_profile_mismatch')
         timings['elbow/up']['clearanceReviewMs'] = ONSET_MS['elbow/up']
+    if plan['jointTiming'] == WRIST_PROFILE:
+        if (set(profiles) != {'base/left', 'base/right', 'wrist/up', 'wrist/down'}
+                or profiles['wrist/up']['command']['pwm'] != 178
+                or profiles['wrist/down']['command']['pwm'] != -178):
+            raise ValueError('joint_timing_wrist_profile_mismatch')
+        timings['wrist/up']['clearanceReviewMs'] = ONSET_MS['wrist/up']
+        timings['wrist/down']['nearReviewMs'] = ONSET_MS['wrist/down']
     for label, timing in timings.items():
         command = profiles[label]['command']
         if command['kind'] != 'pulse' or command['durationMs'] != timing['durationMs']:
