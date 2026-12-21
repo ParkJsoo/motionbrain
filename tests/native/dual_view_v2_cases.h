@@ -180,7 +180,7 @@ static int sequenceV2(const char* mode) {
       if (!std::strncmp(mode, "base-", 5)) {
         r.motor = 5;
         r.pwm = is("base-left") ? 204 : -204;
-        r.durationMs = 1420;
+        r.durationMs = is("base-extended") ? 1500 : 1420;
       }
     }
     const auto begin = nowMs;

@@ -55,6 +55,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         if self.approach_evaluation != 'close_coordinates' or self.open_start_approach:
             raise ValueError('sequence_v2_requires_registered_close_coordinates')
         self.labels = list(DIRECTIONS)
+        self.timings = {}
 
     def observe(self, side, near):
         rgb = np.asarray(side.convert('RGB'))
@@ -145,12 +146,24 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'visual_motion_reversed', f)
         remaining = self._residual(f)
         evidence = dict(measuredDeltaPx=movement.tolist(), residualPx=remaining.tolist())
+        timing = self.timings.get(label)
+        progressed = observed_progress(start, f, label) if timing else False
+        if timing and 'observedAfterAckMs' in active:
+            elapsed = active['observedAfterAckMs']
+            phase = ('progress' if progressed else
+                     'starting' if elapsed < timing['onsetAllowanceMs'] else 'no_progress_yet')
+            evidence.update(observedAfterAckMs=elapsed, onsetPhase=phase)
         if matched:
             reason = 'visual_preclose'
         elif retreat:
             reason = 'visual_alignment' if self._sweep_clear(f) or abs(f['nx']) <= self.center_band else None
         elif lateral:
             reason = 'visual_alignment' if abs(f['nx']) <= self.center_band or f['nx']*start['nx'] <= 0 else None
+            # 긴 M5 펄스에서도 기동을 기다리며 정지 시점을 놓치지 않는다.
+            # 정렬 띠까지 남은 거리가 절반 이하라면 OFF 뒤 다시 판단한다.
+            if (reason is None and progressed and
+                    abs(f['nx']) - self.center_band <= .5 * (abs(start['nx']) - self.center_band)):
+                reason = 'visual_waypoint'
         elif abs(f['nx']) > self.center_band:
             reason = 'visual_alignment'
         else:

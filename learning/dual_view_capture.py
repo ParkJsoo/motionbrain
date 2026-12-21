@@ -113,6 +113,8 @@ def policy_example(episode_file, episode, index, plan):
 
 
 def load_policy(plan):
+    from learning.joint_timing import check_joint_timing
+    timings = check_joint_timing(plan, plan.get('profiles'))
     if 'forearmApproachObserver' in plan:
         if any(k in plan for k in ('responsePolicy', 'developmentPick', 'phaseObserver', 'wristHeightProposal', 'examples')):
             raise ValueError('forearm_observer_requires_standalone_plan')
@@ -148,6 +150,7 @@ def load_policy(plan):
             Catalog(plan['profiles'])
             Catalog({label: policy.responses[label] for label in plan['profiles']})
             policy.labels = sorted(plan['profiles'])
+            policy.timings = timings
             return policy
         for label, profile in plan['profiles'].items():
             if label not in policy.responses or profile['command'] != policy.responses[label]['command']:
@@ -373,9 +376,12 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
         # A supervised action is only a timing boundary. Keep the OFF observer
         # and its candidates unchanged so its dissent still stops the trial.
         kwargs = {'eligible': candidates['labels']} if candidates is not None and (active is None or supervised) else {}
+        action = active['action'] if active_ready and not measure and not supervised else None
+        if action and getattr(policy, 'timings', None):
+            # 가장 이른 영상 원시각과 ACK 수신 시각의 차이. 제어기 통전 시간과 구분한다.
+            action = dict(action, observedAfterAckMs=int((earliest-active['after'])*1000))
         vote = policy.predict(side, near, close_receipt=close['receipt'] if close_ready else None,
-                              active_action=active['action'] if active_ready and not measure and not supervised else None,
-                              **kwargs)
+                              active_action=action, **kwargs)
     if supervised and active_ready:
         vote['supervisedMotor'] = active['supervisedMotor']
     vote.update(activeCommandId=active['commandId'] if active_ready else None,

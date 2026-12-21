@@ -1,0 +1,40 @@
+"""기존 V2 접근 펄스의 시간 계획. 관측이 없을 때 구동을 계속할 권한을 주지 않는다."""
+from learning.action_execution import PULSE_CUTOFF_LEAD_MS, SEQUENCE_V2, STOP_RESERVE_MS
+from learning.attended_collection_profile import ordinary_output_limits
+
+PROFILE = 'approach_onset_v1'
+
+# M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
+# 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
+# 드러난 약 1초를 기준으로 잡았다. 오른쪽은 영상이 끊겨 같은 축의 임시값이다.
+# 기계적 기동 시각이나 최소 통전 시간이 아니다.
+ONSET_MS = {'wrist/up': 680, 'wrist/down': 510, 'elbow/up': 440, 'elbow/down': 590,
+            'base/left': 1050, 'base/right': 1050}
+
+
+def pulse_timing(label):
+    """기동 여유와 약 200ms 간격 두 관측의 여유를 더해 명령 상한을 정한다."""
+    if label not in ONSET_MS:
+        raise ValueError('unsupported_joint_timing')
+    onset = ONSET_MS[label]
+    reserve = STOP_RESERVE_MS + PULSE_CUTOFF_LEAD_MS
+    limits = ordinary_output_limits()
+    rounded = ((onset + 400 + reserve + 49) // 50) * 50
+    duration = min(limits['maximumDurationMs'], max(limits['minimumDurationMs'], rounded))
+    return dict(onsetAllowanceMs=onset, durationMs=duration, cutoffMs=duration-reserve,
+                borrowedDirection=label == 'base/right')
+
+
+def check_joint_timing(plan, profiles):
+    """기존 계획의 시간을 조용히 바꾸지 않는다. 선택한 버전과 명시된 명령을 대조한다."""
+    if 'jointTiming' not in plan:
+        return {}
+    if (plan['jointTiming'] != PROFILE or plan.get('controllerProfile') != SEQUENCE_V2
+            or 'responsePolicy' not in plan or not profiles):
+        raise ValueError('invalid_joint_timing_profile')
+    timings = {label: pulse_timing(label) for label in profiles}
+    for label, timing in timings.items():
+        command = profiles[label]['command']
+        if command['kind'] != 'pulse' or command['durationMs'] != timing['durationMs']:
+            raise ValueError('joint_timing_command_mismatch')
+    return timings

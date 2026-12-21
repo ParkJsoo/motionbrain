@@ -99,6 +99,18 @@ V2 pulses start automatic cutoff 103 ms before the command deadline. The timesta
 
 V2 schedules M5 ramp updates at 25 ms intervals. Other axes retain 50 ms intervals. Each update changes PWM by at most 10 toward the target, with no catch-up bursts. Check peak duty duration in the controller log and rotation in the images separately.
 
+Set the top-level V2 approach plan field `"jointTiming": "approach_onset_v1"` to require each explicit `durationMs` to match [`pulse_timing(label)["durationMs"]`](learning/joint_timing.py). Omitting the field preserves existing plans. Inspect allowances and cutoff times in `autonomousOutput.directions` from `--plan`.
+
+| Direction | Startup allowance (ms) | Deadline (ms) | Automatic cutoff begins (ms) |
+| --- | ---: | ---: | ---: |
+| M2 up / down | 680 / 510 | 1,200 / 1,050 | 1,097 / 947 |
+| M3 up / down | 440 / 590 | 1,000 / 1,100 | 897 / 997 |
+| M5 left / right | 1,050 / 1,050 | 1,500 / 1,500 | 1,397 / 1,397 |
+
+Allowances use the time from the first nonzero write to the first frame showing a change over 2 px. M2 and M3 use external jaw-tip positions from one prior response per direction. M5 uses relative prism position in the gripper view from one manual left movement. Missing rightward footage requires a provisional estimate from the left. Different poses, power settings and sampling intervals leave physical onset uncertain.
+
+Add 400 ms for observation and 103 ms for shutdown, round up to 50 ms and apply the existing 1,000–1,500 ms limits. The M5 cap leaves 347 ms for observation, with no guarantee of two pairs. During motion, frame timing after acknowledgment is recorded separately. Stops and cancellation remain available throughout. M5 also requests a planned stop once lateral error has decreased by over 2 px and the distance to the alignment band has at least halved. Two fresh frame pairs after OFF determine progress and alignment. M1 and M4 keep their own controls.
+
 The controller retains up to 32 IDs per boot. Duplicate IDs cannot repeat motion. Cancellation, timeout or uncertain output blocks subsequent commands. The [M3 maintenance tool](tools/maintain_m3_v2.py) checks the historical unknown and supervised trials. Appending maintenance evidence requires disconnected motor power, a fresh V2 boot with no commands, IDLE and five outputs OFF. The original outcome remains unknown. Only new V2 commands on the reviewed boot can qualify.
 
 A late cancellation request still ends the V2 session. A new session may count the pulse as complete only when the full planned duration elapsed between the acceptance receipt and the cancellation request on the same host clock, and the controller recorded normal timer completion and contiguous OFF writes for all five axes. Applied cancellations and uncertain replies remain blocked.

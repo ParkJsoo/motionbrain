@@ -26,12 +26,14 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
+from learning.joint_timing import check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
 
 def live_catalog(plan, profiles):
     catalog = LiveApproachCatalog(profiles)
+    catalog.timings = check_joint_timing(plan, profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
         raise ValueError('unsupported_controller_profile')
@@ -350,6 +352,8 @@ def main(argv=None):
     output = None
     if isinstance(catalog, LiveApproachCatalog):
         checks = catalog.review()
+        for label, timing in catalog.timings.items():
+            checks[label]['jointTiming'] = timing
         violations = {label: check['violations'] for label, check in checks.items() if check.get('violations')}
         for label, reasons in violations.items():
             blocked.setdefault(label, reasons[0])

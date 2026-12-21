@@ -85,14 +85,18 @@ class BoundedShoulderNativeTest(unittest.TestCase):
 
     def test_sequence_v2_pulse_cutoff_jitter(self):
         from learning.action_execution import selected_output_window
-        for mode, off in [('base-now', 1317), ('base-jitter', 1318), ('base-limit', 1320), ('base-late', 1321)]:
+        for mode, off in [('base-extended', 1397), ('base-now', 1317), ('base-jitter', 1318), ('base-limit', 1320), ('base-late', 1321)]:
             with self.subTest(mode=mode):
                 (status, record, log), = self.v2_case(mode)
                 rows = log['entries']
                 self.assertEqual((rows[-6]['atMs']-record['startedAtMs']) % 2**32, off)
                 self.assertEqual([e['pwm'] for e in rows[-6:]], [0]*6)
-                self.assertEqual(status['sequenceLocked'], off > 1320)
-                if off > 1320:
+                if mode == 'base-extended':
+                    self.assertEqual((record['requestedPwm'], record['durationMs']), (-204, 1500))
+                    self.assertEqual(rows[-7]['pwm'], -204)
+                late = off > record['durationMs']-100
+                self.assertEqual(status['sequenceLocked'], late)
+                if late:
                     self.assertEqual((record['state'], record['reason']), ('outcome_unknown', 'output_unconfirmed'))
                     continue
                 self.assertEqual(record['reason'], 'duration_elapsed')
