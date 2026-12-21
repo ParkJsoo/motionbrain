@@ -129,8 +129,11 @@ static int sequenceV2(const char* mode) {
   nowMs = UINT32_MAX - 300;
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
-  const bool reentry = is("m4-reentry");
-  shoulderAngleSensor.angle = reentry ? 219.19f : 220.f;
+  const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
+  const int initialRaw = is("m4-reentry-long") ? 2775 : is("m4-reentry-low") ? 2771 :
+                         is("m4-reentry-too-close") ? 2768 : 2772;
+  const auto angle = [](int raw) { return raw * (360.f / 4096.f) - 24.35f; };
+  shoulderAngleSensor.angle = stepCase ? angle(initialRaw) : is("m4-reentry") ? 219.19f : 220.f;
   shoulderAngleSensor.sampleAt = nowMs;
   shoulderAngleController.init(&systemState, &robotArm, &motorControl, &safetyMonitor, &shoulderAngleSensor);
   BoundedActions::init();
@@ -167,10 +170,13 @@ static int sequenceV2(const char* mode) {
     if (m4) {
       r.kind = Kind::Shoulder;
       r.motor = 4;
-      r.targetDegrees = reentry ? 218.5f : (i ? 220.f : 216.f);
+      r.targetDegrees = stepCase || is("m4-reentry") ? 218.5f : (i ? 220.f : 216.f);
       r.percent = 75;
       r.pwm = 0;
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
+      if (is("m4-reentry-target")) r.targetDegrees = 218.625f;
+      if (is("m4-reentry-speed")) r.percent = 76;
+      if (is("m4-reentry-duration")) r.durationMs = 1400;
       std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
     } else {
       std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-%032x", i);
@@ -195,8 +201,10 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(other).code == SubmitCode::Conflict);
     std::strcpy(other.commandId, "seq-v2-ffffffffffffffffffffffffffffffff");
     other.motor = 3; other.pwm = 178; other.kind = Kind::Pulse; other.targetDegrees = 0; other.percent = 0;
-    assert(BoundedActions::submit(other).code == SubmitCode::Busy);
-    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") || reentry;
+    assert(BoundedActions::submit(other).code == (is("m4-reentry-too-close")
+           ? SubmitCode::SafetyBlocked : SubmitCode::Busy));
+    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") ||
+                         is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !is("m4-reentry-miss"));
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
       nowMs = begin + ms;
@@ -204,18 +212,24 @@ static int sequenceV2(const char* mode) {
       const unsigned delay = is("base-late") ? 4 : is("base-limit") ? 3 : is("base-jitter") ? 1 : 0;
       if (ms >= 1317 && ms < 1317 + delay) continue;
       timer.callback(nullptr);
+      // 첫 제어 루프가 32 ms 뒤 새 AS5600 표본을 읽는 상황. 기동 전에 한 단계
+      // 내려간 경우와 이미 정지 창에 들어온 경우를 구분한다.
+      if (stepCase && ms < 32) continue;
       if (m4) {
         shoulderAngleSensor.sampleAt = nowMs;
+        if (stepCase && ms == 32)
+          shoulderAngleSensor.angle = angle(is("m4-reentry-threshold") ? 2767 : initialRaw - 1);
+        if (is("m4-reentry-arrive") && ms == 232) shoulderAngleSensor.angle = angle(2767);
         if (ms == 600 && !i) {
           assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
           assert(BoundedActions::submit(other).code == SubmitCode::Busy);
         }
         if (ms == 500 && i) shoulderAngleSensor.angle = 220.f;
-        if (ms == 700 && !i && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
+        if (ms == 700 && !i && !stepCase && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
         if (!i && ms >= 650) assert(!duty[3]);
       }
       if (is("stall") && ms < 151) continue;
-      if (ms == (reentry ? 400u : 250u)) {
+      if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
         if (is("cancel")) assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
         if (is("pending")) {
@@ -236,7 +250,7 @@ static int sequenceV2(const char* mode) {
     assert(!BoundedActions::stopTarget(*a.record) && !BoundedActions::cancelTarget(*a.record));
     assert(executor->find(first->request.bootId, first->request.commandId).record == first);
     assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
-    assert(applied == planned);
+    assert(applied == (planned && (!stepCase || a.record->state == State::Completed)));
     if (executor->sequenceLocked()) {
       assert(BoundedActions::submit(other).code == SubmitCode::SafetyBlocked);
       systemState.state = SystemState::IDLE;

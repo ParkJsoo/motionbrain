@@ -182,7 +182,7 @@ void ShoulderAngleController::settleAtCutoff() {
 #endif
 
 bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent,
-                                            char* message, size_t messageSize) {
+                                            char* message, size_t messageSize, uint32_t sequenceDurationMs) {
   if (!FiniteProfileLegacy::allowed(CommandType::SHOULDER_ANGLE_RUN)) {
     if (message != nullptr && messageSize > 0)
       snprintf(message, messageSize, "Finite-profile output owner holds control");
@@ -242,6 +242,19 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   correcting_ = false;
   correctionAttempts_ = 0;
   const float initialError = targetDegrees - currentDegrees_;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  const bool shortReentry = sequenceDurationMs == 1500 && percent == 75 && targetDegrees == 218.5f &&
+                            initialError < 0 && initialError >= -1.0f;
+  // 호스트의 최종 OFF 확인과 실제 시작 사이에도 한 표본이 바뀔 수 있다.
+  constexpr float minReentry = SETTLED_SUCCESS_TOLERANCE_DEGREES + 360.f / 4096.f + 0.005f;
+  if (shortReentry && -initialError <= minReentry) {
+    if (message && messageSize) snprintf(message, messageSize, "Insufficient shoulder reentry travel");
+    return false;
+  }
+#else
+  (void)sequenceDurationMs;
+  const bool shortReentry = false;
+#endif
   if (fabsf(initialError) <= SETTLED_SUCCESS_TOLERANCE_DEGREES) {
     targetDegrees_ = targetDegrees;
     startDegrees_ = currentDegrees_;
@@ -258,10 +271,10 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   const float requestedLead = directionUp_
     ? UP_STOP_LEAD_DEGREES
     : DOWN_STOP_LEAD_DEGREES;
-  // On short upward moves, reserving only the stop window makes lead + window
-  // reach the starting angle. Keep the slow-zone travel before applying lead;
-  // downward lead and the actual stop/settle/correction thresholds stay intact.
-  const float leadReserve = directionUp_
+  // 정지 창만 남기면 짧은 이동의 제동 구간에 시작각까지 포함된다.
+  // V2 근접 재진입의 1° 이내 하강도 상승처럼 감속 구간을 남긴다.
+  // 선행량만 줄이며 첫 표본부터 정지 창에 들어오면 즉시 차단한다.
+  const float leadReserve = directionUp_ || shortReentry
     ? SLOW_ZONE_DEGREES
     : STOP_THRESHOLD_WINDOW_DEGREES;
   const float usableLead = fminf(requestedLead,

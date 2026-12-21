@@ -136,8 +136,13 @@ public:
     systemState.resetTimeout();
     if (request.kind == bounded::Kind::Shoulder) {
       char message[96];
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+      return shoulderAngleController.startAbsolute(request.targetDegrees, request.percent,
+                                                    message, sizeof(message), request.durationMs);
+#else
       return shoulderAngleController.startAbsolute(request.targetDegrees, request.percent,
                                                     message, sizeof(message));
+#endif
     }
     return motorControl.setSpeed(request.motor, request.pwm);
   }

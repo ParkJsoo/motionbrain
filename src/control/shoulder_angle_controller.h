@@ -98,7 +98,7 @@ public:
   void settleAtCutoff();
 #endif
   bool startAbsolute(float targetDegrees, uint8_t percent,
-                     char* message, size_t messageSize);
+                     char* message, size_t messageSize, uint32_t sequenceDurationMs = 0);
   bool cancel(ShoulderAngleStopReason reason, const char* detail = nullptr);
   bool manualDirectionAllowed(bool directionUp,
                               char* message = nullptr,

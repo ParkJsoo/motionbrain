@@ -162,6 +162,56 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         self.assertTrue(all(-153 <= e['pwm'] <= 0 for e in entries))
         check_v2_shoulder(rec, entries)
 
+    def test_v2_reentry_one_sensor_step_before_first_pwm(self):
+        from learning.action_execution import check_v2_shoulder
+
+        for case in ('step', 'low'):  # 시작 raw 2772 또는 2771에서 첫 표본만 한 단계 하락
+            with self.subTest(case=case):
+                (status, rec, log), = self.v2_case('m4-reentry-' + case)
+                entries = [e for e in log['entries'] if e['actionOrdinal']]
+                self.assertFalse(status['sequenceLocked'])
+                self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached'], rec['cancelApplied']),
+                                 ('planned_stop', 502, False, True))
+                self.assertEqual([e['pwm'] for e in entries], list(range(-10, -101, -10)) + [0]*6)
+                check_v2_shoulder(rec, entries)
+
+    def test_v2_reentry_first_sample_can_stop_without_drive_and_other_commands_keep_lead(self):
+        (status, rec, log), = self.v2_case('m4-reentry-too-close')
+        self.assertTrue(status['sequenceLocked'])
+        self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
+        self.assertFalse(any(e['pwm'] for e in log['entries']))
+        # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다. 재진입 조건 중
+        # 하나라도 달라지면 기존 선행량과 무출력 잠금을 그대로 확인한다.
+        for case in ('threshold', 'long', 'target', 'speed', 'duration'):
+            with self.subTest(case=case):
+                (status, rec, log), = self.v2_case('m4-reentry-' + case)
+                entries = [e for e in log['entries'] if e['actionOrdinal']]
+                self.assertTrue(status['sequenceLocked'])
+                self.assertEqual((rec['state'], rec['reason'], rec['cancelApplied']),
+                                 ('outcome_unknown', 'output_unconfirmed', False))
+                self.assertEqual([e['pwm'] for e in entries], [0]*7)
+                self.assertEqual([(e['atMs']-rec['startedAtMs']) % 2**32 for e in entries],
+                                 [32] + [502]*6)
+
+    def test_v2_reentry_stops_at_threshold_or_cutoff_then_checks_settled_target(self):
+        from learning.action_execution import check_v2_shoulder
+
+        for case, cutoff, reached in [('arrive', 232, True), ('miss', 650, False)]:
+            with self.subTest(case=case):
+                (status, rec, log), = self.v2_case('m4-reentry-' + case)
+                entries = [e for e in log['entries'] if e['actionOrdinal']]
+                first_off = next(e for e in entries if not e['pwm'])
+                self.assertEqual((first_off['atMs']-rec['startedAtMs']) % 2**32, cutoff)
+                self.assertGreaterEqual(rec['elapsedMs'], cutoff + 600)
+                self.assertEqual(rec['targetReached'], reached)
+                self.assertEqual(status['sequenceLocked'], not reached)
+                self.assertEqual(rec['reason'], 'target_reached' if reached else 'controller_failed')
+                self.assertTrue(any(e['pwm'] for e in entries))
+                self.assertTrue(all(-153 <= e['pwm'] <= 0 for e in entries))
+                self.assertTrue(all((e['atMs']-rec['startedAtMs']) % 2**32 < cutoff
+                                    for e in entries if e['pwm']))
+                check_v2_shoulder(rec, entries)
+
     def test_sequence_v2_quantized_round_trips(self):
         from learning.m4_round_trip import OBSERVED_RAW, table_targets
 
