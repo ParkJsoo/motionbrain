@@ -714,7 +714,13 @@ void MotorControl::update() {
     
     // 마지막 업데이트 시간 확인 (간격 체크)
     uint32_t elapsed = currentTime - lastUpdateTime_[i];
-    if (elapsed < RAMP_INTERVAL_MS) {
+    uint32_t interval = RAMP_INTERVAL_MS;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    // V2 베이스만 25ms마다 한 단계씩 올린다. 지연된 단계는 몰아서 쓰지 않는다.
+    if (actionOrdinal_ && i == MOTOR_5 - 1 && targetSpeed_[i] != 0)
+      interval = RAMP_INTERVAL_MS / 2;
+#endif
+    if (elapsed < interval) {
       continue;  // 아직 업데이트 시간이 안 됨
     }
     
@@ -748,6 +754,13 @@ void MotorControl::update() {
     }
 #else
     setMotorSpeedInternal(motorId, newSpeed);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    // 락 대기나 선점으로 늦어진 쓰기 이후에도 다음 단계까지 간격을 보장한다.
+    if (actionOrdinal_ && motorId == MOTOR_5 && newSpeed) {
+      lastUpdateTime_[i] = millis();
+      continue;
+    }
+#endif
     lastUpdateTime_[i] = currentTime;
 #endif
   }

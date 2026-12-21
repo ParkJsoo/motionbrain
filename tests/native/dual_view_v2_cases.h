@@ -2,6 +2,7 @@
 static int sequenceV2(const char* mode) {
   using namespace bounded;
   const auto is = [mode](const char* name) { return named(mode, name); };
+  if (is("base-gap")) baseWriteDelayMs = 24;
   nowMs = UINT32_MAX - 300;
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
@@ -54,7 +55,7 @@ static int sequenceV2(const char* mode) {
       r.durationMs = i%2 ? 1000 : 1500;
       if (!std::strncmp(mode, "base-", 5)) {
         r.motor = 5;
-        r.pwm = -204;
+        r.pwm = is("base-left") ? 204 : -204;
         r.durationMs = 1420;
       }
     }
@@ -70,7 +71,7 @@ static int sequenceV2(const char* mode) {
     std::strcpy(other.commandId, "seq-v2-ffffffffffffffffffffffffffffffff");
     other.motor = 3; other.pwm = 178; other.kind = Kind::Pulse; other.targetDegrees = 0; other.percent = 0;
     assert(BoundedActions::submit(other).code == SubmitCode::Busy);
-    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop");
+    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop");
     bool applied = false;
     for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
       nowMs = begin + ms;
@@ -101,7 +102,9 @@ static int sequenceV2(const char* mode) {
       if (is("race") && ms == sequenceCutoff(r)) applied = BoundedActions::stopTarget(*a.record);
       BoundedActions::tick();
       shoulderAngleController.update();
+      if (is("base-gap") && ms >= 200 && ms < 300) continue;
       if (!is("no-drive")) motorControl.update();
+      ms = nowMs - begin;
     }
     assert(a.record->outputOff && a.record->state != State::Running);
     for (auto output : duty) assert(output == 0);

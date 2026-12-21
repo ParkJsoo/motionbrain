@@ -93,6 +93,33 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                 self.assertEqual(record['reason'], 'duration_elapsed')
                 selected_output_window(log, record, 5, 0)
 
+    def test_v2_base_ramp_only_changes_cadence(self):
+        for mode in ('base-now', 'base-left', 'base-gap', 'base-stop', 'race'):
+            with self.subTest(mode=mode):
+                (status, record, log), = self.v2_case(mode)
+                drive = [e for e in log['entries'] if e['pwm']]
+                times = [(e['atMs']-record['startedAtMs']) % 2**32 for e in drive]
+                interval = 50 if mode == 'race' else 25
+                self.assertFalse(status['sequenceLocked'])
+                self.assertTrue(all(b-a >= interval for a, b in zip(times, times[1:])))
+                self.assertEqual(times[1]-times[0], interval)
+                if mode == 'base-gap':
+                    self.assertEqual(times[3]-times[2], interval + 24)
+                    self.assertEqual(times[4]-times[3], interval)
+                if mode == 'race':
+                    self.assertEqual(record['motor'], 3)
+                    continue
+                sign = 1 if mode == 'base-left' else -1
+                self.assertEqual([e['pwm'] for e in drive],
+                                 [sign * min(10*i, 204) for i in range(1, len(drive)+1)])
+                if mode == 'base-stop':
+                    self.assertEqual(record['reason'], 'planned_stop')
+                    self.assertLess(times[-1], 250)
+                else:
+                    self.assertEqual(len(drive), 21)
+                    self.assertLessEqual(times[-1], 625 if mode == 'base-gap' else 525)
+                    self.assertGreaterEqual(record['elapsedMs']-times[-1], 692)
+
     def test_sequence_v2_faults_block_new_ids(self):
         for mode, state, reason in (
                 ('stall', 'cancelled', 'state_changed'), ('pending', 'cancelled', 'operator_override'),

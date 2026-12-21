@@ -97,6 +97,8 @@ The [V2 policy](learning/sequence_approach.py) uses learned directions of change
 
 V2 pulses start automatic cutoff 103 ms before the command deadline. The timestamp recorded after writing zero duty must fall between 103 and 100 ms before the deadline. Even a 1 ms overrun leaves the outcome unknown.
 
+V2 schedules M5 ramp updates at 25 ms intervals. Other axes retain 50 ms intervals. Each update changes PWM by at most 10 toward the target, with no catch-up bursts. Check peak duty duration in the controller log and rotation in the images separately.
+
 The controller retains up to 32 IDs per boot. Duplicate IDs cannot repeat motion. Cancellation, timeout or uncertain output blocks subsequent commands. The [M3 maintenance tool](tools/maintain_m3_v2.py) checks the historical unknown and supervised trials. Appending maintenance evidence requires disconnected motor power, a fresh V2 boot with no commands, IDLE and five outputs OFF. The original outcome remains unknown. Only new V2 commands on the reviewed boot can qualify.
 
 A late cancellation request still ends the V2 session. A new session may count the pulse as complete only when the full planned duration elapsed between the acceptance receipt and the cancellation request on the same host clock, and the controller recorded normal timer completion and contiguous OFF writes for all five axes. Applied cancellations and uncertain replies remain blocked.

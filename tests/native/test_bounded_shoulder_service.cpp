@@ -39,6 +39,7 @@ CommandBus commandBus;
 static uint32_t nowMs = 100;
 static uint8_t pins[40]{};
 static uint32_t duty[5]{};
+static unsigned baseWriteDelayMs = 0;
 static bool locked = false;
 static FakeTimer timer{};
 struct Write { uint32_t at; uint8_t motor; int pwm; };
@@ -51,6 +52,7 @@ void ledcSetup(uint8_t, uint32_t, uint8_t) {}
 void ledcAttachPin(uint8_t, uint8_t) {}
 void ledcWrite(uint8_t channel, uint32_t value) {
   assert(channel < 5 && value <= 255);
+  if (channel == 4 && value == 40) nowMs += baseWriteDelayMs;
   duty[channel] = value;
   const int signedPwm = channel == 3 && !pins[27] ? -int(value) : int(value);
   writes.push_back({nowMs, uint8_t(channel + 1), signedPwm});
