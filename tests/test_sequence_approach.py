@@ -114,6 +114,47 @@ class DirectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'distal_mark'):
             checked()
 
+    def test_v2_sloped_jaw_requires_solid_edge_inner_and_mark(self):
+        rgb = approach_frame()
+        rgb[890:] = 238
+        cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
+        # 끝 4열은 2, 3, 4, 5행만 보이고 윗변을 따라 안쪽으로 두꺼워진다.
+        rgb[620:652,852:872] = 238
+        for x in range(20):
+            rgb[max(620,635-x):(637 if x < 4 else 642+x//2),852+x] = 38
+
+        def checked(image):
+            return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        self.assertEqual(checked(rgb)['toolPoint'], [852,635.0])
+        with self.assertRaisesRegex(ValueError, 'side_forearm_pair'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        # 경사면과 안쪽 블록을 한 행짜리 배선으로만 연결해도 같은 성분이 된다.
+        bridge = rgb.copy()
+        bridge[620:652,864:867] = 238
+        bridge[635,864:867] = 38
+        with self.assertRaisesRegex(ValueError, 'side_jaw_edge_too_thin'):
+            checked(bridge)
+        vertical = rgb.copy()
+        vertical[634:652, 862] = 238
+        vertical[620:635, 864:867] = 238
+        with self.assertRaisesRegex(ValueError, 'side_jaw_edge_too_thin'):
+            checked(vertical)
+        split = rgb.copy()
+        split[636:652, 860] = 238
+        split[635:637, 861:863] = 238
+        split[620:635, 864:867] = 238
+        with self.assertRaisesRegex(ValueError, 'side_jaw_edge_too_thin'):
+            checked(split)
+        for name, region in [('wire', (slice(632,642),slice(856,859))),
+                             ('interior', (slice(634,636),slice(864,872))),
+                             ('marker', (slice(620,652),slice(880,901)))]:
+            with self.subTest(name=name):
+                changed = rgb.copy()
+                changed[region] = 38 if name == 'marker' else 238
+                with self.assertRaisesRegex(ValueError, 'distal_mark' if name == 'marker' else 'edge_too_thin'):
+                    checked(changed)
+
     def test_prism_box_jitter_does_not_confirm_arm_progress(self):
         start = scene(sy=-70)
         jitter = dict(start, sideBox=[760,637,60,183], sy=-67)

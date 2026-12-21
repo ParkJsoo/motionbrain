@@ -131,7 +131,37 @@ def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
             and np.all(inside[patch][yellow[patch] != 0]))
 
 
-def _verify_distal_edge(hsv, component, left, tip_y):
+def _sloping_jaw(component, left, tip_y):
+    """두 전완 창과 손목이 같은 점을 읽었을 때만 기울어진 턱의 원본 픽셀을 대조한다."""
+    edge = component[tip_y-15:tip_y+16, left:left+20]
+    if edge.shape != (31, 20):
+        return False
+    # 가로로 한 열씩 들어갈 때 윗변이 약 한 행씩 올라오는 모서리만 검사한다.
+    # 열별 첫 픽셀부터 끊김 없이 두꺼워져야 하며 보간하거나 빈틈을 메우지 않는다.
+    top = edge[:, :12].argmax(axis=0)
+    if abs(top[0]-15) > 3 or np.max(np.abs(top + np.arange(12) - top[0])) > 1:
+        return False
+    # 45°에서 세로 9행은 가장자리 법선 방향 약 6픽셀이다.
+    for x, y in enumerate(top):
+        thickness = (1, 3, 4, 5)[x] if x < 4 else 9
+        if not edge[y:y+thickness, x].all():
+            return False
+    # 경사면 마지막 열부터 안쪽 블록에 걸쳐 8행이 연속으로 꽉 차야 한다.
+    # 블록이 오른쪽으로 치우쳐도 얇은 배선만으로 두 영역을 연결할 수 없다.
+    if not (edge[17:23, 9:12].all()
+            and any(edge[11:19, x:x+5].all() and edge[15:23, 11:x+5].all() for x in range(12, 16))):
+        return False
+    # 턱 표면의 밝은 홈은 돌아갈 수 있지만, 한 픽셀 배선만 남는 연결은 거부한다.
+    # 표식 검사 영역 안에서 경사면과 안쪽 블록 사이에 연속한 2×2 면이 필요하다.
+    if tip_y < 28:
+        return False
+    patch = component[tip_y-28:tip_y+29, left:left+48].astype(np.uint8)
+    solid = cv2.erode(patch, np.ones((2, 2), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels = cv2.connectedComponents(solid, connectivity=4)
+    return labels[28-4, 7] != 0 and labels[28-4, 7] == labels[28+3, 15]
+
+
+def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):
     # 두 탐색 창이 같은 얇은 배선에 닿아도 끝점은 일치할 수 있다.
     # 끝을 읽은 5열 중 4열 이상에서 같은 턱 성분이 6행 이상 이어져야 한다.
     edge = component[max(0, tip_y-15):tip_y+16, left:left+12].astype(np.uint8)
@@ -141,13 +171,14 @@ def _verify_distal_edge(hsv, component, left, tip_y):
     inner = cv2.erode(edge[:, 5:], np.ones((8, 5), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
     if np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
-        raise ValueError('side_jaw_edge_too_thin')
+        if not check_slope or not _sloping_jaw(component, left, tip_y):
+            raise ValueError('side_jaw_edge_too_thin')
     # 기울어진 턱에서는 노란 표식의 오른쪽 끝이 40열을 넘을 수 있다.
     if not _has_distal_mark(hsv, component, left, tip_y, width=48):
         raise ValueError('side_distal_mark_unverified')
 
 
-def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False):
+def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False, check_slope=False):
     # 표식 하나만으로 팔 방향을 외삽할 수 없다. 전완의 녹색 표식과
     # 손목에 붙은 작은 분홍 표식을 독립 판독하고 손목에 연결된 턱 윤곽을 찾는다.
     greens = list(_compact_patches(hsv, (45, 23, 50), (95, 170, 230), (16, 58, 15, 58, 220),
@@ -190,7 +221,8 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify
                     raise ValueError('side_single_marker_jaw_missing_or_ambiguous')
                 # 교차 확인에서는 표식이 없는 경쟁 후보도 버려서 단일화하지 않는다.
                 if verify_distal:
-                    _verify_distal_edge(hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0)
+                    _verify_distal_edge(hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0,
+                                        check_slope=check_slope)
                 candidates.append(tip)
     if not candidates:
         raise _SingleJawMissing('side_single_marker_jaw_missing_or_ambiguous')
@@ -292,7 +324,7 @@ def repeated_forearm_tip(rgb, *, view_id):
         raise ValueError('multiple_forearm_pairs_required')
     # 탐색 창이 잘리거나 한 후보라도 다른 점을 가리키면 순서·다수결로 선택하지 않는다.
     tips = {_paired_marker_tip(rgb, *region) for region in regions}
-    if len(tips) != 1 or _single_marker_tip(rgb, hsv, verify_distal=True) not in tips:
+    if len(tips) != 1 or _single_marker_tip(rgb, hsv, verify_distal=True, check_slope=True) not in tips:
         raise ValueError('side_wrist_forearm_disagree')
     return tips.pop()
 
