@@ -83,13 +83,23 @@
 | M1 집게, M2 손목, M3 팔꿈치, M5 회전 | 방향에 맞는 부호와 PWM 절댓값 153~255를 요구한다. 집게 닫기는 복귀 경로가 검증될 때까지 차단한다. |
 | M4 어깨 | 기존 각도 제어의 `percent` 75~100을 유지한다. `motorDefaultSpeed × percent / 100`에서 소수점을 버린 계획 PWM이 153 이상이어야 한다. 기본 속도 100에서는 100%도 PWM 100이다. |
 
-`python3 tools/run_dual_view_policy.py --plan plan.json`으로 장치에 연결하지 않고 `autonomousOutput.directions`의 등록 여부·계획 PWM·기한·위반 사유를 확인한다. 등록된 명령 하나라도 기준을 벗어나면 종료 코드 1과 빈 `commissioned` 목록을 반환하고 `--execute`도 촬영 전에 중단한다. 과거 개발용 펄스는 관측과 재생에 남긴다. 실행기가 출력을 올리거나 다른 방향으로 대체하지 않는다. `responsePolicy`의 예측은 해당 명령에만 적용한다. 명령을 바꾸면 같은 조건의 반응 근거가 필요하다.
+`python3 tools/run_dual_view_policy.py --plan plan.json`으로 장치에 연결하지 않고 `autonomousOutput.directions`의 등록 여부·계획 PWM·기한·위반 사유를 확인한다. 등록된 명령 하나라도 기준을 벗어나면 종료 코드 1과 빈 `commissioned` 목록을 반환하고 `--execute`도 촬영 전에 중단한다. 과거 개발용 펄스는 관측과 재생에 남긴다. 실행기가 출력을 올리거나 다른 방향으로 대체하지 않는다. V1의 `responsePolicy` 변위 예측은 해당 명령에만 적용한다. 명령을 바꾸면 같은 조건의 반응 근거가 필요하다.
 
-M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한다. `responsePolicy`를 쓰면 모델의 같은 방향에도 동일한 값을 기록한다. 양방향 속도가 같아야 한다. M4가 등록된 계획은 첫 동작 전과 M4 명령 전송 전에 기본 속도와 `/actions`의 `shoulderSpeedBinding: true`를 확인한다. 제어기는 `auto-m4-DDD-<32자리 16진수>` ID의 세 자리 속도를 명령 수락 직전에 다시 확인한다. 기본 속도를 자동 변경하지 않는다. 별도 계측·수동 준비·과거 고정 시연은 각자의 제한을 유지한다.
+M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한다. V1에서 `responsePolicy`를 쓰면 모델의 같은 방향에도 동일한 값을 기록한다. 양방향 속도가 같아야 한다. M4가 등록된 계획은 첫 동작 전과 M4 명령 전송 전에 기본 속도와 `/actions`의 `shoulderSpeedBinding: true`를 확인한다. 제어기는 `auto-m4-DDD-<32자리 16진수>` ID의 세 자리 속도를 명령 수락 직전에 다시 확인한다. 기본 속도를 자동 변경하지 않는다. 별도 계측·수동 준비·과거 고정 시연은 각자의 제한을 유지한다.
 
 [일반 타이머 가상 시계 시험](tests/test_bounded_service_native.py)에서 제어 루프를 1ms마다 실행했다. M1·M2·M3·M5 양방향 8건은 1,200ms 명령에서 851ms에 PWM 절댓값 178에 도달했다. M3에 +255를 1,000ms 요청한 별도 1건은 최고 +200이었다. 드라이버의 출력 증가와 차단을 비교한 시험으로, 실물 이동량과 파지 성능은 확인하지 않았다.
 
-### 양안 모델의 연속 접근 시험
+### 두 영상으로 정렬하고 닫기 전에 멈추기
+
+`pio run -e esp32dev_dual_view_sequence_v2`로 전용 앱을 빌드한다. [실행기](tools/run_dual_view_policy.py)에서 `controllerProfile`을 `dual_view_sequence_v2`로 지정한다. `responsePolicy.approachEvaluation`은 `close_coordinates`, `poseAwareCandidates`·`useDevicePoseLimits`·`asyncActionLookup`·`ackAlignedGripperCapture`는 모두 `true`로 설정한다. 영상 나이와 시차는 각각 최대 0.69초, 전송 전 영상 유효 여유는 최소 0.4초다. `--observe`는 IDLE에서 관찰만 한다.
+
+[V2 정책](learning/sequence_approach.py)은 시연에서 배운 변화 방향과 닫기 직전의 상대 좌표를 쓴다. 새 명령은 계획의 출력·시간 검사를 따로 받는다. 좌우 오차가 크고 턱이 기둥과 겹쳐 보이면 먼저 위로 이격한다. 구동 중에는 현재 명령의 지속·계획 정지·이상 취소만 판단한다. `/actions/stop`의 적용 응답과 `completed/planned_stop` 기록이 모두 있어야 계획 정지로 인정한다. 펄스는 기한 100ms 전까지 출력을 차단하고 기한 안에 5축 OFF를 기록한다. 종료 후 새 두 영상 쌍에서 안정성과 실제 진행을 확인한 뒤 다시 선택한다. `preclose_ready`는 두 쌍 모두 같은 광학 조건과 학습 목표를 만족한 경우다. 접촉이나 파지 성공을 뜻하지 않는다.
+
+한 부팅에서 최대 32개 ID를 보존한다. 중복 ID로 다시 구동하지 않는다. 이상 취소·기한 초과·출력 미확인 뒤에는 후속 동작을 차단한다. [M3 정비 도구](tools/maintain_m3_v2.py)는 이전 미결 명령과 감독 계측 근거를 대조한다. 모터 전원을 분리하고 새 V2 부팅의 빈 명령 목록·IDLE·5축 OFF를 확인한 경우에만 별도 정비 기록을 추가할 수 있다. 원행은 미결로 유지하며 해당 부팅의 새 V2 명령만 심사한다.
+
+V2에서 수동 구동을 막고 M4 기본 속도를 204로 고정한다. M4 하강은 650ms 안에 출력을 차단하며, 목표 도달에는 원래 명령 기한 안에서 600ms 정착 확인이 필요하다. [가상 시계 시험](tests/test_bounded_shoulder_native.py)에서 상승·하강 각 1,500ms, 마찰 3종·잔류 속도 감쇠 4종·센서 위상 2종·시작 원시값 2종을 조합했다. 왕복은 1°와 2°에서 각각 0/48, 3°에서 4/48, 4°에서 1/48이 통과했다. 실제 하중·전송 지연·영상은 포함하지 않았다. [해제 전이 재생](learning/postclose_cycle.py)은 계획 정지만으로 하중 복귀를 인정하지 않는다. 실물 닫기는 차단한다.
+
+### 기존 양안 모델의 연속 접근 시험
 
 `pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 이 버전의 팔꿈치 하강은 PWM +95, 550ms 전용이어서 일반 자율 접근 기준과 양립하지 않는다. 해당 방향이 등록된 계획은 차단하며 다른 프로필로 자동 전환하지 않는다. 기존 시험은 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.
 

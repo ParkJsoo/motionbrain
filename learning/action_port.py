@@ -13,7 +13,8 @@ from contextlib import nullcontext
 
 from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
                                        M3_SAMPLE_PROFILE,
-                                       M3_WINDOW_PROFILE, SEQUENCE_PROFILE, canonical_request, finite,
+                                       M3_WINDOW_PROFILE, SEQUENCE_PROFILE, SEQUENCE_V2, STOP_RESERVE_MS,
+                                       V2_PREFIX, canonical_request, finite,
                                        m3_measurement_profile, m3_output_initial_off, m3_window_request, output_snapshot_cursor,
                                        sequence_approach, wrist_setup)
 from learning.artifacts import _decode_json
@@ -40,7 +41,7 @@ class BoundedActionHTTP:
             raise ValueError("total_deadline_must_be_boolean")
         self.total_deadline = total_deadline
         self._prepared = None
-        self._prepared_cancel = None
+        self._prepared_cancel = self._prepared_stop = None
         self.m4_preflight_evidence = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
@@ -56,6 +57,7 @@ class BoundedActionHTTP:
 
     def _preflight(self, request):
         self._prepared = None
+        self._prepared_stop = None
         self.m3_preflight_status = None
         self.m4_preflight_evidence = None
         r = canonical_request(request)
@@ -77,9 +79,19 @@ class BoundedActionHTTP:
                     or capability['m3CutoffMs'] != M3_OUTPUT_CUTOFF_MS):
                 raise DeviceReadError('m3_output_profile_mismatch')
         if r['commandId'].startswith(AUTO_M4_PREFIX) and (
-                capability.get('profile') not in ('dual_view_timer_v1', SEQUENCE_PROFILE)
+                capability.get('profile') not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2)
                 or capability.get('shoulderSpeedBinding') is not True):
             raise DeviceReadError('shoulder_speed_binding_unavailable')
+        if r['commandId'].startswith(V2_PREFIX) or capability.get('profile') == SEQUENCE_V2:
+            if (self.required_profile != SEQUENCE_V2 or not self.allow_rolled_history
+                    or capability.get('stopOverrun') is not False or capability.get('sequenceLocked') is not False
+                    or capability.get('shoulderSpeedBinding') is not True
+                    or capability.get('stopReserveMs') != STOP_RESERVE_MS
+                    or capability.get('shoulderDownCutoffMs') != 650 or capability.get('recordCapacity') != 32
+                    or not r['commandId'].startswith((V2_PREFIX, 'auto-m4-204-'))
+                    or not 1000 <= r['durationMs'] <= 1500):
+                raise DeviceReadError('sequence_v2_profile_mismatch')
+            self.sequence_count = capability.get('recordCount')
         sequence = sequence_approach(r)
         wrist = wrist_setup(r)
         if r['commandId'].startswith('cal-m4-') and (
@@ -177,6 +189,8 @@ class BoundedActionHTTP:
                       or any(e.get('pwm') != 0 or e.get('reason') != 'forced_off'
                              or e.get('actionOrdinal') != 0 for e in output['entries'])):
             raise DeviceReadError("m3_window_requires_fresh_boot")
+        if self.required_profile == SEQUENCE_V2:
+            self._prepared_stop = (r, self._request('/actions/stop', {k:r[k] for k in ('bootId', 'commandId')}, token))
         self._prepared = (r, prepared)
         self._prepared_cancel = (r, prepared_cancel)
         return output
@@ -260,6 +274,13 @@ class BoundedActionHTTP:
         with self._deadline():
             receipt, _ = self.transport.get("controller", "/collection_status")
         self.verify_off_cursor(_object(receipt), boot, cursor, state="ARMED")
+
+    def planned_stop(self, request):
+        prepared, self._prepared_stop = self._prepared_stop, None
+        if (not self.writes_enabled or self.required_profile != SEQUENCE_V2 or self._prepared is not None
+                or prepared is None or prepared[0] != canonical_request(request)):
+            raise DeviceReadError('matching_sequence_submission_required')
+        return self._post(prepared[1])
 
     def cancel(self, request):
         r = canonical_request(request)

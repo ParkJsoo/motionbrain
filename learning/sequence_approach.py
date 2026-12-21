@@ -1,0 +1,163 @@
+"""V2 접근 전용. 시연에서 방향을 얻고 남은 오차는 매번 영상에서 다시 읽는다."""
+import numpy as np
+
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
+from learning.relative_response_policy import (APPROACH, RelativeResponsePolicy,
+                                              feature_vector, normalized, optical_profile)
+
+
+LATERAL = ('base/left', 'base/right')
+DIRECTIONS = (*APPROACH, *LATERAL)
+PLANNED = ('visual_waypoint', 'visual_alignment', 'visual_preclose')
+# 두 쌍에서 허용하는 영상 흔들림과 움직임 판정의 사각대. 단위는 픽셀이다.
+JITTER = 2.
+
+
+def _object(f):
+    x, y, w, h = f['sideBox']
+    return np.array([x+w/2, y, y+h])
+
+
+def _same_scene(start, now):
+    return (all(now.get(k) == start.get(k) for k in ('nearObservationMode', 'sideObservationMode'))
+            and np.max(np.abs(_object(now)-_object(start))) <= 4)
+
+
+def _jaw(f):
+    x, y, w, _ = f['sideBox']
+    return np.array([x+w/2+f['sx'], y+f['sy']])
+
+
+def stable_pair(first, second):
+    a, b = first.get('features'), second.get('features')
+    return bool(a and b and _same_scene(a, b)
+                and np.max(np.abs(feature_vector(a)-feature_vector(b))) <= JITTER
+                and np.max(np.abs(_object(a)-_object(b))) <= JITTER
+                and np.max(np.abs(_jaw(a)-_jaw(b))) <= JITTER)
+
+
+def observed_progress(start, after, label):
+    """실제 정지 장면으로 진행을 확인한다. 미변화·역행을 같은 명령으로 덮지 않는다."""
+    if not _same_scene(start, after):
+        return False
+    if label in LATERAL:
+        return abs(start['nx'])-abs(after['nx']) > JITTER
+    direction = 1 if label.endswith('/down') else -1
+    return bool(direction * (after['sy']-start['sy']) > JITTER
+                and direction * (_jaw(after)[1]-_jaw(start)[1]) > JITTER)
+
+
+class SequenceApproachPolicy(RelativeResponsePolicy):
+    """시연 속도와 별개의 새 명령에 시연 한 번의 전체 변위를 예측값으로 쓰지 않는다."""
+
+    def __init__(self, artifact, **kwargs):
+        super().__init__(artifact, **kwargs)
+        if self.approach_evaluation != 'close_coordinates' or self.open_start_approach:
+            raise ValueError('sequence_v2_requires_registered_close_coordinates')
+        self.labels = list(DIRECTIONS)
+
+    def observe(self, side, near):
+        rgb = np.asarray(side.convert('RGB'))
+        observed = observe_open_side(rgb, view_id=self.view_id, check_repeated_tip=True)
+        features = self._features_from_side(rgb, near, observed)
+        features['sideTracking'] = observed['trackingMode']
+        return features
+
+    @staticmethod
+    def _sweep_clear(f):
+        # 기존 광학 창의 말단-턱끝 차이 상한 35 px까지 고려한다. 실제 여유 거리는 별도 확인한다.
+        return f['sy'] <= -35 and (not f['distalDepth'] or max(f['distalDepth']) < 0)
+
+    def _direction(self, label):
+        # 단위 영상 방향. 주 채널 부호가 시연의 동작 의미와 맞지 않으면 후보에서 제외한다.
+        delta = np.asarray(self.responses[label]['delta'], dtype=float)
+        index = 2 if label in LATERAL else 1
+        sign = 1 if label.endswith(('/down', '/left')) else -1
+        if sign * delta[index] <= 0 or index not in self.responses[label]['progressChannels']:
+            return None
+        return delta / np.linalg.norm(delta)
+
+    def _residual(self, f):
+        # 기존 두 광학 창에서 가장 가까운 좌표를 구한다. 창 진입만으로 정렬을 선언하지 않는다.
+        half = f['width']/2-2
+        windows = dict(observed_shallow=([-half, 20, -8, 14, 110], [half, 42, 8, 44, 135]),
+                       observed_deep=([-6, 22, -8, 8, 110], [35, 82, 8, 44, 145]))
+        point = feature_vector(f)
+        return min((np.clip(point, *windows[g['profile']])-point for g in self.goals), key=np.linalg.norm)
+
+    def _matched(self, f, q):
+        profile = optical_profile(f, use_shallow_color_core=self.check_shallow_color_core)
+        return next((g for g in self.goals if profile == g['profile'] and
+                     np.linalg.norm((q-g['point'])/[.65, .22, .10, .24]) <= 1), None)
+
+    def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
+        if self.view_id != LEGACY_SIDE_VIEW or self.calibrated_view != self.view_id:
+            return self.result('hold', 'response_model_view_mismatch', f)
+        if (close_receipt is not None or compare_goal_set or f.get('nearObservationMode')
+                or f.get('sideObservationMode') or not 100 <= f['gap'] <= 150):
+            return self.result('hold', 'unsupported_open_approach', f)
+        q = normalized(f)
+        if not np.isfinite(q).all() or (q < self.bounds[0]).any() or (q > self.bounds[1]).any():
+            return self.result('hold', 'outside_demonstrated_visual_extent', f)
+        if min(f['leftMargin'], f['rightMargin']) < 3 or f['sy'] >= f['height']*.45:
+            return self.result('hold', 'approach_clearance_unverified', f)
+        matched = self._matched(f, q)
+        if active_action is not None:
+            return self._during(f, active_action, matched)
+        if matched:
+            return self.result('hold', 'preclose_ready', f, profile=matched['profile'],
+                               source=matched['source'], forceVerified=False)
+        lateral = abs(f['nx']) > self.center_band
+        retreat = lateral and not self._sweep_clear(f)
+        residual = self._residual(f)
+        if retreat:
+            # 물체와 겹쳐 보이는 상태에서 좌우로 휘두르지 않는다. 먼저 빈 턱을 위로 이격한다.
+            residual[:] = 0
+            residual[1] = -35-f['sy']
+        scores = {}
+        menu = ('wrist/up', 'elbow/up') if retreat else LATERAL if lateral else APPROACH
+        for label in menu:
+            if eligible is not None and label not in eligible:
+                continue
+            direction = self._direction(label)
+            if direction is not None:
+                scores[label] = float(-f['nx']*direction[2] if label in LATERAL else residual @ direction)
+        if not scores or max(scores.values()) <= 1.:
+            return self.result('hold', 'no_visual_direction_gain', f, directionScores=scores)
+        reason = 'clear_before_centering' if retreat else 'visual_direction_gain'
+        return self.result(max(scores, key=scores.get), reason, f,
+                           residualPx=residual.tolist(), directionScores=scores)
+
+    def _during(self, f, active, matched):
+        """검증한 현재 명령만 유지·정지한다. 후보 순위 계산은 OFF 때만 한다."""
+        label, start = active['label'], active['startFeatures']
+        lateral = label in LATERAL
+        direction = self._direction(label) if label in DIRECTIONS else None
+        retreat = (label in ('wrist/up', 'elbow/up') and abs(start['nx']) > self.center_band
+                   and not self._sweep_clear(start))
+        if (direction is None or not _same_scene(start, f) or lateral and not self._sweep_clear(f)
+                or not retreat and abs(f['nx']) > self.center_band and f['sy'] >= 0 and not matched):
+            return self.result('hold', 'visual_motion_context_changed', f)
+        movement = feature_vector(f)-feature_vector(start)
+        if ((not lateral and (_jaw(f)[1]-_jaw(start)[1])*np.sign(direction[1]) < -JITTER)
+                or any(movement[i]*np.sign(direction[i]) < -JITTER
+                       for i in self.responses[label]['progressChannels'])):
+            return self.result('hold', 'visual_motion_reversed', f)
+        remaining = self._residual(f)
+        evidence = dict(measuredDeltaPx=movement.tolist(), residualPx=remaining.tolist())
+        if matched:
+            reason = 'visual_preclose'
+        elif retreat:
+            reason = 'visual_alignment' if self._sweep_clear(f) or abs(f['nx']) <= self.center_band else None
+        elif lateral:
+            reason = 'visual_alignment' if abs(f['nx']) <= self.center_band or f['nx']*start['nx'] <= 0 else None
+        elif abs(f['nx']) > self.center_band:
+            reason = 'visual_alignment'
+        else:
+            # 남은 오차의 절반을 재관측 지점으로 삼는다. 관성량이나 통전시간을 외삽하지 않는다.
+            initial = float(self._residual(start) @ direction)
+            left = float(remaining @ direction)
+            reason = 'visual_waypoint' if left <= initial*.5 else None
+        if reason:
+            return self.result('hold', reason, f, motionDecision='planned_stop', **evidence)
+        return self.result(label, 'visual_continue', f, motionDecision='continue', **evidence)

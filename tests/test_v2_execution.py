@@ -1,0 +1,172 @@
+"""실제 정비·호스트 원장과 모의 V2 전송 경로를 함께 검증한다."""
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from learning.action_execution import (BoundedActionExecutor, SEQUENCE_V2, canonical_request,
+                                       check_v2_shoulder, selected_output_window)
+from learning.action_port import BoundedActionHTTP
+from learning.device_adapter import DeviceReadError
+from learning.m3_sequence_maintenance import append_maintenance
+from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
+from tests.test_autonomous_output import profile
+from tests.test_m3_sequence_maintenance import BOOT, evidence, recovered
+from tools.run_dual_view_policy import live_catalog
+
+
+PLAN = dict(controllerProfile=SEQUENCE_V2, poseAwareCandidates=True, useDevicePoseLimits=True,
+            ackAlignedGripperCapture=True, asyncActionLookup=True, responsePolicy={},
+            minDispatchVisualReserve=.4, maxAge=.69, maxSkew=.69)
+
+
+class SequencePort(FakePort):
+    required_profile = SEQUENCE_V2
+    allow_rolled_history = True
+    count = 0
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.logbook = evidence()['outputs']
+        self.stops = 0
+
+    def preflight(self, request):
+        self.sequence_count = self.count
+        return dict(deepcopy(self.logbook), verifiedOffSequence=len(self.logbook['entries']))
+
+    def submit(self, request):
+        result = super().submit(request)
+        self.count += 1
+        self.last_record['ordinal'] = result['record']['ordinal'] = self.count
+        return result
+
+    def planned_stop(self, request):
+        self.stops += 1
+        if self.failure == 'lost':
+            raise TimeoutError()
+        self.last_record.update(state='completed', reason='planned_stop', endedAtMs=100100, elapsedMs=100,
+                                outputOff=True, cancelApplied=self.failure != 'race')
+        return self.last_record
+
+    def outputs(self):
+        rec = self.last_record
+        rows = self.logbook['entries']
+        for i, motor in enumerate([rec['motor'], 1, 2, 3, 4, 5]):
+            rows.append(dict(sequence=len(rows)+1, actionOrdinal=rec['ordinal'], motor=motor,
+                             pwm=0 if i else -10, reason='forced_off' if i else 'driver_write',
+                             atMs=100050 if not i else rec['endedAtMs']))
+        return deepcopy(self.logbook)
+
+
+class SequenceTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        clock = FakeClock()
+        self.port = SequencePort(clock)
+        self.menu = live_catalog(PLAN, {'elbow/up': profile('elbow/up', 178, 1200)})
+        self.core = self.enterContext(closing(BoundedActionExecutor(root/'actions.db', self.port, self.menu, clock=clock)))
+        rows, prior = recovered()
+        db = self.core.journal
+        for row in rows:
+            db.insert(row['commandId'], row['fingerprint'], row['request'], row['expiresAt'], {})
+            db.save(row['commandId'], row['phase'], row['result'])
+        data = evidence()
+        reader = Mock()
+        reader.capability.side_effect = [data['initialCapability'], data['capability']]
+        reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
+        reader.outputs.return_value = data['outputs']
+        with patch('learning.m3_maintenance.time') as t:
+            t.monotonic.side_effect = [10., 10.3]
+            append_maintenance(db, prior, reader, motor_disconnected=True, devices_connected=True)
+
+    def step(self, n, decision='planned_stop', **options):
+        cid = self.menu.command_id('elbow/up', f'{n:032x}')
+        request = self.menu.request('elbow/up', 220, BOOT, cid)
+        self.core.propose(request)
+        args = dict(dispatch_guard=lambda _: None, lookup_worker=LookupWorkerFixture(None),
+                    motion_feedback=lambda *_: decision, feedback_deadline=lambda: 101.)
+        return self.core.confirm(cid, confirmed_request=request, **dict(args, **options))
+
+    def test_two_new_ids_and_late_five_off(self):
+        first = self.step(1)
+        self.assertTrue(first['plannedStopConfirmed'], first)
+        self.assertNotIn('cancelAttempted', first)
+        self.assertEqual(self.step(2)['action']['record']['ordinal'], 2)
+        self.assertEqual((self.port.stops, len(self.port.posts)), (2, 2))
+        record = first['action']['record']
+        log = first['action']['outputLog']
+        log['entries'][-1]['atMs'] += 1000
+        record.update(elapsedMs=1100, endedAtMs=101100)
+        with self.assertRaisesRegex(ValueError, 'sequence_stop'):
+            selected_output_window(dict(log, dropped=5), record, 5, 5)
+
+    def test_lost_stop_does_not_send_cancel_or_replacement(self):
+        self.port.failure = 'lost'
+        result = self.step(1)
+        self.assertEqual(result['executionState'], 'outcome_unknown')
+        self.assertFalse(result['plannedStopConfirmed'])
+        self.core.cancel(result['commandId'])
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+        self.assertEqual((self.port.stops, len(self.port.posts), self.port.cancels), (1, 1, []))
+
+    def test_stop_race_does_not_continue(self):
+        self.port.failure = 'race'
+        self.assertFalse(self.step(1)['plannedStopConfirmed'])
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+
+    def test_cancelled_is_not_planned(self):
+        result = self.step(1, 'cancel')
+        self.assertTrue(result['cancelAttempted'])
+        self.assertNotIn('plannedStopConfirmed', result)
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+
+    def test_monitor_and_ordinal_required_before_submit(self):
+        for i, change in enumerate((dict(lookup_worker=None), dict(motion_feedback=None),
+                                    dict(feedback_deadline=None), dict(recover_cancel_reads=True))):
+            self.assertFalse(self.step(i, **change)['dispatchAttempted'])
+        self.port.count = 1
+        self.assertFalse(self.step(5)['dispatchAttempted'])
+        self.assertFalse(self.port.posts)
+
+
+class PlanTest(unittest.TestCase):
+    def test_contract(self):
+        profiles = {'shoulder/down': profile('shoulder/down', 204, 1500)}
+        menu = live_catalog(PLAN, profiles)
+        self.assertFalse(menu.eligible_at(196.2))
+        self.assertEqual(menu.eligible_at(197), ['shoulder/down'])
+        for changes in (dict(asyncActionLookup=False), dict(useDevicePoseLimits=False), dict(maxAge=.70),
+                        dict(minDispatchVisualReserve=.39), dict(recoverCancelledReads=True)):
+            with self.assertRaises(ValueError):
+                live_catalog(dict(PLAN, **changes), profiles)
+        with self.assertRaises(ValueError):
+            live_catalog(PLAN, {'gripper/close': profile('gripper/close')})
+
+    def test_lowering_duration_and_settlement_are_independent(self):
+        rec = dict(motor=4, state='completed', targetReached=True, startedAtMs=1000, elapsedMs=1250)
+        off = [dict(motor=m, pwm=0, reason='forced_off', atMs=1650) for m in (4,1,2,3,4,5)]
+        drive = dict(motor=4, pwm=-20)
+        check_v2_shoulder(rec, [drive, *off])
+        for bad in ([drive, dict(off[0], atMs=1651), *off[1:]], [drive, off[0], drive, *off]):
+            with self.assertRaises(ValueError):
+                check_v2_shoulder(rec, bad)
+        with self.assertRaises(ValueError):
+            check_v2_shoulder(dict(rec, elapsedMs=1249), [drive, *off])
+
+    def test_locked_or_wrong_profile_no_http_submit(self):
+        req = dict(profile('elbow/down')['command'], commandId='seq-v2-'+'c'*32, bootId=BOOT)
+        port = BoundedActionHTTP('http://localhost', required_profile=SEQUENCE_V2, writes_enabled=True,
+                                 token_provider=lambda: 'test', allow_rolled_history=True)
+        port.reader = Mock()
+        for changes in (dict(sequenceLocked=True), dict(stopOverrun=True), dict(shoulderDownCutoffMs=651),
+                        dict(profile='dual_view_sequence_v1')):
+            port.reader.capability.return_value = dict(evidence()['capability'], **changes)
+            with self.assertRaises(DeviceReadError):
+                port.preflight(req)
+            with self.assertRaises(DeviceReadError):
+                port.planned_stop(req)
+        for changes in (dict(pwm=152), dict(durationMs=1510), dict(motor=1, pwm=-178)):
+            with self.assertRaises(ValueError):
+                canonical_request(dict(req, **changes))

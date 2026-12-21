@@ -1,0 +1,275 @@
+"""V2 영상 결정과 출력 OFF 뒤 재관측을 가상 시계로 연결한다."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import cv2
+
+from learning.dual_view_capture import effective_vote, load_policy
+from learning.dual_view_policy import Catalog, VisualControl, _VisualStep, run_actions
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
+from learning.sequence_approach import SequenceApproachPolicy, observed_progress, stable_pair
+from tests.test_action_execution import FakeClock
+from tests.test_forearm_cross_check import approach_frame
+from tests.test_dual_view_policy import command, pair
+from tests.test_relative_response_policy import artifact, features
+
+
+def scene(**kw):
+    return dict(features(**kw), sideBox=[760, 640, 60, 180])
+
+
+def profiles():
+    return {k: dict(command=dict(command(m, s), pwm=178*s, durationMs=1200))
+            for k, m, s in [('wrist/down', 2, -1), ('base/right', 5, -1), ('base/left', 5, 1)]}
+
+
+def policy():
+    return SequenceApproachPolicy(artifact(), approach_evaluation='close_coordinates')
+
+
+class DirectionTest(unittest.TestCase):
+    def test_profile_binding_for_new_output_and_old_direction(self):
+        model = artifact()
+        commands = profiles()
+        for label, p in commands.items():
+            model['responses'][label]['command'] = dict(p['command'], pwm=90*(1 if label == 'base/left' else -1),
+                                                       durationMs=550)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'reference.json'
+            path.write_text(json.dumps(model))
+            plan = dict(controllerProfile='dual_view_sequence_v2', profiles=commands,
+                        external=dict(viewConfigurationId=LEGACY_SIDE_VIEW),
+                        responsePolicy=dict(artifact=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                            approachEvaluation='close_coordinates'))
+            self.assertIsInstance(load_policy(plan), SequenceApproachPolicy)
+            with self.assertRaisesRegex(ValueError, 'response_profile_mismatch'):
+                load_policy(dict(plan, controllerProfile='dual_view_sequence_v1'))
+            commands['wrist/down']['command']['pwm'] = 178
+            with self.assertRaisesRegex(ValueError, 'motor_direction_mismatch'):
+                load_policy(plan)
+            commands['gripper/close'] = dict(command=command(1, -1))
+            with self.assertRaisesRegex(ValueError, 'approach_only'):
+                load_policy(plan)
+
+    def test_learned_direction_is_invariant_to_demonstrated_distance(self):
+        for scale in (.05, 1., 14.):
+            p = policy()
+            r = p.responses['wrist/down']
+            r['delta'] = [scale*x for x in r['delta']]
+            start = scene()
+            ctx = dict(label='wrist/down', startFeatures=start)
+            self.assertEqual(p.decide(start)['action'], 'wrist/down')
+            # A complete short demonstration does not imply this longer approach is done.
+            continuing = p.decide(scene(sy=-96, ny=-8), active_action=ctx)
+            self.assertEqual(continuing['motionDecision'], 'continue')
+            self.assertNotIn('directionScores', continuing)
+            stop = p.decide(scene(sy=-20, ny=10), active_action=ctx)
+            self.assertEqual((stop['motionDecision'], stop['reason']), ('planned_stop', 'visual_waypoint'))
+            self.assertEqual(stop['measuredDeltaPx'][1], 100.)
+            self.assertEqual(stop['residualPx'][1], 40.)
+
+    def test_only_identical_forearm_results_with_distal_mark_can_resolve_duplicates(self):
+        rgb = approach_frame()
+        rgb[890:] = 238
+        cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
+        with self.assertRaisesRegex(ValueError, 'side_forearm_pair'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        def checked():
+            return observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+        self.assertEqual(checked()['toolPoint'], [852,635.5])
+        with patch('learning.open_side_approach._paired_marker_tip', side_effect=[(852,635.5), (853,635.5)]):
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                checked()
+        rgb[620:652, 880:901] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked()
+
+    def test_prism_box_jitter_does_not_confirm_arm_progress(self):
+        start = scene(sy=-70)
+        jitter = dict(start, sideBox=[760,637,60,183], sy=-67)
+        self.assertFalse(observed_progress(start, jitter, 'wrist/down'))
+        self.assertTrue(observed_progress(start, dict(start,sy=-66), 'wrist/down'))
+        ctx = dict(label='wrist/down', startFeatures=start)
+        reversed_tip = dict(start, sideBox=[760,637,60,183])
+        self.assertEqual(policy().decide(reversed_tip, active_action=ctx)['reason'], 'visual_motion_reversed')
+
+    def test_retreat_before_centering(self):
+        p = policy()
+        p.responses['elbow/up'].update(delta=[-4,-17,-1,-4,0], progressChannels=[1,3])
+        start = scene(sx=43, sy=30, nx=15, ny=42)
+        self.assertEqual(p.decide(start, eligible=['base/right'])['action'], 'hold')
+        vote = p.decide(start)
+        self.assertEqual((vote['action'],vote['reason']), ('elbow/up','clear_before_centering'))
+        ctx = dict(label='elbow/up', startFeatures=start)
+        raised = dict(start, sy=-16, ny=32)
+        self.assertEqual(p.decide(raised, active_action=ctx)['motionDecision'], 'continue')
+        clear = dict(raised, sy=-40)
+        self.assertEqual(p.decide(clear, active_action=ctx)['motionDecision'], 'planned_stop')
+        self.assertEqual(p.decide(clear)['action'], 'base/right')
+        self.assertEqual(p.decide(dict(clear, distalDepth=[1,2,3]))['action'], 'hold')
+
+    def test_shoulder_early_stop_waits_then_requires_angle_and_new_pairs(self):
+        for angle in (219., 220.1, 219.9):
+            clock = FakeClock()
+            start = scene()
+            menu = Catalog(profiles())
+            menu.sequence_v2 = True
+            def pose():
+                self.assertGreaterEqual(clock.now, 100.6)
+                return angle, clock.now
+            def publish(labels, at):
+                nonlocal latest
+                def vote(n):
+                    clock.sleep(.12)
+                    return dict(pair('wrist/down', clock.now, n), candidateVerifiedOffAt=at,
+                                features=scene(sy=-100), unsafeMotionCommandId=None)
+                first = vote(1)
+                latest = dict(vote(2), previousPair=first)
+            latest = None
+            control = VisualControl(lambda:latest, .69, .69, clock=clock.monotonic)
+            step = _VisualStep(control, menu, pose, clock.sleep, publish, Mock(), None, None,
+                               False,False,False,False,None)
+            prior = dict(off=100., label='shoulder/down', commandId='m4', start=start, angle=220.)
+            self.assertEqual(step.select(prior, set(), None), None if angle == 219. else 'shoulder_progress_unverified')
+
+    def test_unsafe_motion_is_never_planned(self):
+        p = policy()
+        for f in (scene(sy=-125), scene(ny=-22), scene(sy=90), scene(sy=4, nx=18), scene(gap=90),
+                  dict(scene(), leftMargin=0), dict(scene(), sideBox=[775, 640, 60, 180])):
+            with self.subTest(f=f):
+                vote = p.decide(f, active_action=dict(label='wrist/down', startFeatures=scene()))
+                self.assertEqual(vote['action'], 'hold')
+                self.assertNotEqual(vote.get('motionDecision'), 'planned_stop')
+
+    def test_coordinate_match_needs_registered_depth_and_extent(self):
+        p = policy()
+        f = scene(sx=6, sy=32, nx=0, ny=18)
+        self.assertNotEqual(p.decide(f)['reason'], 'preclose_ready')
+        matched = dict(f, distalDepth=[55,55,55])
+        self.assertEqual(p.decide(matched)['reason'], 'preclose_ready')
+        self.assertEqual(p.decide(matched)['action'], 'hold')
+        self.assertNotEqual(p.decide(dict(matched, sx=800))['reason'], 'preclose_ready')
+
+    def test_active_vote_must_be_owned_fresh_and_not_hide_an_unsafe_hold(self):
+        clock = FakeClock()
+        admission = pair('wrist/down', 99.9, 1)
+        ack = 100.
+        now = dict(pair('hold', 100.1, 2), motionDecision='planned_stop', reason='visual_waypoint',
+                   activeCommandId='cid', activeAcknowledgedAt=ack, decidedAt=100.2)
+        clock.now = 100.2
+        for changes, expected in [({}, 'planned_stop'), ({'activeCommandId':'other'}, 'cancel'),
+                                  ({'activeAcknowledgedAt':101}, 'cancel'), ({'fault':True}, 'cancel'),
+                                  ({'reason':'lost'}, 'cancel'), ({'lastUnsafeHold':100.01}, 'cancel')]:
+            vote = now.copy()
+            effective_vote(vote, {}, .69, .69, stops={}, sequence_v2=True)
+            vote.update(changes)
+            control = VisualControl(lambda: vote, .69, .69, clock=clock.monotonic)
+            feedback = control.feedback('wrist/down', 99., admitted_pair=admission, sequence_v2=True)
+            self.assertEqual(feedback({'commandId':'cid'}, ack), expected)
+        clock.now = 100.61
+        self.assertEqual(feedback({'commandId':'cid'}, ack), 'cancel')
+
+
+class VisualSequenceTest(unittest.TestCase):
+    """The executor is simulated. Real selection, admission, latching and output traversal run."""
+
+    def run_sequence(self, scenario):
+        self.scenario = scenario
+        self.clock, self.policy, self.rows = FakeClock(), policy(), []
+        self.frames, self.dissent, self.stops = [], {}, {}
+        self.menu = Catalog(profiles())
+        self.menu.sequence_v2 = True
+        self.cursor = 5
+        self.boundaries = []
+        self.boot = 'a'*32
+        return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
+                           self.menu, self, self.boot, self.pose, 3, self.record, sleep=self.clock.sleep,
+                           on_off_pose=self.after, on_active=lambda *args:None)
+
+    def pose(self):
+        return 220., self.clock.now
+
+    def publish(self, f, active=None, cid=None, ack=None):
+        self.clock.sleep(.125)
+        vote = self.policy.decide(f, eligible=list(self.menu.profiles), active_action=active)
+        frame = dict(pair(vote['action'], self.clock.now, len(self.frames)), **vote,
+                     activeCommandId=cid, activeAcknowledgedAt=ack, decidedAt=self.clock.now,
+                     candidateVerifiedOffAt=self.boundaries[-1])
+        effective_vote(frame, self.dissent, .69, .69, stops=self.stops, sequence_v2=True)
+        if self.frames:
+            frame['previousPair'] = self.frames[-1]
+        self.frames.append(frame)
+
+    def after(self, labels, boundary):
+        self.boundaries.append(boundary)
+        pos = [scene(), scene(sy=-35, ny=9, nx=12), scene(sy=-35, ny=9, nx=1),
+               dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
+        state = pos[len(self.rows)]
+        if self.rows and self.scenario == 'unchanged':
+            state = pos[0]
+        self.publish(state)
+        self.publish(dict(state, sy=state['sy']-6) if self.rows and self.scenario == 'moving' else state)
+
+    def record(self, row):
+        self.rows.append(row)
+        self.cursor = row['action']['outputSequenceBounds']['last']
+
+    def propose(self, request):
+        self.assertIn(request['motor'], (2,5))
+        if self.scenario == 'dispatch_drift' and self.rows:
+            for _ in range(2):
+                self.publish(scene(sy=-35, ny=9, nx=12, sx=12))
+
+    def confirm(self, cid, *, confirmed_request, dispatch_guard, motion_feedback, **kwargs):
+        request = confirmed_request
+        dispatch_guard(request)
+        self.clock.sleep(.03)
+        ack = self.clock.now
+        ctx = dict(label=self.frames[-1]['action'], startFeatures=self.frames[-1]['features'])
+        self.assertEqual(motion_feedback(request, ack), 'continue')
+        target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
+        if self.scenario == 'unsafe':
+            self.publish(scene(gap=60), ctx, cid, ack)
+        self.publish(target, ctx, cid, ack)
+        decision = motion_feedback(request, ack)
+        planned = decision == 'planned_stop'
+        self.assertEqual(decision, 'cancel' if self.scenario == 'unsafe' else 'planned_stop')
+        self.clock.sleep(.01)
+        if self.scenario == 'late_unsafe':
+            self.publish(scene(gap=60), ctx, cid, ack)
+        end = self.clock.now
+        writes = [dict(sequence=self.cursor+1, atMs=100, motor=request['motor'], pwm=request['pwm'])]
+        writes += [dict(sequence=self.cursor+i+1, atMs=250, motor=i, pwm=0, reason='forced_off') for i in range(1,6)]
+        rec = dict(state='completed' if planned else 'cancelled', ordinal=len(self.rows)+1, startedAtMs=100,
+                   reason='planned_stop' if planned else 'cancelled', overrunMs=0)
+        action = dict(request=request, record=rec, outputLog=dict(entries=writes),
+                      startHostBounds=dict(clockId='clock', latest=ack), outputOffHostBounds=dict(clockId='clock', latest=end),
+                      outputSequenceBounds=dict(first=self.cursor+1, last=self.cursor+6))
+        return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
+                    plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
+                    cancelConfirmed=not planned)
+
+    def test_post_off_lateral_error_changes_next_action_then_returns_to_approach(self):
+        self.assertEqual(self.run_sequence('normal'), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/down', 'base/right', 'wrist/down'])
+        self.assertEqual(len(self.boundaries), 4)
+        self.assertEqual(len({row['commandId'] for row in self.rows}), 3)
+        self.assertTrue(all(r['plannedStopConfirmed'] for r in self.rows))
+        self.assertTrue(stable_pair(*self.frames[-2:]))
+
+    def test_final_check_catches_drift_after_initial_progress(self):
+        with self.assertRaisesRegex(ValueError, 'scene_unstable_before_dispatch'):
+            self.run_sequence('dispatch_drift')
+        self.assertEqual(len(self.rows), 1)
+
+    def test_failure_blocks_any_followup(self):
+        for scenario, reason in [('moving','scene_unstable_or_unobserved'), ('unchanged','visual_progress_unverified'),
+                                 ('late_unsafe','unsafe_motion_before_off'),
+                                 ('unconfirmed','visual_termination_unverified'), ('unsafe','action_cancelled')]:
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.run_sequence(scenario), reason)
+                self.assertEqual(len(self.rows), 1)

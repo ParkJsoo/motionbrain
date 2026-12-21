@@ -342,7 +342,7 @@ class VisualControl:
             self.require_dispatch_reserve(current, now)
         return first,current
 
-    def feedback(self, label, boundary, trace=None, *, admitted_pair=None):
+    def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -350,6 +350,8 @@ class VisualControl:
             raise ValueError('visual_start_changed')
         admitted = min(last[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
         deadline = admitted + self.age
+        if sequence_v2:
+            from learning.sequence_approach import PLANNED
         def check(request, acknowledged):
             nonlocal deadline
             sample = self.latest()
@@ -357,6 +359,21 @@ class VisualControl:
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
             if now >= deadline or sample is None or sample.get('fault'):
                 outcome, reason = 'cancel', 'observation_expired_or_camera_stopped'
+            elif sequence_v2 and usable(sample, acknowledged, now, self.age, self.skew):
+                if (sample.get('activeCommandId') != request['commandId']
+                        or sample.get('activeAcknowledgedAt') != acknowledged
+                        or not finite(sample.get('lastUnsafeHold')) or sample['lastUnsafeHold'] > admitted):
+                    outcome, reason = 'cancel', 'unsafe_or_unbound_motion'
+                elif (sample.get('motionDecision') == 'planned_stop' and sample.get('reason') in PLANNED
+                      and sample['action'] == sample.get('modelAction') == 'hold'):
+                    outcome, reason = 'planned_stop', sample['reason']
+                elif (sample.get('motionDecision') != 'continue' or sample['action'] != label
+                      or sample.get('modelAction') != label or sample['lastDissent'].get(label, 0) > admitted):
+                    outcome, reason = 'cancel', 'visual_dissent_latched'
+                else:
+                    reason = 'visual_continue'
+                if outcome != 'cancel':
+                    deadline = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.age
             elif sample['lastDissent'].get(label, 0) > admitted:
                 outcome, reason = 'cancel', 'visual_dissent_latched'
             elif usable(sample, acknowledged, now, self.age, self.skew):
@@ -495,16 +512,43 @@ class _VisualStep:
     published: bool = field(default=False, init=False)
     menu: Optional[list] = field(default=None, init=False)
 
+    @property
+    def sequence_v2(self):
+        return getattr(self.catalog, 'sequence_v2', False) is True
+
     def _publish_pose(self, angle, boundary):
         self.boundary = boundary
         if self.on_off_pose is not None:
             self.menu = self.catalog.eligible_at(angle)
             self.on_off_pose(self.menu, boundary)
 
+    def _v2_progress_error(self, pairs):
+        from learning.sequence_approach import observed_progress
+        prior = self.previous
+        if prior:
+            if pairs[1]['unsafeMotionCommandId'] == prior['commandId']:
+                return 'unsafe_motion_before_off'
+            if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
+                return 'visual_progress_unverified'
+        return None
+
+    def _shoulder_after(self, angle):
+        if self.sequence_v2 and self.previous and self.previous['label'] == 'shoulder/down':
+            # 0.4° settle tolerance, one AS5600 step and displayed rounding.
+            return self.previous['angle'] - angle > .4 + 360/4096 + .005
+        return True
+
     def select(self, previous, cancelled, lift):
         """Return a stop reason or retain two independent observations after OFF."""
+        self.previous = previous
+        after = previous['off'] if previous else None
+        if self.sequence_v2 and previous and previous['label'] == 'shoulder/down':
+            after += .6
+            self.sleep(max(0., after-self.control.clock()))
         self.starting_angle, boundary = self.off_pose()
-        if previous and (not finite(boundary) or boundary < previous['off']):
+        if not self._shoulder_after(self.starting_angle):
+            return 'shoulder_progress_unverified'
+        if previous and (not finite(boundary) or boundary < after):
             return 'stale_off_confirmation'
         self._publish_pose(self.starting_angle, boundary)
         control = self.control
@@ -516,6 +560,20 @@ class _VisualStep:
             if (usable(sample, boundary, control.clock(), control.age, control.skew)
                     and (self.on_off_pose is None or sample.get('candidateVerifiedOffAt') == boundary)):
                 label = sample['action']
+                if self.sequence_v2:
+                    from learning.sequence_approach import stable_pair
+                    pairs = control.admission(sample, boundary)
+                    if not pairs or not stable_pair(*pairs):
+                        self.sleep(.02)
+                        continue
+                    error = self._v2_progress_error(pairs)
+                    if error:
+                        return error
+                    self.selected_scene = sample
+                    if (label == 'hold' and sample.get('profile') in ('observed_deep', 'observed_shallow')
+                            and all(p.get('reason') == 'preclose_ready' and p.get('profile') == sample['profile']
+                                    for p in pairs)):
+                        return 'preclose_ready'
                 if label not in self.catalog.profiles:
                     return 'hold_or_uncommissioned'
                 if label in cancelled:
@@ -529,12 +587,14 @@ class _VisualStep:
                     self.label, self.admission = label, admission
                     return None
             self.sleep(.02)
-        return 'fresh_pair_timeout'
+        return 'scene_unstable_or_unobserved' if self.sequence_v2 else 'fresh_pair_timeout'
 
     def _read_pose(self):
         if self.overlap_pose_with_capture:
             started = self.control.clock()
         angle, proved_at = self.off_pose()
+        if not self._shoulder_after(angle):
+            raise ValueError('shoulder_progress_unverified')
         self.pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
         if self.overlap_pose_with_capture:
             self.pose_checks[-1]['queryStartedAt'] = started
@@ -597,6 +657,13 @@ class _VisualStep:
         if (self.terminal_pick or self.close_id is not None) and any(
                 pair.get('closeCommandId') != self.close_id for pair in checked):
             raise ValueError('terminal_pick_context_changed')
+        if self.sequence_v2:
+            from learning.sequence_approach import stable_pair
+            if not stable_pair(*checked) or not all(stable_pair(self.selected_scene, p) for p in checked):
+                raise ValueError('scene_unstable_before_dispatch')
+            error = self._v2_progress_error(checked)
+            if error:
+                raise ValueError(error)
         if self.control.dispatch_reserve:
             self.timing['dispatchVisualRemainingMs'] = 1000 * self.control.require_dispatch_reserve(
                 checked[1], self.control.clock())
@@ -664,7 +731,8 @@ class _VisualStep:
         if self.gripper_gate is not None:
             self.timing['gripperPauseConfirmedAt'] = self.control.clock()
         self.feedback = self.control.feedback(
-            self.label, self.boundary, self.trace, admitted_pair=self.admission[1])
+            self.label, self.boundary, self.trace, admitted_pair=self.admission[1],
+            **({'sequence_v2': True} if self.sequence_v2 else {}))
 
     def during(self, request, ack):
         if self.on_active is not None and not self.published:
@@ -731,6 +799,9 @@ def _verify_transition(step, result, previous, closing, intentional):
             step.timing['transitionOffSequence'] = cursor
         try:
             previous = transition_output(result, step.label, step.request, cursor, previous)
+            if step.sequence_v2:
+                previous.update(start=step.admission[1]['features'], label=step.label,
+                                commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
             # A terminal reply can cross the deadline during I/O. Preserve the
             # confirmed OFF record, but don't let a later image resume this run.
             deadline = step.feedback_deadline()
@@ -754,6 +825,16 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
     if result['executionState'] != 'known_terminal':
         return result['executionState']
     terminal = result['action']['record']
+    if step.sequence_v2:
+        if result.get('cancelAttempted') or terminal['state'] != 'completed':
+            return 'action_cancelled' if terminal['state'] == 'cancelled' else 'device_stopped'
+        planned = terminal['reason'] == 'planned_stop'
+        if (not step.trace or not any(v.get('postAckPair') for v in step.trace)
+                or planned != (step.trace[-1].get('decision') == 'planned_stop')
+                or planned != (result.get('plannedStopAttempted') is True)
+                or planned != (result.get('plannedStopConfirmed') is True)
+                or any(v.get('decision') == 'cancel' for v in step.trace)):
+            return 'visual_termination_unverified'
     if result.get('cancelAttempted') and not result.get('cancelConfirmed'):
         return 'unowned_or_late_cancel'
     if any('sideStop' in row for row in step.trace):
@@ -786,7 +867,11 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
     cancelled = set()
     previous = None
-    for index in range(max_actions):
+    sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
+    if sequence_v2 and (on_active is None or on_off_pose is None or terminal_pick or finish_after):
+        raise ValueError('sequence_v2_requires_approach_context')
+    # Observe after the last OFF too. This extra pass cannot submit another command.
+    for index in range(max_actions + int(sequence_v2)):
         step = _VisualStep(
             control, catalog, off_pose, sleep, on_off_pose=on_off_pose, on_active=on_active,
             gripper_gate=gripper_gate, side_stop=side_stop, sync_dispatch=sync_dispatch,
@@ -795,6 +880,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         reason = step.select(previous, cancelled, lift)
         if reason is not None:
             return reason
+        if index == max_actions:
+            return 'action_budget'
         rejected = step.prepare(boot)
         if rejected is not None:
             reason = rejected['reason']
@@ -807,7 +894,7 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         if result['executionState'] == 'known_terminal':
             if side_stop and not any('sideStop' in row for row in step.trace):
                 step.drain_side_frames(result['action'])
-            intentional = result.get('cancelConfirmed') is True and intentional_stop(
+            intentional = not sequence_v2 and result.get('cancelConfirmed') is True and intentional_stop(
                 result, step.label, step.trace[-1] if step.trace else None, active_context=on_active is not None)
             previous = _verify_transition(step, result, previous, closing, intentional)
 

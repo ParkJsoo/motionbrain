@@ -14,7 +14,7 @@ from PIL import Image
 from learning.action_recorder import ActionRecorder
 from learning.artifacts import ArtifactStore, _decode_json
 from learning.dual_view_policy import ACTIONS, DualViewPolicy, thumbnail, usable
-from learning.action_execution import canonical_request, checked_record, finite
+from learning.action_execution import SEQUENCE_V2, canonical_request, checked_record, finite
 from learning.grasp_observation import GripperObservationSource
 from learning.gripper_uart import GripperUart
 from learning.lossless_frame import decode
@@ -128,11 +128,27 @@ def load_policy(plan):
             raise ValueError('open_start_requires_close_coordinate_approach')
         if evaluation != 'demonstrated_goal' and 'developmentPick' in plan:
             raise ValueError('close_coordinate_evaluation_requires_relative_response_policy')
-        policy = RelativeResponsePolicy(_decode_json(verified(Path(ref['artifact']), ref['sha256'])),
+        sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+        policy_type = RelativeResponsePolicy
+        if sequence_v2:
+            from learning.sequence_approach import SequenceApproachPolicy
+            from learning.dual_view_policy import Catalog
+            if 'developmentPick' in plan or plan.get('terminalPickVerification'):
+                raise ValueError('sequence_v2_approach_only')
+            policy_type = SequenceApproachPolicy
+        policy = policy_type(_decode_json(verified(Path(ref['artifact']), ref['sha256'])),
                                         view_id=plan['external']['viewConfigurationId'],
                                         approach_evaluation=evaluation,
                                         check_shallow_color_core=plan.get('terminalPickVerification') is True,
                                         open_start_approach=open_start)
+        if sequence_v2:
+            # Verify the demonstration direction independently of the new bounded command.
+            if not plan['profiles'] or not set(plan['profiles']) <= set(policy.labels):
+                raise ValueError('sequence_v2_approach_only')
+            Catalog(plan['profiles'])
+            Catalog({label: policy.responses[label] for label in plan['profiles']})
+            policy.labels = sorted(plan['profiles'])
+            return policy
         for label, profile in plan['profiles'].items():
             if label not in policy.responses or profile['command'] != policy.responses[label]['command']:
                 raise ValueError('response_profile_mismatch')
@@ -162,7 +178,7 @@ def load_policy(plan):
     return DualViewPolicy(examples, plan['maxViewRmse'])
 
 
-def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None):
+def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None, sequence_v2=False):
     """Preserve dissent even when a slower controller skips intermediate packets."""
     vote['modelAction'] = vote['action']
     if not usable(vote, 0, vote['decidedAt'], max_age, max_skew):
@@ -174,12 +190,21 @@ def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None):
     vote['lastDissent'] = last_dissent.copy()
     if stops is not None:
         # A later model vote must not hide an intervening loss of observation.
-        intentional = (vote.get('activeCommandId') and vote['modelAction'] == 'hold'
-                       and vote.get('reason') in ('learned_step_observed', 'close_stop_held_geometry_observed')
+        if sequence_v2:
+            from learning.sequence_approach import PLANNED
+            planned = vote.get('motionDecision') == 'planned_stop' and vote.get('reason') in PLANNED
+        else:
+            planned = vote.get('reason') in ('learned_step_observed', 'close_stop_held_geometry_observed')
+        intentional = (vote.get('activeCommandId') and vote['modelAction'] == 'hold' and planned
                        and usable(vote, 0, vote['decidedAt'], max_age, max_skew))
         if vote['action'] == 'hold' and not intentional:
             stops['unsafe'] = max(stops.get('unsafe', 0.), earliest)
         vote['lastUnsafeHold'] = stops.get('unsafe', 0.)
+        if sequence_v2:
+            # During stop and output I/O the owner may skip multiple active frames.
+            if vote.get('activeCommandId') and vote['action'] == 'hold' and not intentional:
+                stops['unsafeMotion'] = vote['activeCommandId']
+            vote['unsafeMotionCommandId'] = stops.get('unsafeMotion')
 
 
 def _send_context(mailbox, value):
@@ -418,7 +443,7 @@ def _side_for_gripper(camera, stopping, boundary, deadline, *, clock=time.monoto
 
 
 def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
-                  sequence=False, previous_pair=None, clock=time.monotonic):
+                  sequence=False, previous_pair=None, sequence_v2=False, clock=time.monotonic):
     # At 4 fps the next exposure plus transport can exceed one frame period.
     # Keep the first post-ACK near image only within the original admission window.
     boundary = active['after'] if active and near_start > active['after'] else None
@@ -432,7 +457,7 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
     # A second near image may arrive before the next side exposure. Reuse
     # neither image from the last vote. The feedback thread still expires
     # that vote on its original clocks even while this worker is waiting.
-    if (boundary is not None and sequence and active.get('supervisedMotor') in (3, 4)
+    if (boundary is not None and sequence and (active.get('supervisedMotor') in (3, 4) or sequence_v2)
             and active.get('commandId') and previous_pair
             and previous_pair.get('activeCommandId') == active['commandId']
             and previous_pair.get('action') != 'hold'
@@ -503,6 +528,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
     if on_decoded_side is not None and (not allow_observation_stop or not callable(on_decoded_side)
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
+    sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
     root = Path(root)
     faulted = False
     tracking_failure = None
@@ -585,8 +611,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     break
                 # A slow first post-ACK GET can finish after cancellation. Bind
                 # that in-flight exposure before the owner clears its command.
-                if measure_m3:
+                if measure_m3 or sequence_v2:
                     at_request = _read_context(active_mailbox, session, plan['controllerBootId'])
+                    if sequence_v2 and at_request:
+                        reserved_candidates = _read_context(candidate_mailbox, session, plan['controllerBootId'])
                 item = gripper.capture(deadline=time.monotonic()+2.)
                 previous_capture_us = gripper.previous_capture_us
                 if live_observation:
@@ -597,9 +625,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     near = gripper_image(gripper.store.root/binding['folder'], binding)
                 active = (_read_context(active_mailbox, session, plan['controllerBootId'])
                           if gripper_gate is not None and active_mailbox is not None else None)
-                if measure_m3 and at_request is not None:
+                if (measure_m3 or sequence_v2) and at_request is not None:
                     if active is not None and active != at_request:
-                        raise ValueError('m3_command_changed_during_capture')
+                        raise ValueError('m3_command_changed_during_capture' if measure_m3
+                                         else 'command_changed_during_capture')
                     active = at_request
                 if measure_m3 and active:
                     # Freeze the original template even when the external frame
@@ -609,8 +638,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         raise ValueError('m3_unbound_frame')
                     anchor = pre_anchor
                 frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
-                                      sequence=measure_m3 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
-                                      previous_pair=previous_pair)
+                                      sequence=measure_m3 or sequence_v2 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
+                                      previous_pair=previous_pair, sequence_v2=sequence_v2)
                 if frame['frameIndex'] <= previous:
                     continue
                 previous = frame['frameIndex']
@@ -660,10 +689,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     boot = plan['controllerBootId']
                     # A terminal reply can clear the slot while the side frame
                     # arrives. Keep the supervised binding used for this wait.
-                    if active is None or 'supervisedMotor' not in active:
+                    if active is None or (not sequence_v2 and 'supervisedMotor' not in active):
                         active = _read_context(active_mailbox, session, boot)
                     close = _read_context(context_mailbox, session, boot)
-                    candidates = _read_context(candidate_mailbox, session, boot)
+                    candidates = (reserved_candidates if sequence_v2 and at_request else
+                                  _read_context(candidate_mailbox, session, boot))
                     vote = response_vote(policy, side, near, earliest, active, close,
                                          measure=shoulder_entry or short_measurement == 'wrist',
                                          candidates=candidates, require_candidates=candidate_mailbox is not None)
@@ -722,7 +752,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         emitted += 1
                         continue
                 else:
-                    effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops)
+                    effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops,
+                                   sequence_v2=sequence_v2)
                 if 'phaseProposal' in vote:
                     vote['phaseProposal']['fresh'] = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                 vote['previousPair'] = previous_pair
@@ -732,6 +763,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     previous_pair['session'] = session
                 elif 'responsePolicy' in plan:
                     previous_pair.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
+                    if sequence_v2:
+                        previous_pair.update(features=vote.get('features'), reason=vote.get('reason'),
+                                             profile=vote.get('profile'))
                     for key in ('nearObservationMode', 'sideObservationMode'):
                         if key in vote:
                             previous_pair[key] = vote[key]

@@ -264,6 +264,21 @@ def _wide_tip(rgb, hsv, *, green_core=False):
     return candidates[0]
 
 
+def repeated_forearm_tip(rgb, *, view_id):
+    """같은 턱을 중복으로 가리킨 전완 후보만 V2의 별도 손목·말단 검사와 대조한다."""
+    if view_id != LEGACY_SIDE_VIEW:
+        raise ValueError('cross_check_requires_legacy_view')
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    regions = _forearm_regions(hsv)
+    if len(regions) < 2:
+        raise ValueError('multiple_forearm_pairs_required')
+    # 탐색 창이 잘리거나 한 후보라도 다른 점을 가리키면 순서·다수결로 선택하지 않는다.
+    tips = {_paired_marker_tip(rgb, *region) for region in regions}
+    if len(tips) != 1 or _single_marker_tip(rgb, hsv, verify_distal=True) not in tips:
+        raise ValueError('side_wrist_forearm_disagree')
+    return tips.pop()
+
+
 def observe_side_tip(rgb, *, view_id=None, diagnose_green_core=False):
     """등록한 측면 구도에서 현재 프레임에 보이는 턱끝과 판독 방식을 반환한다."""
     if not isinstance(rgb, np.ndarray) or rgb.shape != (1080, 1920, 3) or rgb.dtype != np.uint8:
@@ -288,7 +303,7 @@ def observe_side_tip(rgb, *, view_id=None, diagnose_green_core=False):
     return _paired_marker_tip(rgb, *region), 'paired_markers'
 
 
-def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False):
+def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_repeated_tip=False):
     """물체 상자와 측면 집게 끝, 물체 중심 X·윗면 Y 대비 집게의 오프셋(px)."""
     if not isinstance(rgb, np.ndarray) or rgb.shape != (1080, 1920, 3) or rgb.dtype != np.uint8:
         raise ValueError('side_1080p_rgb_required')
@@ -298,7 +313,13 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False):
     if diagnose_green_core:
         (tip_x, tip_y), mode = observe_side_tip(rgb, view_id=view_id, diagnose_green_core=True)
     else:
-        (tip_x, tip_y), mode = observe_side_tip(rgb, view_id=view_id)
+        try:
+            (tip_x, tip_y), mode = observe_side_tip(rgb, view_id=view_id)
+        except ValueError as exc:
+            if check_repeated_tip is not True or str(exc) != 'side_forearm_pair_missing_or_ambiguous':
+                raise
+            tip_x, tip_y = repeated_forearm_tip(rgb, view_id=view_id)
+            mode = 'repeated_tip_cross_checked'
     bx, by, bw, _ = box
     return dict(box=list(box), toolPoint=[tip_x, tip_y],
                 trackingMode=mode,

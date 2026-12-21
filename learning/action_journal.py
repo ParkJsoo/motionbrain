@@ -221,7 +221,8 @@ class BoundedActionJournal(M4CommandJournal):
             with self.connection:
                 self.connection.execute('CREATE TABLE IF NOT EXISTS action_resolutions (command_id TEXT PRIMARY KEY, resolution_json TEXT NOT NULL)')
                 self.connection.execute('CREATE TABLE IF NOT EXISTS action_history (id INTEGER PRIMARY KEY, command_id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL)')
-                for table in ('action_resolutions','action_history'):
+                self.connection.execute('CREATE TABLE IF NOT EXISTS m3_sequence_maintenance (boot_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, proof_json TEXT NOT NULL)')
+                for table in ('action_resolutions','action_history','m3_sequence_maintenance'):
                     for operation in ('UPDATE','DELETE'):
                         self.connection.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()} BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT,'append_only'); END")
         except BaseException:
@@ -239,7 +240,7 @@ class BoundedActionJournal(M4CommandJournal):
             resolutions=_resolutions(self.connection)
             rows=self.records()
             reviewed_unknown = None
-            from learning.action_execution import M3_MEASUREMENT_PREFIXES
+            from learning.action_execution import M3_MEASUREMENT_PREFIXES, SEQUENCE_V2, V2_PREFIX
             if command_id.startswith(M3_MEASUREMENT_PREFIXES):
                 # No general resolution. Only the last, explicitly reviewed new proposal
                 # on a clean measurement boot can consume its own one-shot ID.
@@ -249,6 +250,13 @@ class BoundedActionJournal(M4CommandJournal):
                 try:
                     reviewed_unknown = verify_proposal(rows,resolutions)
                 except (ValueError,KeyError,TypeError,IndexError,AttributeError):
+                    return row,'unresolved_outcome_unknown'
+            elif command_id.startswith(V2_PREFIX) or row['request'].get('sequenceProfile') == SEQUENCE_V2:
+                from learning.m3_sequence_maintenance import verify_proposal
+                try:
+                    reviewed_unknown, row['sequenceCursor'], row['sequenceOrdinal'] = verify_proposal(
+                        self.connection, rows, resolutions, row)
+                except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError):
                     return row,'unresolved_outcome_unknown'
             for other in rows:
                 validate_row(other)

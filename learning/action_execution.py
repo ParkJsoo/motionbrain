@@ -24,6 +24,9 @@ from learning.device_adapter import TransientDeviceReadError
 
 SCHEMA = "motionbrain.host_bounded_action.v1"
 FIELDS = {"bootId", "commandId", "kind", "motor", "pwm", "durationMs", "targetDegrees", "percent"}
+SEQUENCE_V2 = 'dual_view_sequence_v2'
+V2_PREFIX = 'seq-v2-'
+STOP_RESERVE_MS = 100
 AUTO_M4_PREFIX = 'auto-m4-'
 M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
 M3_OUTPUT_PREFIX = 'measure-m3-'
@@ -79,6 +82,11 @@ def canonical_request(request):
             raise ValueError("invalid_shoulder")
     else:
         raise ValueError("unsupported_action_kind")
+    if r['commandId'].startswith(V2_PREFIX):
+        if (not re.fullmatch(V2_PREFIX + r'[0-9a-f]{32}', r['commandId'])
+                or r['kind'] != 'pulse' or not 153 <= abs(r['pwm']) <= 255
+                or not 1000 <= r['durationMs'] <= 1500 or r['motor'] == 1 and r['pwm'] < 0):
+            raise ValueError('invalid_sequence_v2_request')
     if r['commandId'].startswith(AUTO_M4_PREFIX):
         match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])
         if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
@@ -193,6 +201,12 @@ def checked_record(record, request):
         state, reason, elapsed, reached = (record[k] for k in ("state", "reason", "elapsedMs", "targetReached"))
         if state == "completed" and measurement:
             valid = reason == 'm3_stop_window' and M3_OUTPUT_CUTOFF_MS <= elapsed <= M3_OUTPUT_DEADLINE_MS
+        elif state == 'completed' and reason == 'planned_stop':
+            valid = (request['commandId'].startswith((V2_PREFIX, 'auto-m4-204-'))
+                     and not reached and 0 < elapsed <= request['durationMs'])
+        elif state == 'completed' and request['commandId'].startswith(V2_PREFIX):
+            valid = (reason == 'duration_elapsed' and not reached
+                     and request['durationMs']-STOP_RESERVE_MS <= elapsed <= request['durationMs'])
         elif state == "completed" and wrist:
             valid = reason == "wrist_setup_window" and 790 <= elapsed <= 800 and not reached
         elif state == "completed" and (bench or sequence):
@@ -316,10 +330,46 @@ def _select_action_outputs(log, record, baseline_last, *, terminal_cursor=None):
         raise ValueError("output_coverage_unverified")
     if record.get('commandId', '').startswith(('m3-window-', 'seq-m3-', 'seq-m2-', *M3_MEASUREMENT_PREFIXES)):
         _check_window_outputs(record, entries)
+    if record.get('commandId', '').startswith(V2_PREFIX) and record['state'] == 'completed':
+        _check_sequence_pulse(record, entries)
     window = {**{k: log[k] for k in ("bootId", "clockDomain", "evidence")}, "dropped": 0, "entries": entries}
     if log["dropped"]:
         window["historicalDropped"] = log["dropped"]
     return window
+
+
+def check_v2_shoulder(record, entries):
+    """Keep the 650 ms lowering drive limit independent of the settling budget."""
+    if record['motor'] != 4 or record['state'] != 'completed':
+        return
+    first = next((i for i, e in enumerate(entries) if not e['pwm']), 0)
+    if (not first or first >= len(entries)-5 or any(e['motor'] != 4 for e in entries[:-5])
+            or [e['motor'] for e in entries[-5:]] != [1, 2, 3, 4, 5]
+            or any(e['pwm'] or e['reason'] != 'forced_off' for e in entries[first:])):
+        raise ValueError('sequence_shoulder_stop_unverified')
+    cutoff = (entries[first]['atMs'] - record['startedAtMs']) % 2**32
+    if (entries[0]['pwm'] < 0 and cutoff > 650
+            or record['targetReached'] and record['elapsedMs'] - cutoff < 600):
+        raise ValueError('sequence_shoulder_timing_unverified')
+
+
+def _check_sequence_pulse(record, entries):
+    """A planned stop may end the ramp before the nominal PWM is reached."""
+    motor, pwm = record['motor'], record['requestedPwm']
+    timer = record['reason'] == 'duration_elapsed'
+    cutoff = record['durationMs'] - STOP_RESERVE_MS
+    tail = ([motor] if timer else []) + [1, 2, 3, 4, 5]
+    drive, stops = entries[:-len(tail)], entries[-len(tail):]
+    if (not drive or [e['motor'] for e in stops] != tail
+            or any(e['reason'] != 'forced_off' or e['pwm'] for e in stops)
+            or not timer and (stops[-1]['atMs'] - record['startedAtMs']) % 2**32 >= cutoff
+            or timer and (stops[0]['atMs'] - record['startedAtMs']) % 2**32 != cutoff):
+        raise ValueError('sequence_stop_unverified')
+    for i, e in enumerate(drive, 1):
+        if (e['motor'] != motor or e['reason'] != 'driver_write'
+                or (i-1)*10 >= abs(pwm) or e['pwm'] != (1 if pwm > 0 else -1)*min(abs(pwm), 10*i)
+                or (e['atMs'] - record['startedAtMs']) % 2**32 >= cutoff):
+            raise ValueError('sequence_drive_unverified')
 
 
 def _check_window_outputs(record, entries):
@@ -371,6 +421,7 @@ class _Dispatch:
     identity: tuple | None = None
     start_bounds: dict | None = None
     read_stage: str | None = None
+    planned_stop: bool = False
     visual_cancel: bool = False
     applied_cancel: dict | None = None
     cancel_timing: dict = field(default_factory=dict)
@@ -501,6 +552,8 @@ class BoundedActionExecutor:
             fingerprint = hashlib.sha256(json.dumps(r, sort_keys=True, allow_nan=False).encode()).hexdigest()
             now = self._now()
             proposal = {"executorSchema": SCHEMA, "action": r, "createdMonotonic": now}
+            if getattr(self.port, 'required_profile', None) == SEQUENCE_V2:
+                proposal['sequenceProfile'] = SEQUENCE_V2
             if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
                 from learning.m3_trial import MeasurementLimits, verify_measurement
                 from learning.action_journal import _resolutions
@@ -559,6 +612,13 @@ class BoundedActionExecutor:
                 if lookup_worker is not None and motion_feedback is None:
                     raise ValueError('asynchronous_lookup_requires_active_monitor')
                 r = self.limits.validate(row["request"]["action"])
+                v2 = getattr(self.port, 'required_profile', None) == SEQUENCE_V2
+                if v2 or cid.startswith(V2_PREFIX) or 'sequenceProfile' in row['request']:
+                    if (not v2 or row['request'].get('sequenceProfile') != SEQUENCE_V2
+                            or getattr(self.limits, 'sequence_v2', False) is not True
+                            or lookup_worker is None or motion_feedback is None or feedback_deadline is None
+                            or recover_cancel_reads or self.port.allow_rolled_history is not True):
+                        raise ValueError('sequence_monitor_required')
                 measurement = cid.startswith(M3_MEASUREMENT_PREFIXES)
                 if measurement:
                     from learning.m3_trial import MeasurementLimits, RECOVERY_PURPOSE
@@ -580,6 +640,10 @@ class BoundedActionExecutor:
                     origin = self.port.transport.bases['controller']
                     lookup = leases.enter_context(lookup_worker.reserve(r,origin))
                 baseline = self.port.preflight(r)
+                if 'sequenceCursor' in row and (
+                        baseline['verifiedOffSequence'] != row['sequenceCursor']
+                        or self.port.sequence_count + 1 != row['sequenceOrdinal']):
+                    raise ValueError('sequence_output_changed')
                 if measurement:
                     self.limits.verify_initial_outputs(baseline, self.port.m3_preflight_status)
                 rolled_history = getattr(self.port, "allow_rolled_history", False)
@@ -641,6 +705,9 @@ class BoundedActionExecutor:
         if ack["code"] != "accepted":
             raise ValueError("unexpected_controller_duplicate")
         record = checked_record(ack.get("record"), attempt.request)
+        if getattr(self.port, 'required_profile', None) == SEQUENCE_V2 and (
+                record['ordinal'] != self.port.sequence_count+1 or record['state'] != 'running'):
+            raise ValueError('sequence_start_unverified')
         attempt.identity = (record["ordinal"], record["startedAtMs"])
         attempt.start_bounds = self._bounds(attempt.started, received, "submit_round_trip")
         return record
@@ -658,6 +725,9 @@ class BoundedActionExecutor:
                 raise TimeoutError("terminal_not_confirmed")
             if motion_feedback is not None:
                 decision = motion_feedback(copy.deepcopy(attempt.request), attempt.start_bounds['latest'])
+                if decision == 'planned_stop' and getattr(self.port, 'required_profile', None) == SEQUENCE_V2:
+                    record, received = self._planned_stop(attempt, polls.pending is not None)
+                    continue
                 if decision not in ('continue', 'cancel'):
                     raise ValueError('invalid_motion_feedback')
                 if decision == 'cancel':
@@ -686,13 +756,33 @@ class BoundedActionExecutor:
         try:
             self._save(cid, 'outcome_unknown', result)
         except BaseException:
-            if cid.startswith(M3_MEASUREMENT_PREFIXES) and attempt.started is not None and self.failed:
+            if (attempt.started is not None and self.failed and (cid.startswith(M3_MEASUREMENT_PREFIXES)
+                    or getattr(self.port, 'required_profile', None) == SEQUENCE_V2)):
                 # Dispatch was durably reserved. Keep it unresolved even on a stop ACK.
                 try:
                     self.port.cancel(request)
                 except Exception:
                     pass  # Never repeat a stop whose reply may have been lost.
             raise
+
+    def _planned_stop(self, attempt, outstanding):
+        # The journal reservation also consumes the stop on a lost HTTP reply.
+        attempt.planned_stop = True
+        cid = attempt.request['commandId']
+        self._reserve_cancel(attempt, self._result(
+            cid, 'outcome_unknown', 'planned_stop_reserved', True,
+            plannedStopAttempted=True, plannedStopConfirmed=False, **attempt.evidence))
+        attempt.cancel_timing['lookupOutstandingAtStop'] = outstanding
+        started = self._now()
+        reply = self.port.planned_stop(attempt.request)
+        received = self._now()
+        attempt.cancel_timing['stopHostBounds'] = self._bounds(started, received, 'stop_round_trip')
+        record = checked_record(reply, attempt.request)
+        if (received < started or (record['ordinal'], record['startedAtMs']) != attempt.identity
+                or reply.get('cancelApplied') is not True or record['reason'] != 'planned_stop'
+                or record['state'] != 'completed'):
+            raise ValueError('planned_stop_unverified')
+        return record, received
 
     def _visual_cancel(self, attempt, outstanding):
         # Reserve the single cancellation before I/O, including when its reply is lost.
@@ -715,15 +805,21 @@ class BoundedActionExecutor:
         return record, received
 
     def _finish(self, attempt, record, received):
+        if (record['reason'] == 'planned_stop') != attempt.planned_stop:
+            raise ValueError('unowned_planned_stop')
         attempt.read_stage = 'terminal_outputs'
         log = self.port.outputs()
         attempt.read_stage = None
         output = selected_outputs(log, record, attempt.baseline, allow_rolled_history=attempt.rolled_history)
+        if getattr(self.port, 'required_profile', None) == SEQUENCE_V2:
+            check_v2_shoulder(record, output['entries'])
         end = self._bounds(attempt.started, received, "terminal_round_trip")
         action = _action_evidence(attempt.request, record, output, attempt.start_bounds, end)
         cid = attempt.request['commandId']
         result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
                               **self._m4_preflight_evidence(attempt.request))
+        if attempt.planned_stop:
+            result.update(plannedStopAttempted=True, plannedStopConfirmed=True, **attempt.cancel_timing)
         if attempt.visual_cancel:
             confirmed = (attempt.applied_cancel is not None
                          and record['state'] == record['reason'] == 'cancelled')
@@ -740,9 +836,13 @@ class BoundedActionExecutor:
         result = self._result(cid, phase, type(exc).__name__, attempted, **evidence)
         if attempt.read_stage == 'action_lookup' and hasattr(exc, 'lookup_failure'):
             result['lookupFailure'] = exc.lookup_failure
+        if attempt.planned_stop:
+            result.update(plannedStopAttempted=True, plannedStopConfirmed=False, **attempt.cancel_timing)
+            return self._save(cid, phase, result)
         if attempt.visual_cancel:
             result.update(cancelAttempted=True, cancelConfirmed=False, **attempt.cancel_timing)
-        elif attempted and cid.startswith(M3_MEASUREMENT_PREFIXES):
+        elif attempted and (cid.startswith(M3_MEASUREMENT_PREFIXES)
+                            or getattr(self.port, 'required_profile', None) == SEQUENCE_V2):
             # Reserve the stop together with the failed submit/lookup, before any other journal I/O.
             result.update(cancelAttempted=True, cancelConfirmed=False)
             self._reserve_cancel(attempt, result)
@@ -815,7 +915,8 @@ class BoundedActionExecutor:
             if isinstance(cid, str) and cid.startswith(M3_MEASUREMENT_PREFIXES):
                 return self.result(cid)
             row = self.journal.get(cid)
-            if row is None or row["phase"] != "outcome_unknown" or row["result"].get("cancelAttempted"):
+            if (row is None or row["phase"] != "outcome_unknown" or row["result"].get("cancelAttempted")
+                    or row["request"].get("sequenceProfile") == SEQUENCE_V2):
                 return self.result(cid)
             result = {**row["result"], "cancelAttempted": True, "cancelConfirmed": False}
             self._save(cid, "outcome_unknown", result)

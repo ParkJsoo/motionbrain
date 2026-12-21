@@ -15,7 +15,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE
+from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2, finite
 from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -33,14 +33,24 @@ from learning.supervised_transport import SequencePort
 def live_catalog(plan, profiles):
     catalog = LiveApproachCatalog(profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
-    if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE):
+    if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
         raise ValueError('unsupported_controller_profile')
-    if profile == SEQUENCE_PROFILE:
+    if profile in (SEQUENCE_PROFILE, SEQUENCE_V2):
         if (plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
                 or plan.get('asyncActionLookup') is not True or 'developmentPick' in plan
                 or 'm3ApproachMeasurement' in plan):
             raise ValueError('invalid_sequence_approach_plan')
-        catalog.sequence_mode = True
+        catalog.sequence_mode = profile == SEQUENCE_PROFILE
+        catalog.sequence_v2 = profile == SEQUENCE_V2
+        if catalog.sequence_v2:
+            from learning.sequence_approach import DIRECTIONS
+            if (not profiles or set(profiles) - set(DIRECTIONS)
+                    or any(plan.get(key) is not True for key in ('useDevicePoseLimits', 'ackAlignedGripperCapture'))
+                    or plan.get('recoverCancelledReads', False) is not False
+                    or not finite(plan.get('minDispatchVisualReserve')) or plan['minDispatchVisualReserve'] < .4
+                    or any(not finite(plan.get(k)) or not 0 < plan[k] <= .69 for k in ('maxAge', 'maxSkew'))
+                    or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
+                raise ValueError('invalid_v2_approach_plan')
     return catalog
 
 
@@ -385,7 +395,7 @@ def main(argv=None):
         gripper_gate = None
         if args.execute and ack_aligned_capture:
             paused_at = ctx.RawValue('d', 0.) if overlap_pose else None
-            refreshing = _CaptureStop(ctx) if controller_profile == SEQUENCE_PROFILE and refresh_expired_dispatch else None
+            refreshing = _CaptureStop(ctx) if controller_profile in (SEQUENCE_PROFILE, SEQUENCE_V2) and refresh_expired_dispatch else None
             requested = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
             paused = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
             gripper_gate = GripperDispatchGate(requested, paused, paused_at=paused_at, refreshing=refreshing)
@@ -422,6 +432,9 @@ def main(argv=None):
         trace_viewer = None
         previous = signal.signal(signal.SIGTERM, interrupt)
         try:
+            if args.execute and controller_profile == SEQUENCE_V2:
+                from learning.m3_sequence_maintenance import check_entry
+                check_entry(executor.journal, p['controllerBootId'], pose.cursor)
             if args.execute and args.measure_powered_elbow:
                 catalog.check_entry(pose.cursor, executor.journal)
             if args.rerun_url:
@@ -526,6 +539,8 @@ def main(argv=None):
         print(outcome, flush=True)
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
+        if args.execute and controller_profile == SEQUENCE_V2:
+            return int(viewer_failed or outcome != 'preclose_ready')
         return int(viewer_failed or
                    (args.execute and args.measure_shoulder_entry and outcome != 'measured_in_close_range') or
                    (args.execute and short_joint and outcome != short_measured) or

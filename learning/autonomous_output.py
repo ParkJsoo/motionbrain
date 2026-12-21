@@ -1,5 +1,5 @@
 """일반 양안 자율 명령의 출력·시간 검사. 관측과 과거 기록은 원래 후보를 보존한다."""
-from learning.action_execution import AUTO_M4_PREFIX
+from learning.action_execution import AUTO_M4_PREFIX, V2_PREFIX
 from learning.attended_collection_profile import ordinary_output_limits, planned_pwm
 from learning.dual_view_policy import ACTIONS, Catalog, PoseRejected, shoulder_drive_limit
 
@@ -32,6 +32,7 @@ class LiveApproachCatalog(Catalog):
     def __init__(self, profiles):
         super().__init__(profiles)
         self.sequence_mode = False
+        self.sequence_v2 = False
         speeds = [profiles[label].get('motorDefaultSpeed')
                   for label, (cmd, _, _) in self.profiles.items() if cmd['motor'] == 4]
         self.default_speed = speeds[0] if speeds and all(
@@ -50,15 +51,27 @@ class LiveApproachCatalog(Catalog):
             checks[label] = dict(registered=True, **check)
         return checks
 
+    def _command_at(self, label, angle):
+        command = super()._command_at(label, angle)
+        if self.sequence_v2 and command['motor'] == 4:
+            from learning.postclose_cycle import M4_MIN_DELTA
+            if abs(command['targetDegrees']-angle) <= M4_MIN_DELTA:
+                raise PoseRejected('insufficient_shoulder_motion')
+        return command
+
     def command_id(self, label, nonce):
         if ACTIONS[label][0] == 4 and self.default_speed is not None:
             return f'{AUTO_M4_PREFIX}{self.default_speed:03d}-{nonce}'
+        if self.sequence_v2:
+            return V2_PREFIX + nonce
         return super().command_id(label, nonce)
 
     def validate(self, request):
         command = super().validate(request)
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
+        if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, 'auto-m4-204-')):
+            raise PoseRejected('sequence_v2_id_required')
         errors = output_check(command, self.default_speed, self.sequence_mode)['violations']
         if errors:
             raise PoseRejected(errors[0])
