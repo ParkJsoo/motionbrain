@@ -47,6 +47,9 @@ class ClosePreflightTest(unittest.TestCase):
             with self.assertRaises(DeviceReadError):
                 port.submit(action)
         port.reader.status.assert_not_called()
+        port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001', recordCount=31)
+        with self.assertRaisesRegex(DeviceReadError, 'no_gripper_release_slot'):
+            port.preflight(action)
         port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001')
         self.assertEqual(port.preflight(action)['verifiedOffSequence'], 5)
         port.reader.capability.return_value = data['capability']

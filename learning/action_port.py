@@ -126,6 +126,9 @@ class BoundedActionHTTP:
                 or type(capability.get("recordCapacity")) is not int
                 or not 0 <= capability["recordCount"] < capability["recordCapacity"]):
             raise DeviceReadError("controller_not_ready")
+        if (r['commandId'].startswith(V2_CLOSE_PREFIX)
+                and capability['recordCapacity'] - capability['recordCount'] < 2):
+            raise DeviceReadError('no_gripper_release_slot')
         compact_m4 = self.allow_rolled_history and r['kind'] == 'shoulder'
         if compact_m4:
             self.m4_preflight_evidence = dict(schemaVersion='motionbrain.m4_preflight.v1',

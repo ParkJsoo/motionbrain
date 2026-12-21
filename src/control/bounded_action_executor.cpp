@@ -24,6 +24,8 @@ constexpr uint32_t GRASP_DURATION_MS = 1500;
 // 한 부팅의 레지스트리는 지워지지 않는다. 다른 관절의 이동이나 재무장은
 // 해제 근거가 아니다. 부분 열림도 제외하고 물리적 개방은 호스트 영상으로 확인한다.
 bool closeBlocked(const ActionRegistry& registry) {
+  // 같은 부팅에서 해제 명령을 등록할 공간까지 확인한다.
+  if (registry.count() + 2 > ActionRegistry::CAPACITY) return true;
   for (size_t i = registry.count(); i > 0; --i) {
     const Record& record = *registry.at(i - 1);
     if (record.request.motor != 1) continue;

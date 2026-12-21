@@ -262,6 +262,15 @@ static int sequenceV2(const char* mode) {
         r.durationMs = i == 4 ? 1000 : 1500;
       }
     }
+    if (is("chain") && i == 31) {
+      auto close = r;
+      std::snprintf(close.commandId, sizeof(close.commandId), "seq-v2-c105e001%024x", i);
+      close.motor = 1;
+      close.pwm = -153;
+      close.durationMs = 1500;
+      assert(BoundedActions::submit(close).code == SubmitCode::SafetyBlocked);
+      assert(executor->registry().count() == 31);
+    }
     const auto begin = nowMs;
     const auto a = BoundedActions::submit(r);
     assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
