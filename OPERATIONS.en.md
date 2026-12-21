@@ -103,7 +103,7 @@ During a V2 pre-dispatch refresh, if only the older pair expires during the fina
 
 V2 pulses start automatic cutoff 103 ms before the command deadline. The timestamp recorded after writing zero duty must fall between 103 and 100 ms before the deadline. Even a 1 ms overrun leaves the outcome unknown.
 
-V2 schedules M5 ramp updates at 25 ms intervals. Other axes retain 50 ms intervals. Each update changes PWM by at most 10 toward the target, with no catch-up bursts. Check peak duty duration in the controller log and rotation in the images separately.
+For autonomous V2 commands, M5 uses a 25 ms PWM ramp interval when the target is nonzero. M1 uses 35 ms only for the `seq-v2-c105e002` close command. All other cases retain the default 50 ms interval. Each update changes PWM by at most 10 toward the target, with no catch-up bursts. Check peak duty duration in the controller log and rotation in the images separately.
 
 Set the top-level V2 approach plan field `"jointTiming": "approach_onset_v1"` to require each explicit `durationMs` to match [`pulse_timing(label)["durationMs"]`](learning/joint_timing.py). Omitting the field preserves existing plans. Inspect allowances and cutoff times in `autonomousOutput.directions` from `--plan`.
 
