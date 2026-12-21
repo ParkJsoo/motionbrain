@@ -1037,11 +1037,8 @@ def _verify_transition(step, result, previous, closing, intentional):
                     previous['adjustments'] = {k: (prior or {}).get('adjustments', {}).get(k, 0)
                                                + int(step.label == k) for k in ('wrist/up', 'elbow/down')}
                 if getattr(step.catalog, 'table_grip', False) is True and step.label == 'gripper/open':
-                    previous['releaseOutputVerified'] = (
-                        result['action']['record']['reason'] == 'duration_elapsed'
-                        and 'plannedStopAttempted' not in result and 'cancelAttempted' not in result
-                        and any(e['motor'] == 1 and e['pwm'] == 153
-                                for e in result['action']['outputLog']['entries']))
+                    from learning.action_execution import verified_release_output
+                    previous['releaseOutputVerified'] = verified_release_output(result)
                 servo = _visual_servo(step.catalog)
                 if servo:
                     previous['starts'] = [p['features'] for p in step.admission]

@@ -913,7 +913,7 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.assertEqual(self.db.records()[:len(self.rows)], self.rows)
 
     def gripper(self, i, boot=BOOT, *, pwm=-153, ms=1500, timer=False, send=True, blocked=False, short=False,
-                prefix=V2_CLOSE_PREFIX):
+                prefix=V2_CLOSE_PREFIX, timer_first=False):
         cid = prefix + f'{i:024x}' if pwm < 0 else f'seq-v2-{i:032x}'
         value = proposal(commandId=cid, motor=1, pwm=pwm, durationMs=ms, bootId=boot)
         row, error = self.reserve(self.db, value)
@@ -943,7 +943,29 @@ class MaintenanceSequenceTests(unittest.TestCase):
             entry['sequence'] = seq
         action['outputSequenceBounds'].update(first=writes[0]['sequence'], last=writes[-1]['sequence'])
         action['outputOffHostBounds']['latest'] = action['startHostBounds']['latest']+elapsed/1000
+        if timer_first:
+            meta = dict(earliest=30.95, evidenceRef='host-journal:causal-http')
+            action['startHostBounds'].update(meta, method='submit_round_trip')
+            action['outputOffHostBounds'].update(meta, method='terminal_round_trip')
+            result.update(plannedStopAttempted=True, plannedStopConfirmed=False, plannedStopApplied=False,
+                          lookupOutstandingAtStop=False,
+                          stopHostBounds=dict(action['outputOffHostBounds'], earliest=32.25, method='stop_round_trip'))
         self.db.save(cid, 'known_terminal', result)
+
+    def test_full_open_timer_before_unapplied_brake(self):
+        from learning.action_execution import V2_RAMP_PREFIX, verified_release_output
+        self.maintain()
+        self.gripper(1)
+        self.gripper(2, pwm=153, timer=True, short=True, timer_first=True)
+        self.gripper(3, blocked=True)
+        self.gripper(4, pwm=153, timer=True, timer_first=True)
+        result = self.db.records()[-1]['result']
+        self.assertTrue(verified_release_output(result))
+        for change in (dict(plannedStopApplied=True), dict(cancelAttempted=True),
+                       dict(plannedStopConfirmed=True), dict(stopHostBounds={})):
+            self.assertFalse(verified_release_output(dict(result, **change)))
+        self.gripper(5, prefix=V2_RAMP_PREFIX)
+        self.gripper(6, blocked=True)
 
     def test_close_requires_full_open_even_across_maintenance_and_new_boot(self):
         self.maintain()

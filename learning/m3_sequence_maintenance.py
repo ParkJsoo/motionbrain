@@ -829,6 +829,7 @@ def verify_proposal(db, rows, resolutions, proposal):
     prior = rows[:-1]
     reviewed = _review(db, prior, resolutions, boot)
     if request['commandId'].startswith(V2_CLOSE_IDS):
+        from learning.action_execution import verified_release_output
         # 이전 부팅도 포함한다. _review가 대조한 정상 열기만 출력 잠금을 해제한다.
         # 실제 턱 열림과 물체 해제는 다음 명령을 선택하기 전 영상에서 따로 확인한다.
         for row in reversed(prior):
@@ -837,10 +838,6 @@ def verify_proposal(db, rows, resolutions, proposal):
                     or row['phase'] == 'not_sent'):
                 continue
             _require(action['pwm'] > 0, 'v2_gripper_release_required')
-            result = row['result']
-            if (row['phase'] == 'known_terminal' and action['pwm'] == 153 and action['durationMs'] == 1500
-                    and result['action']['record']['reason'] == 'duration_elapsed'
-                    and 'cancelAttempted' not in result and 'plannedStopAttempted' not in result
-                    and any(e['pwm'] == 153 for e in result['action']['outputLog']['entries'])):
+            if row['phase'] == 'known_terminal' and verified_release_output(row['result']):
                 break
     return reviewed

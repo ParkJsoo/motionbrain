@@ -389,6 +389,24 @@ def timer_won_planned_stop(result):
             and (end['latest'] - start['earliest']) * 1000 >= record['elapsedMs'] - 1)
 
 
+def verified_release_output(result):
+    """검증을 거친 V2 출력 구간에서 정상 열기만 확인한다. 실제 이격은 영상으로 확인한다."""
+    action = result['action']
+    req, rec = action['request'], action['record']
+    if (result['executionState'] != 'known_terminal' or req['motor'] != 1
+            or req['pwm'] != 153 or req['durationMs'] != 1500
+            or rec['state'] != 'completed' or rec['reason'] != 'duration_elapsed'
+            or rec['outputOff'] is not True or rec['overrunMs'] != 0
+            or any(k.startswith('cancel') or k == 'lookupOutstandingAtCancel' for k in result)):
+        return False
+    if any(k.startswith('plannedStop') or k in ('stopHostBounds', 'lookupOutstandingAtStop') for k in result):
+        if not timer_won_planned_stop(result):
+            return False
+    entries = action['outputLog']['entries']
+    _check_sequence_pulse(rec, entries)
+    return any(e['motor'] == 1 and e['pwm'] == 153 for e in entries)
+
+
 def timer_preceded_cancel(result):
     """Classify an already validated V2 pulse. Never infer OFF from host time alone."""
     action = result['action']
