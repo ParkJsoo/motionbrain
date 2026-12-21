@@ -240,7 +240,8 @@ def _connected_face(patch, row, col):
     return cv2.dilate(np.uint8(labels == labels[row, col]), kernel, anchor=(0, 0))
 
 
-def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=False, require_lower=False):
+def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=False, require_lower=False,
+                        near_boundary=False):
     # 두 탐색 창이 같은 얇은 배선에 닿아도 끝점은 일치할 수 있다.
     # 끝을 읽은 5열 중 4열 이상에서 같은 턱 성분이 6행 이상 이어져야 한다.
     edge = component[max(0, tip_y-15):tip_y+16, left:left+12].astype(np.uint8)
@@ -249,20 +250,33 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=F
     # 고리 모양 배선의 세로 부분을 지나서도 턱 안쪽의 두께가 유지돼야 한다.
     inner = cv2.erode(edge[:, 5:], np.ones((8, 5), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    if require_lower or np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
+    thin = np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any()
+    if require_lower or near_boundary or thin:
         if not check_slope:
             raise ValueError('side_jaw_edge_too_thin')
-        if require_lower or not _sloping_jaw(component, left, tip_y):
-            face = _lower_jaw_face(component, left, tip_y, hsv=hsv)
-            dy, dx = 0, 9
-            if face is None and not require_lower and _sloping_jaw(component, left, tip_y, steeper=True):
-                # 위 경사면과 4×4로 연결된 같은 내부 블록에서 표식과 손목까지 추적한다.
-                dy, dx = 3, 15
-                face = _connected_face(component[tip_y-28:tip_y+29, left:left+52], 28+dy, dx)
-            if face is None:
-                raise ValueError('side_jaw_edge_too_thin')
-            # 표식 위쪽을 지나가는 다른 면과 얇은 선으로만 이어진 표식을 구분한다.
+        if near_boundary or require_lower or not _sloping_jaw(component, left, tip_y):
             patch = hsv[tip_y-28:tip_y+29, left:left+52]
+            if near_boundary:
+                # 창 경계에서 얇은 끝점은 일반 윗면 경사만 허용한다.
+                # 끝점 두께와 관계없이 내부 블록부터 손목까지 6×6 검사도 통과해야 한다.
+                dy, dx = 3, 15
+                original = component[tip_y-28:tip_y+29, left:left+52]
+                if thin and not _sloping_jaw(component, left, tip_y):
+                    raise ValueError('side_jaw_edge_too_thin')
+                face = _connected_face(original, 28+dy, dx)
+                if face is None:
+                    raise ValueError('side_jaw_edge_too_thin')
+                # 노란 표식 모서리의 한 픽셀 테두리는 같은 면에 바로 붙은 원본만 쓴다.
+                face = original & (cv2.dilate(face, np.ones((3, 3), np.uint8)) != 0)
+            else:
+                face = _lower_jaw_face(component, left, tip_y, hsv=hsv)
+                dy, dx = 0, 9
+                if face is None and not require_lower and _sloping_jaw(component, left, tip_y, steeper=True):
+                    # 위 경사면과 4×4로 연결된 같은 내부 블록에서 표식과 손목까지 추적한다.
+                    dy, dx = 3, 15
+                    face = _connected_face(component[tip_y-28:tip_y+29, left:left+52], 28+dy, dx)
+                if face is None:
+                    raise ValueError('side_jaw_edge_too_thin')
             if not _has_distal_mark(patch, face, 0, 28, width=48):
                 raise ValueError('side_distal_mark_unverified')
             # 표식 창 밖에서 별도 물체가 배선으로만 손목에 닿는 경우도 거부한다.
@@ -283,7 +297,7 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=F
 
 
 def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False,
-                       check_slope=False, core_marks=None):
+                       check_slope=False, core_marks=None, near_boundary=False):
     # 표식 하나만으로 팔 방향을 외삽할 수 없다. 전완의 녹색 표식과
     # 손목에 붙은 작은 분홍 표식을 독립 판독하고 손목에 연결된 턱 윤곽을 찾는다.
     greens = list(_compact_patches(hsv, (45, 23, 50), (95, 170, 230), (16, 58, 15, 58, 220),
@@ -335,7 +349,7 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify
                 if verify_distal:
                     _verify_distal_edge(hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0,
                                         check_slope=check_slope, require_lower=green_core,
-                                        wrist_rim=(window, rim))
+                                        wrist_rim=(window, rim), near_boundary=near_boundary)
                 candidates.append(tip)
     if not candidates:
         raise _SingleJawMissing('side_single_marker_jaw_missing_or_ambiguous')
@@ -508,7 +522,8 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_rep
             hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
             regions = _forearm_regions(hsv, green_core=True)
             if (len(regions) != 1 or _paired_marker_tip(rgb, *regions[0]) != exc.tip
-                    or _single_marker_tip(rgb, hsv, verify_distal=True) != exc.tip):
+                    or _single_marker_tip(rgb, hsv, verify_distal=True, check_slope=True,
+                                          near_boundary=True) != exc.tip):
                 raise ValueError('side_wrist_forearm_disagree') from exc
             tip_x, tip_y = exc.tip
             mode = 'green_core_tip_cross_checked'

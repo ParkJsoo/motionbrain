@@ -89,13 +89,53 @@ class DirectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'distal_mark'):
             checked()
 
-    def test_green_edge_requires_same_original_core_and_marked_wrist_tip(self):
+    def green_edge_frame(self):
         rgb = approach_frame()
         rgb[890:] = 238
         rgb[:600, :-87] = rgb[:600, 87:].copy()
         rgb[481:483, 1221:1265] = (85, 150, 97)
         rgb[620:652, 1000:1100] = 38
         cv2.ellipse(rgb, (1020, 635), (15, 8), 0, 0, 360, (141, 87, 121), -1)
+
+        return rgb
+
+    def test_green_edge_slope_requires_original_mark_and_solid_path_to_wrist(self):
+        rgb = self.green_edge_frame()
+        rgb[620:652, 852:872] = 238
+        for x in range(20):
+            rgb[max(620, 635-x):(637 if x < 4 else 642+x//2), 852+x] = 38
+
+        def checked(image):
+            return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        with self.assertRaisesRegex(ValueError, 'jaw_contour'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        self.assertEqual(checked(rgb)['toolPoint'], [852, 635.0])
+        self.assertEqual(checked(rgb)['trackingMode'], 'green_core_tip_cross_checked')
+        for x in (864, 910):
+            with self.subTest(bridge=x):
+                wire = rgb.copy()
+                wire[620:652, x:x+3] = 238
+                wire[635, x:x+3] = 38
+                with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                    checked(wire)
+        # 앞쪽 열이 두꺼운 경사면도 손목 검사에서 빠지면 안 된다.
+        thick = rgb.copy()
+        thick[637:640, 852:856] = 38
+        self.assertEqual(checked(thick)['toolPoint'], [852, 636.0])
+        thick[620:652, 904:985] = 238
+        thick[635, 904:985] = 38
+        with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+            checked(thick)
+        thick[628, 862] = 238  # 윗면이 끊겨도 손목 검사를 건너뛰지 않는다.
+        with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+            checked(thick)
+        rgb[620:652, 880:901] = 38
+        with self.assertRaisesRegex(ValueError, 'distal_mark'):
+            checked(rgb)
+
+    def test_green_edge_requires_same_original_core_and_marked_wrist_tip(self):
+        rgb = self.green_edge_frame()
 
         def checked():
             return observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
