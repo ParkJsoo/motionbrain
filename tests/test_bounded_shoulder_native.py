@@ -165,10 +165,12 @@ class BoundedShoulderNativeTest(unittest.TestCase):
     def test_v2_reentry_one_sensor_step_before_first_pwm(self):
         from learning.action_execution import check_v2_shoulder
 
-        for case in ('step', 'low', 'depth'):  # 첫 표본만 한 단계 하락
+        targets = {'step': 218.5, 'low': 218.5, 'depth': 217.5,
+                   'depth-first': 216.875, 'depth-next': 216.125}
+        for case, target in targets.items():  # 첫 표본만 한 단계 하락
             with self.subTest(case=case):
                 (status, rec, log), = self.v2_case('m4-reentry-' + case)
-                self.assertEqual(rec['targetDegrees'], 217.5 if case == 'depth' else 218.5)
+                self.assertEqual(rec['targetDegrees'], target)
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
                 self.assertFalse(status['sequenceLocked'])
                 self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached'], rec['cancelApplied']),

@@ -10,8 +10,9 @@ WRIST_PROFILE = 'approach_wrist_clearance_v5'
 SHOULDER_PROFILE = 'approach_shoulder_reentry_v6'
 SHOULDER_ONSET_PROFILE = 'approach_shoulder_onset_v7'
 DEPTH_PROFILE = 'approach_shoulder_depth_v8'
+CENTER_PROFILE = 'approach_centered_depth_v9'
 BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE,
-                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE)
+                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -41,10 +42,16 @@ def check_joint_timing(plan, profiles):
     if (plan['jointTiming'] not in (PROFILE, *BRAKING_PROFILES) or plan.get('controllerProfile') != SEQUENCE_V2
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
-    depth = plan['jointTiming'] == DEPTH_PROFILE
-    if depth and (set(profiles) != {'shoulder/down'} or plan.get('maxActions') != 1):
+    centered = plan['jointTiming'] == CENTER_PROFILE
+    depth = plan['jointTiming'] == DEPTH_PROFILE or centered
+    if centered:
+        if (set(profiles) != {'shoulder/down', 'wrist/up'} or plan.get('maxActions') != 3
+                or profiles['shoulder/down'].get('nextTargetDegrees') != 216.125
+                or profiles['wrist/up']['command']['pwm'] != 178):
+            raise ValueError('centered_depth_profile_mismatch')
+    elif depth and (set(profiles) != {'shoulder/down'} or plan.get('maxActions') != 1):
         raise ValueError('single_shoulder_descent_required')
-    shoulder = plan['jointTiming'] in (SHOULDER_PROFILE, SHOULDER_ONSET_PROFILE, DEPTH_PROFILE)
+    shoulder = depth or plan['jointTiming'] in (SHOULDER_PROFILE, SHOULDER_ONSET_PROFILE)
     timings = {label: pulse_timing(label) for label in profiles if not (shoulder and label == 'shoulder/down')}
     if plan['jointTiming'] in BRAKING_PROFILES and not depth:
         for label, pwm in (('base/left', 178), ('base/right', -204)):
@@ -73,21 +80,27 @@ def check_joint_timing(plan, profiles):
         timings['wrist/up']['alignmentEdgeReviewMs'] = 500
         if not shoulder:
             timings['wrist/down']['nearReviewMs'] = ONSET_MS['wrist/down']
+    if centered:
+        timings['wrist/up'].update(clearanceReviewMs=ONSET_MS['wrist/up'], alignmentEdgeReviewMs=500)
     for label, timing in timings.items():
         command = profiles[label]['command']
         if command['kind'] != 'pulse' or command['durationMs'] != timing['durationMs']:
             raise ValueError('joint_timing_command_mismatch')
     if shoulder:
         profile = profiles['shoulder/down']
+        target = 216.875 if centered else 217.5 if depth else 218.5
         if (profile.get('motorDefaultSpeed') != 204 or
                 profile['command'] != dict(kind='shoulder', motor=4, pwm=0, percent=75,
-                                           targetDegrees=217.5 if depth else 218.5, durationMs=1500)):
+                                           targetDegrees=target, durationMs=1500)):
             raise ValueError('shoulder_reentry_profile_mismatch')
         # AS5600 목표 제어. 400ms는 유효한 관측 중 정지 요청 시점이며 기동 보장이 아니다.
         timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,
                                         maxStartDeltaDeg=1.)
         if depth:
             timings['shoulder/down']['depthStep'] = True
+        if centered:
+            # 두 근접 하강에서 중심 오차가 각각 0.66px, 0.59px 커졌다.
+            timings['shoulder/down'].update(centerReservePx=.7, nextTargetDegrees=216.125)
         if plan['jointTiming'] == SHOULDER_ONSET_PROFILE or depth:
             # M4의 50ms 갱신 간격 두 번만 추가로 검토한다. 실제 쓰기 횟수는 보장하지 않는다.
             timings['shoulder/down'].update(quietReviewMs=500, stopReserveMs=STOP_RESERVE_MS)

@@ -1,5 +1,5 @@
 """일반 양안 자율 명령의 출력·시간 검사. 관측과 과거 기록은 원래 후보를 보존한다."""
-from learning.action_execution import AUTO_M4_PREFIX, V2_PREFIX
+from learning.action_execution import AUTO_M4_PREFIX, V2_PREFIX, finite
 from learning.attended_collection_profile import ordinary_output_limits, planned_pwm
 from learning.dual_view_policy import ACTIONS, Catalog, PoseRejected, shoulder_drive_limit
 
@@ -51,8 +51,24 @@ class LiveApproachCatalog(Catalog):
             checks[label] = dict(registered=True, **check)
         return checks
 
+    def _next_descent(self):
+        timing = getattr(self, 'timings', {}).get('shoulder/down', {})
+        if not self.sequence_v2 or 'nextTargetDegrees' not in timing:
+            return None
+        command, lo, hi = self.profiles['shoulder/down']
+        profile = dict(command=dict(command, targetDegrees=timing['nextTargetDegrees']))
+        if lo is not None:
+            profile['shoulderRangeDeg'] = [lo, hi]
+        return Catalog({'shoulder/down': profile})
+
     def _command_at(self, label, angle):
-        command = super()._command_at(label, angle)
+        timing = getattr(self, 'timings', {}).get(label, {})
+        # 두 시작각 구간은 겹치지 않는다. 이번에 실제 측정한 각도로만 선택한다.
+        if ('nextTargetDegrees' in timing and finite(angle)
+                and angle <= timing['nextTargetDegrees'] + timing['maxStartDeltaDeg']):
+            command = self._next_descent()._command_at(label, angle)
+        else:
+            command = super()._command_at(label, angle)
         if self.sequence_v2 and command['motor'] == 4:
             from learning.postclose_cycle import M4_MIN_DELTA
             delta = abs(command['targetDegrees']-angle)
@@ -71,7 +87,11 @@ class LiveApproachCatalog(Catalog):
         return super().command_id(label, nonce)
 
     def validate(self, request):
-        command = super().validate(request)
+        second = self._next_descent()
+        if second and request.get('targetDegrees') == second.profiles['shoulder/down'][0]['targetDegrees']:
+            command = second.validate(request)
+        else:
+            command = super().validate(request)
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
         if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, 'auto-m4-204-')):
@@ -94,6 +114,8 @@ class LiveApproachCatalog(Catalog):
             if speed != self.default_speed or limit != planned_pwm(request['percent'], self.default_speed):
                 raise PoseRejected('shoulder_default_speed_changed')
             if 'maxStartDeltaDeg' in getattr(self, 'timings', {}).get('shoulder/down', {}):
-                self._command_at('shoulder/down', shoulder.get('angleDeg'))
                 current = evidence['collectionStatusReceipt']['json']['shoulderAngle']
-                self._command_at('shoulder/down', current.get('angleDeg'))
+                for sample in (shoulder, current):
+                    selected = self._command_at('shoulder/down', sample.get('angleDeg'))
+                    if selected['targetDegrees'] != request['targetDegrees']:
+                        raise PoseRejected('shoulder_target_changed')

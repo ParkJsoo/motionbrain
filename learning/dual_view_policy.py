@@ -572,10 +572,28 @@ class _VisualStep:
     def sequence_v2(self):
         return getattr(self.catalog, 'sequence_v2', False) is True
 
+    def _menu_at(self, angle):
+        labels = self.catalog.eligible_at(angle)
+        label = 'shoulder/down'
+        second = getattr(self.catalog, 'timings', {}).get(label, {}).get('nextTargetDegrees')
+        if not self.sequence_v2 or second is None:
+            return labels
+        # 첫 하강 전 M2 이격은 한 번만 가능하다. 각도만으로 두 번째 목표를 열지 않는다.
+        prior = self.previous
+        first = self.catalog.profiles[label][0]['targetDegrees']
+        expected = first
+        if prior and prior['label'] == label:
+            if prior.get('depthTarget') != first:
+                return []
+            expected = second
+        if label not in labels or self.catalog._command_at(label, angle)['targetDegrees'] != expected:
+            return []
+        return [label] if prior else labels
+
     def _publish_pose(self, angle, boundary):
         self.boundary = boundary
         if self.on_off_pose is not None:
-            self.menu = self.catalog.eligible_at(angle)
+            self.menu = self._menu_at(angle)
             self.on_off_pose(self.menu, boundary)
 
     def _v2_progress_error(self, pairs):
@@ -669,13 +687,24 @@ class _VisualStep:
                             and all(p.get('reason') == 'preclose_ready' and p.get('profile') == sample['profile']
                                     for p in pairs)):
                         return 'preclose_ready'
-                    # The experimental shoulder descent ends with a measured OFF
-                    # result. Never chain another descent or reverse it on a vote.
-                    if previous and previous.get('shoulderReentry'):
+                    # V9만 첫 하강의 실제 진전과 다음 목표의 시작각을 모두 확인하고 이어간다.
+                    follow = (previous and previous.get('depthTarget') is not None
+                              and label == 'shoulder/down' and self.menu == [label])
+                    if previous and previous.get('shoulderReentry') and not follow:
                         if label == 'hold' and sample.get('reason') not in (
                                 'shoulder_reentry_unverified', 'side_path_unavailable'):
                             return 'hold_or_uncommissioned'
+                        if 'depthOrigin' in previous:
+                            from learning.sequence_approach import JITTER, observed_progress
+                            origin = previous['depthOrigin']
+                            if not all(observed_progress(origin, p['features'], 'shoulder/down')
+                                       and min(p['features']['distalDepth']) - max(origin['distalDepth']) > JITTER
+                                       for p in pairs):
+                                return 'net_depth_unverified'
                         return 'shoulder_reentry_observed'
+                    if ('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                            and label not in (self.menu or [])):
+                        return 'hold_or_uncommissioned'
                 if label not in self.catalog.profiles:
                     return 'hold_or_uncommissioned'
                 if label in cancelled:
@@ -709,6 +738,9 @@ class _VisualStep:
         self.boot = boot
         self.cid = getattr(self.catalog, 'measurement_id', None) or self.catalog.command_id(self.label, uuid.uuid4().hex)
         try:
+            if ('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                    and self.label not in self._menu_at(angle)):
+                raise PoseRejected('pose_candidate_menu_changed')
             self.request = self.catalog.request(self.label, angle, boot, self.cid)
         except PoseRejected as exc:
             return dict(schemaVersion=ACTION_RESULT_SCHEMA, commandId=self.cid, executionState='not_sent',
@@ -723,8 +755,12 @@ class _VisualStep:
         angle, proved_at = self._read_pose()
         if self.catalog.request(self.label, angle, self.boot, self.cid) != request:
             raise ValueError('pose_or_profile_changed')
-        if check_menu and self.menu is not None and self.menu != self.catalog.eligible_at(angle):
-            raise ValueError('pose_candidate_menu_changed')
+        if self.menu is not None:
+            menu = self._menu_at(angle)
+            if ((check_menu and self.menu != menu) or
+                    ('nextTargetDegrees' in getattr(self.catalog, 'timings', {}).get('shoulder/down', {})
+                     and self.label not in menu)):
+                raise ValueError('pose_candidate_menu_changed')
         return angle, proved_at
 
     def _remember_alignment(self, pairs):
@@ -946,8 +982,12 @@ def _verify_transition(step, result, previous, closing, intentional):
                 if 'clearanceReviewMs' in getattr(step.catalog, 'timings', {}).get('wrist/up', {}):
                     previous['wristDescending'] = step.label == 'wrist/down' or bool(prior and prior['wristDescending'])
                 shoulder = getattr(step.catalog, 'timings', {}).get('shoulder/down', {})
+                if 'nextTargetDegrees' in shoulder:
+                    previous['depthOrigin'] = prior['depthOrigin'] if prior else previous['start']
                 if step.label == 'shoulder/down' and shoulder.get('nearReviewMs'):
                     previous['shoulderReentry'] = True
+                    if 'nextTargetDegrees' in shoulder:
+                        previous['depthTarget'] = step.request['targetDegrees']
                     previous['depthStep'] = shoulder.get('depthStep', False)
                     previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if getattr(step.catalog, 'brake_band', None) is not None:

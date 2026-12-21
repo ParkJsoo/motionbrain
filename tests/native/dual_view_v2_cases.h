@@ -133,7 +133,8 @@ static int sequenceV2(const char* mode) {
   const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);
   const bool depthBlocked = is("m4-reentry-depth-close") || is("m4-reentry-depth-far") ||
                             is("m4-reentry-depth-reverse");
-  const int initialRaw = is("m4-reentry-depth-far") ? 2764 : is("m4-reentry-depth-reverse") ? 2740 :
+  const int initialRaw = is("m4-reentry-depth-first") ? 2754 : is("m4-reentry-depth-next") ? 2745 :
+                         is("m4-reentry-depth-far") ? 2764 : is("m4-reentry-depth-reverse") ? 2740 :
                          is("m4-reentry-depth-close") ? 2756 : depthStep ? 2761 :
                          is("m4-reentry-long") ? 2775 : is("m4-reentry-low") ? 2771 :
                          is("m4-reentry-too-close") ? 2768 : 2772;
@@ -181,6 +182,8 @@ static int sequenceV2(const char* mode) {
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
       if (is("m4-reentry-target")) r.targetDegrees = 218.625f;
       if (depthStep) r.targetDegrees = 217.5f;
+      if (is("m4-reentry-depth-first")) r.targetDegrees = 216.875f;
+      if (is("m4-reentry-depth-next")) r.targetDegrees = 216.125f;
       if (is("m4-reentry-speed")) r.percent = 76;
       if (is("m4-reentry-duration")) r.durationMs = 1400;
       std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);

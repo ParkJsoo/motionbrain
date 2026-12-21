@@ -244,7 +244,8 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   const float initialError = targetDegrees - currentDegrees_;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   const bool reentryProfile = sequenceDurationMs == 1500 && percent == 75;
-  const bool depthStep = reentryProfile && targetDegrees == 217.5f;
+  const bool depthStep = reentryProfile &&
+                         (targetDegrees == 217.5f || targetDegrees == 216.875f || targetDegrees == 216.125f);
   const bool shortReentry = (depthStep || (reentryProfile && targetDegrees == 218.5f)) &&
                             initialError < 0 && initialError >= -1.0f;
   // 호스트의 최종 OFF 확인과 실제 시작 사이에도 한 표본이 바뀔 수 있다.

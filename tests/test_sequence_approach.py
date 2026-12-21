@@ -556,6 +556,10 @@ class VisualSequenceTest(unittest.TestCase):
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
+        if self.scenario.startswith('centered'):
+            if self.rows and self.rows[-1]['actionLabel'] == 'shoulder/down':
+                self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
+            return self.angles[len(self.rows)], self.clock.now
         if self.scenario.startswith('wrist_shoulder_depth'):
             if self.rows:
                 self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
@@ -572,7 +576,7 @@ class VisualSequenceTest(unittest.TestCase):
 
     def publish(self, f, active=None, cid=None, ack=None):
         self.clock.sleep(.125)
-        vote = self.policy.decide(f, eligible=list(self.menu.profiles), active_action=active)
+        vote = self.policy.decide(f, eligible=getattr(self, 'menu_at_off', list(self.menu.profiles)), active_action=active)
         frame = dict(pair(vote['action'], self.clock.now, len(self.frames)), **vote,
                      activeCommandId=cid, activeAcknowledgedAt=ack, decidedAt=self.clock.now,
                      candidateVerifiedOffAt=self.boundaries[-1])
@@ -587,6 +591,11 @@ class VisualSequenceTest(unittest.TestCase):
 
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
+        if self.scenario.startswith('centered'):
+            self.menu_at_off = labels
+            for _ in range(2):
+                self.publish(self.path[len(self.rows)])
+            return
         if self.scenario.startswith('wrist_shoulder_depth'):
             state = dict(self.deep(21.5,10,24), distalDepth=[30,31,31])
             if self.rows:
@@ -659,7 +668,9 @@ class VisualSequenceTest(unittest.TestCase):
         self.cursor = row['action']['outputSequenceBounds']['last']
 
     def propose(self, request):
-        if self.scenario.startswith('side_drift'):
+        if self.scenario.startswith('centered'):
+            self.assertIn(request['motor'], (2,4))
+        elif self.scenario.startswith('side_drift'):
             self.assertEqual(request['motor'], (3,3,5,2,2)[len(self.rows)])
         elif self.scenario.startswith('wrist_shoulder_depth'):
             self.assertEqual((request['motor'], request['targetDegrees']), (4, 217.5))
@@ -691,6 +702,8 @@ class VisualSequenceTest(unittest.TestCase):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario.startswith('wrist_shoulder_depth'):
             target = dict(self.deep(22,14,24), distalDepth=[35]*3)
+        if self.scenario.startswith('centered'):
+            target = self.path[len(self.rows)+1]
         if self.scenario.startswith('wrist_review') and not self.rows:
             target = ctx['startFeatures']
             if self.scenario == 'wrist_review_outside':
@@ -731,6 +744,61 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def centered_run(self, scenario):
+        from learning.joint_timing import CENTER_PROFILE, check_joint_timing
+        from learning.autonomous_output import LiveApproachCatalog
+        from tests.test_autonomous_output import profile
+        self.scenario = scenario
+        self.clock, self.policy, self.rows = FakeClock(), policy(), []
+        self.frames, self.dissent, self.stops = [], {}, {}
+        self.cursor, self.boundaries, self.boot = 5, [], 'a'*32
+        choices = {'wrist/up': profile('wrist/up', 178, 1200), 'shoulder/down': dict(
+            motorDefaultSpeed=204, nextTargetDegrees=216.125, command=dict(
+                kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=216.875, durationMs=1500))}
+        self.menu = LiveApproachCatalog(choices)
+        self.menu.sequence_v2 = True
+        self.menu.timings = self.policy.timings = check_joint_timing(
+            dict(jointTiming=CENTER_PROFILE, responsePolicy={}, controllerProfile='dual_view_sequence_v2',
+                 maxActions=3), choices)
+        self.menu.brake_band = self.policy.center_band = 5.71
+        self.policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        self.policy.responses['shoulder/down'].update(delta=[-2,12,0,.92,-.5], progressChannels=[1])
+        self.policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
+        self.policy.responses['wrist/down'].update(delta=[6,30,0,12.48,0], progressChannels=[1,3])
+        self.angles = [217.7,217.7,216.99,216.22]
+        self.path = [dict(self.deep(x,y,ny), nx=nx, distalDepth=[y+20]*3) for x,y,nx,ny in (
+            (22.5,19,-5.67,23), (13,8,-4.4,17), (15,19,-4.9,17), (17,28,-5.4,17))]
+        if scenario == 'centered_short':
+            self.angles[2] = 217.4
+        if scenario == 'centered_edge':
+            self.path[2]['nx'] = -5.3
+        if scenario == 'centered_no_recovery':
+            self.path[1]['nx'] = -5.4
+        if scenario == 'centered_drift':
+            self.path[2]['sx'] = 17
+        if scenario == 'centered_wrong_start':
+            self.angles[0] = 216.99
+        if scenario == 'centered_direct':
+            self.angles.pop(0)
+            self.path.pop(0)
+        return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
+                           self.menu, self, self.boot, self.pose, 3, self.record, sleep=self.clock.sleep,
+                           on_off_pose=self.after, on_active=lambda *args:None)
+
+    def test_centered_path_only_advances_after_verified_off_and_new_views(self):
+        self.assertEqual(self.centered_run('centered_direct'), 'shoulder_reentry_observed')
+        self.assertEqual([r['action']['request']['targetDegrees'] for r in self.rows], [216.875,216.125])
+        for suffix, n, reason in [('', 3, 'shoulder_reentry_observed'),
+                                  ('_short', 2, 'shoulder_progress_unverified'),
+                                  ('_edge', 2, 'net_depth_unverified'),
+                                  ('_no_recovery', 1, 'hold_or_uncommissioned'),
+                                  ('_drift', 2, 'shoulder_reentry_unverified'),
+                                  ('_wrong_start', 0, 'hold_or_uncommissioned')]:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.centered_run('centered'+suffix), reason)
+                self.assertEqual([(r['actionLabel'], r['action']['request']['targetDegrees']) for r in self.rows],
+                                 [('wrist/up', 0), ('shoulder/down', 216.875), ('shoulder/down', 216.125)][:n])
 
     def test_depth_step_uses_settled_gain_and_both_horizontal_measurements(self):
         for suffix, reason in [('', 'shoulder_reentry_observed'), ('_stall', 'shoulder_progress_unverified'),

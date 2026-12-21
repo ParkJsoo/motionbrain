@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import (BRAKE_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
+from learning.joint_timing import (BRAKE_PROFILE, CENTER_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
                                    SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing)
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
@@ -345,6 +345,56 @@ class TimingTest(unittest.TestCase):
         profile = plan['profiles']['shoulder/down']
         profile['command']['targetDegrees'] = 217.5
         return dict(plan, profiles={'shoulder/down': profile}, jointTiming=DEPTH_PROFILE, maxActions=1)
+
+    def centered_plan(self):
+        plan = self.shoulder_plan()
+        profiles = {k: plan['profiles'][k] for k in ('wrist/up', 'shoulder/down')}
+        profiles['shoulder/down']['command']['targetDegrees'] = 216.875
+        profiles['shoulder/down']['nextTargetDegrees'] = 216.125
+        return dict(plan, profiles=profiles, jointTiming=CENTER_PROFILE, maxActions=3)
+
+    def test_centered_targets_require_matching_pose_at_both_reads(self):
+        plan = self.centered_plan()
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(catalog.timings, load_policy(plan).timings)
+        label = 'shoulder/down'
+        for angle in (216.3, 217.25, 217.95, 218.32):
+            self.assertNotIn(label, catalog.eligible_at(angle))
+        for angle, target in [(217.70, 216.875), (216.99, 216.125)]:
+            request = catalog.request(label, angle, 'a'*32, catalog.command_id(label, 'c'*32))
+            self.assertEqual(request['targetDegrees'], target)
+            old = dict(angleDeg=angle, motorDefaultSpeed=204)
+            new = dict(angleDeg=angle)
+            evidence = dict(schemaVersion='motionbrain.m4_preflight.v1', verified=True, request=request,
+                            fullStatusReceipt=dict(status=200, json=dict(shoulderAngle=old)),
+                            collectionStatusReceipt=dict(status=200, json=dict(shoulderAngle=new)))
+            catalog.validate_preflight_output(request, evidence)
+            new['angleDeg'] = 217.7 if angle < 217 else 216.99
+            with self.assertRaisesRegex(ValueError, 'shoulder_target_changed'):
+                catalog.validate_preflight_output(request, evidence)
+            for change in (dict(percent=76), dict(targetDegrees=216.25)):
+                with self.assertRaises(ValueError):
+                    catalog.validate(dict(request, **change))
+        for change in (dict(maxActions=4), dict(profiles=self.plan['profiles'])):
+            with self.assertRaises(ValueError):
+                load_policy(dict(plan, **change))
+        plan['profiles'][label]['nextTargetDegrees'] = 216
+        with self.assertRaises(ValueError):
+            load_policy(plan)
+
+    def test_centered_step_restores_margin_without_a_lateral_sweep(self):
+        policy = load_policy(self.centered_plan())
+        f = dict(scene(sx=22.5, sy=19, nx=-5.67, ny=23, gap=133), objectHeight=68, distalDepth=[39]*3)
+        self.assertEqual(policy.decide(f)['action'], 'wrist/up')
+        self.assertEqual(policy.decide(f, eligible=['shoulder/down'])['action'], 'hold')
+        for change in (dict(nx=5.67), dict(nx=-9), dict(sx=28), dict(distalDepth=None)):
+            self.assertEqual(policy.decide(dict(f, **change))['action'], 'hold')
+        ready = dict(f, nx=-4.9)
+        self.assertEqual(policy.decide(ready)['action'], 'shoulder/down')
+        active = dict(label='shoulder/down', startFeatures=ready)
+        self.assertEqual(policy.decide(ready, active_action=active)['motionDecision'], 'continue')
+        self.assertEqual(policy.decide(f, active_action=active)['motionDecision'], 'planned_stop')
+        self.assertNotIn('motionDecision', policy.decide(dict(f, nx=-6), active_action=active))
 
     def test_depth_step_only_accepts_one_new_bounded_descent(self):
         plan = self.depth_plan()
