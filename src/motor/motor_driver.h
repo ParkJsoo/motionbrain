@@ -221,6 +221,9 @@ public:
   }
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   bool initBoundedDeadline();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool armManualDeadline(uint8_t motor, uint32_t acceptedAt, bool start);
+#endif
   bool armBoundedDeadline(uint8_t motor, uint32_t startMs, uint32_t durationMs);
   bool serviceBoundedDeadline();
   void releaseBoundedDeadline();

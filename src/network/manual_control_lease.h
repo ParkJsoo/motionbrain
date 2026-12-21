@@ -28,6 +28,9 @@ public:
   virtual uint32_t now() const=0;
   virtual uint64_t controlEpoch(uint8_t motor) const=0;
   virtual bool dispatch()=0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  virtual bool armDeadline(uint8_t motor, uint32_t acceptedAt, bool start)=0;
+#endif
   virtual void expired(uint8_t motor)=0;
 };
 struct State {
@@ -42,6 +45,11 @@ public:
   bool init(const char* boot,Port& port);
   const char* bootId() const{return boot_;}
   const State* state(uint8_t motor) const;
+  bool permits(uint8_t motor, bool forward, uint64_t epoch, uint32_t now) const {
+    const auto* s = state(motor);
+    return s && s->active && s->observedEpoch == epoch && s->forward == forward &&
+           uint32_t(now - s->acceptedAt) < TTL_MS;
+  }
   bool anyActive() const;
   // External serial/OOB STOP or another target owner invalidates the token;
   // observation alone never stops the new owner.

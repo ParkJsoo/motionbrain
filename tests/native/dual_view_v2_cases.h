@@ -1,3 +1,126 @@
+// 실제 수동 갱신 토큰과 PWM 경로를 연결하고 HTTP 디스패치만 모의한다.
+static int manualV2(const bounded::Request& action, bool conflict) {
+  using namespace BoundedActions;
+  struct WebPort : manual_control::Port {
+    bool joint = true, shoulder = false;
+    bool armDeadline(uint8_t motor, uint32_t at, bool start) override {
+      return motorControl.armManualDeadline(motor, at, start);
+    }
+    uint32_t now() const override { return millis(); }
+    uint64_t controlEpoch(uint8_t motor) const override { return motorControl.controlEpoch(motor); }
+    void expired(uint8_t motor) override { motorControl.hardStop(motor); }
+    bool dispatch() override {
+      return beforeLegacyCommand(joint ? CommandType::JOINT_RUN : CommandType::MOTOR_RUN, true) &&
+             (shoulder ? robotArm.shoulderUp(100) : joint ? robotArm.baseRight(100) : motorControl.reverse(5, 100));
+    }
+  } port;
+  auto& leases = webServer.leases;
+  webServer.port = &port;
+  assert(leases.init(action.bootId, port));
+  manual_control::Request gesture;
+  gesture.motor = 5;
+  gesture.percent = 100;
+  gesture.start = true;
+  std::strcpy(gesture.boot, action.bootId);
+  bool sent = false;
+  const char* reason = nullptr;
+  auto press = [&]() {
+    leases.synchronize(port);  // GET /manual_leases
+    gesture.generation = leases.state(gesture.motor)->generation;
+    return leases.execute(gesture, port, sent, reason);
+  };
+  auto step = [](unsigned ms) {
+    nowMs += ms;
+    timer.callback(nullptr);
+    BoundedActions::tick();
+    motorControl.update();
+  };
+  if (conflict) {
+    auto result = submit(action);
+    assert(result.code == bounded::SubmitCode::Accepted);
+    step(60);
+    assert(duty[2] && !press() && !duty[2] && !duty[4]);
+    assert(result.record->state == bounded::State::Cancelled && executor()->sequenceLocked());
+    assert(!press() && !leases.anyActive());
+    return 0;
+  }
+  assert(!beforeLegacyCommand(CommandType::JOINT_RUN));
+  assert(press());
+  assert(!manualOutputAllowed(4, false) && !manualOutputAllowed(5, true));
+  step(50);
+  assert(duty[4] == 10 && !pins[4] && pins[13]);
+  assert(submit(action).code == bounded::SubmitCode::Busy && !executor()->registry().count());
+  auto renew = gesture;
+  renew.start = false;
+  renew.sequence = 1;
+  std::strcpy(renew.leaseId, leases.state(5)->leaseId);
+  step(650);
+  assert(leases.execute(renew, port, sent, reason));
+  step(749);
+  assert(duty[4] && !leases.execute(renew, port, sent, reason));
+  ++nowMs;
+  timer.callback(nullptr);
+  assert(!duty[4]);  // 메인 루프와 HTTP가 멈춰도 갱신 시각부터 750ms에서 차단
+  const auto& cutoff = motorControl.outputLog();
+  assert(cutoff.at(cutoff.count()-1)->atMs == nowMs);
+  step(0);
+  assert(!duty[4] && !motorControl.hasPendingOutput());
+  leases.tick(port);
+  ++renew.sequence;
+  assert(!leases.execute(renew, port, sent, reason));
+  port.shoulder = true;
+  gesture.motor = 4;
+  gesture.forward = RobotArm::SHOULDER_UP_IS_FORWARD;
+  for (bool ready : {false, true}) {
+    shoulderAngleSensor.ready = true;
+    shoulderAngleSensor.angle = 220.f;
+    shoulderAngleSensor.sampleAt = nowMs;
+    assert(press() && manualOutputAllowed(4, gesture.forward));
+    shoulderAngleSensor.ready = ready;
+    if (ready) shoulderAngleSensor.angle = ShoulderAngleController::SOFT_MAX_DEGREES;
+    shoulderAngleController.update();
+    step(50);
+    assert(!duty[3] && !motorControl.hasPendingOutput());
+  }
+  shoulderAngleSensor.angle = 220.f;
+  port.shoulder = false;
+  gesture.motor = 5;
+  gesture.forward = false;
+  port.joint = false;
+  assert(press());
+  step(55);
+  assert(duty[4]);
+  leases.invalidate(5, port);
+  assert(beforeLegacyCommand(CommandType::MOTOR_STOP) && motorControl.stop(5));
+  step(1);
+  assert(!duty[4] && !motorControl.hasPendingOutput());
+  assert(press());
+  step(60);
+  assert(duty[4] && beforeLegacyCommand(CommandType::DISARM));
+  assert(!duty[4] && !leases.anyActive());
+  systemState.state = SystemState::IDLE;
+  assert(!press());
+  const auto& log = motorControl.outputLog();
+  for (size_t i = 0; i < log.count(); ++i) assert(log.at(i)->actionOrdinal == 0);
+  assert(beforeLegacyCommand(CommandType::ARM));
+  systemState.state = SystemState::ARMED;
+  auto result = submit(action);
+  assert(result.code == bounded::SubmitCode::Accepted && result.record->ordinal == 1);
+  step(60);
+  assert(stopTarget(*result.record) && !press() && !duty[4]);
+  assert(beforeLegacyCommand(CommandType::DISARM));
+  systemState.state = SystemState::IDLE;
+  assert(beforeLegacyCommand(CommandType::ARM));
+  systemState.state = SystemState::ARMED;
+  assert(press());
+  step(60);
+  assert(duty[4]);
+  safetyGate.allowed = false;
+  step(1);
+  assert(!duty[4] && !press());
+  return 0;
+}
+
 // 실제 실행기·모터·M4 제어기. 센서 각도와 시각만 가상 입력이다.
 static int sequenceV2(const char* mode) {
   using namespace bounded;
@@ -35,6 +158,7 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   assert(writes.size() == 5);
+  if (is("manual") || is("manual-conflict")) return manualV2(r, is("manual-conflict"));
   const bool m4 = !std::strncmp(mode, "m4-", 3);
   const Record* first = nullptr;
   const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 : 1;

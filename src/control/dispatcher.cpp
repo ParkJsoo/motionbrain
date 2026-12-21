@@ -262,7 +262,11 @@ bool Dispatcher::execute(const Command& command, CommandResult& result) {
     return false;
   }
 
-  if (!BoundedActions::beforeLegacyCommand(command.type)) {
+  bool webLease = false;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  webLease = command.source == CommandSource::WEB_INPUT && command.manualLeaseDispatch;
+#endif
+  if (!BoundedActions::beforeLegacyCommand(command.type, webLease)) {
     setResult(result, command.id, false, "Bounded output stop unconfirmed");
     recordCommandResult(command, result);
     return false;

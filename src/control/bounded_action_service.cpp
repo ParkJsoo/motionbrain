@@ -14,6 +14,9 @@ extern CommandBus commandBus;
 #include "control/shoulder_angle_controller.h"
 #include "input/teleop_adapter.h"
 #include "motion/motion_sequence.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "motion/robot_arm.h"
+#endif
 #include "motor/motor_driver.h"
 #include "network/web_server.h"
 #include "system/system_init.h"
@@ -28,6 +31,11 @@ extern TeleopAdapter teleopAdapter;
 extern MotionBrainWebServer webServer;
 
 namespace {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+// 한 번의 ARM에서 수동 조작과 자율 명령 사이의 빈 구간도 구분한다.
+enum class ControlOwner { None, Manual, Sequence };
+ControlOwner controlOwner = ControlOwner::None;
+#endif
 class HardwarePort : public bounded::Port {
 public:
   bounded::Executor* owner = nullptr;
@@ -63,6 +71,9 @@ public:
   }
 #endif
   bool idle() const override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (controlOwner == ControlOwner::Manual || webServer.hasManualControlLeases()) return false;
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     const auto& log = motorControl.outputLog();
     if (!log.count() || !fiveOff(log.at(log.count()-1)->actionOrdinal)) return false;
@@ -83,6 +94,9 @@ public:
       !teleopAdapter.isControlActive() && !teleopAdapter.isDeadmanHeld();
   }
   bool start(const bounded::Request& request) override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    controlOwner = ControlOwner::Sequence;
+#endif
     motorControl.setActionOrdinal(owner->activeOrdinal());
 #if MOTIONBRAIN_M4_MOTION_TRACE
     if (request.kind == bounded::Kind::Shoulder)
@@ -248,11 +262,44 @@ void clearFinishedContext() {
 }
 
 namespace BoundedActions {
-bool beforeLegacyCommand(CommandType type) {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  if (type == CommandType::ARM && !active())
-    return enabled() && core && !core->sequenceLocked() &&
-           systemState.getState() == SystemState::IDLE && port.idle();
+bool manualOutputAllowed(uint8_t motor, bool forward) {
+  return controlOwner == ControlOwner::Manual && !active() && !core->sequenceLocked() &&
+         systemState.getState() == SystemState::ARMED &&
+         (motor != MotorControl::MOTOR_4 || shoulderAngleController.manualDirectionAllowed(
+             forward == RobotArm::SHOULDER_UP_IS_FORWARD)) &&
+         webServer.permitsManualOutput(motor, forward, motorControl.controlEpoch(motor), millis());
+}
+static void releaseOwner() {
+  if (controlOwner == ControlOwner::Manual) {
+    webServer.clearManualControlLeases();
+    motorControl.hardStopAll();
+  }
+  controlOwner = ControlOwner::None;
+}
+#endif
+bool beforeLegacyCommand(CommandType type, bool webLease) {
+  (void)webLease;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (type == CommandType::ARM && !active()) {
+    if (!enabled() || !core || core->sequenceLocked() ||
+        systemState.getState() != SystemState::IDLE || !port.idle()) return false;
+    webServer.clearManualControlLeases();
+    return true;
+  }
+  if (webLease && (type == CommandType::MOTOR_RUN || type == CommandType::JOINT_RUN)) {
+    if (active()) {
+      cancel(bounded::Reason::OperatorOverride);
+      return false;
+    }
+    if (!enabled() || !core || core->sequenceLocked() || controlOwner == ControlOwner::Sequence ||
+        systemState.getState() != SystemState::ARMED || !port.allowed() ||
+        commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive() ||
+        teleopAdapter.isDeadmanHeld() || (controlOwner == ControlOwner::None && !port.idle())) return false;
+    controlOwner = ControlOwner::Manual;
+    return true;
+  }
+  if (type == CommandType::DISARM || type == CommandType::STOP) releaseOwner();
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   if (type == CommandType::ARM && !active())
     return enabled() && core && !core->registry().count() &&
@@ -306,7 +353,7 @@ void init() {
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   port.deadlineReady = motorControl.initBoundedDeadline();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  // 이 빌드에서는 수동·teleop 출력과 기본 속도 변경을 차단한다.
+  // 웹 수동 조작과 자율 동작에서 동일한 기본 속도를 유지한다.
   // 75%에서 정수 PWM 153을 내는 최소 기준 속도.
   port.deadlineReady = port.deadlineReady && motorControl.setDefaultSpeed(204);
 #endif
@@ -375,6 +422,14 @@ void finishWristIfDue() {
 #endif
 void tick() {
   if (!core) return;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (systemState.getState() != SystemState::ARMED) releaseOwner();
+  if (controlOwner == ControlOwner::Manual &&
+      (!port.allowed() || teleopAdapter.isDeadmanHeld() || teleopAdapter.isControlActive())) {
+    webServer.clearManualControlLeases();
+    if (motorControl.hasPendingOutput()) motorControl.hardStopAll();
+  }
+#endif
   WRIST_STAGE(Check);
   if (active() && teleopAdapter.isDeadmanHeld()) core->cancel(millis(), bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_TIMER

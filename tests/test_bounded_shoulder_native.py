@@ -50,7 +50,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         for binary in (cls.binary, cls.sequence, cls.trace, cls.v2):
             variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
             if binary == cls.v2:
-                variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1"]
+                variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1", str(ROOT / "src/network/manual_control_lease.cpp")]
             if binary == cls.trace:
                 variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
             result = subprocess.run([*command, *variant, "-o", str(binary)],
@@ -77,6 +77,11 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         (_, race, _), = self.v2_case('race')
         self.assertFalse(race['cancelApplied'])
         self.assertEqual(race['reason'], 'duration_elapsed')
+
+    def test_v2_ui_lease_and_sequence_ownership(self):
+        for mode in ('manual', 'manual-conflict'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode), [])
 
     def test_sequence_v2_pulse_cutoff_jitter(self):
         from learning.action_execution import selected_output_window

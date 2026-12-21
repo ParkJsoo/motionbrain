@@ -2,7 +2,10 @@
 // reconciliation and output journal publication stay on the main loop.
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 #include "motor_driver.h"
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "control/bounded_action_service.h"
+#include "network/manual_control_lease.h"
+#elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
 #include "control/bounded_action_executor.h"
 #endif
 #include "control/wrist_stage_trace.h"
@@ -22,6 +25,16 @@ struct Deadline {
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   wrist_trace::Cutoff cut{};
 #endif
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  struct Manual {
+    uint32_t acceptedAt;
+    uint8_t channel;
+    bool armed, driving;
+  } manual[MotorControl::NUM_MOTORS]{};
+  // 각 축은 제어 스레드가 기록을 비우기 전까지 재시작할 수 없다.
+  struct Off { uint32_t at; uint8_t motor; } off[MotorControl::NUM_MOTORS]{};
+  uint8_t count = 0;
+#endif
 } guard;
 
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
@@ -30,8 +43,19 @@ void expireLocked(wrist_trace::Source source, uint64_t entered) {
 #else
 void expireLocked() {
 #endif
-  if (!guard.motor || guard.expired) return;
   const uint32_t now = millis();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  for (uint8_t i = 0; i < MotorControl::NUM_MOTORS; ++i) {
+    auto& m = guard.manual[i];
+    if (!m.armed || now - m.acceptedAt < manual_control::TTL_MS) continue;
+    if (m.driving) {
+      ledcWrite(m.channel, 0);
+      guard.off[guard.count++] = {millis(), uint8_t(i + 1)};
+    }
+    m.armed = m.driving = false;
+  }
+#endif
+  if (!guard.motor || guard.expired) return;
   const uint32_t age = now - guard.start;
   const uint32_t sinceService = now - guard.lastService;
   if (age < guard.duration && sinceService < CONTROL_LEASE_MS) return;
@@ -76,6 +100,25 @@ bool MotorControl::initBoundedDeadline() {
   return false;
 }
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool MotorControl::armManualDeadline(uint8_t motor, uint32_t at, bool start) {
+  if (!guard.timer || !isValidMotorId(motor)) return false;
+  xSemaphoreTake(guard.mutex, portMAX_DELAY);
+  expireLocked();
+  publishBoundedCutoff();
+  auto& m = guard.manual[motor-1];
+  const bool ok = !guard.motor && !actionOrdinal_ && (start || m.armed) &&
+                  millis() - at < manual_control::TTL_MS;
+  if (ok) {
+    m.channel = PWM_CHANNELS[motor-1];
+    m.acceptedAt = at;
+    m.armed = true;
+  }
+  xSemaphoreGive(guard.mutex);
+  return ok;
+}
+#endif
+
 bool MotorControl::armBoundedDeadline(uint8_t motor, uint32_t startMs, uint32_t durationMs) {
   if (!guard.timer || !isValidMotorId(motor)) return false;
   xSemaphoreTake(guard.mutex, portMAX_DELAY);
@@ -109,6 +152,13 @@ bool MotorControl::serviceBoundedDeadline() {
 
 void MotorControl::publishBoundedCutoff() {
   // All callers hold guard.mutex and run on the control thread.
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  for (uint8_t i = 0; i < guard.count; ++i) {
+    const auto& off = guard.off[i];
+    outputLog_.append(off.at, 0, off.motor, 0, bounded::OutputReason::ForcedOff);
+  }
+  guard.count = 0;
+#endif
   if (guard.pending) {
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
     wrist_trace::cutoff(guard.cut);
@@ -138,7 +188,10 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
 #endif
   publishBoundedCutoff();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  const bool allowed = !speed || (actionOrdinal_ && guard.motor == motor && !guard.expired &&
+  auto& lease = guard.manual[motor-1];
+  const bool manual = speed && lease.armed && !actionOrdinal_ && !guard.motor &&
+                      BoundedActions::manualOutputAllowed(motor, speed > 0);
+  const bool allowed = !speed || manual || (actionOrdinal_ && guard.motor == motor && !guard.expired &&
                                   (motor != MOTOR_1 || speed > 0));
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&
@@ -149,6 +202,10 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
   const bool allowed = !speed || !guard.motor || (motor == guard.motor && !guard.expired);
 #endif
   if (allowed) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    lease.driving = manual;
+    if (!speed) lease.armed = false;
+#endif
     ledcWrite(PWM_CHANNELS[motor-1], static_cast<uint8_t>(speed < 0 ? -speed : speed));
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
     at = recordActualWrite(motor, speed, reason, actionOrdinal_);

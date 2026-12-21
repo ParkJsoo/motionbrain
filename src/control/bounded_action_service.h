@@ -25,7 +25,10 @@ enum class CommandType : uint8_t;
 #endif
 
 namespace BoundedActions {
-bool beforeLegacyCommand(CommandType type);
+bool beforeLegacyCommand(CommandType type, bool webLease = false);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool manualOutputAllowed(uint8_t motor, bool forward);
+#endif
 void init();
 void tick();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE

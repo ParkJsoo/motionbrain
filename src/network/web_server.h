@@ -84,6 +84,11 @@ public:
   bool isActive() const;
   void clearManualControlLeases() { clearAllManualLeases(); }
   bool hasManualControlLeases() const;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool permitsManualOutput(uint8_t motor, bool forward, uint64_t epoch, uint32_t now) const {
+    return manualLeases_.permits(motor, forward, epoch, now);
+  }
+#endif
 
 private:
   // ESP32 WebServer 객체 (포트 80으로 명시적 초기화)

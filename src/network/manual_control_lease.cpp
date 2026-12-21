@@ -200,6 +200,16 @@ bool Leases::execute(const Request& request, Port& port, bool& dispatched,
   state.active = true;
   state.forward = request.forward;
   state.acceptedAt = port.now();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (!port.armDeadline(request.motor, state.acceptedAt, request.start)) {
+    revoke(request.motor - 1);
+    port.expired(request.motor);
+    state.observedEpoch = port.controlEpoch(request.motor);
+    dispatched = false;
+    reason = "manual_lease_deadline_expired";
+    return false;
+  }
+#endif
   if (request.start) {
     state.lastSequence = 0;
     snprintf(state.leaseId, sizeof(state.leaseId), "%s-%c-%08lx", boot_,

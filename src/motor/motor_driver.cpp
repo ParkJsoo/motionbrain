@@ -1,4 +1,7 @@
 #include "control/whole_arm_service.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "control/bounded_action_service.h"
+#endif
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
 #include "control/wrist_stage_trace.h"
@@ -707,6 +710,14 @@ void MotorControl::update() {
   
   // 모든 모터에 대해 점진적 속도 변경 처리
   for (uint8_t i = 0; i < NUM_MOTORS; i++) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    // 목표 도달 후에도 만료·해제·다른 명령에 의한 교체를 검사한다.
+    if (!actionOrdinal_ && (enabled_[i] || currentSpeed_[i] || targetSpeed_[i]) &&
+        (!targetSpeed_[i] || !BoundedActions::manualOutputAllowed(indexToMotorId(i), targetSpeed_[i] > 0))) {
+      forceMotorOutputOff(indexToMotorId(i));
+      continue;
+    }
+#endif
     // 현재 속도와 목표 속도가 같으면 스킵
     if (currentSpeed_[i] == targetSpeed_[i]) {
       continue;

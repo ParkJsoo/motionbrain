@@ -40,6 +40,9 @@ struct Command {
   uint32_t        id;
   CommandType     type;
   CommandSource   source;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool            manualLeaseDispatch = false;
+#endif
   uint32_t        createdAtMs;
   uint8_t         motorId;
   bool            forward;
