@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from learning.action_execution import SCHEMA, BoundedActionExecutor, _action_evidence
 from learning.action_journal import BoundedActionJournal, digest, observe_resolution, resolution_valid
 from learning.m3_sequence_maintenance import (PROFILE, _progress, append_maintenance, append_manual_checkpoint,
-                                               check_entry, load_prior, verify_prior)
+                                               check_entry, load_prior, verify_cancelled_before, verify_prior)
 from tests.test_m3_maintenance import OLD, after, _status
 from tests.test_m3_recovery_trial import recovered
 
@@ -80,7 +80,8 @@ class MaintenanceSequenceTests(unittest.TestCase):
         db.insert(cid, fingerprint, value, 50., {})
         return db.reserve(cid)
 
-    def maintain(self, data=None, *, db=None, disconnected=True, connected=True, locked_before=None):
+    def maintain(self, data=None, *, db=None, disconnected=True, connected=True, locked_before=None,
+                 cancelled_before=None):
         data = data or evidence()
         self.reader.capability.side_effect = [data['initialCapability'], data['capability']]
         self.reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
@@ -89,7 +90,98 @@ class MaintenanceSequenceTests(unittest.TestCase):
             clock.monotonic.side_effect = [30., 30.3]
             return append_maintenance(db or self.db, self.prior, self.reader,
                                       motor_disconnected=disconnected, devices_connected=connected,
-                                      locked_before=locked_before)
+                                      locked_before=locked_before, cancelled_before=cancelled_before)
+
+    def cancelled_pulse(self):
+        self.maintain()
+        self.manual()
+        before = evidence()
+        before['outputs']['entries'].extend(self.reader.outputs.return_value['entries'])
+        row, error = self.reserve(self.db, proposal(motor=5, pwm=-204, durationMs=1500))
+        self.assertIsNone(error)
+        result = stopped(row['request']['action'], cancelled=True)
+        action = result['action']
+        action['record'].update(startedAtMs=2000, endedAtMs=2080)
+        action['outputSequenceBounds'].update(first=12, last=17)
+        log = action['outputLog']['entries']
+        log[0]['motor'] = 5
+        for entry in log:
+            entry['sequence'] += 6
+            entry['atMs'] += 1000
+        common = dict(clockId='host', evidenceRef='host-journal:causal-http')
+        action['startHostBounds'].update(**common, earliest=30.96, method='submit_round_trip')
+        action['outputOffHostBounds'].update(**common, earliest=30.96, method='terminal_round_trip')
+        result.update(lookupOutstandingAtCancel=True,
+                      cancelHostBounds=dict(common, earliest=31.03, latest=31.1, method='cancel_round_trip'))
+        self.db.save(row['commandId'], 'known_terminal', result)
+        before['outputs']['entries'].extend(log)
+        before.update(terminalRecord=dict(action['record'], taskSuccess=None, visuallySettled=None),
+                      initialStatus=_status(BOOT, 17, 2300), outputStatus=_status(BOOT, 17, 2400))
+        for key in ('initialCapability', 'capability'):
+            before[key].update(sequenceLocked=True, recordCount=1)
+        return before
+
+    def test_confirmed_cancel_retains_lock_and_requires_independent_maintenance(self):
+        before = self.cancelled_pulse()
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, BOOT, 17)
+        with self.assertRaises(ValueError):
+            self.maintain(cancelled_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), disconnected=False, cancelled_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32))
+        self.assertFalse(self.maintain(evidence('8'*32), cancelled_before=before)['executionAuthorized'])
+        with self.assertRaises(ValueError):
+            check_entry(self.db, BOOT, 17)
+        check_entry(self.db, '8'*32, 5)
+        self.maintain(evidence('7'*32))
+        check_entry(self.db, '7'*32, 5)
+        self.assertEqual(self.db.records(), rows)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        row, error = self.reserve(self.db, proposal(2, bootId='7'*32))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (5, 1))
+
+    def test_confirmed_cancel_rejects_changed_receipts_unlocked_controller_and_later_actions(self):
+        before = self.cancelled_pulse()
+        rows = self.db.records()
+        for change in (lambda e: e['terminalRecord'].update(reason='operator_override'),
+                       lambda e: e['terminalRecord'].update(commandId='seq-v2-'+'b'*32),
+                       lambda e: e['terminalRecord'].update(ordinal=2),
+                       lambda e: e['outputs']['entries'][6].update(atMs=1550),
+                       lambda e: e['outputs']['entries'][11].update(atMs=2041),
+                       lambda e: e['outputs']['entries'][-1].update(motor=4),
+                       lambda e: e['initialStatus'].update(state='ARMED'),
+                       lambda e: e['outputStatus']['outputProof'].update(sequenceAfter=18),
+                       lambda e: e['initialCapability'].update(sequenceLocked=False),
+                       lambda e: e['capability'].update(active=True)):
+            invalid = deepcopy(before)
+            change(invalid)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, invalid)
+        for change in (lambda r: r.update(cancelConfirmed=False), lambda r: r.update(plannedStopConfirmed=True),
+                       lambda r: r.update(cancelApplied=False), lambda r: r['cancelHostBounds'].update(latest=31.03),
+                       lambda r: r['cancelHostBounds'].update(earliest=31.099)):
+            invalid = deepcopy(rows)
+            change(invalid[-1]['result'])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, invalid, {}, before)
+        for change in (lambda r: r['request'].update(createdMonotonic=40.), lambda r: r.update(expiresAt=30.96)):
+            invalid = deepcopy(rows)
+            change(invalid[-1])
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'v2_cancel_receipt_invalid'):
+                verify_cancelled_before(self.db.connection, invalid, {}, before)
+        self.assertEqual(self.reserve(self.db, proposal(2))[1], 'unresolved_outcome_unknown')
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), cancelled_before=before)
+        self.assertEqual(self.db.connection.execute('SELECT count(*) FROM m3_sequence_maintenance').fetchone(), (1,))
+
+    def test_read_only_cli_revalidates_cancel_and_manual_checkpoint(self):
+        self.maintain(evidence('8'*32), cancelled_before=self.cancelled_pulse())
+        self.assert_read_only_cli()
 
     def locked_m5(self, *, previous=None):
         before = evidence()
