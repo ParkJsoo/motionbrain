@@ -240,8 +240,7 @@ class BoundedActionJournal(M4CommandJournal):
             if row['phase']!='pending':return row,'proposal_already_consumed'
             resolutions=_resolutions(self.connection)
             rows=self.records()
-            reviewed_unknown = None
-            reviewed_lock = None
+            reviewed_rows = ()
             from learning.action_execution import M3_MEASUREMENT_PREFIXES, SEQUENCE_V2, V2_PREFIX
             if command_id.startswith(M3_MEASUREMENT_PREFIXES):
                 # No general resolution. Only the last, explicitly reviewed new proposal
@@ -250,7 +249,7 @@ class BoundedActionJournal(M4CommandJournal):
                 if rows[-1]['commandId'] != command_id:
                     return row,'unresolved_outcome_unknown'
                 try:
-                    reviewed_unknown = verify_proposal(rows,resolutions)
+                    reviewed_rows = (verify_proposal(rows,resolutions),)
                 except (ValueError,KeyError,TypeError,IndexError,AttributeError):
                     return row,'unresolved_outcome_unknown'
             elif command_id.startswith(V2_PREFIX) or row['request'].get('sequenceProfile') == SEQUENCE_V2:
@@ -258,14 +257,13 @@ class BoundedActionJournal(M4CommandJournal):
                 try:
                     reviewed_unknown, row['sequenceCursor'], row['sequenceOrdinal'] = verify_proposal(
                         self.connection, rows, resolutions, row)
-                    if isinstance(reviewed_unknown, tuple):
-                        reviewed_unknown, reviewed_lock = reviewed_unknown
+                    reviewed_rows = reviewed_unknown if isinstance(reviewed_unknown, tuple) else (reviewed_unknown,)
                 except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError):
                     return row,'unresolved_outcome_unknown'
             for other in rows:
                 validate_row(other)
                 if other['phase']=='outcome_unknown' and not resolution_valid(other,resolutions.get(other['commandId'],{})):
-                    if other is reviewed_unknown or other is reviewed_lock:
+                    if any(other is reviewed for reviewed in reviewed_rows):
                         continue  # Only the exact unresolved rows verified for this proposal.
                     return row,'unresolved_outcome_unknown'
                 if other['phase'] in ('validating','dispatching'):return row,'executor_busy'

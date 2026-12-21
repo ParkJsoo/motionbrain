@@ -329,13 +329,93 @@ def append_manual_checkpoint(journal, reader):
         return dict(checkpointSha256=digest(proof), cursor=last, ordinal=ordinal, executionAuthorized=False)
 
 
+def _lookup_history(db, row):
+    """미결 저장 후 실제 취소 응답만 추가된 원장 이력을 확인한다."""
+    pair = db.execute('SELECT before_json, after_json FROM action_history WHERE command_id=? '
+                      'ORDER BY id DESC LIMIT 1', (row['commandId'],)).fetchone()
+    pending = dict(row['result'], cancelConfirmed=False)
+    del pending['cancelApplied'], pending['cancelRecord']
+    _require(pair and digest(_decode_json(pair[0].encode())) == digest(dict(row, result=pending))
+             and digest(_decode_json(pair[1].encode())) == digest(row), 'v2_lookup_history_changed')
+
+
+def _verify_lookup_cancel(row, before, record, cursor, last, initial):
+    """조회 실패 시에는 취소 응답만 원장에 남는다. 실행 기록과 DISARM 직후의 전체 출력을 별도로 대조한다."""
+    from learning.action_execution import BoundedActionExecutor, finite
+
+    _expect(record, 'v2_lookup_cancel_m3_required', motor=3)
+    label = 'elbow/up' if record['requestedPwm'] < 0 else 'elbow/down'
+    host, disarmed = before.get('hostAction'), before.get('afterDisarm')
+    _expect(host, 'v2_lookup_host_required', actionLabel=label)
+    _expect(disarmed, 'v2_lookup_disarm_required', boot=record['bootId'], cursor=last)
+    _require(digest(disarmed['ring']) == digest(before['outputs'])
+             and digest(disarmed['cap']) == digest(before['capability']), 'v2_lookup_disarm_changed')
+    uptime = _idle(disarmed['state'], record['bootId'], last)
+    _require(_initial_outputs(before['outputs'], record['bootId'], last) <= record['startedAtMs']
+             < record['endedAtMs'] <= uptime < initial, 'v2_lookup_disarm_time_invalid')
+
+    failure = row['result'].get('lookupFailure')
+    _expect(failure, 'v2_lookup_timeout_required', cause='deadline', stage='headers')
+    us, poll = failure.get('elapsedUs'), failure.get('poll')
+    # 실물 V2 경로의 ActionLookupWorker 제한은 160 ms, 실행기의 최대 조회 수는 200회다.
+    _require(type(poll) is int and 1 <= poll <= 200
+             and type(us) is int and 160_000 <= us <= (record['elapsedMs']+1)*1000, 'v2_lookup_time_invalid')
+    expected = BoundedActionExecutor._result(
+        row['commandId'], 'outcome_unknown', 'TransientDeviceReadError', True,
+        outputBaseline=dict(verifiedOffSequence=cursor, dropped=0),
+        lookupFailure=dict(cause='deadline', stage='headers', poll=poll, elapsedUs=us),
+        cancelAttempted=True, cancelConfirmed=True, cancelApplied=True, cancelRecord=record)
+    _require(digest(row['result']) == digest(expected)
+             and digest({k: host.get(k) for k in expected}) == digest(expected)
+             and not any(k in host for k in ('action', 'cancelError', 'plannedStopAttempted',
+                                             'plannedStopConfirmed', 'plannedStopApplied', 'stopHostBounds',
+                                             'lookupOutstandingAtStop', 'lookupOutstandingAtCancel',
+                                             'cancelHostBounds')),
+             'v2_lookup_cancel_row_changed')
+
+    # 모니터가 실제로 ACK 이후 이 명령을 관찰했는지 검사한다. 누락된 취소 왕복 시각을 추정하지 않는다.
+    trace = host.get('motionFeedback')
+    _require(isinstance(trace, list) and trace, 'v2_lookup_ack_required')
+    created, expires = row['request']['createdMonotonic'], row['expiresAt']
+    pause, ack, end = host['gripperPauseConfirmedAt'], trace[0]['acknowledged'], disarmed['at']
+    _require(all(map(finite, (created, expires, pause, ack, end)))
+             and 0 <= created <= pause < expires and pause <= ack < end
+             and (end-pause)*1000 >= record['elapsedMs']-1
+             and (end-ack)*1_000_000+1 >= us, 'v2_lookup_time_invalid')
+    previous = ack
+    pairs = set()
+    for sample in trace:
+        _expect(sample, 'v2_lookup_feedback_changed', acknowledged=ack, decision='continue',
+                unsafeHoldSinceAdmission=False, effectiveAction=label, modelAction=label)
+        _require(finite(sample['at']) and previous <= sample['at'] <= end
+                 and type(sample['postAckPair']) is bool, 'v2_lookup_time_invalid')
+        previous = sample['at']
+        if sample['postAckPair']:
+            _expect(sample, 'v2_lookup_feedback_changed', activeCommandId=row['commandId'],
+                    activeAcknowledgedAt=ack, reason='visual_continue')
+            frames = sample['frames']
+            _require(isinstance(frames, list) and len(frames) == 2
+                     and all(isinstance(f, str) and f for f in frames) and frames[0] != frames[1],
+                     'v2_lookup_feedback_changed')
+            pairs.add(tuple(frames))
+        else:
+            _expect(sample, 'v2_lookup_feedback_changed', reason='awaiting_post_ack_pair',
+                    activeCommandId=None, activeAcknowledgedAt=None)
+    _expect(host, 'v2_lookup_feedback_changed', observedRunningPairs=len(pairs))
+    # 각 조회를 시작하기 전에 적어도 한 번 피드백을 확인한다. 실패한 조회도
+    # 해당 순번의 가장 이른 검사 이후 시작해 제어기 취소 전에 끝나야 한다.
+    _require(len(trace) >= poll and (trace[poll-1]['at']-ack)*1_000_000+us
+             <= (record['elapsedMs']+1)*1000, 'v2_lookup_time_invalid')
+    _require(pairs and (previous-ack)*1000 <= record['elapsedMs']+1, 'v2_lookup_ack_required')
+
+
 def _verify_cancelled(row, before, boot, cursor, ordinal, history, previous):
     """호스트가 실제 취소 적용을 확인한 펄스만 과거 부팅의 마지막 사건으로 보존한다."""
     from learning.action_execution import (BoundedActionExecutor, _action_evidence, checked_record,
                                            finite, output_snapshot_cursor, selected_output_window)
 
     request = _request(row, boot)
-    _require(row['phase'] == 'known_terminal' and request['kind'] == 'pulse' and ordinal <= 32,
+    _require(row['phase'] in ('known_terminal', 'outcome_unknown') and request['kind'] == 'pulse' and ordinal <= 32,
              'v2_cancel_terminal_required')
     _expect(before, 'v2_cancel_read_required', schemaVersion=AFTER_SCHEMA)
     elapsed = before['readDurationSeconds']
@@ -366,6 +446,9 @@ def _verify_cancelled(row, before, boot, cursor, ordinal, history, previous):
              and all(e['pwm'] == 0 and e['reason'] == 'forced_off' for e in off), 'v2_cancel_stop_invalid')
     result = row['result']
     _expect(result, 'v2_cancel_unconfirmed', cancelAttempted=True, cancelConfirmed=True)
+    if row['phase'] == 'outcome_unknown':
+        _verify_lookup_cancel(row, before, record, cursor, last, initial)
+        return last
     action = result['action']
     start, end, cancel = action['startHostBounds'], action['outputOffHostBounds'], result['cancelHostBounds']
     for bounds, method in ((start, 'submit_round_trip'), (end, 'terminal_round_trip'), (cancel, 'cancel_round_trip')):
@@ -494,10 +577,21 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
     cursor, ordinal = _progress(_events(rows, size, active), boot, resolutions, initial=proof['after'],
                                 cancelled_before=cancelled_before)
     _require(restarting or ordinal <= 32, 'v2_registry_full')
+    if cancelled_before is not None and rows[-1]['phase'] == 'outcome_unknown':
+        _lookup_history(db, rows[-1])
+    reviewed = [original]
     if locked is not None:
         cid = locked['terminalRecord']['commandId']
-        original = (original, next(row for row in rows[:size] if row['commandId'] == cid))
-    return original, cursor, ordinal
+        reviewed.append(next(row for row in rows[:size] if row['commandId'] == cid))
+    # verify_prior가 마지막 사건과 동일 부팅의 전체 출력을 검증한 과거 행만 반환한다.
+    history = proof.get('cancelledHistory', {})
+    for row in rows[:size]:
+        prior = history.get(row['request']['action']['bootId'])
+        if (prior and row['phase'] == 'outcome_unknown'
+                and row['commandId'] == prior['terminalRecord']['commandId']):
+            _lookup_history(db, row)
+            reviewed.append(row)
+    return (tuple(reviewed) if len(reviewed) > 1 else original), cursor, ordinal
 
 
 def check_entry(journal, boot, cursor):

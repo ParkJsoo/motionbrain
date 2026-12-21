@@ -183,6 +183,115 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.maintain(evidence('8'*32), cancelled_before=self.cancelled_pulse())
         self.assert_read_only_cli()
 
+    def lookup_cancelled(self):
+        boot = '8'*32
+        self.maintain(evidence(boot), locked_before=self.locked_m5())
+        row, error = self.reserve(self.db, proposal(3, bootId=boot))
+        self.assertIsNone(error)
+        cid = row['commandId']
+        record = dict(row['request']['action'], ordinal=1, state='cancelled', reason='cancelled',
+                      outputOff=True, targetReached=False, startedAtMs=1000, endedAtMs=1490,
+                      elapsedMs=490, overrunMs=0)
+        record['requestedPwm'] = record.pop('pwm')
+        pending = BoundedActionExecutor._result(
+            cid, 'outcome_unknown', 'TransientDeviceReadError', True,
+            outputBaseline=dict(verifiedOffSequence=5, dropped=0),
+            lookupFailure=dict(cause='deadline', stage='headers', poll=2, elapsedUs=160000),
+            cancelAttempted=True, cancelConfirmed=False)
+        self.db.save(cid, 'outcome_unknown', pending)
+        result = dict(pending, cancelConfirmed=True, cancelApplied=True, cancelRecord=record)
+        self.db.save(cid, 'outcome_unknown', result)
+        before = evidence(boot)
+        for key in ('initialCapability', 'capability'):
+            before[key].update(sequenceLocked=True, recordCount=1)
+        entries = before['outputs']['entries']
+        for i in range(1, 9):
+            entries.append(dict(sequence=len(entries)+1, motor=3, actionOrdinal=1,
+                                reason='driver_write', pwm=-10*i, atMs=1000+55*i))
+        for motor in range(1, 6):
+            entries.append(dict(sequence=len(entries)+1, motor=motor, actionOrdinal=1,
+                                reason='forced_off', pwm=0, atMs=1489))
+        sample = dict(at=31.32, acknowledged=31., decision='continue', unsafeHoldSinceAdmission=False,
+                      modelAction='elbow/up', effectiveAction='elbow/up', postAckPair=True,
+                      activeCommandId=cid, activeAcknowledgedAt=31., reason='visual_continue', frames=['a', 'b'])
+        before.update(initialStatus=_status(boot, 18, 1800), outputStatus=_status(boot, 18, 1900),
+                      terminalRecord=dict(record, taskSuccess=None, visuallySettled=None),
+                      afterDisarm=dict(at=32., boot=boot, cap=deepcopy(before['capability']),
+                                       ring=deepcopy(before['outputs']), cursor=18, state=_status(boot, 18, 1700)),
+                      hostAction=dict(result, actionLabel='elbow/up', gripperPauseConfirmedAt=30.95,
+                                      observedRunningPairs=1, motionFeedback=[
+                                          dict(sample, at=31., postAckPair=False, activeCommandId=None,
+                                               activeAcknowledgedAt=None, reason='awaiting_post_ack_pair'),
+                                          sample]))
+        return before
+
+    def test_lookup_timeout_keeps_all_unknowns_and_permits_only_a_fresh_boot(self):
+        before = self.lookup_cancelled()
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, '8'*32, 18)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), cancelled_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('7'*32))
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('7'*32), disconnected=False, cancelled_before=before)
+        self.assertFalse(self.maintain(evidence('7'*32), cancelled_before=before)['executionAuthorized'])
+        check_entry(self.db, '7'*32, 5)
+        self.maintain(evidence('6'*32))
+        check_entry(self.db, '6'*32, 5)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        row, error = self.reserve(self.db, proposal(4, bootId='6'*32))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (5, 1))
+        self.assertEqual(self.db.records()[:-1], rows)
+
+    def test_lookup_timeout_requires_matching_host_cancel_and_complete_disarmed_outputs(self):
+        before = self.lookup_cancelled()
+        rows = self.db.records()
+        self.reader.reset_mock()
+        for change in (lambda e: e['terminalRecord'].update(ordinal=2),
+                       lambda e: e['capability'].update(sequenceLocked=False),
+                       lambda e: e['afterDisarm'].update(boot=BOOT),
+                       lambda e: e['afterDisarm']['state'].update(state='ARMED'),
+                       lambda e: e['afterDisarm']['state'].update(uptimeMs=1489),
+                       lambda e: e['afterDisarm']['ring']['entries'][6].update(atMs=1111),
+                       lambda e: e['outputs'].update(dropped=1),
+                       lambda e: e['hostAction'].update(cancelApplied=False),
+                       lambda e: e['hostAction'].update(observedRunningPairs=0),
+                       lambda e: e['hostAction'].update(plannedStopApplied=True),
+                       lambda e: e['hostAction'].update(stopHostBounds={}),
+                       lambda e: e['hostAction'].update(lookupOutstandingAtStop=True),
+                       lambda e: e['hostAction'].update(lookupOutstandingAtCancel=True),
+                       lambda e: e['hostAction']['motionFeedback'].pop(0),
+                       lambda e: e['hostAction']['motionFeedback'][1].update(at=31.45),
+                       lambda e: e['hostAction']['motionFeedback'][1].update(activeCommandId='another'),
+                       lambda e: e['hostAction']['motionFeedback'][0].update(acknowledged=32.),
+                       lambda e: e['hostAction']['motionFeedback'][1].update(frames=[])):
+            invalid = deepcopy(before)
+            change(invalid)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.maintain(evidence('7'*32), cancelled_before=invalid)
+        self.reader.capability.assert_not_called()
+        for change in (lambda r: r.update(cancelApplied=False), lambda r: r.update(cancelConfirmed=False),
+                       lambda r: r.update(reason='ValueError'), lambda r: r.update(plannedStopAttempted=True),
+                       lambda r: r['lookupFailure'].update(stage='body'),
+                       lambda r: r['lookupFailure'].update(cause='connection'),
+                       lambda r: r['lookupFailure'].update(poll=0),
+                       lambda r: r['lookupFailure'].update(poll=True),
+                       lambda r: r['lookupFailure'].update(elapsedUs=159999),
+                       lambda r: r['lookupFailure'].update(elapsedUs=600000)):
+            bad_rows, invalid = deepcopy(rows), deepcopy(before)
+            change(bad_rows[-1]['result'])
+            change(invalid['hostAction'])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, bad_rows, {}, invalid)
+        rows[-1]['result']['lookupFailure']['elapsedUs'] += 1
+        before['hostAction']['lookupFailure']['elapsedUs'] += 1
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_history_changed'):
+            verify_cancelled_before(self.db.connection, rows, {}, before)
+
     def locked_m5(self, *, previous=None):
         before = evidence()
         if previous == 'resolved':
