@@ -11,6 +11,98 @@ from learning.dual_view_capture import _aligned_side, _side_for_gripper, capture
 
 
 class DemonstrationBindingTest(unittest.TestCase):
+    def test_v2_second_get_overlaps_first_side_wait_without_reordering_or_losing_owner(self):
+        import threading
+        import time
+        from contextlib import ExitStack, nullcontext
+        from learning.dual_view_capture import _send_context
+        from learning.dual_view_policy import GripperDispatchGate
+        from learning.action_execution import SEQUENCE_V2
+
+        for mode in ('clear', 'changed', 'side_failure', 'near_failure', 'unsafe'):
+            run = self.root/mode
+            run.mkdir()
+            helper = run/'helper'
+            helper.write_bytes(b'camera')
+            boot = 'a'*32
+            plan = dict(seconds=8, controllerProfile=SEQUENCE_V2, controllerBootId=boot,
+                        external={'deviceUniqueId':'id','viewConfigurationId':'side'},
+                        helper=str(helper), helperSha256=hashlib.sha256(b'camera').hexdigest(),
+                        gripperUrl='http://unused', gripperBootId='b'*32, scene={}, maxAge=.69,
+                        maxSkew=.69, responsePolicy={}, sideSampleFps=8)
+            ctx = multiprocessing.get_context('spawn')
+            mailbox, active, menu = [ctx.Array('c',8192) for _ in range(3)]
+            ack = time.monotonic()
+            owner = dict(session='s', boot=boot, commandId='one', after=ack, firstPairDeadline=ack+.69,
+                         action=dict(label='elbow/up', startFeatures={}))
+            _send_context(active, owner)
+            _send_context(menu, dict(session='s', boot=boot, labels=['elbow/up'], after=ack-.1))
+            stop, getting = threading.Event(), threading.Event()
+            gate = GripperDispatchGate(threading.Event(), threading.Event())
+            cam = Mock(lock=threading.RLock())
+            cam.close.return_value = dict(status='partial', clockBridge=True)
+            near = Mock(count=0, max_captures=100, _bindings={})
+            near.store.root = run
+
+            def take(**_):
+                self.assertIs(threading.current_thread(), threading.main_thread())
+                near.count += 1
+                i = near.count
+                self.assertLessEqual(i, 2)
+                now = time.monotonic()
+                if i == 2:
+                    getting.set()
+                    until = now+1
+                    while not mailbox.value and time.monotonic() < until:
+                        time.sleep(.001)
+                    first = json.loads(mailbox.value)
+                    stop.set()
+                    if mode == 'side_failure':
+                        self.assertTrue(first['fault'])
+                    else:
+                        self.assertEqual(first['nearFrameId'], 'g1')
+                    if mode == 'near_failure':
+                        raise TimeoutError('second_get')
+                    _send_context(active, dict(owner, commandId='two') if mode == 'changed' else None)
+                    _send_context(menu, None)
+                key = f'g{i}'
+                near._bindings[key] = {'folder':str(i)}
+                end = time.monotonic()
+                return dict(frame={'frameId':key}, sourceEarliest=now, sourceLatest=end, persistedAt=end)
+
+            def side(*args, previous_pair=None, **kwargs):
+                if previous_pair is None:
+                    self.assertTrue(getting.wait(1))
+                    if mode == 'side_failure':
+                        raise ValueError('side_failed')
+                i = 2 if previous_pair else 1
+                now = time.monotonic()
+                return dict(frameId=f's{i}', frameIndex=i, sourceEarliest=now, sourceLatest=now, stdoutReadAt=now)
+
+            near.capture.side_effect = take
+            good = dict(action='elbow/up', reason='visual_continue', motionDecision='continue')
+            policy = Mock(timings={})
+            policy.predict.side_effect = [dict(action='hold', reason='lost') if mode == 'unsafe' else good.copy(),
+                                          good.copy()]
+            with self.subTest(mode=mode), ExitStack() as stack:
+                for name, obj in [('ActionRecorder',cam), ('GripperObservationSource',near), ('load_policy',policy)]:
+                    stack.enter_context(patch('learning.dual_view_capture.'+name, return_value=obj))
+                stack.enter_context(patch('learning.dual_view_capture._aligned_side', side_effect=side))
+                error = {'changed':'command_changed', 'side_failure':'side_failed', 'near_failure':'second_get'}.get(mode)
+                with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
+                    capture(plan, run, 's', stop, mailbox, active_mailbox=active, candidate_mailbox=menu,
+                            gripper_gate=gate)
+                self.assertTrue(json.loads(mailbox.value)['fault'])
+                self.assertEqual(near.count, 2)
+                rows = [json.loads(line) for line in (run/'decisions.jsonl').read_text().splitlines()]
+                if not error:
+                    self.assertEqual([(r['frameId'], r['nearFrameId'], r['activeCommandId']) for r in rows],
+                                     [('s1','g1','one'), ('s2','g2','one')])
+                    self.assertEqual(rows[1]['candidateVerifiedOffAt'], ack-.1)
+                    self.assertEqual(rows[1]['unsafeMotionCommandId'], 'one' if mode == 'unsafe' else None)
+                else:
+                    self.assertLessEqual(len(rows), 1)
+
     def test_post_ack_gripper_pair_can_wait_for_one_new_side_frame(self):
         from contextlib import nullcontext
         for delivered in (True, False):

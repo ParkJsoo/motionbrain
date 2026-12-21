@@ -1,4 +1,5 @@
 """Continuous acquisition in its own process, independent of motor HTTP latency."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import io
@@ -475,6 +476,26 @@ def _aligned_side(camera, stopping, active, near_start, until, fps, max_age, *,
     return _side_for_gripper(camera, stopping, boundary, deadline, clock=clock)
 
 
+def _overlap_first_pair(process, first, read_next, fault):
+    """Keep one HTTP reader and one ordered decision writer, including on failure."""
+    def evaluate():
+        try:
+            process(*first)
+        except BaseException:
+            fault()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(evaluate)
+        try:
+            second = read_next()
+        except BaseException:
+            fault()
+            raise
+        result.result()
+        return second
+
+
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
@@ -552,7 +573,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             if faulted and not value.get('fault'):
                 raise ValueError('live_observation_fault')
             mailbox.get_obj().value = packet
-            faulted = (live_observation or measure_m3) and bool(value.get('fault'))
+            faulted = (live_observation or measure_m3 or sequence_v2) and bool(value.get('fault'))
 
     def publish_fault():
         closed = dict(fault=True, action='hold')
@@ -593,28 +614,13 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         previous_pair = None
         previous_capture_us = None
         with (root/'decisions.jsonl').open('x') as log:
-            while not stopping.is_set() and time.monotonic() < until:
-                # Finish the current capture and persist its full result before checking.
-                # A capture or recorder failure keeps its original unsuccessful exit.
-                if allow_observation_stop and observation_stop_requested(root):
-                    camera.check()
-                    break
-                if gripper is None or gripper.count == gripper.max_captures:
-                    if gripper is not None:
-                        gripper.close(keep_uart=uart is not None)
-                    block += 1
-                    folder = root/('gripper' if block == 1 else f'gripper-{block:02d}')
-                    gripper = GripperObservationSource(plan['gripperUrl'] if uart is None else None,
-                        session, plan['gripperBootId'], plan['scene'], ArtifactStore(folder),
-                        timeout=2., max_captures=100, uart=uart,
-                        **(dict(async_storage=True, on_storage_fault=publish_fault) if live_observation else {}))
-                    # The directory rotates, but device time and the camera boot continue.
-                    gripper.previous_capture_us = previous_capture_us
-                    gripper.start(deadline=time.monotonic()+2.)
+            def read_near():
+                nonlocal previous_capture_us
+                at_request = reserved_candidates = None
                 if gripper_gate is None:
                     camera.check()
                 elif not gripper_gate.before_capture(stopping, until, check=camera.check):
-                    break
+                    return None
                 # A slow first post-ACK GET can finish after cancellation. Bind
                 # that in-flight exposure before the owner clears its command.
                 if measure_m3 or sequence_v2:
@@ -636,6 +642,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         raise ValueError('m3_command_changed_during_capture' if measure_m3
                                          else 'command_changed_during_capture')
                     active = at_request
+                return item, near, active, at_request, reserved_candidates
+
+            def process_pair(item, near, active, at_request, reserved_candidates):
+                nonlocal previous, previous_pair, close_dissent, emitted
+                nonlocal tracking_failure, anchor, pre_anchor, last_m3
                 if measure_m3 and active:
                     # Freeze the original template even when the external frame
                     # is late and this iteration cannot emit a new pair.
@@ -647,7 +658,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                                       sequence=measure_m3 or sequence_v2 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
                                       previous_pair=previous_pair, sequence_v2=sequence_v2)
                 if frame['frameIndex'] <= previous:
-                    continue
+                    return
                 previous = frame['frameIndex']
                 if live_observation:
                     _check_side(frame['metadata'], frame, config)
@@ -737,7 +748,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         if idle.ready:
                             with (root/'idle-reference.json').open('x') as evidence:
                                 json.dump(idle.pairs, evidence, allow_nan=False)
-                        continue
+                        return
                     valid = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                     if not valid and tracking_failure is None:
                         if anchor is None:
@@ -756,7 +767,7 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         log.write(json.dumps(vote, allow_nan=False)+'\n')
                         log.flush()
                         emitted += 1
-                        continue
+                        return
                 else:
                     effective_vote(vote, last_dissent, plan['maxAge'], plan['maxSkew'], stops=stops,
                                    sequence_v2=sequence_v2)
@@ -793,6 +804,45 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         hasFeatures=vote.get('features') is not None,
                         extClock=vote['extClock'].copy(), nearClock=vote['nearClock'].copy()))
                 emitted += 1
+
+            # HTTP deadlines use SIGALRM on the main thread. Only the first pair's
+            # side wait and decision can overlap one subsequent gripper GET.
+            overlapped = None
+            while not stopping.is_set() and time.monotonic() < until:
+                # Finish the current capture and persist its full result before checking.
+                # A capture or recorder failure keeps its original unsuccessful exit.
+                if allow_observation_stop and observation_stop_requested(root):
+                    camera.check()
+                    break
+                if gripper is None or gripper.count == gripper.max_captures:
+                    if gripper is not None:
+                        gripper.close(keep_uart=uart is not None)
+                    block += 1
+                    folder = root/('gripper' if block == 1 else f'gripper-{block:02d}')
+                    gripper = GripperObservationSource(plan['gripperUrl'] if uart is None else None,
+                        session, plan['gripperBootId'], plan['scene'], ArtifactStore(folder),
+                        timeout=2., max_captures=100, uart=uart,
+                        **(dict(async_storage=True, on_storage_fault=publish_fault) if live_observation else {}))
+                    # The directory rotates, but device time and the camera boot continue.
+                    gripper.previous_capture_us = previous_capture_us
+                    gripper.start(deadline=time.monotonic()+2.)
+                first = read_near()
+                if first is None:
+                    break
+                item, _, active, at_request, _ = first
+                if (sequence_v2 and gripper_gate is not None and uart is None
+                        and 'responsePolicy' in plan and at_request and 'action' in active
+                        and active['commandId'] != overlapped and item['sourceEarliest'] > active['after']
+                        and gripper.count < gripper.max_captures
+                        and time.monotonic() < active.get('firstPairDeadline', 0)
+                        and _read_context(active_mailbox, session, plan['controllerBootId']) == active):
+                    overlapped = active['commandId']
+                    second = _overlap_first_pair(process_pair, first, read_near, publish_fault)
+                    if second is None:
+                        break
+                    process_pair(*second)
+                else:
+                    process_pair(*first)
         if tracking_failure is not None:
             # The last in-flight pair can fail after the owner has read its
             # final sample. Report failure on join even if the mailbox is missed.
