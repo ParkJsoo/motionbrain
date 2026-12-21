@@ -183,10 +183,11 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.maintain(evidence('8'*32), cancelled_before=self.cancelled_pulse())
         self.assert_read_only_cli()
 
-    def lookup_cancelled(self):
+    def lookup_cancelled(self, *, motor=3, pwm=-178, duration=1200):
         boot = '8'*32
         self.maintain(evidence(boot), locked_before=self.locked_m5())
-        row, error = self.reserve(self.db, proposal(3, bootId=boot))
+        label = 'wrist/up' if motor == 2 else 'elbow/up'
+        row, error = self.reserve(self.db, proposal(3, bootId=boot, motor=motor, pwm=pwm, durationMs=duration))
         self.assertIsNone(error)
         cid = row['commandId']
         record = dict(row['request']['action'], ordinal=1, state='cancelled', reason='cancelled',
@@ -206,24 +207,53 @@ class MaintenanceSequenceTests(unittest.TestCase):
             before[key].update(sequenceLocked=True, recordCount=1)
         entries = before['outputs']['entries']
         for i in range(1, 9):
-            entries.append(dict(sequence=len(entries)+1, motor=3, actionOrdinal=1,
-                                reason='driver_write', pwm=-10*i, atMs=1000+55*i))
+            entries.append(dict(sequence=len(entries)+1, motor=motor, actionOrdinal=1,
+                                reason='driver_write', pwm=(10 if pwm > 0 else -10)*i, atMs=1000+55*i))
         for motor in range(1, 6):
             entries.append(dict(sequence=len(entries)+1, motor=motor, actionOrdinal=1,
                                 reason='forced_off', pwm=0, atMs=1489))
         sample = dict(at=31.32, acknowledged=31., decision='continue', unsafeHoldSinceAdmission=False,
-                      modelAction='elbow/up', effectiveAction='elbow/up', postAckPair=True,
+                      modelAction=label, effectiveAction=label, postAckPair=True,
                       activeCommandId=cid, activeAcknowledgedAt=31., reason='visual_continue', frames=['a', 'b'])
         before.update(initialStatus=_status(boot, 18, 1800), outputStatus=_status(boot, 18, 1900),
                       terminalRecord=dict(record, taskSuccess=None, visuallySettled=None),
                       afterDisarm=dict(at=32., boot=boot, cap=deepcopy(before['capability']),
                                        ring=deepcopy(before['outputs']), cursor=18, state=_status(boot, 18, 1700)),
-                      hostAction=dict(result, actionLabel='elbow/up', gripperPauseConfirmedAt=30.95,
+                      hostAction=dict(result, actionLabel=label, gripperPauseConfirmedAt=30.95,
                                       observedRunningPairs=1, motionFeedback=[
                                           dict(sample, at=31., postAckPair=False, activeCommandId=None,
                                                activeAcknowledgedAt=None, reason='awaiting_post_ack_pair'),
                                           sample]))
         return before
+
+    def test_wrist_lookup_cancel_preserves_unknown_and_requires_matching_feedback(self):
+        before = self.lookup_cancelled(motor=2, pwm=178)
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        for change in (lambda e: e['hostAction'].update(actionLabel='elbow/up'),
+                       lambda e: e['hostAction']['motionFeedback'][-1].update(modelAction='wrist/down'),
+                       lambda e: e['outputs']['entries'][5].update(motor=3),
+                       lambda e: e['afterDisarm']['ring']['entries'][-1].update(pwm=10)):
+            altered = deepcopy(before)
+            change(altered)
+            with self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, altered)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), cancelled_before=before)
+        self.assertFalse(self.maintain(evidence('7'*32), cancelled_before=before)['executionAuthorized'])
+        check_entry(self.db, '7'*32, 5)
+        self.assertEqual(self.db.records(), rows)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+
+    def test_wrist_lookup_cancel_rejects_descent(self):
+        before = self.lookup_cancelled(motor=2, pwm=-178, duration=1050)
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_wrist_up_required'):
+            verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_wrist_lookup_cancel_rejects_other_duration(self):
+        before = self.lookup_cancelled(motor=2, pwm=178, duration=1150)
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_wrist_up_required'):
+            verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
 
     def test_lookup_timeout_keeps_all_unknowns_and_permits_only_a_fresh_boot(self):
         before = self.lookup_cancelled()

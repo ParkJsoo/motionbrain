@@ -343,8 +343,13 @@ def _verify_lookup_cancel(row, before, record, cursor, last, initial):
     """조회 실패 시에는 취소 응답만 원장에 남는다. 실행 기록과 DISARM 직후의 전체 출력을 별도로 대조한다."""
     from learning.action_execution import BoundedActionExecutor, finite
 
-    _expect(record, 'v2_lookup_cancel_m3_required', motor=3)
-    label = 'elbow/up' if record['requestedPwm'] < 0 else 'elbow/down'
+    if record['motor'] == 2:
+        # 정비 시 과거에 검증한 상승 명령만 인정한다. 이후 계획 변경과 분리한다.
+        _expect(record, 'v2_lookup_wrist_up_required', motor=2, requestedPwm=178, durationMs=1200)
+        label = 'wrist/up'
+    else:
+        _expect(record, 'v2_lookup_cancel_m3_required', motor=3)
+        label = 'elbow/up' if record['requestedPwm'] < 0 else 'elbow/down'
     host, disarmed = before.get('hostAction'), before.get('afterDisarm')
     _expect(host, 'v2_lookup_host_required', actionLabel=label)
     _expect(disarmed, 'v2_lookup_disarm_required', boot=record['bootId'], cursor=last)
