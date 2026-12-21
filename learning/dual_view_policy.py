@@ -653,6 +653,10 @@ class _VisualStep:
 
     def _stable_pair(self, first, second):
         from learning.sequence_approach import stable_pair
+        if getattr(self.catalog, 'table_grip', False) is True:
+            from learning.table_grip import stable
+            return (first.get('reason') == second.get('reason')
+                    and stable(first.get('features'), second.get('features'), second.get('reason')))
         timings = getattr(self.catalog, 'timings', {})
         side = (timings.get('shoulder/down', {}).get('depthStep', False)
                 or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
@@ -675,6 +679,11 @@ class _VisualStep:
         """Return a stop reason or retain two independent observations after OFF."""
         self.previous = previous
         after = previous['off'] if previous else None
+        grip = getattr(self.catalog, 'table_grip', False) is True
+        if grip and previous:
+            # 차단 직후 영상 두 장이 모두 관성 구간에 속하지 않도록 한다.
+            after += .6
+            self.sleep(max(0., after-self.control.clock()))
         if self.sequence_v2 and previous and previous['label'] == 'shoulder/down':
             after += .6
             self.sleep(max(0., after-self.control.clock()))
@@ -684,6 +693,8 @@ class _VisualStep:
         if previous and (not finite(boundary) or boundary < after):
             return 'stale_off_confirmation'
         self._publish_pose(self.starting_angle, boundary)
+        if grip and self.catalog.label not in (self.menu or []):
+            return 'table_shoulder_pose_changed'
         control = self.control
         deadline = control.clock() + 3
         while control.clock() < deadline:
@@ -698,6 +709,9 @@ class _VisualStep:
                     if not pairs or not self._stable_pair(*pairs):
                         self.sleep(.02)
                         continue
+                    if grip and previous:
+                        from learning.table_grip import after_grip
+                        return after_grip(previous, pairs, self.catalog)
                     error = self._v2_progress_error(pairs)
                     if error:
                         return error
@@ -1006,6 +1020,12 @@ def _verify_transition(step, result, previous, closing, intentional):
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
+                if getattr(step.catalog, 'table_grip', False) is True and step.label == 'gripper/open':
+                    previous['releaseOutputVerified'] = (
+                        result['action']['record']['reason'] == 'duration_elapsed'
+                        and 'plannedStopAttempted' not in result and 'cancelAttempted' not in result
+                        and any(e['motor'] == 1 and e['pwm'] == 153
+                                for e in result['action']['outputLog']['entries']))
                 servo = _visual_servo(step.catalog)
                 if servo:
                     previous['starts'] = [p['features'] for p in step.admission]
@@ -1112,6 +1132,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
     if sequence_v2 and (on_active is None or on_off_pose is None or terminal_pick or finish_after):
         raise ValueError('sequence_v2_requires_approach_context')
+    if getattr(catalog, 'table_grip', False) is True and (not sequence_v2 or max_actions != 1):
+        raise ValueError('single_table_action_required')
     # Observe after the last OFF too. This extra pass cannot submit another command.
     for index in range(max_actions + int(sequence_v2)):
         step = _VisualStep(

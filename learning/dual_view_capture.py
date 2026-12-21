@@ -115,6 +115,9 @@ def policy_example(episode_file, episode, index, plan):
 
 def load_policy(plan):
     from learning.joint_timing import check_joint_timing
+    if 'tableGrip' in plan:
+        from learning.table_grip import grip_contract
+        grip_contract(plan)
     timings = check_joint_timing(plan, plan.get('profiles'))
     if 'forearmApproachObserver' in plan:
         if any(k in plan for k in ('responsePolicy', 'developmentPick', 'phaseObserver', 'wristHeightProposal', 'examples')):
@@ -139,6 +142,9 @@ def load_policy(plan):
             if 'developmentPick' in plan or plan.get('terminalPickVerification'):
                 raise ValueError('sequence_v2_approach_only')
             policy_type = SequenceApproachPolicy
+            if 'tableGrip' in plan:
+                from learning.table_grip import TableGripPolicy
+                policy_type = TableGripPolicy
             if timings.get('shoulder/down', {}).get('visualServo'):
                 from learning.visual_servo import VisualServo
                 policy_type = VisualServo
@@ -149,6 +155,8 @@ def load_policy(plan):
                                         open_start_approach=open_start)
         if sequence_v2:
             # Verify the demonstration direction independently of the new bounded command.
+            if 'tableGrip' in plan:
+                policy.configure(plan)
             if not plan['profiles'] or not set(plan['profiles']) <= set(policy.labels):
                 raise ValueError('sequence_v2_approach_only')
             Catalog(plan['profiles'])

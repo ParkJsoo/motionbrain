@@ -33,7 +33,7 @@ def _contour(mask, box):
     return largest[:, 0, :] + (left, top)
 
 
-def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False):
+def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence_tip=None):
     """표식에서 추적한 같은 턱 성분을 밝기 기준별로 물체 상자 안에 투영한다."""
     if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
             or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
@@ -46,7 +46,10 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False):
     if depths is None:
         return None
     try:
-        if cross_check_forearm is True:
+        if sequence_tip is not None:
+            # 동일 원본의 observe_open_side(check_repeated_tip=True)로 교차 확인한 끝점.
+            tip = sequence_tip
+        elif cross_check_forearm is True:
             observed = observe_cross_checked_side(side, view_id=view_id)
             if observed['box'] != list(box):
                 return None
@@ -73,19 +76,28 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False):
     return depths, masks
 
 
-def _marked_jaw_projection(side, box, view_id):
-    measured = _marked_jaw_masks(side, box, view_id)
+def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None):
+    measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip)
     if measured is None:
         return None
     depths, masks = measured
-    overlaps = []
-    for inside in masks:
-        three_adjacent = inside[:, :-2] & inside[:, 1:-1] & inside[:, 2:]
-        covered = np.flatnonzero(three_adjacent.any(axis=1))
-        if len(covered):
+
+    def projection(columns):
+        overlaps = []
+        for inside in masks:
+            adjacent = inside[:, :-1] & inside[:, 1:]
+            if columns == 3:
+                adjacent = adjacent[:, :-1] & inside[:, 2:]
+            covered = np.flatnonzero(adjacent.any(axis=1))
+            if not len(covered):
+                return None
             overlaps.append(int(covered[-1])+1)
-    return dict(sideDistalDepthPx=depths, sideOverlapDepthPx=overlaps if len(overlaps) == 3 else None,
-                sideJawComponentVerified=True)
+        return overlaps
+
+    result = dict(sideDistalDepthPx=depths, sideOverlapDepthPx=projection(3), sideJawComponentVerified=True)
+    if sequence_tip is not None:
+        result['edgeOverlapDepthPx'] = projection(2)
+    return result
 
 
 def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *, view_id=LEGACY_SIDE_VIEW):
@@ -98,6 +110,10 @@ def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *,
     measured = _marked_jaw_projection(np.asarray(side_rgb), side_box, view_id)
     if measured is not None:
         evidence.update(measured)
+    return _near_evidence(evidence, near_jpeg, near_observation)
+
+
+def _near_evidence(evidence, near_jpeg, near_observation):
     if not isinstance(near_jpeg, bytes) or not near_jpeg or not isinstance(near_observation, dict):
         return evidence
     image = cv2.imdecode(np.frombuffer(near_jpeg, np.uint8), cv2.IMREAD_COLOR)

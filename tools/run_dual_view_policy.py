@@ -32,7 +32,13 @@ from learning.supervised_transport import SequencePort
 
 
 def live_catalog(plan, profiles, *, policy=None):
-    catalog = LiveApproachCatalog(profiles)
+    if 'tableGrip' in plan:
+        from learning.table_grip import TableGripCatalog
+        if profiles != plan['profiles']:
+            raise ValueError('table_grip_contract_mismatch')
+        catalog = TableGripCatalog(plan)
+    else:
+        catalog = LiveApproachCatalog(profiles)
     catalog.timings = check_joint_timing(plan, profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
@@ -46,7 +52,7 @@ def live_catalog(plan, profiles, *, policy=None):
         catalog.sequence_v2 = profile == SEQUENCE_V2
         if catalog.sequence_v2:
             from learning.sequence_approach import DIRECTIONS
-            if (not profiles or set(profiles) - set(DIRECTIONS)
+            if (not profiles or ('tableGrip' not in plan and set(profiles) - set(DIRECTIONS))
                     or any(plan.get(key) is not True for key in ('useDevicePoseLimits', 'ackAlignedGripperCapture'))
                     or plan.get('recoverCancelledReads', False) is not False
                     or not finite(plan.get('minDispatchVisualReserve')) or plan['minDispatchVisualReserve'] < .4
@@ -357,7 +363,8 @@ def main(argv=None):
 
     control_type = powered.PoweredElbowControl if args.measure_powered_elbow else VisualControl
     control = control_type(latest, p['maxAge'], p['maxSkew'], dispatch_reserve=dispatch_reserve)
-    blocked = {'gripper/close': 'return_path_unavailable'} if 'gripper/close' in catalog.profiles else {}
+    grip = getattr(catalog, 'table_grip', False) is True
+    blocked = {'gripper/close': 'return_path_unavailable'} if 'gripper/close' in catalog.profiles and not grip else {}
     output = None
     if isinstance(catalog, LiveApproachCatalog):
         checks = catalog.review()
@@ -430,6 +437,8 @@ def main(argv=None):
             if (capability['bootId'] != p['controllerBootId'] or not capability['enabled']
                     or capability['active'] or capability.get('profile') != controller_profile):
                 raise ValueError('dual_view_timer_owner_unavailable')
+            if grip and capability.get('graspClose') != 'c105e001':
+                raise ValueError('table_grip_firmware_required')
             if isinstance(catalog, LiveApproachCatalog) and catalog.default_speed is not None:
                 if (catalog.timings.get('shoulder/down', {}).get('visualServo')
                         and capability.get('depthDescentGrid') != 'd3e970a1'):
@@ -455,6 +464,8 @@ def main(argv=None):
             if args.execute and controller_profile == SEQUENCE_V2:
                 from learning.m3_sequence_maintenance import check_entry
                 check_entry(executor.journal, p['controllerBootId'], pose.cursor)
+                if grip:
+                    catalog.check_parent(executor.journal, p['controllerBootId'], pose.cursor)
             if args.execute and args.measure_powered_elbow:
                 catalog.check_entry(pose.cursor, executor.journal)
             if args.rerun_url:
@@ -579,6 +590,9 @@ def main(argv=None):
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
         if args.execute and controller_profile == SEQUENCE_V2:
+            if grip:
+                expected = 'grasp_candidate' if catalog.label == 'gripper/close' else 'table_released'
+                return int(viewer_failed or outcome != expected)
             return int(viewer_failed or outcome != 'preclose_ready')
         return int(viewer_failed or
                    (args.execute and args.measure_shoulder_entry and outcome != 'measured_in_close_range') or
