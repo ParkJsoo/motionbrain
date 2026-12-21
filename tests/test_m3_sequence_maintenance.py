@@ -1066,6 +1066,41 @@ class MaintenanceSequenceTests(unittest.TestCase):
                    side_effect=[10.,10.01,10.21,10.3,10.5,10.6]):
             return append_maintenance(self.db, self.prior, reader, **args)
 
+    def test_powered_idle_after_unsent_preserves_full_history(self):
+        self.maintain()
+        for i in (1, 2, 3):
+            row, error = self.reserve(self.db, proposal(i))
+            self.assertIsNone(error)
+            cid = row['commandId']
+            if i == 1:
+                self.db.save(cid, 'known_terminal', stopped(row['request']['action']))
+            else:
+                self.db.save(cid, 'not_sent', BoundedActionExecutor._result(cid, 'not_sent', 'ValueError'))
+        original = self.db.records()
+        for bad in (dict(dispatchAttempted=True), dict(automaticRetry=True), dict(action={})):
+            self.db.save(cid, 'not_sent', dict(original[-1]['result'], **bad))
+            reader = self.powered_reader('8'*32)
+            with self.assertRaisesRegex(ValueError, 'v2_unsent_unverified'):
+                self.powered(reader)
+            self.assertFalse(reader.mock_calls)
+        self.db.save(cid, 'not_sent', original[-1]['result'])
+        result = self.powered(self.powered_reader('8'*32))
+        self.assertFalse(result['executionAuthorized'])
+        self.assertEqual(result['commandCount'], len(original))
+        self.assertEqual(self.db.records(), original)
+        check_entry(self.db, '8'*32, 5)
+
+    def test_powered_idle_unsent_does_not_replace_a_completed_stop(self):
+        self.maintain()
+        row, error = self.reserve(self.db, proposal())
+        self.assertIsNone(error)
+        cid = row['commandId']
+        self.db.save(cid, 'not_sent', BoundedActionExecutor._result(cid, 'not_sent', 'held'))
+        reader = self.powered_reader('8'*32)
+        with self.assertRaisesRegex(ValueError, 'powered_idle_prior_stop_required'):
+            self.powered(reader)
+        self.assertFalse(reader.mock_calls)
+
     def test_powered_idle_requires_new_boot_even_after_withdrawal(self):
         from learning.m3_sequence_maintenance import withdraw_setup, verify_setup
         from learning.table_depth import restart

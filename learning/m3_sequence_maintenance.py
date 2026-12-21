@@ -331,10 +331,18 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
                 'SELECT 1 FROM m3_sequence_maintenance WHERE boot_id=?', (powered_idle_boot,)).fetchone()
                 and not db.execute('SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?',
                                    (powered_idle_boot,)).fetchone(), 'powered_idle_new_boot_required')
-            _require(rows and rows[-1]['phase'] == 'known_terminal'
-                     and rows[-1]['request'].get('sequenceProfile') == PROFILE
-                     and rows[-1]['result']['action']['record']['state'] == 'completed'
-                     and rows[-1]['result']['action']['record']['outputOff'] is True,
+            # 직전 부팅의 미전송 제안만 정지 확인 대상에서 제외한다.
+            # 이후 원장 검증과 새 정비 해시에는 모든 원행을 유지한다.
+            end = len(rows)
+            while end and rows[end-1]['phase'] == 'not_sent':
+                verified_unsent(rows[end-1], previous[0])
+                end -= 1
+            last = rows[end-1] if end else None
+            _require(last and last['phase'] == 'known_terminal'
+                     and last['request'].get('sequenceProfile') == PROFILE
+                     and (end == len(rows) or last['request']['action']['bootId'] == previous[0])
+                     and last['result']['action']['record']['state'] == 'completed'
+                     and last['result']['action']['record']['outputOff'] is True,
                      'powered_idle_prior_stop_required')
         cancellations = {}
         _require(m4_before is None or previous and locked_before is None and cancelled_before is None,
