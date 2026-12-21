@@ -523,11 +523,20 @@ class _VisualStep:
             self.on_off_pose(self.menu, boundary)
 
     def _v2_progress_error(self, pairs):
-        from learning.sequence_approach import observed_progress
+        from learning.sequence_approach import LATERAL, corrective_pair, observed_progress
         prior = self.previous
         if prior:
             if pairs[1]['unsafeMotionCommandId'] == prior['commandId']:
                 return 'unsafe_motion_before_off'
+            band = getattr(self.catalog, 'brake_band', None)
+            if band is not None and pairs[1]['action'] in LATERAL:
+                last = prior['lastLateral']
+                if last and pairs[1]['action'] != last['label']:
+                    if last['correcting'] or not corrective_pair(last, pairs, band):
+                        return 'lateral_correction_unverified'
+                    # 다른 축을 거쳤다면 그 축의 실제 진행도 별도로 확인한다.
+                    if prior['label'] in LATERAL:
+                        return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
         return None
@@ -798,10 +807,20 @@ def _verify_transition(step, result, previous, closing, intentional):
         if cursor is not None:
             step.timing['transitionOffSequence'] = cursor
         try:
-            previous = transition_output(result, step.label, step.request, cursor, previous)
+            prior = previous
+            previous = transition_output(result, step.label, step.request, cursor, prior)
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
+                if getattr(step.catalog, 'brake_band', None) is not None:
+                    from learning.sequence_approach import LATERAL
+                    # 선택·전송 직전 검사는 여러 번 실행된다. 확인된 출력 전이에서만 갱신한다.
+                    last = prior['lastLateral'] if prior else None
+                    if step.label in LATERAL:
+                        last = dict(label=step.label, start=previous['start'],
+                                    planned=result.get('plannedStopConfirmed') is True,
+                                    correcting=bool(last and (last['correcting'] or last['label'] != step.label)))
+                    previous['lastLateral'] = last
             # A terminal reply can cross the deadline during I/O. Preserve the
             # confirmed OFF record, but don't let a later image resume this run.
             deadline = step.feedback_deadline()

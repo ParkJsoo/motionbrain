@@ -8,7 +8,7 @@ from learning.relative_response_policy import (APPROACH, RelativeResponsePolicy,
 
 LATERAL = ('base/left', 'base/right')
 DIRECTIONS = (*APPROACH, *LATERAL)
-PLANNED = ('visual_waypoint', 'visual_alignment', 'visual_preclose')
+PLANNED = ('visual_waypoint', 'visual_alignment', 'visual_preclose', 'visual_brake')
 # 두 쌍에서 허용하는 영상 흔들림과 움직임 판정의 사각대. 단위는 픽셀이다.
 JITTER = 2.
 
@@ -47,6 +47,28 @@ def observed_progress(start, after, label):
                 and direction * (_jaw(after)[1]-_jaw(start)[1]) > JITTER)
 
 
+def _brake_cue(start, now, label):
+    """작은 이동은 정지 요청에만 쓴다. 출력 차단 후 진행 판정과 구분한다."""
+    sign = 1 if label == 'base/left' else -1
+    shift = sign * (now['nx'] - start['nx'])
+    # 중심과 물체 양쪽 경계의 상대 변화가 같은 방향인지 확인한다.
+    left = sign * (now['leftMargin'] - start['leftMargin'])
+    right = sign * (start['rightMargin'] - now['rightMargin'])
+    return shift > JITTER or (shift >= .5 and min(left, right) >= 0 and left + right >= 1)
+
+
+def corrective_pair(prior, pairs, band):
+    """확인된 계획 정지 후 중심을 넘어선 경우에만 반대쪽으로 한 번 보정한다."""
+    start = prior['start']
+    sign = 1 if prior['label'] == 'base/right' else -1
+    reverse = 'base/left' if sign == 1 else 'base/right'
+    return (prior['planned'] and sign * start['nx'] > band
+            and SequenceApproachPolicy._sweep_clear(start)
+            and all(p['action'] == reverse and sign * p['features']['nx'] < -band
+                    and _same_scene(start, p['features'])
+                    and SequenceApproachPolicy._sweep_clear(p['features']) for p in pairs))
+
+
 class SequenceApproachPolicy(RelativeResponsePolicy):
     """시연 속도와 별개의 새 명령에 시연 한 번의 전체 변위를 예측값으로 쓰지 않는다."""
 
@@ -68,6 +90,18 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
     def _sweep_clear(f):
         # 기존 광학 창의 말단-턱끝 차이 상한 35 px까지 고려한다. 실제 여유 거리는 별도 확인한다.
         return f['sy'] <= -35 and (not f['distalDepth'] or max(f['distalDepth']) < 0)
+
+    def _return_view(self, f, q):
+        # 오른쪽 구동 한 건에서 실제 관찰한 중심 통과~정지 구간(픽셀, 흔들림 2px 포함).
+        # 모델 범위의 nx 하한만 벗어난 경우다. 다른 축이나 목표 판정에는 사용하지 않는다.
+        return (self.timings.get('base/left', {}).get('visualBrake')
+                and q[2] < self.bounds[0, 2]
+                and all(self.bounds[0, i] <= q[i] <= self.bounds[1, i] for i in (0, 1, 3))
+                and -31 <= f['nx'] < -self.center_band and 8 <= f['ny'] <= 16
+                and 130 <= f['gap'] <= 135 and min(f['leftMargin'], f['rightMargin']) >= 7
+                and 30 <= f['objectWidth'] <= 38 and 49 <= f['objectHeight'] <= 53
+                and 56 <= f['width'] <= 60 and 180 <= f['height'] <= 185
+                and -20 <= f['sx'] <= -10 and -74 <= f['sy'] <= -67 and self._sweep_clear(f))
 
     def _direction(self, label):
         # 단위 영상 방향. 주 채널 부호가 시연의 동작 의미와 맞지 않으면 후보에서 제외한다.
@@ -98,11 +132,20 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 or f.get('sideObservationMode') or not 100 <= f['gap'] <= 150):
             return self.result('hold', 'unsupported_open_approach', f)
         q = normalized(f)
-        if not np.isfinite(q).all() or (q < self.bounds[0]).any() or (q > self.bounds[1]).any():
+        if not np.isfinite(q).all():
             return self.result('hold', 'outside_demonstrated_visual_extent', f)
+        returning = (q < self.bounds[0]).any() or (q > self.bounds[1]).any()
+        if returning:
+            if not self._return_view(f, q):
+                return self.result('hold', 'outside_demonstrated_visual_extent', f)
+            if active_action is not None:
+                start, label = active_action['startFeatures'], active_action['label']
+                if not ((label == 'base/right' and start['nx'] > self.center_band)
+                        or (label == 'base/left' and self._return_view(start, normalized(start)))):
+                    return self.result('hold', 'visual_motion_context_changed', f)
         if min(f['leftMargin'], f['rightMargin']) < 3 or f['sy'] >= f['height']*.45:
             return self.result('hold', 'approach_clearance_unverified', f)
-        matched = self._matched(f, q)
+        matched = None if returning else self._matched(f, q)
         if active_action is not None:
             return self._during(f, active_action, matched)
         if matched:
@@ -117,6 +160,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             residual[1] = -35-f['sy']
         scores = {}
         menu = ('wrist/up', 'elbow/up') if retreat else LATERAL if lateral else APPROACH
+        if returning:
+            menu = ('base/left',)
         for label in menu:
             if eligible is not None and label not in eligible:
                 continue
@@ -126,6 +171,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         if not scores or max(scores.values()) <= 1.:
             return self.result('hold', 'no_visual_direction_gain', f, directionScores=scores)
         reason = 'clear_before_centering' if retreat else 'visual_direction_gain'
+        if returning:
+            reason = 'visual_lateral_return'
         return self.result(max(scores, key=scores.get), reason, f,
                            residualPx=residual.tolist(), directionScores=scores)
 
@@ -159,6 +206,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             reason = 'visual_alignment' if self._sweep_clear(f) or abs(f['nx']) <= self.center_band else None
         elif lateral:
             reason = 'visual_alignment' if abs(f['nx']) <= self.center_band or f['nx']*start['nx'] <= 0 else None
+            if (reason is None and timing and timing.get('visualBrake')
+                    and _brake_cue(start, f, label)):
+                reason = 'visual_brake'
             # 긴 M5 펄스에서도 기동을 기다리며 정지 시점을 놓치지 않는다.
             # 정렬 띠까지 남은 거리가 절반 이하라면 OFF 뒤 다시 판단한다.
             if (reason is None and progressed and

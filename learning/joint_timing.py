@@ -3,6 +3,7 @@ from learning.action_execution import PULSE_CUTOFF_LEAD_MS, SEQUENCE_V2, STOP_RE
 from learning.attended_collection_profile import ordinary_output_limits
 
 PROFILE = 'approach_onset_v1'
+BRAKE_PROFILE = 'approach_m5_brake_v2'
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -29,10 +30,15 @@ def check_joint_timing(plan, profiles):
     """기존 계획의 시간을 조용히 바꾸지 않는다. 선택한 버전과 명시된 명령을 대조한다."""
     if 'jointTiming' not in plan:
         return {}
-    if (plan['jointTiming'] != PROFILE or plan.get('controllerProfile') != SEQUENCE_V2
+    if (plan['jointTiming'] not in (PROFILE, BRAKE_PROFILE) or plan.get('controllerProfile') != SEQUENCE_V2
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
     timings = {label: pulse_timing(label) for label in profiles}
+    if plan['jointTiming'] == BRAKE_PROFILE:
+        for label, pwm in (('base/left', 178), ('base/right', -204)):
+            if label not in profiles or profiles[label]['command']['pwm'] != pwm:
+                raise ValueError('joint_timing_m5_profile_mismatch')
+            timings[label]['visualBrake'] = True
     for label, timing in timings.items():
         command = profiles[label]['command']
         if command['kind'] != 'pulse' or command['durationMs'] != timing['durationMs']:

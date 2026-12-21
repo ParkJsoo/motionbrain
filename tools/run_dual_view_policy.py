@@ -26,12 +26,12 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
-from learning.joint_timing import check_joint_timing
+from learning.joint_timing import BRAKE_PROFILE, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
 
-def live_catalog(plan, profiles):
+def live_catalog(plan, profiles, *, policy=None):
     catalog = LiveApproachCatalog(profiles)
     catalog.timings = check_joint_timing(plan, profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
@@ -53,6 +53,8 @@ def live_catalog(plan, profiles):
                     or any(not finite(plan.get(k)) or not 0 < plan[k] <= .69 for k in ('maxAge', 'maxSkew'))
                     or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
                 raise ValueError('invalid_v2_approach_plan')
+            if plan.get('jointTiming') == BRAKE_PROFILE:
+                catalog.brake_band = (policy or load_policy(plan)).center_band
     return catalog
 
 
@@ -303,10 +305,10 @@ def main(argv=None):
     if 'gripperSerial' in p:
         from learning.gripper_uart import check_config
         check_config(p['gripperSerial'], boot=p.get('gripperBootId'))
-    # Camera votes can arrive between controller lookups. Keep the controller
-    # polling cadence when checking an ACK-aligned wired pair more frequently.
+    # 제어기 조회 주기는 유지하고, 그 사이 도착한 영상 정지 판단을 먼저 읽는다.
     fast_feedback = async_lookup and (short_joint == 'wrist' or
-                                      (ack_aligned_capture and 'gripperSerial' in p))
+                                      (ack_aligned_capture and ('gripperSerial' in p
+                                                               or p.get('jointTiming') == BRAKE_PROFILE)))
     feedback_interval = .02 if fast_feedback else None
     refresh_expired_dispatch = p.get('refreshExpiredDispatch', False)
     if type(refresh_expired_dispatch) is not bool:
@@ -328,7 +330,7 @@ def main(argv=None):
         # These explicit modes already restrict the catalog to one exact measurement.
         catalog = Catalog(profiles)
     else:
-        catalog = live_catalog(p, profiles)
+        catalog = live_catalog(p, profiles, policy=policy)
     verified(Path(p['helper']), p['helperSha256'])
     if (type(p['seconds']) is not int or not 2 <= p['seconds'] <= 120 or
             type(p['maxActions']) is not int or not 1 <= p['maxActions'] <= 32):

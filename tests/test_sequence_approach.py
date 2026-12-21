@@ -362,6 +362,10 @@ class VisualSequenceTest(unittest.TestCase):
         self.frames, self.dissent, self.stops = [], {}, {}
         self.menu = Catalog(profiles())
         self.menu.sequence_v2 = True
+        if scenario.startswith('overshoot'):
+            self.menu.brake_band = self.policy.center_band
+            self.policy.timings = {label: dict(visualBrake=True, onsetAllowanceMs=1050)
+                                   for label in ('base/right', 'base/left')}
         self.cursor = 5
         self.boundaries = []
         self.boot = 'a'*32
@@ -388,6 +392,16 @@ class VisualSequenceTest(unittest.TestCase):
         pos = [scene(), scene(sy=-35, ny=9, nx=12), scene(sy=-35, ny=9, nx=1),
                dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
         state = pos[len(self.rows)]
+        if self.scenario.startswith('overshoot'):
+            # 첫 명령 이후 절대 오차가 커진 중심 통과. 세 번째 구동 전까지 실제 선택 경로를 쓴다.
+            x = [13., -29., 0., 0.][len(self.rows)]
+            if len(self.rows) == 2 and self.scenario == 'overshoot_again':
+                x = 9.
+            if len(self.rows) == 1 and self.scenario == 'overshoot_unchanged':
+                x = 12.5
+            state = scene(sy=-70, nx=x) if len(self.rows) < 3 else pos[-1]
+            if len(self.rows) == 3 and self.scenario == 'overshoot_after_wrist':
+                state = scene(sy=-40, nx=10)
         if self.rows and self.scenario == 'unchanged':
             state = pos[0]
         self.publish(state)
@@ -411,6 +425,8 @@ class VisualSequenceTest(unittest.TestCase):
         ctx = dict(label=self.frames[-1]['action'], startFeatures=self.frames[-1]['features'])
         self.assertEqual(motion_feedback(request, ack), 'continue')
         target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
+        if self.scenario.startswith('overshoot') and not self.rows:
+            target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)
         self.publish(target, ctx, cid, ack)
@@ -418,7 +434,7 @@ class VisualSequenceTest(unittest.TestCase):
         planned = decision == 'planned_stop'
         self.assertEqual(decision, 'cancel' if self.scenario == 'unsafe' else 'planned_stop')
         self.clock.sleep(.01)
-        if self.scenario == 'late_unsafe':
+        if self.scenario in ('late_unsafe', 'overshoot_unsafe'):
             self.publish(scene(gap=60), ctx, cid, ack)
         end = self.clock.now
         writes = [dict(sequence=self.cursor+1, atMs=100, motor=request['motor'], pwm=request['pwm'])]
@@ -439,6 +455,33 @@ class VisualSequenceTest(unittest.TestCase):
         self.assertEqual(len({row['commandId'] for row in self.rows}), 3)
         self.assertTrue(all(r['plannedStopConfirmed'] for r in self.rows))
         self.assertTrue(stable_pair(*self.frames[-2:]))
+
+    def test_brake_then_correct_once_after_verified_off_and_stable_overshoot(self):
+        self.assertEqual(self.run_sequence('overshoot'), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows], ['base/right', 'base/left', 'wrist/down'])
+        self.assertEqual(self.rows[0]['motionFeedback'][-1]['reason'], 'visual_brake')
+        self.assertEqual(len({r['commandId'] for r in self.rows}), 3)
+        for scenario, reason, count in [('overshoot_again', 'lateral_correction_unverified', 2),
+                                         ('overshoot_after_wrist', 'lateral_correction_unverified', 3),
+                                         ('overshoot_unsafe', 'unsafe_motion_before_off', 1),
+                                         ('overshoot_unchanged', 'visual_progress_unverified', 1)]:
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.run_sequence(scenario), reason)
+                self.assertEqual(len(self.rows), count)
+
+    def test_reversal_after_another_axis_needs_both_stop_and_intervening_progress(self):
+        step = Mock(catalog=Mock(brake_band=4.))
+        last = dict(label='base/right', start=scene(sy=-70, nx=13), planned=False, correcting=False)
+        step.previous = dict(label='wrist/down', start=scene(sy=-70), commandId='w', lastLateral=last)
+        pairs = [dict(action='base/left', features=scene(sy=-40, nx=-10), unsafeMotionCommandId=None)
+                 for _ in range(2)]
+        self.assertEqual(_VisualStep._v2_progress_error(step, pairs), 'lateral_correction_unverified')
+        last['planned'] = True
+        self.assertIsNone(_VisualStep._v2_progress_error(step, pairs))
+        step.previous['start'] = scene(sy=-41)
+        self.assertEqual(_VisualStep._v2_progress_error(step, pairs), 'visual_progress_unverified')
+        pairs[0]['features']['nx'] = -3
+        self.assertEqual(_VisualStep._v2_progress_error(step, pairs), 'lateral_correction_unverified')
 
     def test_final_check_catches_drift_after_initial_progress(self):
         with self.assertRaisesRegex(ValueError, 'scene_unstable_before_dispatch'):
