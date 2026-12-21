@@ -132,8 +132,12 @@ def capture_parent(plan):
         raise ValueError('invalid_capture_storage')
 
 
+class _SideNotReady(Exception):
+    """The V2 capture failed or timed out before the first OFF handshake."""
+
+
 class _CaptureStop:
-    """One parent writes the stop byte. The collector only reads it."""
+    """Single-writer flag shared between the controller and the collector."""
     def __init__(self, context):
         self._flag = context.RawValue('B', 0)
 
@@ -390,6 +394,8 @@ def main(argv=None):
         close_context = ctx.Array('c', 8192) if use_response else None
         active_context = ctx.Array('c', 8192) if use_response else None
         candidate_context = ctx.Array('c', 8192) if pose_aware else None
+        side_ready = (_CaptureStop(ctx) if controller_profile == SEQUENCE_V2 and pose_aware
+                      and ack_aligned_capture and 'gripperSerial' not in p else None)
         def on_off_pose(labels, verified_off_at):
             publish_candidates(candidate_context, session, p['controllerBootId'], labels, verified_off_at)
         if pose_aware and args.observe:
@@ -397,7 +403,8 @@ def main(argv=None):
             read_pose = IdlePose(read_port, p['controllerBootId'], state='IDLE',
                                 boundary_margin=boundary_margin)
             angle, checked_at = read_pose()
-            on_off_pose(catalog.eligible_at(angle), checked_at)
+            if side_ready is None:
+                on_off_pose(catalog.eligible_at(angle), checked_at)
         gripper_gate = None
         if args.execute and ack_aligned_capture:
             paused_at = ctx.RawValue('d', 0.) if overlap_pose else None
@@ -408,7 +415,8 @@ def main(argv=None):
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
-                                    'short_measurement':short_joint, 'live_observation':args.live_observation})
+                                    'short_measurement':short_joint, 'live_observation':args.live_observation,
+                                    'side_ready':side_ready})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
@@ -454,6 +462,14 @@ def main(argv=None):
                 finally:
                     viewer_log.close()
             child.start()
+            startup_deadline = time.monotonic()+20
+
+            def wait_for_side():
+                while child.is_alive() and time.monotonic() < startup_deadline:
+                    if side_ready.wait(.01):
+                        return
+                raise _SideNotReady()
+
             if args.rviz_trace:
                 with (root/'rviz-trace.log').open('x') as trace_log:
                     trace_viewer = subprocess.Popen(
@@ -461,16 +477,24 @@ def main(argv=None):
                          '--source', str(root), '--output', str(args.rviz_trace), '--follow'],
                         stdout=trace_log, stderr=trace_log)
             if args.observe:
+                if side_ready is not None:
+                    wait_for_side()
+                    on_off_pose(catalog.eligible_at(angle), checked_at)
                 # Allow the full requested recording plus camera startup and recorder teardown.
                 child.join(timeout=p['seconds'] + 30)
                 outcome = 'observation_timeout' if child.is_alive() else 'observation_finished'
             else:
                 measurement_status = None
-                until = time.monotonic()+20
-                while child.is_alive() and latest() is None and time.monotonic() < until:
-                    time.sleep(.05)
+                if side_ready is None:
+                    until = time.monotonic()+20
+                    while child.is_alive() and latest() is None and time.monotonic() < until:
+                        time.sleep(.05)
                 lookup_context = ActionLookupWorker(p['controllerUrl']) if async_lookup else nullcontext()
                 with lookup_context as lookup_worker, (root/'actions.jsonl').open('x') as log:
+                    if side_ready is not None:
+                        # 외부 카메라와 조회 작업자를 함께 준비한다. 첫 OFF 확인은
+                        # run_actions에서 그대로 수행하며 영상 두 쌍을 새로 요구한다.
+                        wait_for_side()
                     def record(result):
                         nonlocal measurement_status
                         log.write(json.dumps(result)+'\n')
@@ -527,6 +551,9 @@ def main(argv=None):
                 child.join(timeout=3)
             viewer_failed = ((viewer is not None and viewer.poll() is not None)
                              or (trace_viewer is not None and trace_viewer.poll() is not None))
+        except _SideNotReady:
+            outcome = 'external_camera_not_ready'
+            viewer_failed = False
         finally:
             with ExitStack() as cleanup:
                 cleanup.callback(signal.signal, signal.SIGTERM, previous)

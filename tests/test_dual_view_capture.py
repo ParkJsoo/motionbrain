@@ -11,6 +11,83 @@ from learning.dual_view_capture import _aligned_side, _side_for_gripper, capture
 
 
 class DemonstrationBindingTest(unittest.TestCase):
+    def test_v2_first_get_follows_off_readback_and_uses_new_side(self):
+        import threading
+        import time
+        from contextlib import ExitStack, nullcontext
+        from learning.dual_view_capture import publish_candidates
+        from tests.test_v2_execution import PLAN
+
+        for mode in ('ready', 'stop', 'wrong_boot', 'timeout'):
+            run = self.root/mode
+            run.mkdir()
+            helper = run/'helper'
+            helper.write_bytes(b'camera')
+            boot = 'a'*32
+            plan = dict(PLAN, seconds=3, controllerBootId=boot, gripperBootId='b'*32,
+                        helper=str(helper), helperSha256=hashlib.sha256(b'camera').hexdigest(),
+                        external=dict(deviceUniqueId='id', viewConfigurationId='side'),
+                        gripperUrl='http://unused', scene={}, sideSampleFps=8)
+            ctx = multiprocessing.get_context('spawn')
+            mailbox, menu = [ctx.Array('c',8192) for _ in range(2)]
+            ready = threading.Event()
+            stop = threading.Event()
+            cam = Mock(lock=threading.RLock(), frames=[dict(sourceEarliest=time.monotonic()-1)])
+            cam.close.return_value = dict(status='partial', clockBridge=True)
+            near = Mock(count=0, max_captures=100, _bindings={'g':{'folder':'1'}})
+            near.store.root = run
+            after = None
+
+            def wait(_):
+                nonlocal after
+                self.assertTrue(ready.is_set())
+                if not menu.value:
+                    near.capture.assert_not_called()
+                    if mode == 'stop':
+                        stop.set()
+                        return True
+                    after = time.monotonic()
+                    publish_candidates(menu, 's', 'c'*32 if mode == 'wrong_boot' else boot,
+                                       ['wrist/up'], after)
+                else:
+                    now = time.monotonic()
+                    cam.frames.append(dict(frameId='new', frameIndex=1, sourceEarliest=now,
+                                           sourceLatest=now, stdoutReadAt=now))
+                return False
+
+            def take(*, deadline):
+                self.assertIsNotNone(after)
+                now = time.monotonic()
+                self.assertLessEqual(deadline-now, 2.)
+                if mode == 'timeout':
+                    raise TimeoutError('request_deadline')
+                return dict(frame={'frameId':'g'}, sourceEarliest=now, sourceLatest=now, persistedAt=now)
+
+            def predict(*_, **kw):
+                self.assertEqual(kw['eligible'], ['wrist/up'])
+                stop.set()
+                return dict(action='wrist/up', reason='clear_before_descent', features={})
+
+            near.capture.side_effect = take
+            policy = Mock()
+            policy.predict.side_effect = predict
+            stop.wait = wait
+            with self.subTest(mode=mode), ExitStack() as stack:
+                for name, obj in [('ActionRecorder', cam), ('GripperObservationSource', near), ('load_policy', policy)]:
+                    stack.enter_context(patch('learning.dual_view_capture.'+name, return_value=obj))
+                error = {'wrong_boot':'control_epoch_changed', 'timeout':'request_deadline'}.get(mode)
+                with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
+                    capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu)
+                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout')))
+                self.assertTrue(json.loads(mailbox.value)['fault'])
+                if mode == 'ready':
+                    vote = json.loads((run/'decisions.jsonl').read_text())
+                    self.assertEqual(vote['candidateVerifiedOffAt'], after)
+                    self.assertEqual(vote['frameId'], 'new')
+                    self.assertGreater(min(vote[k]['sourceEarliest'] for k in ('extClock','nearClock')), after)
+                else:
+                    policy.predict.assert_not_called()
+
     def test_v2_second_get_overlaps_first_side_wait_without_reordering_or_losing_owner(self):
         import threading
         import time

@@ -496,10 +496,28 @@ def _overlap_first_pair(process, first, read_next, fault):
         return second
 
 
+def _initial_candidates(camera, ready, candidates, session, boot, stopping, until):
+    """첫 OFF 확인 전에는 판단에 쓸 수 없는 집게 요청을 보내지 않는다."""
+    ready.set()
+    while not stopping.is_set():
+        camera.check()
+        now = time.monotonic()
+        if now >= until:
+            raise TimeoutError('initial_candidate_timeout')
+        value = _read_context(candidates, session, boot)
+        if value is not None:
+            after = value['after']
+            if not finite(after) or not 0 < after <= time.monotonic():
+                raise ValueError('invalid_initial_candidate_time')
+            return after
+        stopping.wait(min(.005, until-now))
+    return None
+
+
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None):
+            sample_idle_after=None, side_ready=None):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -607,6 +625,12 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
         camera.wait_ready()
         if live_observation:
             camera.watch(publish_fault)
+        initial_after = None
+        if side_ready is not None:
+            initial_after = _initial_candidates(camera, side_ready, candidate_mailbox, session,
+                                                plan['controllerBootId'], stopping, until)
+            if initial_after is None:
+                return
         previous = -1
         block = 0
         last_dissent, stops = {}, {}
@@ -654,9 +678,16 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                             or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']):
                         raise ValueError('m3_unbound_frame')
                     anchor = pre_anchor
-                frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
-                                      sequence=measure_m3 or sequence_v2 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
-                                      previous_pair=previous_pair, sequence_v2=sequence_v2)
+                if initial_after is not None and previous_pair is None and active is None:
+                    # 첫 집게 응답이 빨라도 OFF 이전의 외부 영상과 짝짓지 않는다.
+                    deadline = min(until, item['sourceEarliest'] + plan['maxAge'])
+                    frame = _side_for_gripper(camera, stopping, initial_after, deadline)
+                    if frame['sourceEarliest'] <= initial_after:
+                        return
+                else:
+                    frame = _aligned_side(camera, stopping, active, item['sourceEarliest'], until, fps, plan['maxAge'],
+                                          sequence=measure_m3 or sequence_v2 or plan.get('controllerProfile') == 'dual_view_sequence_v1',
+                                          previous_pair=previous_pair, sequence_v2=sequence_v2)
                 if frame['frameIndex'] <= previous:
                     return
                 previous = frame['frameIndex']

@@ -122,6 +122,46 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
 
+    def test_v2_early_camera_exit_preserves_failure_without_publishing_candidates(self):
+        from tests.test_autonomous_output import profile
+        from tests.test_v2_execution import PLAN
+        plan = dict(json.loads(self.plan.read_bytes()), **PLAN)
+        plan['profiles'] = {'wrist/up': profile('wrist/up', 178, 1200)}
+        self.plan.write_text(json.dumps(plan))
+        self.child.exitcode = 1
+        self.child.is_alive.return_value = False
+        with patch.object(runner, 'BoundedActionHTTP'), patch.object(runner, 'IdlePose') as pose, \
+                patch.object(runner, 'publish_candidates') as publish:
+            pose.return_value.return_value = (219., time.monotonic())
+            self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
+            publish.assert_not_called()
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
+
+    def test_v2_initial_pose_does_not_depend_on_an_unused_gripper_vote(self):
+        from types import SimpleNamespace
+        from tests.test_autonomous_output import profile
+        from tests.test_v2_execution import PLAN
+        plan = dict(json.loads(self.plan.read_bytes()), **PLAN)
+        plan['profiles'] = {'wrist/up': profile('wrist/up', 178, 1200)}
+        self.plan.write_text(json.dumps(plan))
+        digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
+        self.ctx.RawValue.side_effect = lambda *args: SimpleNamespace(value=0)
+        self.ctx.Array.return_value.get_lock.side_effect = AssertionError('no initial gripper vote')
+        self.child.is_alive.side_effect = [True, False, False]
+        def start():
+            self.ctx.Process.call_args.kwargs['kwargs']['side_ready'].set()
+        self.child.start.side_effect = start
+        with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
+                patch.object(runner, 'BoundedActionHTTP') as transport, patch.object(runner, 'IdlePose'), \
+                patch.object(runner, 'BoundedActionExecutor'), patch.object(runner, 'ActionLookupWorker'), \
+                patch('learning.m3_sequence_maintenance.check_entry'), \
+                patch.object(runner, 'run_actions', return_value='preclose_ready') as run:
+            transport.return_value.reader.capability.return_value = dict(
+                bootId=plan['controllerBootId'], enabled=True, active=False, profile=runner.SEQUENCE_V2)
+            self.assertEqual(runner.main(['--plan', str(self.plan), '--execute',
+                                          '--confirm-plan-sha256', digest]), 0)
+        self.assertTrue(callable(run.call_args.kwargs['on_off_pose']))
+
     def test_mixed_plan_blocks_before_first_pulse_on_incompatible_shoulder(self):
         plan = json.loads(self.plan.read_bytes())
         plan['profiles'] = {
