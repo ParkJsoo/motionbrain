@@ -240,6 +240,7 @@ class BoundedActionJournal(M4CommandJournal):
             resolutions=_resolutions(self.connection)
             rows=self.records()
             reviewed_unknown = None
+            reviewed_lock = None
             from learning.action_execution import M3_MEASUREMENT_PREFIXES, SEQUENCE_V2, V2_PREFIX
             if command_id.startswith(M3_MEASUREMENT_PREFIXES):
                 # No general resolution. Only the last, explicitly reviewed new proposal
@@ -256,13 +257,15 @@ class BoundedActionJournal(M4CommandJournal):
                 try:
                     reviewed_unknown, row['sequenceCursor'], row['sequenceOrdinal'] = verify_proposal(
                         self.connection, rows, resolutions, row)
+                    if isinstance(reviewed_unknown, tuple):
+                        reviewed_unknown, reviewed_lock = reviewed_unknown
                 except (ValueError,KeyError,TypeError,IndexError,AttributeError,OverflowError):
                     return row,'unresolved_outcome_unknown'
             for other in rows:
                 validate_row(other)
                 if other['phase']=='outcome_unknown' and not resolution_valid(other,resolutions.get(other['commandId'],{})):
-                    if other is reviewed_unknown:
-                        continue  # verify_proposal checked this exact sole unresolved row
+                    if other is reviewed_unknown or other is reviewed_lock:
+                        continue  # Only the exact unresolved rows verified for this proposal.
                     return row,'unresolved_outcome_unknown'
                 if other['phase'] in ('validating','dispatching'):return row,'executor_busy'
             self.connection.execute("UPDATE commands SET phase='validating' WHERE command_id=? AND phase='pending'",(command_id,))

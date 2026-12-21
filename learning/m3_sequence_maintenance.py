@@ -25,7 +25,7 @@ def _prior_resolutions(resolutions, later):
     return {cid: value for cid, value in resolutions.items() if cid not in ids}
 
 
-def verify_prior(rows, resolutions, prior):
+def verify_prior(rows, resolutions, prior, *, locked_before=None):
     """감독 상승 직후의 과거 증거만 검증한다. 당시 자세나 승인을 재사용하지 않는다."""
     from learning.m3_return_review import verify_resample_before
 
@@ -34,18 +34,39 @@ def verify_prior(rows, resolutions, prior):
     verify_resample_before(rows[:size], _prior_resolutions(resolutions, rows[size:]), prior)
     # 정상 종료한 V2 부팅 후 재부팅했을 때도 과거 미결 원행부터 대조한다.
     seen = {row['request']['action']['bootId'] for row in rows[:size]}
+    locked_boot = locked_before['capability']['bootId'] if locked_before is not None else None
+    matched = False
     for boot, group in groupby(rows[size:], lambda row: row['request']['action']['bootId']):
         _require(boot not in seen, 'v2_boot_reused')
         seen.add(boot)
-        _progress(group, boot, resolutions)
+        if boot == locked_boot:
+            history = list(group)
+            cursor, ordinal = _progress(history[:-1], boot, resolutions)
+            _require(history[-1]['commandId'] not in resolutions, 'v2_lock_resolution_conflict')
+            _verify_locked_m5(history[-1], locked_before, boot, cursor, ordinal)
+            # dropped=0인 잠금 원본에는 이번 부팅의 이전 실행과 정비된 미결도 그대로 남아야 한다.
+            entries = locked_before['outputs']['entries']
+            for row in history[:-1]:
+                if row['phase'] == 'not_sent':
+                    continue
+                if row['phase'] == 'known_terminal':
+                    saved = row['result']['action']['outputLog']['entries']
+                else:
+                    saved = resolutions[row['commandId']]['freshEvidence']['outputs']['entries']
+                _require(digest(saved) == digest(entries[saved[0]['sequence']-1:saved[-1]['sequence']]),
+                         'v2_lock_output_history_changed')
+            matched = True
+        else:
+            _progress(group, boot, resolutions)
+    _require(locked_before is None or matched, 'v2_lock_history_missing')
     # 위 검사가 미결 원행과 이후의 감독 계측 4건을 차례로 검증했다.
     return rows[size-5]
 
 
-def _idle_capability(cap, boot, count):
+def _idle_capability(cap, boot, count, *, locked=False):
     _expect(cap, 'v2_idle_controller_required', schemaVersion='motionbrain.bounded_action.v1',
-            bootId=boot, clockDomain='controller_boot_millis', enabled=True, active=False, profile=PROFILE,
-            recordCount=count, recordCapacity=32, sequenceLocked=False, stopOverrun=False,
+            bootId=boot, clockDomain='controller_boot_millis', enabled=True, active=locked, profile=PROFILE,
+            recordCount=count, recordCapacity=32, sequenceLocked=locked, stopOverrun=False,
             stopReserveMs=STOP_RESERVE_MS, shoulderSpeedBinding=True, shoulderDownCutoffMs=650)
 
 
@@ -67,18 +88,63 @@ def _boot(after):
     return boot
 
 
-def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected):
+def _verify_locked_m5(row, before, boot, cursor, ordinal):
+    """출력 차단이 1 ms 늦은 M5 원행은 과거 부팅의 마지막 잠금으로만 인정한다."""
+    from learning.action_execution import BoundedActionExecutor, checked_record, finite, selected_output_window
+
+    request = _request(row, boot)
+    _expect(request, 'v2_locked_m5_required', kind='pulse', motor=5, pwm=-204, durationMs=1420)
+    _require(row['phase'] == 'outcome_unknown' and ordinal <= 32, 'v2_lock_unknown_required')
+    _expect(before, 'v2_lock_read_required', schemaVersion=AFTER_SCHEMA)
+    duration = before['readDurationSeconds']
+    _require(finite(duration) and 0 < duration <= 4, 'maintenance_reads_expired')
+    _idle_capability(before['initialCapability'], boot, ordinal, locked=True)
+    _require(digest(before['initialCapability']) == digest(before['capability']), 'v2_lock_changed')
+    raw = before['terminalRecord']
+    record = checked_record(raw, request)
+    _expect(record, 'v2_lock_record_required', ordinal=ordinal, state='outcome_unknown',
+            reason='output_unconfirmed', outputOff=True, overrunMs=0, targetReached=False)
+    expected = BoundedActionExecutor._result(
+        row['commandId'], 'outcome_unknown', 'DeviceReadError', True, cancelAttempted=True,
+        cancelConfirmed=False, cancelRecord=record, outputBaseline=dict(verifiedOffSequence=cursor, dropped=0))
+    _require(raw.get('taskSuccess') is None and raw.get('visuallySettled') is None
+             and digest(row['result']) == digest(expected), 'v2_lock_row_changed')
+    start, end = record['startedAtMs'], record['endedAtMs']
+    log = before['outputs']
+    last = cursor + 27
+    initial = _idle(before['initialStatus'], boot, last)
+    _uptime(initial, _idle(before['outputStatus'], boot, last), duration)
+    _require(_initial_outputs(log, boot, last) <= start and end <= initial
+             and end - start == record['elapsedMs'] <= request['durationMs'], 'v2_lock_time_invalid')
+    entries = selected_output_window(log, record, cursor, 0)['entries']
+    drive, stops = entries[:-6], entries[-6:]
+    _require([e['pwm'] for e in drive] == [*range(-10, -201, -10), -204]
+             and drive[-1]['atMs'] - start < request['durationMs'] - STOP_RESERVE_MS
+             and stops[0]['atMs'] - start == request['durationMs'] - STOP_RESERVE_MS + 1
+             and [e['motor'] for e in stops] == [5, 1, 2, 3, 4, 5]
+             and all(e['pwm'] == 0 and e['reason'] == 'forced_off' for e in stops),
+             'v2_lock_off_unverified')
+
+
+def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected, locked_before=None):
     """원장 잠금 안에서 이력과 새 GET 5건을 대조한다. 명령·해결 기록을 수정하지 않는다."""
     _require(motor_disconnected is True and devices_connected is True, 'current_setup_required')
     with journal.lock, journal.connection:
         rows, db = journal.records(), journal.connection
         resolutions = _resolutions(db)
-        unknown = verify_prior(rows, resolutions, prior)
-        previous = db.execute('SELECT boot_id FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+        previous = db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
         if previous:
-            _review(db, rows, resolutions, previous[0], restarting=True)
+            prefix = rows
+            if locked_before is not None:
+                _require(rows[-1]['request']['action']['bootId'] == previous[0] == locked_before['capability']['bootId'],
+                         'v2_lock_boot_changed')
+                prefix = rows[:-1]
+            else:
+                locked_before = _decode_json(previous[1].encode()).get('lockedBefore')
+            _review(db, prefix, resolutions, previous[0], restarting=True)
         else:
-            _require(digest(rows) == prior['snapshotSha256'], 'v2_history_without_maintenance')
+            _require(locked_before is None and digest(rows) == prior['snapshotSha256'], 'v2_history_without_maintenance')
+        unknown = verify_prior(rows, resolutions, prior, locked_before=locked_before)
         after = collect_after(reader)
         boot = _boot(after)
         _require(all(validate_row(row)['bootId'] != boot for row in rows), 'maintenance_boot_already_seen')
@@ -86,6 +152,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
                      commandCount=len(rows), snapshotSha256=digest(rows), originalRowSha256=digest(unknown),
                      originalOutcomeChanged=False, trainingEligible=False, executionAuthorized=False,
                      prior=prior, after=after)
+        if locked_before is not None:
+            proof['lockedBefore'] = locked_before
         db.execute('INSERT INTO m3_sequence_maintenance VALUES (?,?,?)',
                    (boot, digest(proof), json.dumps(proof, sort_keys=True, allow_nan=False)))
         return dict(maintenanceSha256=digest(proof), commandCount=len(rows),
@@ -206,11 +274,16 @@ def _review(db, rows, resolutions, boot, *, restarting=False):
     size = proof['commandCount']
     _require(digest(proof) == record[1] and _boot(proof['after']) == boot
              and type(size) is int and 5 <= size <= len(rows), 'v2_maintenance_changed')
-    original = verify_prior(rows[:size], _prior_resolutions(resolutions, rows[size:]), proof['prior'])
+    locked = proof.get('lockedBefore')
+    original = verify_prior(rows[:size], _prior_resolutions(resolutions, rows[size:]), proof['prior'],
+                            locked_before=locked)
     _require(digest(original) == proof['originalRowSha256'] and digest(rows[:size]) == proof['snapshotSha256']
              and all(validate_row(row)['bootId'] != boot for row in rows[:size]), 'v2_prior_changed')
     cursor, ordinal = _progress(rows[size:], boot, resolutions)
     _require(restarting or ordinal <= 32, 'v2_registry_full')
+    if locked is not None:
+        cid = locked['terminalRecord']['commandId']
+        original = (original, next(row for row in rows[:size] if row['commandId'] == cid))
     return original, cursor, ordinal
 
 

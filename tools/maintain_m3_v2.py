@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""기본은 이력 대조만 한다. --append는 새 V2 부팅의 정지 근거만 별도 추가한다."""
+"""기본은 이력 대조만 한다. --append는 새 V2 부팅의 정지 근거만 별도 추가한다.
+M5 잠금 후 최초 정비는 설치 전 GET 원본을 locked_before로 전달하는 로컬
+append_maintenance 호출에서만 가능하다. 이후 부팅부터 이 도구가 해당 근거를 재검증한다."""
 import argparse
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning.action_journal import BoundedActionJournal, ResolutionReader, journal_snapshot
-from learning.m3_sequence_maintenance import append_maintenance, load_prior, verify_prior
+from learning.m3_sequence_maintenance import _review, append_maintenance, load_prior, verify_prior
 from tools.manage_action_journal import private_existing
 
 
@@ -30,7 +33,16 @@ def main(argv=None):
     prior = load_prior(args.prior, args.post_sha256)
     if not args.append:
         with journal_snapshot(path) as (rows, resolutions, _):
-            verify_prior(rows, resolutions, prior)
+            db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)
+            try:
+                exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='m3_sequence_maintenance'").fetchone()
+                last = exists and db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+                locked = json.loads(last[1]).get('lockedBefore') if last else None
+                if locked is not None:
+                    _review(db, rows, resolutions, last[0], restarting=True)
+                verify_prior(rows, resolutions, prior, locked_before=locked)
+            finally:
+                db.close()
             result = dict(commandCount=len(rows), priorVerified=True, hardwareCalls=0,
                           executionAuthorized=False, journalChanged=False)
     else:

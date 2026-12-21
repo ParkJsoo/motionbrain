@@ -79,7 +79,7 @@ class MaintenanceSequenceTests(unittest.TestCase):
         db.insert(cid, fingerprint, value, 50., {})
         return db.reserve(cid)
 
-    def maintain(self, data=None, *, db=None, disconnected=True, connected=True):
+    def maintain(self, data=None, *, db=None, disconnected=True, connected=True, locked_before=None):
         data = data or evidence()
         self.reader.capability.side_effect = [data['initialCapability'], data['capability']]
         self.reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
@@ -87,7 +87,122 @@ class MaintenanceSequenceTests(unittest.TestCase):
         with patch('learning.m3_maintenance.time') as clock:
             clock.monotonic.side_effect = [30., 30.3]
             return append_maintenance(db or self.db, self.prior, self.reader,
-                                      motor_disconnected=disconnected, devices_connected=connected)
+                                      motor_disconnected=disconnected, devices_connected=connected,
+                                      locked_before=locked_before)
+
+    def locked_m5(self, *, previous=None):
+        before = evidence()
+        if previous == 'resolved':
+            _, resolution = self.resolve_timer()
+            before['outputs'] = deepcopy(resolution['freshEvidence']['outputs'])
+        else:
+            self.maintain()
+            if previous == 'completed':
+                first, error = self.reserve(self.db, proposal())
+                self.assertIsNone(error)
+                result = stopped(first['request']['action'])
+                self.db.save(first['commandId'], 'known_terminal', result)
+                before['outputs']['entries'].extend(result['action']['outputLog']['entries'])
+        row, error = self.reserve(self.db, proposal(2, motor=5, pwm=-204, durationMs=1420))
+        self.assertIsNone(error)
+        cursor, ordinal = row['sequenceCursor'], row['sequenceOrdinal']
+        record = dict(row['request']['action'], ordinal=ordinal, state='outcome_unknown', reason='output_unconfirmed',
+                      startedAtMs=4000, endedAtMs=5324, elapsedMs=1324, outputOff=True, overrunMs=0,
+                      targetReached=False)
+        record['requestedPwm'] = record.pop('pwm')
+        result = BoundedActionExecutor._result(
+            row['commandId'], 'outcome_unknown', 'DeviceReadError', True, cancelAttempted=True,
+            cancelConfirmed=False, cancelRecord=record, outputBaseline=dict(verifiedOffSequence=cursor, dropped=0))
+        self.db.save(row['commandId'], 'outcome_unknown', result)
+        for key in ('initialCapability', 'capability'):
+            before[key].update(active=True, sequenceLocked=True, recordCount=ordinal)
+        before.update(terminalRecord=record, initialStatus=_status(BOOT, cursor+27, 6000),
+                      outputStatus=_status(BOOT, cursor+27, 6100))
+        log = before['outputs']['entries']
+        for i, pwm in enumerate([*range(-10, -201, -10), -204]):
+            log.append(dict(sequence=len(log)+1, actionOrdinal=ordinal, motor=5, reason='driver_write', pwm=pwm,
+                            atMs=4010+50*i))
+        for i, motor in enumerate((5, 1, 2, 3, 4, 5)):
+            log.append(dict(sequence=len(log)+1, actionOrdinal=ordinal, motor=motor, reason='forced_off', pwm=0,
+                            atMs=5321 if i == 0 else 5323))
+        return before
+
+    def test_locked_m5_restart_only_and_preserved_across_future_boot(self):
+        before = self.locked_m5()
+        rows = self.db.records()
+        with self.assertRaises(ValueError):
+            check_entry(self.db, BOOT, 32)
+        new = '8'*32
+        with self.assertRaises(ValueError):
+            self.maintain(evidence(new))
+        with self.assertRaises(ValueError):
+            self.maintain(evidence(new), disconnected=False, locked_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(locked_before=before)
+        self.assertFalse(self.maintain(evidence(new), locked_before=before)['executionAuthorized'])
+        with self.assertRaises(ValueError):
+            check_entry(self.db, BOOT, 32)
+        check_entry(self.db, new, 5)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        self.assertFalse(self.db.readiness()['ready'])
+        self.assertEqual(self.db.records(), rows)
+        self.assertEqual(self.db.connection.execute('SELECT count(*) FROM action_resolutions').fetchone(), (0,))
+        newer = '7'*32
+        self.maintain(evidence(newer))
+        check_entry(self.db, newer, 5)
+        row, error = self.reserve(self.db, proposal(3, bootId=newer))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (5, 1))
+        self.assertEqual(self.db.records()[:-1], rows)
+
+    def test_locked_m5_rejects_changed_record_or_off_sequence_before_any_new_get(self):
+        before = self.locked_m5()
+        self.reader.reset_mock()
+        for mutate in (lambda d: d['capability'].update(sequenceLocked=False),
+                       lambda d: d['terminalRecord'].update(reason='duration_elapsed'),
+                       lambda d: d['terminalRecord'].update(ordinal=2),
+                       lambda d: d['initialStatus'].update(state='ARMED'),
+                       lambda d: d['outputs']['entries'][-7].update(atMs=5320),
+                       lambda d: d['outputs']['entries'][-6].update(atMs=5322),
+                       lambda d: d['outputs']['entries'][-1].update(motor=3),
+                       lambda d: d['outputs']['entries'][8].update(pwm=10)):
+            bad = deepcopy(before)
+            mutate(bad)
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.maintain(evidence('8'*32), locked_before=bad)
+        self.assertFalse(self.reader.mock_calls)
+        self.assertEqual(self.db.connection.execute('SELECT count(*) FROM m3_sequence_maintenance').fetchone(), (1,))
+
+    def test_locked_m5_requires_matching_previous_terminal_writes(self):
+        self.assert_locked_history('completed')
+
+    def test_locked_m5_requires_matching_previous_resolution_writes(self):
+        self.assert_locked_history('resolved')
+
+    def assert_locked_history(self, previous):
+        before = self.locked_m5(previous=previous)
+        bad = deepcopy(before)
+        bad['outputs']['entries'][5]['atMs'] += 1
+        with self.assertRaisesRegex(ValueError, 'output_history_changed'):
+            self.maintain(evidence('8'*32), locked_before=bad)
+        self.maintain(evidence('8'*32), locked_before=before)
+        check_entry(self.db, '8'*32, 5)
+
+    def test_read_only_cli_revalidates_persisted_lock_after_restart(self):
+        from tools import maintain_m3_v2
+
+        self.maintain(evidence('8'*32), locked_before=self.locked_m5())
+        path = Path(self.db.connection.execute('PRAGMA database_list').fetchone()[2])
+        self.db.close()
+        original = path.read_bytes()
+        with patch.object(maintain_m3_v2, 'private_existing', side_effect=lambda p: p), \
+                patch.object(maintain_m3_v2, 'load_prior', return_value=self.prior), \
+                patch('builtins.print') as report:
+            maintain_m3_v2.main(['--journal', str(path), '--prior', str(self.root), '--post-sha256', '0'*64])
+        result = json.loads(report.call_args.args[0])
+        self.assertTrue(result['priorVerified'])
+        self.assertFalse(result['executionAuthorized'])
+        self.assertEqual(path.read_bytes(), original)
 
     def test_bind_archived_post_and_events_before_get(self):
         raw = json.dumps(self.prior['events']).encode()
