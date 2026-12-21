@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -186,7 +187,6 @@ class TimingTest(unittest.TestCase):
                                                active_action=ctx)['reason'], reason)
 
     def test_near_depth_must_settle_even_if_tip_coordinates_match(self):
-        from types import SimpleNamespace
         plan = dict(self.plan, jointTiming=NEAR_PROFILE)
         step = SimpleNamespace(catalog=live_catalog(plan, execution_profiles(plan)))
         def vote(depth):
@@ -216,6 +216,16 @@ class TimingTest(unittest.TestCase):
             policy.responses['wrist/down']['delta'] = [scale*x for x in (6,30,-.03,12.48,-.08)]
             self.assertEqual(policy.decide(start)['action'], 'elbow/up')
             self.assertEqual(policy.decide(dict(start, sx=32, sy=13, distalDepth=[40]*3))['action'], 'elbow/up')
+            above = dict(start, sx=10, sy=-41, ny=17, distalDepth=[-14]*3)
+            self.assertEqual(policy.decide(above)['reason'], 'wrist_reentry')
+            self.assertEqual(policy.decide(dict(above, sx=20))['action'], 'hold')
+            for depth in (None, [0]*3, [-14,-14,-1]):
+                lost = dict(above, sx=20, distalDepth=depth)
+                rejected = policy.decide(lost)
+                self.assertEqual(rejected['reason'], 'approach_depth_unverified')
+                self.assertFalse(_VisualStep._stable_pair(SimpleNamespace(catalog=catalog), rejected, rejected))
+                ctx = dict(label='wrist/down', startFeatures=above)
+                self.assertNotIn('motionDecision', policy.decide(lost, active_action=ctx))
             for y in (-4, 1):
                 ready = dict(start, sx=21, sy=y, ny=30, distalDepth=[y+27]*3)
                 self.assertEqual(policy.decide(ready)['action'], 'wrist/down')
@@ -237,6 +247,27 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(policy.decide(dict(start, nx=9))['reason'], 'clear_before_centering')
         policy.responses['wrist/down']['delta'][0] = 120
         self.assertEqual(policy.decide(start)['reason'], 'side_direction_unverified')
+
+    def test_center_exit_requires_two_view_withdrawal_and_only_brakes(self):
+        policy = load_policy(dict(self.plan, jointTiming=SIDE_PROFILE))
+        policy.responses['elbow/up'].update(delta=[-4,-17,-1.84,-3.72,.15], progressChannels=[1,3])
+        policy.center_band = 5.71
+        start = dict(scene(sx=47, sy=34, nx=-4.81, ny=41.77, gap=133), objectHeight=77, distalDepth=[63]*3)
+        active = dict(label='elbow/up', startFeatures=start)
+        moved = dict(start, sx=44, sy=30, nx=-5.80, ny=38.55, distalDepth=[58]*3)
+        vote = policy.decide(moved, active_action=active)
+        self.assertEqual((vote['action'], vote['motionDecision'], vote['reason']),
+                         ('hold', 'planned_stop', 'visual_brake'))
+        self.assertEqual(policy.decide(moved)['reason'], 'clear_before_centering')
+        for change in (dict(nx=-7), dict(ny=40), dict(sx=45), dict(sy=32), dict(ny=45),
+                       dict(distalDepth=[61]*3), dict(distalDepth=None), dict(leftMargin=11),
+                       dict(sideBox=[763,640,60,180]), dict(sideBox=[760,644,60,180])):
+            with self.subTest(change=change):
+                rejected = policy.decide(dict(moved, **change), active_action=active)
+                self.assertEqual(rejected['action'], 'hold')
+                self.assertNotIn('motionDecision', rejected)
+        for label in ('elbow/down', 'wrist/down', 'wrist/up'):
+            self.assertNotIn('motionDecision', policy.decide(moved, active_action=dict(active, label=label)))
 
     def test_clearance_review_preserves_dissent_and_missing_observation(self):
         label = 'elbow/up'

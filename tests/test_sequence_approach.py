@@ -455,11 +455,19 @@ class VisualSequenceTest(unittest.TestCase):
             for k, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
                              ('elbow/down', [8,31,2.84,8.11,-.17])]:
                 self.policy.responses[k].update(delta=delta, progressChannels=[1,3])
+        if scenario.startswith('side_drift'):
+            self.policy.center_band = self.menu.brake_band = 5.71
+            self.path = [
+                dict(self.deep(47,34,41.77), nx=-4.81, distalDepth=[63]*3),
+                dict(self.deep(39,22,37.8), nx=-6.06),
+                dict(self.deep(10,-41,17), nx=-9),
+                self.deep(10,-41,17), self.deep(19,-6,28), self.deep(31,45,42)]
         self.cursor = 5
         self.boundaries = []
         self.boot = 'a'*32
         return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
-                           self.menu, self, self.boot, self.pose, 3, self.record, sleep=self.clock.sleep,
+                           self.menu, self, self.boot, self.pose, 5 if scenario.startswith('side_drift') else 3,
+                           self.record, sleep=self.clock.sleep,
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
@@ -482,6 +490,10 @@ class VisualSequenceTest(unittest.TestCase):
 
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
+        if self.scenario.startswith('side_drift'):
+            for _ in range(2):
+                self.publish(self.path[len(self.rows)])
+            return
         pos = [scene(), scene(sy=-35, ny=9, nx=12), scene(sy=-35, ny=9, nx=1),
                dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
         state = pos[len(self.rows)]
@@ -511,7 +523,10 @@ class VisualSequenceTest(unittest.TestCase):
         self.cursor = row['action']['outputSequenceBounds']['last']
 
     def propose(self, request):
-        self.assertIn(request['motor'], (2,3) if self.scenario.startswith('side_') else (2,5))
+        if self.scenario.startswith('side_drift'):
+            self.assertEqual(request['motor'], (3,3,5,2,2)[len(self.rows)])
+        else:
+            self.assertIn(request['motor'], (2,3) if self.scenario.startswith('side_') else (2,5))
         if self.scenario == 'dispatch_drift' and self.rows:
             for _ in range(2):
                 self.publish(scene(sy=-35, ny=9, nx=12, sx=12))
@@ -523,10 +538,14 @@ class VisualSequenceTest(unittest.TestCase):
         ack = self.clock.now
         ctx = dict(label=self.frames[-1]['action'], startFeatures=self.frames[-1]['features'])
         self.assertEqual(motion_feedback(request, ack), 'continue')
-        target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
+        if self.scenario.startswith('side_drift'):
+            target = [self.deep(43,28,39), self.path[2], self.path[3],
+                      self.deep(12,-35,20), self.deep(22,1,31)][len(self.rows)]
+        else:
+            target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
         if self.scenario.startswith('overshoot') and not self.rows:
             target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
-        if self.scenario.startswith('side_'):
+        if self.scenario.startswith('side_') and not self.scenario.startswith('side_drift'):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)
@@ -535,6 +554,12 @@ class VisualSequenceTest(unittest.TestCase):
         planned = decision == 'planned_stop'
         self.assertEqual(decision, 'cancel' if self.scenario == 'unsafe' else 'planned_stop')
         self.clock.sleep(.01)
+        if self.scenario.startswith('side_drift') and not self.rows:
+            # 정지 요청 중 뒤늦게 도착한 쌍도 활성 명령에 귀속된다.
+            late = dict(self.deep(44,30,38.55), nx=-5.80, distalDepth=[58]*3)
+            if self.scenario == 'side_drift_unsafe':
+                self.publish(dict(late, ny=42), ctx, cid, ack)
+            self.publish(late, ctx, cid, ack)
         if self.scenario in ('late_unsafe', 'overshoot_unsafe'):
             self.publish(scene(gap=60), ctx, cid, ack)
         end = self.clock.now
@@ -548,6 +573,14 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_center_exit_then_clear_and_realign_before_wrist_reentry(self):
+        self.assertEqual(self.run_sequence('side_drift'), 'preclose_ready')
+        self.assertEqual([r['actionLabel'] for r in self.rows],
+                         ['elbow/up', 'elbow/up', 'base/left', 'wrist/down', 'wrist/down'])
+        self.assertEqual(len(self.boundaries), 6)
+        self.assertEqual(self.run_sequence('side_drift_unsafe'), 'unsafe_motion_before_off')
+        self.assertEqual(len(self.rows), 1)
 
     def test_side_clearance_requires_post_off_gain_before_wrist_reentry(self):
         self.assertEqual(self.run_sequence('side_reentry'), 'preclose_ready')

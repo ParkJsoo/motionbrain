@@ -34,8 +34,19 @@ def side_progress(start, after):
 
 
 def side_window(f):
-    """깊은 목표에서 윗변을 잠깐 벗어나도 같은 재진입 경로를 유지한다."""
-    return f['objectHeight'] > 50 and f['sy'] >= -35 and f['sx'] >= 0
+    """말단 검출 영역은 기둥 윗변 60px 위부터다. 깊이 유실로 검사 범위를 벗어나지 않는다."""
+    return f['objectHeight'] > 50 and f['sx'] >= 0 and f['sy'] >= -60
+
+
+def _withdrawal_brake(start, f, band):
+    """중심 띠를 벗어나는 순간 두 영상이 이격을 입증할 때만 정지를 계획한다."""
+    return (side_window(start) and start['sy'] >= 0 and side_window(f)
+            and abs(start['nx']) <= band and abs(f['nx']) <= 8
+            and abs(f['nx']-start['nx']) <= JITTER
+            and min(f['leftMargin'], f['rightMargin']) >= 12 and 110 <= f['gap'] <= 145
+            and observed_progress(start, f, 'elbow/up') and side_progress(start, f)
+            and _depth_verified(start) and min(start['distalDepth'])-max(f['distalDepth']) > JITTER
+            and start['ny']-f['ny'] > JITTER)
 
 
 def stable_pair(first, second, *, check_depth=False, check_side=False):
@@ -201,6 +212,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'side_direction_unverified', f)
         room = _side_room(f, wrist)
         withdraw = room < JITTER
+        if withdraw and f['sy'] < -35:
+            # 이미 기둥 위로 이격한 상태에서 추가 상승을 새로 허용하지 않는다.
+            return self.result('hold', 'side_path_unavailable', f)
         label = 'elbow/up' if withdraw else 'wrist/down'
         if ((eligible is not None and label not in eligible)
                 or not withdraw and not _descent_room(f, self.goals, reentry_slope=wrist)):
@@ -284,8 +298,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                    and not self._sweep_clear(start))
         reentry = (label == 'wrist/down' and self.timings.get('elbow/up', {}).get('clearanceReviewMs')
                    and side_window(start))
-        if (direction is None or not _same_scene(start, f) or lateral and not self._sweep_clear(f)
-                or not retreat and abs(f['nx']) > self.center_band and (f['sy'] >= 0 or reentry) and not matched):
+        if direction is None or not _same_scene(start, f) or lateral and not self._sweep_clear(f):
             return self.result('hold', 'visual_motion_context_changed', f)
         slope = direction[0]/direction[1] if reentry else None
         movement = feature_vector(f)-feature_vector(start)
@@ -296,6 +309,11 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         remaining = self._residual(f)
         evidence = dict(measuredDeltaPx=movement.tolist(), residualPx=remaining.tolist())
         timing = self.timings.get(label)
+        if not retreat and abs(f['nx']) > self.center_band and (f['sy'] >= 0 or reentry) and not matched:
+            if (label == 'elbow/up' and timing and timing.get('clearanceReviewMs')
+                    and _withdrawal_brake(start, f, self.center_band)):
+                return self.result('hold', 'visual_brake', f, motionDecision='planned_stop', **evidence)
+            return self.result('hold', 'visual_motion_context_changed', f)
         progressed = observed_progress(start, f, label) if timing else False
         if timing and 'observedAfterAckMs' in active:
             elapsed = active['observedAfterAckMs']

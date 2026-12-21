@@ -762,7 +762,8 @@ class _VisualStep:
         options = {'sequence_v2': True} if self.sequence_v2 else {}
         if self.sequence_v2:
             timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
-            if timing.get('nearReviewMs') and self.admission[1]['features']['sy'] >= -35:
+            if timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
+                                               or self.admission[1].get('reason') == 'wrist_reentry'):
                 options['near_review_ms'] = timing['nearReviewMs']
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
                 options['near_review_ms'] = timing['clearanceReviewMs']
