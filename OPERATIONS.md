@@ -269,6 +269,8 @@ USB를 열 때 카메라가 재부팅되는 어댑터에서는 중계 프로세�
 
 촬영이 허용된 각 시험마다 같은 스레드에서 `link.session(trial_store, scene)`을 열고 반환한 `gripperBootId`와 `gripperSerial`로 계획을 갱신한다. 연속 상태 응답 두 건과 새 유선 JPEG 한 장으로 연결을 검사한다. 점검 영상은 제어에 쓰지 않는다. 시험 종료 시 PTY만 닫는다. 연결 오류가 나면 자동 재개방하지 않는다. 각 시험의 별도 구동 허용과 새 영상·출력 검사는 유지한다. 이 경로는 모의 카메라와 PTY로 검증했다.
 
+첫 제안을 영상 재판단으로 보류한 경우에는 DISARM 확인 후 세션 안에서 `verify_unsent_session(rows, history_sha256, before, after, actions)`을 호출한다. 시험 전 원장 해시와 새 미전송 기록 한 건, 전후 동일한 부팅·출력 기록, 두 시점의 IDLE과 5축 OFF를 확인한다. 검증에 실패하면 예외를 세션 밖으로 전달한다. 정상 종료 후 카메라 상태까지 일치하면 USB 연결을 유지한다. 미전송 명령 ID는 계속 원장에 남고 자동 재시도하지 않는다.
+
 STM32 프로젝트는 `firmware/stm32/MotionBrainSensor/`에 있다. 로컬 STM32CubeIDE 설정 후 `tools/stm32_build.sh`로 빌드한다. 업로드 스크립트는 빌드와 별개다.
 
 ROS2 Jazzy 환경의 빌드·테스트:

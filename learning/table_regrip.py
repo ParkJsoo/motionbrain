@@ -5,7 +5,7 @@ from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX,
 from learning.action_journal import digest
 from learning.artifacts import _decode_json
 from learning.joint_timing import pulse_timing
-from learning.m3_sequence_maintenance import _manual_history
+from learning.m3_sequence_maintenance import _manual_history, verified_unsent
 from learning.relative_response_policy import closed_by_controller
 from learning.regrip_path import (DOWN, UP, adjustment_progress, check_outputs, checked_history,
                                   path_history, route_choice, route_error, route_scene)
@@ -111,6 +111,17 @@ class RegripCatalog(TableGripCatalog):
         recovery = (self.depth or {}).get('sideRecovery', [])
         with journal.lock:
             rows = journal.records()
+            if digest(rows) != c['historySha256']:
+                raise ValueError('unverified_regrip_history')
+            if boot != self.boot:
+                raise ValueError('unverified_regrip_boot')
+            # 전체 원장을 먼저 고정한다. 출력 경로를 역추적할 때만 미전송 꼬리를 제외한다.
+            if recovery:
+                end = len(rows)
+                while end and rows[end-1]['phase'] == 'not_sent':
+                    verified_unsent(rows[end-1], boot)
+                    end -= 1
+                rows = rows[:end]
             if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)-len(recovery)
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
@@ -118,10 +129,6 @@ class RegripCatalog(TableGripCatalog):
                 'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
                 (-1 if self.resuming else count+1+int(bool(self.depth)),)
             ).fetchall()
-        if digest(rows) != c['historySha256']:
-            raise ValueError('unverified_regrip_history')
-        if boot != self.boot:
-            raise ValueError('unverified_regrip_boot')
         if self.depth:
             from learning.table_depth import restart
             if recovery:

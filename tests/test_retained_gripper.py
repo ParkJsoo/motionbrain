@@ -1,5 +1,7 @@
 """물리 장치를 열지 않고 두 시험의 독립된 PTY와 실제 MB1 검사 경로를 확인한다."""
 from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -9,13 +11,30 @@ from unittest.mock import Mock, patch
 
 from learning.artifacts import ArtifactStore
 from learning.gripper_uart import GripperUart, verify_frame
-from learning.retained_gripper import _startup, retain_camera
+from learning.action_execution import BoundedActionExecutor
+from learning.action_journal import digest
+from learning.retained_gripper import _startup, retain_camera, verify_unsent_session
 from tests import test_gripper_uart as uart
 from tests.test_grasp_observation import BOOT, Clock, SCENE
+from tests.test_m3_sequence_maintenance import evidence, proposal
 
 RESET = b'rst:0x1 (POWERON_RESET),boot:0x13\r\n'
 READY = b'Reset reason: poweron\r\nCamera HTTP server ready\r\n'
 OTHER = 'b'*32
+
+
+def unsent():
+    data = evidence()
+    idle = dict(boot=data['capability']['bootId'], cursor=5, cap=data['capability'],
+                state=data['initialStatus'], ring=data['outputs'])
+    request = proposal(motor=2, pwm=178)
+    cid = request['action']['commandId']
+    result = BoundedActionExecutor._result(cid, 'not_sent', 'ValueError')
+    fingerprint = hashlib.sha256(json.dumps(request['action'], sort_keys=True).encode()).hexdigest()
+    row = dict(commandId=cid, request=request, fingerprint=fingerprint, phase='not_sent', result=result)
+    log = dict(result, observedRunningPairs=0, motionFeedback=[],
+               dispatchRefresh=dict(reason='model_choice_changed_during_admission_refresh'))
+    return [row], digest([]), idle, deepcopy(dict(idle, state=data['outputStatus'])), [log]
 
 
 class ConnectionTest(unittest.TestCase):
@@ -101,6 +120,58 @@ class ConnectionTest(unittest.TestCase):
                     b'TASK_WDT'+READY, b'rst:unknown'+RESET+READY, b'panic'+READY):
             with self.subTest(raw=raw),self.assertRaises(ValueError):
                 _startup(raw)
+
+    def test_visual_hold_keeps_idle_usb_but_replaces_probe_and_trial_channel(self):
+        with self.connect() as link:
+            with link.session(ArtifactStore(self.root/'a'), SCENE):
+                verify_unsent_session(*unsent())
+            self.assertTrue(link.available)
+            self.assertEqual((len(self.device.writes), self.device.close_count), (2, 0))
+            with link.session(ArtifactStore(self.root/'b'), SCENE):
+                self.assertEqual(self.device.epoch, 2)
+            self.assertEqual(self.channels, ['probe-relay', 'relay']*2)
+        self.open.assert_called_once()
+
+    def test_unsent_requires_matching_history_fresh_idle_and_no_output(self):
+        for mutate in (
+                lambda rows, end, logs: rows.insert(0, {}),
+                lambda rows, end, logs: rows[0].update(phase='outcome_unknown'),
+                lambda rows, end, logs: rows[0]['result'].update(dispatchAttempted=0),
+                lambda rows, end, logs: rows[0]['result'].update(action={}),
+                lambda rows, end, logs: rows[0].update(fingerprint='x'),
+                lambda rows, end, logs: end.update(cursor=6),
+                lambda rows, end, logs: end['ring']['entries'][0].update(pwm=1),
+                lambda rows, end, logs: end['state']['motors']['M1'].update(enabled=True),
+                lambda rows, end, logs: end['state'].update(uptimeMs=500),
+                lambda rows, end, logs: logs[0].update(commandId='other'),
+                lambda rows, end, logs: logs[0].update(automaticRetry=True),
+                lambda rows, end, logs: logs[0].update(dispatchRefresh=dict(reason='camera_fault')),
+                lambda rows, end, logs: logs.append(logs[0])):
+            rows, sha, start, end, logs = unsent()
+            mutate(rows, end, logs)
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                verify_unsent_session(rows, sha, start, end, logs)
+
+    def test_visual_expiry_requires_recorded_exception_type(self):
+        from learning.dual_view_policy import DispatchObservationExpired
+        for reason in ('insufficient_visual_time_before_submit', 'dispatch_observation_expired'):
+            rows, sha, start, end, logs = unsent()
+            logs[0]['dispatchRefresh']['reason'] = reason
+            with self.assertRaisesRegex(ValueError, 'not_visual_hold'):
+                verify_unsent_session(rows, sha, start, end, logs)
+            logs[0]['reason'] = rows[0]['result']['reason'] = DispatchObservationExpired.__name__
+            verify_unsent_session(rows, sha, start, end, logs)
+            del logs[0]['dispatchRefresh']
+            logs[0]['finalAdmissionError'] = reason
+            verify_unsent_session(rows, sha, start, end, logs)
+
+    def test_camera_reset_after_visual_hold_still_blocks_reuse(self):
+        with self.connect() as link:
+            with self.assertRaisesRegex(ValueError, 'camera_changed'):
+                with link.session(ArtifactStore(self.root/'a'), SCENE):
+                    verify_unsent_session(*unsent())
+                    self.boot = OTHER
+            self.assertFalse(link.available)
 
     def test_status_timeout_requires_new_pair_and_same_boot(self):
         self.failures = {3}

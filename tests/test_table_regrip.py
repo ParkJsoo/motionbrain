@@ -525,6 +525,40 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
 
+    def test_recovery_checks_full_digest_before_tracing_actual_outputs(self):
+        import hashlib
+        from learning.action_execution import BoundedActionExecutor
+        from tests.test_m3_sequence_maintenance import proposal
+        self.side_recovery()
+        boot = self.menu.boot
+        request = proposal(7, bootId=boot, motor=2, pwm=178)
+        cid = request['action']['commandId']
+        result = BoundedActionExecutor._result(cid, 'not_sent', 'ValueError')
+        fingerprint = hashlib.sha256(json.dumps(request['action'], sort_keys=True).encode()).hexdigest()
+        rows = [dict(phase='known_terminal') for _ in range(20)]
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = rows
+        self.menu.contract['historySha256'] = digest(rows)
+        rows.append(dict(phase='not_sent', commandId=cid, request=request,
+                         result=result, fingerprint=fingerprint))
+        manual = self.enterContext(patch('learning.table_regrip._manual_history', return_value=[]))
+        trace = self.enterContext(patch('learning.table_regrip.check_outputs', side_effect=StopIteration))
+        with self.assertRaisesRegex(ValueError, 'unverified_regrip_history'):
+            self.menu.check_parent(journal, boot, 27)
+        self.menu.contract['historySha256'] = digest(rows)
+        with self.assertRaises(StopIteration):
+            self.menu.check_parent(journal, boot, 27)
+        self.assertEqual(trace.call_args.args[1], rows[:-1])
+        self.assertEqual(len(rows), 21)
+        manual.return_value = [dict(commandCount=20)]
+        with self.assertRaisesRegex(ValueError, 'manual_output_after_close'):
+            self.menu.check_parent(journal, boot, 27)
+        result['dispatchAttempted'] = True
+        self.menu.contract['historySha256'] = digest(rows)
+        with self.assertRaisesRegex(ValueError, 'v2_unsent_unverified'):
+            self.menu.check_parent(journal, boot, 27)
+        trace.assert_called_once()
+
     def test_wrist_comparison_tracks_color_edge_without_changing_closing_geometry(self):
         from PIL import Image
         from learning.table_grip import pink_bottom

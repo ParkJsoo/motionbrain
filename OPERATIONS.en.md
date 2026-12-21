@@ -269,6 +269,8 @@ To keep the port open across trials, verify the device path and adapter, then us
 
 For each authorized capture session, enter `link.session(trial_store, scene)` on the same thread and update the plan with the returned `gripperBootId` and `gripperSerial`. Two consecutive status responses and one new wired JPEG verify the link. The test frame is excluded from control. Only the PTY closes between trials. Connection errors do not trigger automatic reopening. Each trial still requires its own motion authorization, fresh observations and output checks. This path has been tested with a simulated camera and PTYs.
 
+If a fresh visual check blocks the first proposal before transmission, confirm DISARM and call `verify_unsent_session(rows, history_sha256, before, after, actions)` inside the session. It checks the prior journal digest, one new unsent record, unchanged boot and output history, and IDLE with all five outputs off at both boundaries. Let verification errors propagate out of the session. The USB connection stays open only if the final camera checks also pass. The unsent ID remains in the journal and is never retried automatically.
+
 The STM32 project is under `firmware/stm32/MotionBrainSensor/`. Configure local STM32CubeIDE and build with `tools/stm32_build.sh`. Upload helpers are separate from building.
 
 In a ROS2 Jazzy environment:

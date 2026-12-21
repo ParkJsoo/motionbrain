@@ -411,6 +411,21 @@ def _request(row, boot):
     return request
 
 
+def verified_unsent(row, boot):
+    """동일 부팅에서 전송을 시도하지 않은 제안만 인정한다. ID는 소비된 채로 둔다."""
+    from learning.action_execution import BoundedActionExecutor
+    from learning.action_journal import retained_m4_preflight_evidence
+
+    request = _request(row, boot)
+    result = row['result']
+    _require(row['phase'] == 'not_sent' and isinstance(result, dict)
+             and isinstance(result.get('reason'), str) and result['reason'], 'v2_unsent_unverified')
+    extra = retained_m4_preflight_evidence(row) if request['motor'] == 4 else {}
+    expected = BoundedActionExecutor._result(row['commandId'], 'not_sent', result['reason'], **extra)
+    _require(digest(result) == digest(expected), 'v2_unsent_unverified')
+    return result
+
+
 def _resolved_timer_cursor(row, resolution, cursor, ordinal):
     """계획 정지 응답이 미결인 V2 펄스만 별도 정비한다. 원행과 동작 결과는 바꾸지 않는다."""
     from learning.action_execution import BoundedActionExecutor, finite, output_snapshot_cursor

@@ -11,6 +11,38 @@ from learning.gripper_uart import BAUD, HEX32, GripperUart, _open, check_config,
 from learning.manual_collection_dataset import require
 
 
+def verify_unsent_session(rows, history_sha256, before, after, actions):
+    """첫 제안을 영상 재판단으로 보류한 경우에만 정상적인 세션 종료를 허용한다."""
+    from learning.action_execution import SEQUENCE_V2, output_snapshot_cursor
+    from learning.action_journal import digest
+    from learning.m3_maintenance import _idle
+    from learning.m3_sequence_maintenance import verified_unsent
+
+    require(len(actions) == 1 and rows and digest(rows[:-1]) == history_sha256,
+            'unsent_session_history_changed')
+    boot, cursor = before['boot'], before['cursor']
+    cap = before['cap']
+    require(all(digest(before[k]) == digest(after[k]) for k in ('boot', 'cursor', 'ring', 'cap'))
+            and cap['bootId'] == before['ring']['bootId'] == boot and cap['profile'] == SEQUENCE_V2
+            and cap['active'] is False and cap['sequenceLocked'] is False and cap['stopOverrun'] is False
+            and output_snapshot_cursor(before['ring']) == cursor, 'unsent_session_output_changed')
+    start = _idle(before['state'], boot, cursor)
+    require(_idle(after['state'], boot, cursor) > start, 'unsent_session_stale_stop')
+    result = verified_unsent(rows[-1], boot)
+    log = actions[0]
+    reason = (log['dispatchRefresh'].get('reason') if 'dispatchRefresh' in log
+              else log.get('finalAdmissionError'))
+    expected = {'model_choice_changed_during_admission_refresh': 'ValueError',
+                'scene_unstable_before_dispatch': 'ValueError',
+                'insufficient_visual_time_before_submit': 'DispatchObservationExpired',
+                'dispatch_observation_expired': 'DispatchObservationExpired'}
+    require(digest({k: log.get(k) for k in result}) == digest(result)
+            and result['reason'] == expected.get(reason)
+            and log.get('motionFeedback') == [] and log.get('observedRunningPairs') == 0
+            and not any(k in log for k in ('action', 'cancelAttempted', 'plannedStopAttempted',
+                                           'transitionOutputError')), 'unsent_session_not_visual_hold')
+
+
 def _startup(raw):
     """포트 개방 직후의 전원 리셋과 서버 기동 후 재부팅을 구분한다."""
     ready = b'Camera HTTP server ready'
@@ -126,7 +158,8 @@ class _Connection:
             yield dict(gripperBootId=self.boot, gripperSerial=config)
         self._status(store, 'end')
         require(not self.device.in_waiting, 'unexpected_camera_bytes')
-        self.available = self.device.is_open
+        require(self.device.is_open, 'retained_camera_closed')
+        self.available = True
 
 
 @contextmanager
