@@ -266,6 +266,17 @@ def verify_m4_before(db, rows, resolutions, before):
     _m4_stop_history(db, rows[-1])
 
 
+def withdraw_setup(journal, boot, maintenance_sha256):
+    """전원 분리 보고가 정정된 부팅의 실행 근거만 철회한다. 과거 출력은 보존한다."""
+    with journal.lock, journal.connection as db:
+        row = db.execute('SELECT sha256,proof_json FROM m3_sequence_maintenance WHERE boot_id=?',
+                         (boot,)).fetchone()
+        _require(row and digest(_decode_json(row[1].encode())) == row[0] == maintenance_sha256,
+                 'maintenance_reference_changed')
+        db.execute('INSERT INTO withdrawn_v2_setup VALUES (?,?) ON CONFLICT(boot_id) DO NOTHING',
+                   (boot, maintenance_sha256))
+
+
 def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected,
                        locked_before=None, cancelled_before=None, m4_before=None):
     """원장 잠금 안에서 이력과 새 GET 5건을 대조한다. 명령·해결 기록을 수정하지 않는다."""
@@ -766,6 +777,10 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
     record = db.execute('SELECT boot_id, sha256, proof_json FROM m3_sequence_maintenance '
                         'ORDER BY rowid DESC LIMIT 1').fetchone()
     _require(record and record[0] == boot, 'v2_maintenance_required')
+    # 재정비 시 과거 명령과 출력을 대조할 수 있지만 해당 부팅의 실행·예약은 금지한다.
+    if not restarting:
+        _require(not db.execute('SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?', (boot,)).fetchone(),
+                 'v2_setup_withdrawn')
     proof = _decode_json(record[2].encode())
     _expect(proof, 'v2_maintenance_invalid', schemaVersion=SCHEMA, motorDisconnected=True,
             devicesConnected=True, originalOutcomeChanged=False, trainingEligible=False,

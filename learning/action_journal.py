@@ -223,7 +223,9 @@ class BoundedActionJournal(M4CommandJournal):
                 self.connection.execute('CREATE TABLE IF NOT EXISTS action_history (id INTEGER PRIMARY KEY, command_id TEXT NOT NULL, before_json TEXT NOT NULL, after_json TEXT NOT NULL)')
                 self.connection.execute('CREATE TABLE IF NOT EXISTS m3_sequence_maintenance (boot_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, proof_json TEXT NOT NULL)')
                 self.connection.execute('CREATE TABLE IF NOT EXISTS v2_manual_checkpoints (sha256 TEXT PRIMARY KEY, proof_json TEXT NOT NULL)')
-                for table in ('action_resolutions','action_history','m3_sequence_maintenance','v2_manual_checkpoints'):
+                self.connection.execute('CREATE TABLE IF NOT EXISTS withdrawn_v2_setup (boot_id TEXT PRIMARY KEY, maintenance_sha256 TEXT NOT NULL)')
+                for table in ('action_resolutions','action_history','m3_sequence_maintenance','v2_manual_checkpoints',
+                              'withdrawn_v2_setup'):
                     for operation in ('UPDATE','DELETE'):
                         self.connection.execute(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{operation.lower()} BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT,'append_only'); END")
         except BaseException:

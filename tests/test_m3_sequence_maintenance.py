@@ -883,6 +883,26 @@ class MaintenanceSequenceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self.reserve(alternate, value)[1], 'unresolved_outcome_unknown')
 
+    def test_withdrawn_setup_blocks_entry_and_reservation_but_preserves_history(self):
+        from learning.m3_sequence_maintenance import withdraw_setup
+        for db in (self.db, self.journal()):
+            saved = self.maintain(db=db)['maintenanceSha256']
+            with self.assertRaisesRegex(ValueError, 'reference_changed'):
+                withdraw_setup(db, BOOT, '0'*64)
+            check_entry(db, BOOT, 5)
+            for _ in range(2):
+                withdraw_setup(db, BOOT, saved)
+            with self.assertRaisesRegex(ValueError, 'setup_withdrawn'):
+                check_entry(db, BOOT, 5)
+            self.assertEqual(db.records(), self.rows)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'append_only'), db.connection:
+                db.connection.execute('DELETE FROM withdrawn_v2_setup')
+        self.assertEqual(self.reserve(db, proposal())[1], 'unresolved_outcome_unknown')
+        self.maintain(evidence('8'*32))
+        check_entry(self.db, '8'*32, 5)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, BOOT, 5)
+
     def test_empty_replacement_journal_never_authorizes_entry_or_reservation(self):
         db = BoundedActionJournal(self.root / 'replacement.db', 32)
         self.addCleanup(db.close)
