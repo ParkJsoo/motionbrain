@@ -117,6 +117,70 @@ class PostcloseTests(unittest.TestCase):
     def run_history(self, count=5):
         return cycle.replay_postclose(PROFILES, self.start, self.steps[:count])
 
+    def test_planned_lower_stop_cannot_authorize_release_even_at_table(self):
+        result = self.steps[2]['result']
+        cid = 'auto-m4-204-'+'a'*32
+        result.update(commandId=cid, plannedStopAttempted=True, plannedStopConfirmed=True)
+        action = result['action']
+        action['record'].update(reason='planned_stop', targetReached=False, commandId=cid)
+        action['request'].update(commandId=cid)
+        action['outputSequenceBounds']['evidenceRef'] = 'host-journal:'+cid
+        report = self.run_history(3)
+        self.assertEqual((report['action'], report['reason']), ('hold', 'shoulder_not_settled'))
+
+    def test_settled_v2_lower_requires_consistent_stop_flags_speed_and_budget(self):
+        # 기존 합성 기록의 하강만 V2로 바꾼다. 250ms 차단 뒤 600ms 정착하고 5축을 끈다.
+        profiles = copy.deepcopy(PROFILES)
+        step = self.steps[2]
+        result = step['result']
+        action = result['action']
+        record = action['record']
+        cid = 'auto-m4-204-'+'a'*32
+        result['commandId'] = result['motionFeedback'][0]['activeCommandId'] = cid
+        action['request']['commandId'] = cid
+        record.update(commandId=cid, elapsedMs=850, endedAtMs=record['startedAtMs']+850)
+        bounds = action['outputSequenceBounds']
+        bounds['evidenceRef'] = 'host-journal:'+cid
+        bounds['last'] += 1
+        writes = action['outputLog']['entries']
+        for entry in writes[1:]:
+            entry.update(sequence=entry['sequence']+1, atMs=record['endedAtMs'])
+        writes.insert(1, dict(writes[1], motor=4, sequence=bounds['first']+1, atMs=record['startedAtMs']+250))
+        action['outputOffHostBounds']['latest'] += .4
+        for key in ('off', 'endOff'):
+            snapshot = step[key]
+            snapshot['at'] += .4
+            for field in ('sequenceBefore', 'sequenceAfter'):
+                snapshot['state']['outputProof'][field] += 1
+        for pair in step['pairs']:
+            pair['previousCommandId'] = cid
+            pair['candidateVerifiedOffAt'] += .4
+            pair['decidedAt'] += .4
+            for clock in cycle.CLOCKS:
+                for key in pair[clock]:
+                    pair[clock][key] += .4
+
+        def replay(*, speed=204, duration=1200, **flags):
+            profiles['shoulder/down']['command']['durationMs'] = duration
+            record['durationMs'] = action['request']['durationMs'] = duration
+            proof = result['m4PreflightEvidence']
+            proof['request'] = action['request'].copy()
+            proof['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed'] = speed
+            history = self.steps[:2]+[dict(step, result=dict(result, **flags))]
+            report = cycle.replay_postclose(profiles, self.start, history)
+            return report['action'], report['reason']
+
+        self.assertEqual(replay(), ('gripper/open', 'model_proposal_supported'))
+        for flags in (dict(plannedStopAttempted=True, plannedStopConfirmed=False),
+                      dict(plannedStopConfirmed=True), dict(plannedStopAttempted=True, plannedStopConfirmed=True)):
+            with self.subTest(flags=flags):
+                self.assertEqual(replay(**flags), ('hold', 'shoulder_not_settled'))
+        for invalid in (dict(speed=100), dict(duration=999), dict(duration=1501)):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(replay(**invalid), ('hold', 'sequence_shoulder_limits'))
+        writes[1]['atMs'] += 1
+        self.assertEqual(replay(), ('hold', 'sequence_shoulder_timing_unverified'))
+
     def test_frozen_bank_is_view_bound_and_advance_cannot_move(self):
         data = io.BytesIO()
         stages = np.repeat(['close','held_lift','lower','release','retreat'], 2)

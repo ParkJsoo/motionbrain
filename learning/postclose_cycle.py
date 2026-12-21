@@ -12,7 +12,7 @@ import re
 
 import numpy as np
 
-from learning.action_execution import canonical_request, checked_record, finite, selected_outputs
+from learning.action_execution import canonical_request, check_v2_shoulder, checked_record, finite, selected_outputs
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
@@ -346,6 +346,16 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
     _require(writes == a['outputLog']['entries'] and bounds['first'] == cursor+1
              and bounds['last'] == last and bounds['evidenceRef'] == 'host-journal:' + cid,
              'wrong_direction_or_output_interval')
+    if req['motor'] == 4:
+        # 접근 중 계획 정지는 허용해도 하중 복귀·해제에는 정착한 목표 도달이 필요하다.
+        _require(rec['targetReached'] and rec['reason'] == 'target_reached'
+                 and result.get('plannedStopAttempted', False) is False
+                 and result.get('plannedStopConfirmed', False) is False, 'shoulder_not_settled')
+        if cid.startswith('auto-m4-204-'):
+            speed = result['m4PreflightEvidence']['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed']
+            _require(type(speed) is int and speed == 204 and 1000 <= req['durationMs'] <= 1500,
+                     'sequence_shoulder_limits')
+            check_v2_shoulder(rec, writes)
     transition_output(result, label, req, cursor, None)
     start, end = a['startHostBounds'], a['outputOffHostBounds']
     pose = result['startPoseChecks'][-1]
