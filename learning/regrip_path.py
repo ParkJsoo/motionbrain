@@ -59,8 +59,8 @@ def checked_history(steps, slope):
     return history
 
 
-def check_outputs(steps, rows, profiles, boot, cursor):
-    """검증한 열기 뒤 같은 부팅에 연속된 정상 계획 정지만 이어받는다."""
+def check_outputs(steps, rows, profiles, boot, cursor, *, first_ordinal=2):
+    """같은 부팅의 연속된 정상 계획 정지만 이어받는다."""
     if len(rows) <= len(steps):
         raise ValueError('missing_alignment_history')
     for i, item in reversed(list(enumerate(steps))):
@@ -75,7 +75,8 @@ def check_outputs(steps, rows, profiles, boot, cursor):
         if (row['request']['action'] != request or result.get('cancelAttempted')
                 or result.get('plannedStopAttempted') is not True or result.get('plannedStopConfirmed') is not True
                 or record['state'] != 'completed' or record['reason'] != 'planned_stop'
-                or not record['outputOff'] or record['ordinal'] != i+2):
+                or not record['outputOff'] or record['ordinal'] != i+first_ordinal
+                or result.get('automaticRetry') is not False):
             raise ValueError('unverified_alignment_output')
         prior_cursor = action['outputSequenceBounds']['first']-1
         proof = transition_output(result, label, request, prior_cursor, None)

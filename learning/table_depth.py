@@ -23,7 +23,7 @@ def depth_profile():
 
 def check_route(c, boot):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r)-{'settledDescent'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
@@ -35,6 +35,34 @@ def check_route(c, boot):
         if (not isinstance(step, dict) or set(step) != {'source', 'before', 'after'}
                 or not re.fullmatch(SERVO_PREFIX+'[a-f0-9]{24}', step['source'])):
             raise ValueError('invalid_settled_descent')
+    if 'sideRecovery' in r:
+        path = r['sideRecovery']
+        if ('settledDescent' not in r or not isinstance(path, list) or not 2 <= len(path) <= 4
+                or any(not isinstance(x, dict) or set(x) != {'commandId', 'label', 'before', 'after'}
+                       or not re.fullmatch('seq-v2-[a-f0-9]{32}', x['commandId'])
+                       or any(not isinstance(x[k], list) or len(x[k]) != 2 for k in ('before', 'after'))
+                       for x in path)
+                or [x['label'] for x in path] != [UP]*(len(path)-1)+[DOWN]):
+            raise ValueError('invalid_side_recovery')
+
+
+def recovery_pose(policy, route):
+    """횡이동 한도를 초과한 종료는 진전으로 인정하지 않는다. 이격 출발점만 복원한다."""
+    from learning.table_regrip import clear
+    ref = policy.contract['completedRelease']['settled']
+    last = route['settledDescent']['after'][-1]
+    for step in route['sideRecovery']:
+        before, after = step['before'], step['after']
+        if (not all(stable(last, f, 'realign_with_wrist') for f in before)
+                or not all(stable(*pair, 'realign_with_wrist') for pair in (before, after))
+                or not all(clear(f) and _near(f) and route_scene(policy.anchor, ref, f) for f in before+after)
+                or not all(adjustment_progress(before[-1], f, step['label']) for f in after)):
+            raise ValueError('recovery_scene_changed')
+        last = after[-1]
+    if not all(centered(f) and f['sx']-before[-1]['sx'] > SIDE_EXCURSION+JITTER
+               and f['sx'] >= f['width']/2-JITTER and f['nx'] < 0 for f in after):
+        raise ValueError('unverified_side_excursion')
+    return last
 
 
 def resume_descent(catalog, rows, records):
@@ -126,6 +154,8 @@ def configure(policy, route):
                 side = max(side, (y['sx']-x['sx'])/gain)
                 center = min(center, (y['nx']-x['nx'])/gain)
         policy.depth_cost = side, center
+        if 'sideRecovery' in route:
+            policy.recovery_reference = recovery_pose(policy, route)
 
 
 def depth_menu(catalog, prior, angle):
@@ -139,11 +169,19 @@ def depth_menu(catalog, prior, angle):
         return []
     menu = catalog.eligible_at(angle)
     if not prior:
+        if 'sideRecovery' in catalog.depth:
+            return [UP] if UP in menu and SHOULDER in menu else []
         return [SHOULDER, UP] if SHOULDER in menu else []
     labels = [k for k, _ in prior['alignmentHistory'][len(catalog.history):]]
     if SHOULDER in menu and (labels.count(SHOULDER) >= 4 or prior.get('lastTarget') is not None
             and catalog._command_at(SHOULDER, angle)['targetDegrees'] >= prior['lastTarget']):
         menu.remove(SHOULDER)
+    if 'sideRecovery' in catalog.depth:
+        # 한 번의 이격 구간 뒤에는 M4·닫기만 허용한다. M3 재하강 금지.
+        if not labels or labels[0] != UP:
+            return []
+        return [k for k in menu if k in (SHOULDER, CLOSE) or
+                (k == UP and labels == [UP] and SHOULDER in menu)]
     # M2/M3는 중심을 되찾는 한 구간만 쓴다. 깊이 확보를 위해 같은 왕복을 반복하지 않는다.
     if DOWN in labels or (UP in labels and labels[-1] != UP) or SHOULDER not in menu:
         return [k for k in menu if k not in (UP, DOWN)]
@@ -198,9 +236,15 @@ def choose(policy, f, eligible, active, history):
             return policy._adjust(active['label'], active['startFeatures'], f)
         return policy.result('hold', 'grip_context_changed', f)
     eligible = eligible or []
+    moves = (history if history is not None else policy.history)[policy.depth_steps:]
+    recovery = 'sideRecovery' in policy.contract['depthRoute']
+    if recovery and not moves:
+        if (eligible == [UP] and stable(policy.recovery_reference, f, 'realign_with_wrist')
+                and centered(f) and f['sx'] >= f['width']/2-JITTER and f['nx'] < 0 and f['ny'] > 8):
+            return policy.result(UP, 'realign_with_wrist', f, alignmentEdge=True)
+        return policy.result('hold', 'recovery_start_changed', f)
     if CLOSE in eligible and centered(f) and policy._ready(f):
         return policy.result(CLOSE, 'table_close_trial', f, forceVerified=False)
-    moves = (history if history is not None else policy.history)[policy.depth_steps:]
     room = _estimate(policy, moves, f)
     if not room or SHOULDER not in eligible:
         return policy.result('hold', 'depth_path_unavailable', f)
@@ -211,10 +255,10 @@ def choose(policy, f, eligible, active, history):
             and (room['centerRoomPx'] >= 0
                  or not moves and 'settledDescent' not in policy.contract['depthRoute']
                  and abs(f['nx'])+room['stepDriftPx'] <= policy.center_band
-                 or not correcting and abs(f['nx'])+room['stepDriftPx'] <= 4.25)):
+                 or (not correcting or recovery) and abs(f['nx'])+room['stepDriftPx'] <= 4.25)):
         return policy.result(SHOULDER, 'shoulder_reentry', f, **room)
     if f['nx'] < 0 and (room['centerRoomPx'] < 0 or not centered(f) or room['sideRoomPx'] <= 0):
-        if (DOWN in eligible and correcting and f['sx'] <= 12 and policy._room(f)
+        if (not recovery and DOWN in eligible and correcting and f['sx'] <= 12 and policy._room(f)
                 and f['sx']+SIDE_EXCURSION <= f['width']/2-JITTER
                 and f['ny'] <= 32 and f['sy'] <= 42 and max(f['distalDepth']) < 70):
             return policy.result(DOWN, 'realign_with_elbow', f, **room)

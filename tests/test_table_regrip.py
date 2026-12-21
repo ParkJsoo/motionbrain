@@ -287,7 +287,7 @@ class RegripTest(unittest.TestCase):
                       evidence='driver_write'),startHostBounds=dict(clockId='clock',latest=ack),
                       outputOffHostBounds=dict(clockId='clock',latest=self.clock.now),
                       outputSequenceBounds=dict(first=writes[0]['sequence'],last=self.cursor))
-        result = dict(commandId=cid,executionState='known_terminal',action=action)
+        result = dict(commandId=cid,executionState='known_terminal',action=action,automaticRetry=False)
         if not timer:
             result.update(plannedStopAttempted=True,plannedStopConfirmed=True)
         return result
@@ -501,6 +501,84 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(self.run_path([a,b,c,d,e,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],
                          [UP,UP,DOWN,'shoulder/down','shoulder/down',CLOSE])
+
+    def side_recovery(self):
+        from tools.run_dual_view_policy import live_catalog
+        a = self.resume_descent()
+        b = dict(a,sx=6,sy=0,ny=8,nx=-3.5,distalDepth=[21]*3)
+        c = dict(a,sx=30,sy=37,ny=21,nx=-3.4,distalDepth=[61]*3)
+        self.p['tableGrip']['depthRoute']['sideRecovery'] = [
+            dict(commandId='seq-v2-'+str(i)*32, label=k, before=[x,x], after=[y,y])
+            for i,(k,x,y) in enumerate(((UP,a,b),(DOWN,b,c)),1)]
+        self.p['maxActions'] = 7
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return c
+
+    def test_recovery_withdraws_then_descends_without_another_elbow(self):
+        a = self.side_recovery()
+        self.assertEqual(self.menu.menu(None,212.95), [UP])
+        b = dict(a,sx=23,sy=24,ny=15,nx=-3.1,distalDepth=[48]*3)
+        c = dict(b,sx=24,sy=36,ny=19,nx=-3.4,distalDepth=[60]*3)
+        goal = dict(opened(),sx=25,nx=-3.8,gap=142)
+        self.angles = [212.95,212.95,212.12,211.35,211.35]
+        self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
+
+    def test_recovery_stops_with_no_room_or_unverified_pose(self):
+        a = self.side_recovery()
+        changed = self.policy.decide(dict(a,sx=25),eligible=[UP])
+        self.assertEqual(changed['action'],'hold')
+        self.assertEqual(self.menu.transition(None,[changed,changed]),'depth_start_changed')
+        path = self.menu.depth['sideRecovery']
+        for step,change in [(path[0],dict(label=DOWN)),(path[1],dict(before=[a,a])),
+                            (path[1],dict(after=[a,dict(a,sx=27)])),
+                            (path[1],dict(after=[dict(a,sx=28)]*2))]:
+            with patch.dict(step,change), self.assertRaises(ValueError):
+                controller(self.p)
+        b = dict(a,sx=26,sy=25,ny=16,nx=-3.8,distalDepth=[49]*3)
+        c = dict(b,sx=20,sy=14,ny=11,distalDepth=[38]*3)
+        self.angles = [212.95]*3
+        self.assertEqual(self.run_path([a,b,c]),'hold_or_uncommissioned')
+        self.assertEqual(self.frames[-1]['reason'],'depth_clearance_exhausted')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP,UP])
+        self.assertFalse({UP,DOWN}.intersection(self.labels))
+        from learning.regrip_path import check_outputs
+        rows = [dict(phase='known_terminal',request=dict(action=a['action']['request']),result=a)
+                for a in self.rows]
+        steps = [dict(commandId=r['commandId'],label=UP) for r in self.rows]
+        def verify():
+            return check_outputs(steps,[{},*rows],self.p['profiles'],self.boot,self.cursor,first_ordinal=1)
+        self.assertEqual(verify(),([{}],5))
+        for obj,change in ((steps[0],dict(label=DOWN)),(rows[0]['result'],dict(automaticRetry=True)),
+                           (rows[1]['result']['action']['record'],dict(ordinal=3))):
+            with patch.dict(obj,change), self.assertRaises(ValueError):
+                verify()
+
+    def test_depth_elbow_brakes_on_fresh_feedback_before_large_displacement(self):
+        from learning.dual_view_policy import _VisualStep
+        a = self.resume_descent()
+        label = DOWN
+        before = dict(pair(label,99.92,1),reason='realign_with_elbow',features=a)
+        active = dict(pair(label,100.21,2),modelAction=label,reason='visual_continue',
+                      motionDecision='continue',activeCommandId='id',activeAcknowledgedAt=100.,
+                      features=a,lastUnsafeHold=0.)
+        request = dict(kind='pulse',commandId='id')
+        for current, expected in ((active,'planned_stop'),(before,'cancel'),
+                                  (dict(active,lastUnsafeHold=100.1),'cancel')):
+            self.clock.now = 99.95
+            control = VisualControl(lambda:current,.69,.69,clock=self.clock.monotonic)
+            step = _VisualStep(control,self.menu,lambda:None,None,on_off_pose=None,on_active=None,
+                               gripper_gate=None,side_stop=None,sync_dispatch=False,overlap_pose_with_capture=False,
+                               refresh_expired_dispatch=False,terminal_pick=False,close_id=None)
+            step.label, step.boundary, step.previous = label,99.,None
+            with patch.object(step,'_check_admission',return_value=(before,before)):
+                step.guard(None,request)
+            if expected == 'planned_stop':
+                self.clock.now = 100.46
+                self.assertEqual(step.during(request,100.),'continue')
+            self.clock.now = 100.471
+            self.assertEqual(step.during(request,100.),expected)
 
     def test_settled_descent_rejects_scene_changes_and_keeps_overshoot_limit(self):
         a = self.resume_descent()

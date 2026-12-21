@@ -29,10 +29,12 @@ def regrip_contract(plan):
     c = plan['tableGrip']
     released = 'completedRelease' in c
     depth = 'depthRoute' in c
+    budget = BUDGET-int(released)
     profiles = regrip_profiles(released=released)
     if depth:
         from learning.table_depth import depth_profile, check_route
         check_route(c, plan['controllerBootId'])
+        budget = 7 if 'sideRecovery' in c['depthRoute'] else 9
         profiles['shoulder/down'] = depth_profile()
     if released:
         event = c['completedRelease']
@@ -51,7 +53,7 @@ def regrip_contract(plan):
     if (c['action'] != REGRIP or c.get('tableSupported') is not True or 'jointTiming' in plan
             or plan.get('controllerProfile') != SEQUENCE_V2 or 'responsePolicy' not in plan
             or plan.get('profiles') != profiles or c.get('release') != grip_profile(OPEN)
-            or type(plan.get('maxActions')) is not int or plan['maxActions'] != (9 if depth else BUDGET-int(released))
+            or type(plan.get('maxActions')) is not int or plan['maxActions'] != budget
             or not finite(c.get('shoulderDeg')) or not 0 < c['shoulderDeg'] < 360
             or not str(c.get('closeId')).startswith(V2_CLOSE_IDS)
             or not re.fullmatch(r'seq-v2-[0-9a-f]{32}', c['closeId'])
@@ -79,7 +81,9 @@ class RegripCatalog(TableGripCatalog):
             from learning.table_depth import FLOOR, SHOULDER
             from learning.joint_timing import descent_timing
             self.servo_min = FLOOR
-            self.timings = {SHOULDER: descent_timing()}
+            # 근접 M3는 영상에 큰 변위가 보이기 전에 정지 검토한다.
+            # 첫 미세 변화의 판단 시점(570ms)과 정지 응답 지연(약 100ms)을 반영한다.
+            self.timings = {SHOULDER: descent_timing(), DOWN: dict(nearReviewMs=470)}
             if self.resuming:
                 # 근접 재진입은 영상에 움직임이 늦게 나타나도 검토 기한을 연장하지 않는다.
                 self.timings[SHOULDER].update(nearReviewMs=350, quietReviewMs=350)
@@ -96,15 +100,18 @@ class RegripCatalog(TableGripCatalog):
                 self.descent_limits = self.route.descent_limits
                 if self.resuming:
                     self.reference = self.depth['settledDescent']['after'][-1]
+                    if 'sideRecovery' in self.depth:
+                        self.reference = self.route.recovery_reference
 
     def check_parent(self, journal, boot, cursor):
         # check_entry가 검증한 정비 직전의 닫기·열기 취소와 정비 후 출력을 분리한다.
         c = self.contract
         event = c.get('interruptedRelease')
         count = 2 if event else 1
+        recovery = (self.depth or {}).get('sideRecovery', [])
         with journal.lock:
             rows = journal.records()
-            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)
+            if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)-len(recovery)
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
@@ -117,6 +124,9 @@ class RegripCatalog(TableGripCatalog):
             raise ValueError('unverified_regrip_boot')
         if self.depth:
             from learning.table_depth import restart
+            if recovery:
+                rows, cursor = check_outputs(recovery, rows, regrip_profiles(released=True),
+                                             boot, cursor, first_ordinal=1)
             boot, cursor = restart(self.depth, rows, records, boot, cursor)
             if self.resuming:
                 from learning.table_depth import resume_descent
