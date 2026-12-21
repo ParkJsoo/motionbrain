@@ -1,8 +1,9 @@
 """M3 미결 이력을 보존하고 검증된 한 부팅의 V2 접근에만 예외를 적용한다."""
 import json
+import time
 from itertools import groupby
 
-from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_IDS, V2_PREFIX
+from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_IDS, V2_PREFIX, finite
 from learning.action_journal import _resolutions, digest, resolution_valid, validate_row
 from learning.artifacts import _decode_json
 from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initial_outputs,
@@ -10,6 +11,7 @@ from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initia
 from learning.m3_maintenance_review import read_before
 
 SCHEMA = 'motionbrain.m3_sequence_maintenance.v1'
+POWERED_IDLE = 'motionbrain.v2_powered_idle.v1'
 
 
 def load_prior(directory, post_sha256):
@@ -277,14 +279,63 @@ def withdraw_setup(journal, boot, maintenance_sha256):
                    (boot, maintenance_sha256))
 
 
+def verify_setup(proof, boot):
+    """전원 상태를 추정하지 않는다. 정비 기록을 추가할 때와 실행 진입 때 동일하게 검사한다."""
+    powered = proof.get('schemaVersion') == POWERED_IDLE
+    _expect(proof, 'v2_maintenance_invalid', schemaVersion=POWERED_IDLE if powered else SCHEMA,
+            motorDisconnected=not powered, devicesConnected=True, originalOutcomeChanged=False,
+            trainingEligible=False, executionAuthorized=False)
+    after = proof['after']
+    _require(_boot(after) == boot, 'v2_maintenance_changed')
+    if not powered:
+        return
+    _expect(proof, 'powered_idle_not_attended', expectedBoot=boot, attended=True)
+    first = proof['initialIdle']
+    _require(_boot(first) == boot and first['capability'] == after['capability']
+             and digest(first['outputs']) == digest(after['outputs']), 'powered_idle_boot_changed')
+    seconds = proof['inspectionSeconds']
+    _require(finite(seconds) and first['readDurationSeconds'] + after['readDurationSeconds'] <= seconds <= 4,
+             'powered_idle_expired')
+    _uptime(first['initialStatus']['uptimeMs'], after['outputStatus']['uptimeMs'], seconds)
+    _require(first['outputStatus']['uptimeMs'] < after['initialStatus']['uptimeMs'], 'powered_idle_stale')
+    angles = [s['shoulderAngle']['angleDeg'] for group in (first, after)
+              for s in (group['initialStatus'], group['outputStatus'])]
+    _require(max(angles)-min(angles) <= .4, 'powered_idle_pose_changed')
+    leases = proof['owners']['leases']
+    _expect(leases, 'powered_idle_lease_boot', schemaVersion='motionbrain.manual_control_leases.v1', bootId=boot)
+    _require(isinstance(leases['motors'], list) and len(leases['motors']) == 5, 'powered_idle_leases_missing')
+    for motor, lease in enumerate(leases['motors'], 1):
+        _expect(lease, 'powered_idle_manual_control', motor=motor, active=False)
+    seq = proof['owners']['sequence']
+    _expect(seq, 'powered_idle_busy', messageType='sequence_status', state='IDLE',
+            faultLatched=False, sensorBlocked=False, baseAngleActive=False)
+    _expect(seq['sequence'], 'powered_idle_queue', state='IDLE', totalCount=0, remainingMs=0)
+
+
 def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected,
-                       locked_before=None, cancelled_before=None, m4_before=None):
-    """원장 잠금 안에서 이력과 새 GET 5건을 대조한다. 명령·해결 기록을 수정하지 않는다."""
-    _require(motor_disconnected is True and devices_connected is True, 'current_setup_required')
+                       locked_before=None, cancelled_before=None, m4_before=None,
+                       powered_idle_boot=None, attended=False):
+    """이미 부팅된 장치만 조회한다. 전원 연결 경로는 새 잠금이나 불명 출력을 정비하지 않는다."""
+    powered = powered_idle_boot is not None
+    _require(devices_connected is True and motor_disconnected is (not powered), 'current_setup_required')
+    if powered:
+        _require(_hex(powered_idle_boot, 32) and attended is True
+                 and locked_before is None and cancelled_before is None and m4_before is None,
+                 'powered_idle_setup_required')
     with journal.lock, journal.connection:
         rows, db = journal.records(), journal.connection
         resolutions = _resolutions(db)
         previous = db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+        if powered:
+            _require(previous and not db.execute(
+                'SELECT 1 FROM m3_sequence_maintenance WHERE boot_id=?', (powered_idle_boot,)).fetchone()
+                and not db.execute('SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?',
+                                   (powered_idle_boot,)).fetchone(), 'powered_idle_new_boot_required')
+            _require(rows and rows[-1]['phase'] == 'known_terminal'
+                     and rows[-1]['request'].get('sequenceProfile') == PROFILE
+                     and rows[-1]['result']['action']['record']['state'] == 'completed'
+                     and rows[-1]['result']['action']['record']['outputOff'] is True,
+                     'powered_idle_prior_stop_required')
         cancellations = {}
         _require(m4_before is None or previous and locked_before is None and cancelled_before is None,
                  'v2_m4_history_missing')
@@ -313,13 +364,23 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
         checkpoints = _manual_history(db)
         unknown = verify_prior(rows, resolutions, prior, locked_before=locked_before, checkpoints=checkpoints,
                                cancelled_history=cancellations, m4_before=m4_before)
+        if powered:
+            start = time.monotonic()
+            first = collect_after(reader)
+            _require(_boot(first) == powered_idle_boot, 'powered_idle_boot_changed')
+            owners = reader.idle_owners()
         after = collect_after(reader)
         boot = _boot(after)
         _require(all(validate_row(row)['bootId'] != boot for row in rows), 'maintenance_boot_already_seen')
-        proof = dict(schemaVersion=SCHEMA, motorDisconnected=True, devicesConnected=True,
+        proof = dict(schemaVersion=POWERED_IDLE if powered else SCHEMA,
+                     motorDisconnected=motor_disconnected, devicesConnected=True,
                      commandCount=len(rows), snapshotSha256=digest(rows), originalRowSha256=digest(unknown),
                      originalOutcomeChanged=False, trainingEligible=False, executionAuthorized=False,
                      prior=prior, after=after)
+        if powered:
+            proof.update(expectedBoot=powered_idle_boot, attended=attended, initialIdle=first,
+                         owners=owners, inspectionSeconds=time.monotonic()-start)
+            verify_setup(proof, boot)
         if locked_before is not None:
             proof['lockedBefore'] = locked_before
         if m4_before is not None:
@@ -782,11 +843,9 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
         _require(not db.execute('SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?', (boot,)).fetchone(),
                  'v2_setup_withdrawn')
     proof = _decode_json(record[2].encode())
-    _expect(proof, 'v2_maintenance_invalid', schemaVersion=SCHEMA, motorDisconnected=True,
-            devicesConnected=True, originalOutcomeChanged=False, trainingEligible=False,
-            executionAuthorized=False)
+    verify_setup(proof, boot)
     size = proof['commandCount']
-    _require(digest(proof) == record[1] and _boot(proof['after']) == boot
+    _require(digest(proof) == record[1]
              and type(size) is int and 5 <= size <= len(rows), 'v2_maintenance_changed')
     locked = proof.get('lockedBefore')
     m4 = proof.get('m4LockedBefore')

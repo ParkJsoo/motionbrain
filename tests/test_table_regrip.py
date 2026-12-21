@@ -626,14 +626,17 @@ class RegripTest(unittest.TestCase):
 
     def test_depth_restart_requires_intact_maintenance_and_empty_new_boot(self):
         from learning.table_depth import restart
+        from learning.m3_sequence_maintenance import SCHEMA
+        from tests.test_m3_sequence_maintenance import evidence, BOOT
         rows = [dict(commandId='old')]
         proof = dict(commandCount=1,snapshotSha256=digest(rows),executionAuthorized=False,
-                     motorDisconnected=True,devicesConnected=True)
+                     motorDisconnected=True,devicesConnected=True,schemaVersion=SCHEMA,
+                     originalOutcomeChanged=False,trainingEligible=False,after=evidence())
         route = dict(maintenanceSha256=digest(proof),releaseBoot='old',releaseCursor=35)
-        records = [('new',digest(proof),json.dumps(proof))]
-        self.assertEqual(restart(route,rows,records,'new',5),('old',35))
-        for args in (([],records,'new',5),(rows,records,'new',6),(rows,records,'other',5),
-                     (rows,[],'new',5),(rows,[('new',digest(proof),'{}')],'new',5)):
+        records = [(BOOT,digest(proof),json.dumps(proof))]
+        self.assertEqual(restart(route,rows,records,BOOT,5),('old',35))
+        for args in (([],records,BOOT,5),(rows,records,BOOT,6),(rows,records,'other',5),
+                     (rows,[],BOOT,5),(rows,[(BOOT,digest(proof),'{}')],BOOT,5)):
             with self.assertRaises(ValueError):
                 restart(route,*args)
 

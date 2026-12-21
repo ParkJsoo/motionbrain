@@ -1045,6 +1045,91 @@ class MaintenanceSequenceTests(unittest.TestCase):
             with self.subTest(condition=condition):
                 self.assertEqual(self.reserve(db, proposal(2))[1], 'unresolved_outcome_unknown')
 
+    def powered_reader(self, boot):
+        reader = Mock(spec=['capability','output_status','outputs','idle_owners'])
+        data = evidence(boot)
+        reader.capability.return_value = data['capability']
+        reader.outputs.return_value = data['outputs']
+        reader.output_status.side_effect = [_status(boot,5,t) for t in (600,700,800,900)]
+        reader.idle_owners.return_value = dict(
+            leases=dict(schemaVersion='motionbrain.manual_control_leases.v1',bootId=boot,
+                        motors=[dict(motor=m,active=False)for m in range(1,6)]),
+            sequence=dict(messageType='sequence_status',state='IDLE',faultLatched=False,
+                          sensorBlocked=False,baseAngleActive=False,
+                          sequence=dict(state='IDLE',totalCount=0,remainingMs=0)))
+        return reader
+
+    def powered(self, reader, **changes):
+        args = dict(motor_disconnected=False, devices_connected=True, attended=True, powered_idle_boot='8'*32)
+        args.update(changes)
+        with patch('learning.m3_sequence_maintenance.time.monotonic',
+                   side_effect=[10.,10.01,10.21,10.3,10.5,10.6]):
+            return append_maintenance(self.db, self.prior, reader, **args)
+
+    def test_powered_idle_requires_new_boot_even_after_withdrawal(self):
+        from learning.m3_sequence_maintenance import withdraw_setup, verify_setup
+        from learning.table_depth import restart
+        from learning.action_journal import digest
+        saved = self.maintain()
+        row,err = self.reserve(self.db, proposal())
+        self.assertIsNone(err)
+        self.db.save(row['commandId'],'known_terminal',stopped(row['request']['action']))
+        withdraw_setup(self.db, BOOT, saved['maintenanceSha256'])
+        before = self.db.records()
+        for change in (dict(powered_idle_boot=BOOT),dict(attended=False),dict(devices_connected=False),
+                       dict(motor_disconnected=True),dict(cancelled_before={})):
+            reader = self.powered_reader('8'*32)
+            with self.assertRaises(ValueError):
+                self.powered(reader,**change)
+            self.assertFalse(reader.mock_calls)
+        new = '8'*32
+        result = self.powered(self.powered_reader(new))
+        self.assertFalse(result['executionAuthorized'])
+        self.assertEqual(self.db.records(),before)
+        check_entry(self.db,new,5)
+        with self.assertRaises(ValueError):
+            check_entry(self.db,BOOT,5)
+        record = self.db.connection.execute('SELECT * FROM m3_sequence_maintenance WHERE boot_id=?',(new,)).fetchone()
+        proof = json.loads(record[2])
+        self.assertIs(proof['motorDisconnected'],False)
+        route = dict(maintenanceSha256=record[1],releaseBoot='old',releaseCursor=35)
+        self.assertEqual(restart(route,before,[record],new,5),('old',35))
+        for bad in (dict(attended=False),dict(motorDisconnected=True),dict(inspectionSeconds=5),
+                    dict(expectedBoot=BOOT),dict(after=proof['initialIdle'])):
+            with self.assertRaises(ValueError):
+                verify_setup(dict(proof,**bad),new)
+        tampered = deepcopy(proof)
+        tampered['owners']['leases']['motors'][1]['active'] = True
+        with self.assertRaises(ValueError):
+            restart(dict(route,maintenanceSha256=digest(tampered)),before,
+                    [(new,digest(tampered),json.dumps(tampered))],new,5)
+        self.assertIsNone(self.reserve(self.db,proposal(2,bootId=new))[1])
+
+    def test_powered_idle_rejects_busy_changed_and_stale_observations(self):
+        self.maintain()
+        row,err = self.reserve(self.db,proposal())
+        self.assertIsNone(err)
+        self.db.save(row['commandId'],'known_terminal',stopped(row['request']['action']))
+        for case in ('boot','lease','queue','angle','output','stale','lock','sensor','missing'):
+            with self.subTest(case=case):
+                new = '8'*32
+                reader = self.powered_reader(new)
+                owners = reader.idle_owners.return_value
+                states = list(reader.output_status.side_effect)
+                if case=='boot': reader.capability.return_value['bootId']=BOOT
+                if case=='lease': owners['leases']['motors'][4]['active']=True
+                if case=='queue': owners['sequence']['sequence']['totalCount']=1
+                if case=='angle': states[-1]['shoulderAngle']['angleDeg']+=.5
+                if case=='output': states[-1]['motors']['M4']['speed']=1
+                if case=='stale': states[-2]['uptimeMs']=700
+                if case=='lock': reader.capability.return_value['sequenceLocked']=True
+                if case=='sensor': states[-1]['sensor']['blocked']=True
+                if case=='missing': owners['leases']['motors'].pop()
+                reader.output_status.side_effect = states
+                with self.assertRaises(ValueError):
+                    self.powered(reader)
+                self.assertEqual(self.db.connection.execute('SELECT count(*) FROM m3_sequence_maintenance').fetchone(),(1,))
+
     def test_reboot_requires_fresh_maintenance_and_rechecks_the_intervening_sequence(self):
         self.maintain()
         row, error = self.reserve(self.db, proposal())

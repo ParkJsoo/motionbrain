@@ -83,8 +83,10 @@ def restart(route, rows, records, boot, cursor):
     proof = _decode_json(records[0][2].encode())
     if (digest(proof) != route['maintenanceSha256'] or proof['commandCount'] != len(rows)
             or proof['snapshotSha256'] != digest(rows) or proof['executionAuthorized'] is not False
-            or proof['motorDisconnected'] is not True or proof['devicesConnected'] is not True):
+            or proof['devicesConnected'] is not True):
         raise ValueError('depth_restart_history_changed')
+    from learning.m3_sequence_maintenance import verify_setup
+    verify_setup(proof, boot)
     # check_entry가 새 부팅을 확인했다. 그 바로 앞 부팅의 열기와 모든 보정을 별도로 대조한다.
     return route['releaseBoot'], route['releaseCursor']
 

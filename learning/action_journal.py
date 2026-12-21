@@ -210,6 +210,20 @@ class ResolutionReader:
             return _object(self._port.transport.get('controller','/collection_status')[0])
     def capability(self):
         with self._port._deadline():return self._port.reader.capability()
+    def idle_owners(self):
+        from learning.device_adapter import ReadOnlyHTTP, _object
+
+        class IdleReader(ReadOnlyHTTP):
+            PATHS = {"controller": {"/manual_leases", "/sequence"}}
+
+        origin = self._port.transport.bases['controller']
+        reader = IdleReader(controller_url=origin, camera_url=origin, perception_url=origin,
+                            timeout=self._port.transport.timeout)
+        with self._port._deadline():
+            leases = _object(reader.get('controller', '/manual_leases')[0])
+        with self._port._deadline():
+            sequence = _object(reader.get('controller', '/sequence')[0])
+        return dict(leases=leases, sequence=sequence)
 
 
 class BoundedActionJournal(M4CommandJournal):

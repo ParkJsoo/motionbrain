@@ -21,13 +21,18 @@ def main(argv=None):
     parser.add_argument('--prior', type=Path, required=True)
     parser.add_argument('--post-sha256', required=True)
     parser.add_argument('--controller-url')
-    parser.add_argument('--motor-disconnected', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--motor-disconnected', action='store_true')
+    mode.add_argument('--powered-idle-boot', help='현장 감독 중 이미 정상 기동한 새 V2 부팅 ID')
+    parser.add_argument('--attended', action='store_true')
     parser.add_argument('--devices-connected', action='store_true')
     parser.add_argument('--append', action='store_true')
     args = parser.parse_args(argv)
-    if args.append != bool(args.controller_url) or (args.append and not (
-            args.motor_disconnected and args.devices_connected)):
-        parser.error('정비 추가에는 --append --controller-url --motor-disconnected --devices-connected가 필요합니다.')
+    powered = args.powered_idle_boot is not None
+    if (args.append != bool(args.controller_url) or powered != args.attended or powered and not args.append
+            or args.append and not (args.devices_connected and (args.motor_disconnected or powered))):
+        parser.error('정비에는 --append --controller-url --devices-connected와 '
+                     '--motor-disconnected 또는 --powered-idle-boot ID --attended가 필요합니다.')
     path = private_existing(args.journal)
     for name in ('post-rise-idle.json', 'events.json'):
         private_existing(args.prior / name)
@@ -55,7 +60,8 @@ def main(argv=None):
         try:
             result = append_maintenance(journal, prior, ResolutionReader(args.controller_url),
                                         motor_disconnected=args.motor_disconnected,
-                                        devices_connected=args.devices_connected)
+                                        devices_connected=args.devices_connected,
+                                        powered_idle_boot=args.powered_idle_boot, attended=args.attended)
         finally:
             journal.close()
     print(json.dumps(result))
