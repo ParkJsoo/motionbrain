@@ -108,12 +108,18 @@ void ShoulderAngleController::update() {
       finalErrorDegrees_ = targetDegrees_ - currentDegrees_;
       if (fabsf(finalErrorDegrees_) <= SETTLED_SUCCESS_TOLERANCE_DEGREES) {
         stopInternal(ShoulderAngleStopReason::TARGET_REACHED, "settled within tolerance");
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+      } else {
+        // 한 명령에는 한 방향만 허용한다. 정착 뒤의 미달을 임의로 재구동하지 않는다.
+        stopInternal(ShoulderAngleStopReason::TARGET_MISSED, "sequence target missed");
+#else
       } else if (correctionAttempts_ >= MAX_CORRECTION_ATTEMPTS) {
         stopInternal(ShoulderAngleStopReason::TARGET_MISSED,
                      "settled outside tolerance after corrections");
       } else if (!beginCorrection(now)) {
         stopInternal(ShoulderAngleStopReason::START_FAILED,
                      "failed to start bounded correction");
+#endif
       }
     }
     return;
@@ -162,6 +168,18 @@ bool ShoulderAngleController::isReady() const {
 bool ShoulderAngleController::isActive() const {
   return active_;
 }
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool ShoulderAngleController::boundedAngle(float& angle) const {
+  if (!sensorAllowsMotion()) return false;
+  angle = sensor_->getI2cDegrees();
+  return angle >= SOFT_MIN_DEGREES && angle <= SOFT_MAX_DEGREES;
+}
+
+void ShoulderAngleController::settleAtCutoff() {
+  if (active_ && !settling_) beginSettling();
+}
+#endif
 
 bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent,
                                             char* message, size_t messageSize) {

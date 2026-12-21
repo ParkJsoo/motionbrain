@@ -461,7 +461,7 @@ bool TeleopAdapter::parseTeleopLine(const char* line, TeleopFrame& outFrame) con
 }
 
 void TeleopAdapter::handleFrame(const TeleopFrame& frame, uint32_t now) {
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   // Even one deadman frame between control ticks interrupts measurement.
   if (frame.deadman) BoundedActions::cancel(bounded::Reason::OperatorOverride);
 #endif
@@ -532,7 +532,7 @@ void TeleopAdapter::handleFreshFrame(uint32_t now) {
   }
 
   BoundedActions::cancel(bounded::Reason::OperatorOverride);
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   // Keep safety telemetry and cancellation, never drive via teleop.
   return;
 #endif

@@ -47,6 +47,10 @@ public:
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   uint32_t startCursor = 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  int direction = 0;
+  uint32_t driveLimitMs = 0;
+#endif
   bool fiveOff(uint32_t ordinal) const {
     const auto& log = motorControl.outputLog();
     if (log.count() < 5) return false;
@@ -94,8 +98,20 @@ public:
     const auto& log = motorControl.outputLog();
     startCursor = log.at(log.count()-1)->sequence;
     const auto early = bounded::sequenceCutoff(request);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    uint32_t cutoff = early;
+    direction = request.pwm > 0 ? 1 : -1;
+    if (request.kind == bounded::Kind::Shoulder) {
+      float angle;
+      if (!shoulderAngleController.boundedAngle(angle)) return false;
+      direction = request.targetDegrees > angle ? 1 : -1;
+      cutoff = direction > 0 ? request.durationMs : bounded::SHOULDER_DOWN_CUTOFF_MS;
+    }
+    driveLimitMs = cutoff;
+#else
     const auto calibration = bounded::shoulderCalibrationCutoff(request);
     const uint32_t cutoff = calibration ? calibration : (early ? early : request.durationMs);
+#endif
 #else
     const uint32_t cutoff = request.durationMs;
 #endif
@@ -131,7 +147,44 @@ public:
 #endif
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  bool windowOutputVerified(const bounded::Request& request, uint32_t startMs) const override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool windowOutputVerified(const bounded::Request& request, uint32_t startMs,
+                            bounded::Reason reason) const override {
+    const auto& log = motorControl.outputLog();
+    if (!fiveOff(owner->activeOrdinal())) return false;
+    const size_t count = log.at(log.count()-1)->sequence - startCursor;
+    if (count < 6 || count > log.count()) return false;
+    const bool pulse = request.kind == bounded::Kind::Pulse;
+    const bool planned = reason == bounded::Reason::PlannedStop;
+    const int limit = pulse ? direction * request.pwm : motorDefaultSpeed() * request.percent / 100;
+    uint32_t previous = 0;
+    int peak = 0;
+    bool off = false;
+    for (size_t i = 0; i < count; ++i) {
+      const auto& e = *log.at(log.count()-count+i);
+      const uint32_t offset = e.atMs - startMs;
+      if (e.actionOrdinal != owner->activeOrdinal() || e.sequence != startCursor+1+i ||
+          offset < previous || offset > request.durationMs) return false;
+      previous = offset;
+      if (i >= count-5) continue; // fiveOff checks the final five records.
+      if (e.motor != request.motor) return false;
+      if (e.pwm) {
+        const int actual = direction * e.pwm;
+        if (off || e.reason != bounded::OutputReason::DriverWrite || offset >= driveLimitMs ||
+            actual <= 0 || actual > limit) return false;
+        if (pulse && actual != (peak+10 < limit ? peak+10 : limit)) return false;
+        peak = actual;
+      } else {
+        if (e.reason != bounded::OutputReason::ForcedOff || (!off && offset > driveLimitMs)) return false;
+        if (pulse && (planned || off || offset != driveLimitMs)) return false;
+        off = true;
+      }
+    }
+    // 실제 출력의 하한은 없다. 램프 도중 정지와 전체 요청 PWM 도달을 구별한다.
+    return peak && (pulse ? (planned ? previous < driveLimitMs : off) : off);
+  }
+#else
+  bool windowOutputVerified(const bounded::Request& request, uint32_t startMs, bounded::Reason) const override {
     const auto& log = motorControl.outputLog();
     const auto cutoff = bounded::sequenceCutoff(request);
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
@@ -164,6 +217,7 @@ public:
     return true;
   }
 #endif
+#endif
   uint32_t afterStopTime(uint32_t) const override {
     const uint32_t at = millis();
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
@@ -192,7 +246,11 @@ void clearFinishedContext() {
 
 namespace BoundedActions {
 bool beforeLegacyCommand(CommandType type) {
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (type == CommandType::ARM && !active())
+    return enabled() && core && !core->sequenceLocked() &&
+           systemState.getState() == SystemState::IDLE && port.idle();
+#elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   if (type == CommandType::ARM && !active())
     return enabled() && core && !core->registry().count() &&
            systemState.getState() == SystemState::IDLE && port.idle();
@@ -204,7 +262,7 @@ bool beforeLegacyCommand(CommandType type) {
     case CommandType::LIGHT_OFF:
     case CommandType::LIGHT_TOGGLE:
     case CommandType::ROUTINE_DRY_RUN:
-#if !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT && !MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     case CommandType::SEQUENCE_ADD:
 #endif
       return true;
@@ -225,7 +283,7 @@ bool beforeLegacyCommand(CommandType type) {
       return true; // Unknown must never block the existing emergency stop path.
     default:
       cancel(bounded::Reason::OperatorOverride);
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
       return false;
 #else
       return !active();
@@ -244,6 +302,11 @@ void init() {
   port.owner = core;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   port.deadlineReady = motorControl.initBoundedDeadline();
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 이 빌드에서는 수동·teleop 출력과 기본 속도 변경을 차단한다.
+  // 75%에서 정수 PWM 153을 내는 최소 기준 속도.
+  port.deadlineReady = port.deadlineReady && motorControl.setDefaultSpeed(204);
+#endif
 #endif
 }
 bool enabled() {
@@ -268,6 +331,17 @@ bool cancelTarget(const bounded::Record& target) {
   cancel(bounded::Reason::Cancelled);
   return target.state == bounded::State::Cancelled && target.reason == bounded::Reason::Cancelled && target.outputOff;
 }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool stopTarget(const bounded::Record& target) {
+  if (!core || target.ordinal != core->activeOrdinal()) return false;
+  tick();
+  if (target.ordinal != core->activeOrdinal() || target.state != bounded::State::Running) return false;
+  core->plannedStop(millis());
+  clearFinishedContext();
+  return target.state == bounded::State::Completed && target.reason == bounded::Reason::PlannedStop &&
+         target.outputOff;
+}
+#endif
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_TIMER && !MOTIONBRAIN_M3_STOP_WINDOW && !MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 static bool pulseDue(uint32_t now) {
@@ -303,6 +377,16 @@ void tick() {
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   if (active() && !motorControl.serviceBoundedDeadline())
     core->cancel(millis(), bounded::Reason::StateChanged);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (active() && shoulderAngleController.isActive()) {
+    float angle;
+    const auto& running = *core->registry().at(core->activeOrdinal() - 1);
+    if (!shoulderAngleController.boundedAngle(angle))
+      core->cancel(millis(), bounded::Reason::StateChanged);
+    else if (port.direction < 0 && millis() - running.startedAtMs >= bounded::SHOULDER_DOWN_CUTOFF_MS)
+      shoulderAngleController.settleAtCutoff();
+  }
+#endif
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (active() && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
@@ -379,6 +463,8 @@ void appendStatusJson(String& json) {
   json += "m3_sample_measurement_v1";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += "m3_output_measurement_v1";
+#elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  json += "dual_view_sequence_v2";
 #elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   json += "dual_view_sequence_v1";
 #elif MOTIONBRAIN_M3_STOP_WINDOW
@@ -405,7 +491,14 @@ void appendStatusJson(String& json) {
   json += ",\"recordCount\":";
   json += core ? core->registry().count() : 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  json += ",\"stopReserveMs\":";
+  json += bounded::STOP_RESERVE_MS;
+  json += ",\"shoulderDownCutoffMs\":";
+  json += bounded::SHOULDER_DOWN_CUTOFF_MS;
+  json += ",\"sequenceLocked\":";
+  json += !core || core->sequenceLocked() ? "true" : "false";
+#elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += ",\"m3CutoffMs\":";
   json += bounded::M3_CUTOFF_MS;
 #else

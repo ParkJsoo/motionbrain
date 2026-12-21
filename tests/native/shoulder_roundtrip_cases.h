@@ -3,7 +3,11 @@
 static int roundTrip(int argc, char** argv) {
   assert(argc == 9);
   const bool empty = named(argv[2], "empty");
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  assert(named(argv[2], "table") || named(argv[2], "table-1500"));
+#else
   assert(empty || named(argv[2], "table"));
+#endif
   const int raw = std::atoi(argv[3]), friction = std::atoi(argv[4]);
   const double tau = std::atof(argv[5]) / 1000.;
   const unsigned phase = std::atoi(argv[6]);
@@ -30,19 +34,31 @@ static int roundTrip(int argc, char** argv) {
     }
     bounded::Request request;
     std::strcpy(request.bootId, BoundedActions::executor()->bootId());
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    std::snprintf(request.commandId, sizeof(request.commandId), "auto-m4-204-%032x", leg);
+#else
     std::snprintf(request.commandId, sizeof(request.commandId), "%s%d",
                   empty ? "cal-m4-test-" : "table-test-", leg);
+#endif
     request.kind = bounded::Kind::Shoulder;
     request.motor = 4;
     request.percent = sign < 0 ? 75 : 100;
     request.targetDegrees = targets[leg];
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    request.durationMs = leg || named(argv[2], "table-1500") ? 1500 : 1150;
+    const unsigned driveBudget = leg ? 650 : request.durationMs;
+#else
     request.durationMs = empty ? 2000 : (sign < 0 ? 650 : 1150);
+#endif
     writes.clear();
     const auto begin = nowMs;
     const auto submission = BoundedActions::submit(request);
     assert(submission.code == bounded::SubmitCode::Accepted && submission.record);
     const auto* record = submission.record;
     const auto cutoff = empty ? bounded::shoulderCalibrationCutoff(request) : request.durationMs;
+#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    const unsigned driveBudget = cutoff;
+#endif
     assert(!empty || cutoff == 1850);
     float first = 0;
     unsigned firstAt = 0;
@@ -66,7 +82,7 @@ static int roundTrip(int argc, char** argv) {
         motorControl.update();
       }
       const unsigned elapsed = nowMs - begin;
-      if (elapsed >= cutoff) assert(duty[3] == 0);
+      if (elapsed >= driveBudget) assert(duty[3] == 0);
       if (record->state == bounded::State::Running) {
         assert(elapsed < request.durationMs);
         continue;
@@ -84,7 +100,8 @@ static int roundTrip(int argc, char** argv) {
     bool driven = false, reversed = false;
     for (const auto& w : writes) {
       if (!w.pwm) continue;
-      assert(w.motor == 4 && std::abs(w.pwm) <= request.percent && w.at - begin < cutoff);
+      const int limit = motorControl.getDefaultSpeed() * request.percent / 100;
+      assert(w.motor == 4 && std::abs(w.pwm) <= limit && w.at - begin < driveBudget);
       driven |= sign * w.pwm > 0;
       reversed |= sign * w.pwm < 0;
     }

@@ -11,7 +11,8 @@ enum class Kind : uint8_t { Pulse, Shoulder };
 enum class State : uint8_t { Running, Completed, TimedOut, Cancelled, Failed, OutcomeUnknown };
 enum class Reason : uint8_t {
   None, DurationElapsed, DeadlineExceeded, TargetReached, ControllerFailed,
-  Cancelled, SafetyBlocked, StartFailed, OutputUnconfirmed, OperatorOverride, StateChanged, StopWindow, WristSetup
+  Cancelled, SafetyBlocked, StartFailed, OutputUnconfirmed, OperatorOverride, StateChanged, StopWindow, WristSetup,
+  PlannedStop
 };
 enum class SubmitCode : uint8_t {
   Accepted, Duplicate, Conflict, Invalid, BootMismatch, Busy, RegistryFull, SafetyBlocked

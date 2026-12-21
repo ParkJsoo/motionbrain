@@ -157,6 +157,9 @@ bool MotionBrainWebServer::init(SystemStateManager* systemState, MotorControl* m
   server_.on("/actions", HTTP_POST, [this]() { this->handleAction(); });
   server_.on("/actions", HTTP_GET, [this]() { this->handleActionStatus(); });
   server_.on("/actions/cancel", HTTP_POST, [this]() { this->handleActionCancel(); });
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  server_.on("/actions/stop", HTTP_POST, [this]() { this->handleActionCancel(true); });
+#endif
   server_.on("/action_outputs", HTTP_GET, [this]() { this->handleActionOutputs(); });
 #if MOTIONBRAIN_M4_MOTION_TRACE
   server_.on("/m4_motion_trace", HTTP_GET, [this]() {
@@ -2398,6 +2401,21 @@ void MotionBrainWebServer::handleAction() {
   bounded::Request request;
   const String boot = server_.arg("bootId");
   const String id = server_.arg("commandId");
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  const String target = server_.arg("targetDegrees");
+  if (server_.args() != 8 || boot.length() != 32 ||
+      (server_.arg("kind") == "pulse" && (server_.arg("percent") != "0" ||
+        (target != "0" && target != "0.0"))) ||
+      (server_.arg("kind") == "shoulder" && server_.arg("pwm") != "0")) {
+    sendErrorJson(400, "invalid_sequence_fields"); return;
+  }
+  for (int i = 0; i < server_.args(); ++i) {
+    const String value = server_.arg(i);
+    if (strlen(value.c_str()) != value.length()) {
+      sendErrorJson(400, "invalid_sequence_value"); return;
+    }
+  }
+#endif
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   // Pulse parsing normally ignores shoulder fields. In this profile bind all
   // eight fields; reject extra/duplicate fields and truncated string aliases.
@@ -2475,15 +2493,31 @@ void MotionBrainWebServer::handleActionStatus() {
   server_.send(200, "application/json", json);
 }
 
-void MotionBrainWebServer::handleActionCancel() {
+void MotionBrainWebServer::handleActionCancel(bool planned) {
   if (!requireCommandAuth()) return;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (planned) {
+    const String boot = server_.arg("bootId"), id = server_.arg("commandId");
+    if (server_.args() != 2 || boot.length() != 32 ||
+        strlen(boot.c_str()) != boot.length() || strlen(id.c_str()) != id.length()) {
+      sendErrorJson(400, "invalid_stop_identity"); return;
+    }
+  }
+#else
+  (void)planned;
+#endif
   const auto* executor = BoundedActions::executor();
   if (!executor) { sendErrorJson(503, "action_service_unavailable"); return; }
   const auto result = executor->find(server_.arg("bootId").c_str(), server_.arg("commandId").c_str());
   if (result.code != bounded::LookupCode::Found) { sendErrorJson(409, "action_not_in_this_boot"); return; }
   String json;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  const bool applied = planned ? BoundedActions::stopTarget(*result.record) :
+                                 BoundedActions::cancelTarget(*result.record);
+#else
   const bool applied = BoundedActions::cancelTarget(*result.record);
+#endif
   BoundedActions::appendRecordJson(json, *result.record, &applied);
 #else
   if (executor->activeOrdinal() == result.record->ordinal) BoundedActions::cancel(bounded::Reason::Cancelled);

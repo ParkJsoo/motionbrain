@@ -50,6 +50,9 @@ bool active();
 void cancel(bounded::Reason reason);
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
 bool cancelTarget(const bounded::Record& target);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool stopTarget(const bounded::Record& target);
+#endif
 #endif
 const bounded::Executor* executor();
 const char* outputBootId();

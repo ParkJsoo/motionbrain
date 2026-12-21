@@ -176,7 +176,7 @@ private:
   void handleFiniteProfileStatus();
   void handleAction();
   void handleActionStatus();
-  void handleActionCancel();
+  void handleActionCancel(bool planned = false);
   void handleActionOutputs();
   void handleM4Diagnostics();
 

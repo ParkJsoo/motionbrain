@@ -93,6 +93,10 @@ public:
 
   bool isReady() const;
   bool isActive() const;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool boundedAngle(float& angle) const;
+  void settleAtCutoff();
+#endif
   bool startAbsolute(float targetDegrees, uint8_t percent,
                      char* message, size_t messageSize);
   bool cancel(ShoulderAngleStopReason reason, const char* detail = nullptr);

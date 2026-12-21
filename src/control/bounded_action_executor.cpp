@@ -35,7 +35,6 @@ bool Executor::validRequest(const Request& r) {
 #else
   if (!strncmp(r.commandId, "measure-m3-", 11) || !strncmp(r.commandId, "return-m3-", 10) ||
       !strncmp(r.commandId, "sample-m3-", 10)) return false;
-  const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
   if (!strncmp(r.commandId, "auto-m4-", 8)) {
     // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.
     if (r.kind != Kind::Shoulder || r.motor != 4 || r.percent < 75 || r.percent > 100 ||
@@ -43,6 +42,17 @@ bool Executor::validRequest(const Request& r) {
         strspn(r.commandId + 8, "0123456789") != 3 || r.commandId[11] != '-' ||
         strspn(r.commandId + 12, "0123456789abcdef") != 32) return false;
   }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (r.kind == Kind::Shoulder)
+    return !strncmp(r.commandId, "auto-m4-", 8) && !r.pwm;
+  return r.kind == Kind::Pulse && (r.motor == 2 || r.motor == 3 || r.motor == 5 ||
+         (r.motor == 1 && r.pwm > 0)) && !r.percent && !r.targetDegrees &&
+         (r.pwm >= 153 || r.pwm <= -153) && r.pwm >= -255 && r.pwm <= 255 &&
+         r.durationMs >= 1000 && r.durationMs <= 1500 && strlen(r.commandId) == 39 &&
+         !strncmp(r.commandId, "seq-v2-", 7) && strspn(r.commandId+7, "0123456789abcdef") == 32;
+#else
+  if (!strncmp(r.commandId, "seq-v2-", 7)) return false;
+  const bool sequenceId = strncmp(r.commandId, "seq-m3-", 7) == 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (!strncmp(r.commandId, "cal-m4-", 7) && !shoulderCalibrationCutoff(r)) return false;
   if (!strncmp(r.commandId, "m3-window-", 10) || !strncmp(r.commandId, "m3-approach-", 12)) return false;
@@ -68,6 +78,7 @@ bool Executor::validRequest(const Request& r) {
     return r.motor == 4 && r.pwm == 0 && r.percent >= 1 && r.percent <= 100;
   return false;
 #endif
+#endif
 }
 
 bool Executor::samePayload(const Request& a, const Request& b) {
@@ -86,7 +97,9 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   // A duplicate stays read-only. No second submission in this boot.
   if (registry_.count()) return {SubmitCode::SafetyBlocked, nullptr};
 #endif
-#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (sequenceLocked()) return {SubmitCode::SafetyBlocked, nullptr};
+#elif MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   // A late stop invalidates timing for this boot. Existing IDs remain readable.
   if (stopOverrun())
     return {SubmitCode::SafetyBlocked, nullptr};
@@ -113,8 +126,11 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
   Record& record = *active_;
   port_.stop(record.request, reason);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  const bool verified = state != State::Completed || !sequenceCutoff(record.request) ||
-                        port_.windowOutputVerified(record.request, record.startedAtMs);
+  const bool verified = state != State::Completed ||
+#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+                        !sequenceCutoff(record.request) ||
+#endif
+                        port_.windowOutputVerified(record.request, record.startedAtMs, reason);
   record.outputOff = port_.outputIsOff(record.request);
 #endif
   record.endedAtMs = port_.afterStopTime(now);
@@ -156,7 +172,11 @@ void Executor::tick(uint32_t now) {
   // charges the entire synchronous stop against the original 550 ms limit.
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   const auto cutoff = sequenceCutoff(active_->request);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  const auto reason = Reason::DurationElapsed;
+#else
   const auto reason = wristSetup(active_->request) ? Reason::WristSetup : Reason::StopWindow;
+#endif
 #else
   const auto cutoff = M3_CUTOFF_MS;
   const auto reason = Reason::StopWindow;
@@ -190,6 +210,14 @@ void Executor::tick(uint32_t now) {
 #endif
   }
 }
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+void Executor::plannedStop(uint32_t now) {
+  tick(now);
+  if (active_ && active_->state == State::Running)
+    finish(now, State::Completed, Reason::PlannedStop);
+}
+#endif
 
 void Executor::cancel(uint32_t now, Reason reason) {
   if (!active_) return;
@@ -228,6 +256,7 @@ const char* toString(State value) {
 const char* toString(Reason value) {
   switch (value) {
     case Reason::None: return "none";
+    case Reason::PlannedStop: return "planned_stop";
     case Reason::WristSetup: return "wrist_setup_window";
     case Reason::StopWindow: return "m3_stop_window";
     case Reason::DurationElapsed: return "duration_elapsed";

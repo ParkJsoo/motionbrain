@@ -5,6 +5,15 @@
 
 namespace bounded {
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE || MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_ENABLE_M4_GOAL_GUARD || MOTIONBRAIN_M4_MOTION_TRACE
+#error "Dual-view sequence v2 requires exclusive control"
+#endif
+// M3 단발에서 쓰던 100ms를 5축 OFF 기록과 종료 처리에 남긴다.
+constexpr uint32_t STOP_RESERVE_MS = 100;
+constexpr uint32_t SHOULDER_DOWN_CUTOFF_MS = 650;
+#endif
+
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT && !MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
 #error "M3 return requires the single-use M3 output guards"
 #endif
@@ -55,7 +64,11 @@ inline uint32_t shoulderCalibrationCutoff(const Request& r) {
          !strncmp(r.commandId, "cal-m4-", 7) ? 1850 : 0;
 }
 inline uint32_t sequenceCutoff(const Request& r) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  return r.kind == Kind::Pulse ? r.durationMs - STOP_RESERVE_MS : 0;
+#else
   return wristSetup(r) ? WRIST_CUTOFF_MS : sequenceApproach(r) ? M3_CUTOFF_MS : 0;
+#endif
 }
 #endif
 
@@ -72,7 +85,7 @@ public:
   virtual void stop(const Request& request, Reason reason) = 0;
   virtual bool outputIsOff(const Request& request) const = 0;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  virtual bool windowOutputVerified(const Request& request, uint32_t startMs) const = 0;
+  virtual bool windowOutputVerified(const Request& request, uint32_t startMs, Reason reason) const = 0;
 #endif
   virtual ShoulderResult shoulderResult() const = 0;
   // Production adapters return millis() here to include synchronous stop latency.
@@ -86,6 +99,15 @@ public:
   SubmitResult submit(const Request& request, uint32_t now);
   void tick(uint32_t now);
   void cancel(uint32_t now, Reason reason = Reason::Cancelled);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  void plannedStop(uint32_t now);
+  bool sequenceLocked() const {
+    if (!registry_.count()) return false;
+    const Record& last = *registry_.at(registry_.count()-1);
+    return last.state != State::Running &&
+      (last.state != State::Completed || !last.outputOff || last.overrunMs);
+  }
+#endif
   LookupResult find(const char* bootId, const char* commandId) const;
   bool active() const { return active_ != nullptr; }
   uint32_t activeOrdinal() const { return active_ ? active_->ordinal : 0; }

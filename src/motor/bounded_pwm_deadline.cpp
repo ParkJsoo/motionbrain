@@ -137,7 +137,10 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
   expireLocked();
 #endif
   publishBoundedCutoff();
-#if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  const bool allowed = !speed || (actionOrdinal_ && guard.motor == motor && !guard.expired &&
+                                  (motor != MOTOR_1 || speed > 0));
+#elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&
     guard.duration == bounded::M3_CUTOFF_MS && !guard.expired && actionOrdinal_ == 1 &&
     bounded::M3_MEASUREMENT_DIRECTION * speed > 0 &&

@@ -129,8 +129,14 @@ static void captureBoundaries() {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
 #include "shoulder_roundtrip_cases.h"
 #endif
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "dual_view_v2_cases.h"
+#endif
 
 int main(int argc, char** argv) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (argc == 2 && !std::strncmp(argv[1], "v2-", 3)) return sequenceV2(argv[1]+3);
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (argc > 1 && named(argv[1], "round-trip")) return roundTrip(argc, argv);
 #endif

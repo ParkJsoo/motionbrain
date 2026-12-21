@@ -46,14 +46,81 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             "src/control/command_bus.cpp")]
         cls.sequence = Path(cls.temp.name) / "sequence"
         cls.trace = Path(cls.temp.name) / "trace"
-        for binary in (cls.binary, cls.sequence, cls.trace):
+        cls.v2 = Path(cls.temp.name) / "sequence-v2"
+        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2):
             variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
+            if binary == cls.v2:
+                variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1"]
             if binary == cls.trace:
                 variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
             result = subprocess.run([*command, *variant, "-o", str(binary)],
                                     capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
+
+    def v2_case(self, mode):
+        out = subprocess.run([str(self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return [json.loads(line) for line in out.stdout.splitlines()]
+
+    def test_sequence_v2_planned_stop_and_32_ids(self):
+        (first, planned, _), (last, complete, log) = self.v2_case('chain')
+        self.assertEqual(first['profile'], 'dual_view_sequence_v2')
+        self.assertEqual((first['stopReserveMs'], first['shoulderDownCutoffMs']), (100, 650))
+        self.assertEqual((planned['state'], planned['reason'], planned['elapsedMs'], planned['cancelApplied']),
+                         ('completed', 'planned_stop', 250, True))
+        self.assertEqual((last['recordCount'], last['recordCapacity'], last['sequenceLocked']), (32, 32, False))
+        self.assertEqual((complete['state'], complete['reason'], complete['elapsedMs']),
+                         ('completed', 'duration_elapsed', 900))
+        self.assertGreater(log['dropped'], 0)
+        self.assertEqual([e['motor'] for e in log['entries'][-5:]], [1, 2, 3, 4, 5])
+        (_, race, _), = self.v2_case('race')
+        self.assertFalse(race['cancelApplied'])
+        self.assertEqual(race['reason'], 'duration_elapsed')
+
+    def test_sequence_v2_faults_block_new_ids(self):
+        for mode, state, reason in (
+                ('stall', 'cancelled', 'state_changed'), ('pending', 'cancelled', 'operator_override'),
+                ('cancel', 'cancelled', 'cancelled'), ('no-drive', 'outcome_unknown', 'output_unconfirmed'),
+                ('m4-miss', 'failed', 'controller_failed'), ('m4-fault', 'cancelled', 'state_changed'),
+                ('m4-timeout', 'timed_out', 'deadline_exceeded')):
+            with self.subTest(mode=mode):
+                (status, record, _), = self.v2_case(mode)
+                self.assertTrue(status['sequenceLocked'])
+                self.assertEqual((record['state'], record['reason']), (state, reason))
+
+    def test_sequence_v2_m4_drive_then_settle_and_return(self):
+        (_, down, log), (_, up, _) = self.v2_case('m4-return')
+        for record in (down, up):
+            self.assertTrue(record['targetReached'])
+            self.assertEqual((record['state'], record['reason']), ('completed', 'target_reached'))
+        first_off = next(e for e in log['entries'] if e['actionOrdinal'] and not e['pwm'])
+        self.assertEqual((first_off['atMs']-down['startedAtMs']) % 2**32, 650)
+        self.assertGreaterEqual(down['elapsedMs'], 650 + 600)
+        (_, stop, _), = self.v2_case('m4-stop')
+        self.assertEqual((stop['reason'], stop['targetReached']), ('planned_stop', False))
+
+    def test_sequence_v2_quantized_round_trips(self):
+        from learning.m4_round_trip import OBSERVED_RAW, table_targets
+
+        # V1과 동일한 48조건. 센서 위상·속도를 연속으로 유지한 가상 응답이다.
+        for mode in ('table', 'table-1500'):
+            totals = []
+            for delta in (1, 2, 3, 4):
+                first = both = 0
+                for case in itertools.product(OBSERVED_RAW, (25, 45, 60), (20, 40, 80, 150), (0, 10)):
+                    table = table_targets(case[0])[1]
+                    args = [mode, *case, table + delta, table]
+                    out = subprocess.run([str(self.v2), 'round-trip', *map(str, args)],
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(out.returncode, 0, (args, out.stderr))
+                    rows = [line.split() for line in out.stdout.splitlines()]
+                    self.assertEqual(len(rows), 2 if rows[0][-1] == '1' else 1, args)
+                    first += len(rows) == 2
+                    both += len(rows) == 2 and rows[1][-1] == '1'
+                totals.append((first, both))
+            self.assertEqual(totals, [(24, 0), (20, 0), (16, 4),
+                                      (10, 0) if mode == 'table' else (14, 1)])
 
     def test_speed_binding_at_admission_without_replaying_existing_ids(self):
         for binary in (self.binary, self.sequence, self.trace):

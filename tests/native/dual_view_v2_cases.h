@@ -1,0 +1,120 @@
+// 실제 실행기·모터·M4 제어기. 센서 각도와 시각만 가상 입력이다.
+static int sequenceV2(const char* mode) {
+  using namespace bounded;
+  const auto is = [mode](const char* name) { return named(mode, name); };
+  nowMs = UINT32_MAX - 300;
+  assert(motorControl.init());
+  systemState.state = SystemState::IDLE;
+  shoulderAngleSensor.angle = 220.f;
+  shoulderAngleSensor.sampleAt = nowMs;
+  shoulderAngleController.init(&systemState, &robotArm, &motorControl, &safetyMonitor, &shoulderAngleSensor);
+  BoundedActions::init();
+  assert(BoundedActions::beforeLegacyCommand(CommandType::ARM));
+  systemState.state = SystemState::ARMED;
+  assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_RUN));
+  assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_SET_DEFAULT_SPEED));
+  assert(motorControl.getDefaultSpeed() == 204);
+  const auto* executor = BoundedActions::executor();
+  Request r;
+  std::strcpy(r.bootId, executor->bootId());
+  std::strcpy(r.commandId, "seq-v2-00000000000000000000000000000001");
+  r.motor = 3;
+  r.pwm = -178;
+  r.durationMs = 1200;
+  for (int i = 0; i < 8; ++i) {
+    auto bad = r;
+    if (i == 0) bad.motor = 1; // 닫기
+    if (i == 1) bad.motor = 4;
+    if (i == 2) bad.pwm = 152;
+    if (i == 3) bad.pwm = -256;
+    if (i == 4) bad.durationMs = 999;
+    if (i == 5) bad.durationMs = 1501;
+    if (i == 6) bad.commandId[38] = 'g';
+    if (i == 7) std::strcpy(bad.commandId, "seq-m3-00000000000000000000000000000001");
+    assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
+  }
+  assert(writes.size() == 5);
+  const bool m4 = !std::strncmp(mode, "m4-", 3);
+  const Record* first = nullptr;
+  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 : 1;
+  for (unsigned i = 0; i < rounds; ++i) {
+    if (m4) {
+      r.kind = Kind::Shoulder;
+      r.motor = 4;
+      r.targetDegrees = i ? 220.f : 216.f;
+      r.percent = 75;
+      r.pwm = 0;
+      r.durationMs = is("m4-timeout") ? 1000 : 1500;
+      std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
+    } else {
+      std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-%032x", i);
+      const uint8_t motors[] = {3,3,2,2,5,5,1};
+      r.motor = motors[i%7];
+      r.pwm = i%7 == 6 ? 153 : i%2 ? 255 : -178;
+      r.durationMs = i%2 ? 1000 : 1500;
+    }
+    const auto begin = nowMs;
+    const auto a = BoundedActions::submit(r);
+    assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
+    if (!first) first = a.record;
+    else assert(!BoundedActions::stopTarget(*first) && !BoundedActions::cancelTarget(*first));
+    assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
+    auto other = r;
+    other.durationMs = 1100;
+    assert(BoundedActions::submit(other).code == SubmitCode::Conflict);
+    std::strcpy(other.commandId, "seq-v2-ffffffffffffffffffffffffffffffff");
+    other.motor = 3; other.pwm = 178; other.kind = Kind::Pulse; other.targetDegrees = 0; other.percent = 0;
+    assert(BoundedActions::submit(other).code == SubmitCode::Busy);
+    const bool planned = (is("chain") && i%2 == 0) || is("m4-stop");
+    bool applied = false;
+    for (unsigned ms = 1; ms <= r.durationMs + 1 && a.record->state == State::Running; ++ms) {
+      nowMs = begin + ms;
+      timer.callback(nullptr);
+      if (m4) {
+        shoulderAngleSensor.sampleAt = nowMs;
+        if (ms == 600 && !i) {
+          assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
+          assert(BoundedActions::submit(other).code == SubmitCode::Busy);
+        }
+        if (ms == 500 && i) shoulderAngleSensor.angle = 220.f;
+        if (ms == 700 && !i && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
+        if (!i && ms >= 650) assert(!duty[3]);
+      }
+      if (is("stall") && ms < 151) continue;
+      if (ms == 250) {
+        if (is("cancel")) assert(BoundedActions::cancelTarget(*a.record));
+        if (is("m4-fault")) shoulderAngleSensor.ready = false;
+        if (is("pending")) {
+          Command stop;
+          assert(commandBus.enqueue(stop));
+        }
+        if (planned || is("pending") || is("m4-fault")) applied = BoundedActions::stopTarget(*a.record);
+      }
+      if (is("race") && ms == r.durationMs-100) applied = BoundedActions::stopTarget(*a.record);
+      BoundedActions::tick();
+      shoulderAngleController.update();
+      if (!is("no-drive")) motorControl.update();
+    }
+    assert(a.record->outputOff && a.record->state != State::Running);
+    for (auto output : duty) assert(output == 0);
+    assert(!BoundedActions::stopTarget(*a.record) && !BoundedActions::cancelTarget(*a.record));
+    assert(executor->find(first->request.bootId, first->request.commandId).record == first);
+    assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
+    assert(applied == planned);
+    if (executor->sequenceLocked()) {
+      assert(BoundedActions::submit(other).code == SubmitCode::SafetyBlocked);
+      systemState.state = SystemState::IDLE;
+      assert(!BoundedActions::beforeLegacyCommand(CommandType::ARM));
+      assert(BoundedActions::beforeLegacyCommand(CommandType::STOP));
+    }
+    if (rounds == 32 && i == 31) assert(BoundedActions::submit(other).code == SubmitCode::RegistryFull);
+    if (!i || i == rounds-1) {
+      String status, result, log;
+      BoundedActions::appendStatusJson(status);
+      BoundedActions::appendRecordJson(result, *a.record, &applied);
+      BoundedActions::appendOutputJson(log);
+      std::printf("[%s,%s,%s]\n", status.c_str(), result.c_str(), log.c_str());
+    }
+  }
+  return 0;
+}
