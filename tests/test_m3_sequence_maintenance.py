@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from learning.action_execution import SCHEMA, BoundedActionExecutor, _action_evidence
 from learning.action_journal import BoundedActionJournal, digest, observe_resolution, resolution_valid
 from learning.m3_sequence_maintenance import (PROFILE, _progress, append_maintenance, append_manual_checkpoint,
-                                               check_entry, load_prior, verify_cancelled_before, verify_prior)
+                                               check_entry, load_prior, verify_cancelled_before, verify_m4_before,
+                                               verify_prior)
 from tests.test_m3_maintenance import OLD, after, _status
 from tests.test_m3_recovery_trial import recovered
 
@@ -81,7 +82,7 @@ class MaintenanceSequenceTests(unittest.TestCase):
         return db.reserve(cid)
 
     def maintain(self, data=None, *, db=None, disconnected=True, connected=True, locked_before=None,
-                 cancelled_before=None):
+                 cancelled_before=None, m4_before=None):
         data = data or evidence()
         self.reader.capability.side_effect = [data['initialCapability'], data['capability']]
         self.reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
@@ -90,7 +91,8 @@ class MaintenanceSequenceTests(unittest.TestCase):
             clock.monotonic.side_effect = [30., 30.3]
             return append_maintenance(db or self.db, self.prior, self.reader,
                                       motor_disconnected=disconnected, devices_connected=connected,
-                                      locked_before=locked_before, cancelled_before=cancelled_before)
+                                      locked_before=locked_before, cancelled_before=cancelled_before,
+                                      m4_before=m4_before)
 
     def cancelled_pulse(self):
         self.maintain()
@@ -321,6 +323,143 @@ class MaintenanceSequenceTests(unittest.TestCase):
         before['hostAction']['lookupFailure']['elapsedUs'] += 1
         with self.assertRaisesRegex(ValueError, 'v2_lookup_history_changed'):
             verify_cancelled_before(self.db.connection, rows, {}, before)
+
+    def locked_m4(self, *, pwm=178, duration=1200, target=218.5):
+        boot = '7'*32
+        self.maintain(evidence(boot), cancelled_before=self.lookup_cancelled())
+        wrist, error = self.reserve(self.db, proposal(4, bootId=boot, motor=2, pwm=pwm, durationMs=duration))
+        self.assertIsNone(error)
+        completed = stopped(wrist['request']['action'])
+        log = completed['action']['outputLog']
+        log['bootId'] = boot
+        log['entries'][0].update(motor=2, pwm=10 if pwm > 0 else -10)
+        self.db.save(wrist['commandId'], 'known_terminal', completed)
+        cid, clock = 'auto-m4-204-'+'e'*32, 'f'*32
+        row, error = self.reserve(self.db, proposal(commandId=cid, bootId=boot, kind='shoulder',
+                                                    durationMs=1500, percent=75, motor=4, pwm=0, targetDegrees=target))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (11, 2))
+        request = row['request']['action']
+        full = dict(_status(boot, 11, 1200), state='ARMED')
+        full['shoulderAngle'].update(motorDefaultSpeed=204, angleDeg=219.28)
+        compact = dict(_status(boot, 11, 1300), state='ARMED')
+        compact['shoulderAngle'].update(angleDeg=219.28)
+        get = dict(device='controller', method='GET', hostClockId=clock, status=200, query={})
+        pre = dict(schemaVersion='motionbrain.m4_preflight.v1', request=request, maximumAgeMs=20,
+                   verified=True, fullStatusReceipt=dict(get, path='/status', json=full,
+                                                        requestStartedMonotonic=31.2, receivedMonotonic=31.3),
+                   collectionStatusReceipt=dict(get, path='/collection_status', json=compact,
+                                                requestStartedMonotonic=31.31, receivedMonotonic=31.4))
+        pending = BoundedActionExecutor._result(
+            cid, 'outcome_unknown', 'planned_stop_reserved', True, plannedStopAttempted=True,
+            plannedStopConfirmed=False, m4PreflightEvidence=pre, outputBaseline=dict(verifiedOffSequence=11, dropped=0))
+        self.db.save(cid, 'outcome_unknown', pending)
+        stop = dict(clockId=clock, method='stop_round_trip', evidenceRef='host-journal:causal-http',
+                    earliest=32.5, latest=32.6)
+        self.db.save(cid, 'outcome_unknown', dict(pending, reason='ValueError', stopHostBounds=stop,
+                                                 lookupOutstandingAtStop=False))
+        before = evidence(boot)
+        record = dict(request, ordinal=2, state='outcome_unknown', reason='output_unconfirmed',
+                      startedAtMs=2000, endedAtMs=2502, elapsedMs=502, outputOff=True, overrunMs=0,
+                      targetReached=False, taskSuccess=None, visuallySettled=None)
+        record['requestedPwm'] = record.pop('pwm')
+        before.update(terminalRecord=record, initialStatus=_status(boot, 18, 2700), outputStatus=_status(boot, 18, 2800))
+        for key in ('initialCapability', 'capability'):
+            before[key].update(recordCount=2, active=True, sequenceLocked=True)
+        entries = before['outputs']['entries']
+        entries.extend(log['entries'])
+        for motor, at in zip([4, 4, 1, 2, 3, 4, 5], [2032, 2490]+[2501]*5):
+            entries.append(dict(sequence=len(entries)+1, motor=motor, pwm=0, actionOrdinal=2,
+                                reason='forced_off', atMs=at))
+        return dict(deepcopy(before), afterDisarm=before,
+                    initialStatus=_status(boot, 18, 3000), outputStatus=_status(boot, 18, 3100))
+
+    def test_locked_m4_only_new_boot_preserves_previous_locks_and_wrist(self):
+        before = self.locked_m4()
+        rows = self.db.records()
+        verify_m4_before(self.db.connection, rows, {}, before)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, '7'*32, 18)
+        for args in (dict(), dict(m4_before=before, disconnected=False),
+                     dict(m4_before=before, data=evidence('7'*32))):
+            with self.assertRaises(ValueError):
+                self.maintain(**args)
+        self.assertFalse(self.maintain(evidence('6'*32), m4_before=before)['executionAuthorized'])
+        check_entry(self.db, '6'*32, 5)
+        self.maintain(evidence('5'*32))
+        check_entry(self.db, '5'*32, 5)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        row, error = self.reserve(self.db, proposal(5, bootId='5'*32))
+        self.assertIsNone(error)
+        self.assertEqual((row['sequenceCursor'], row['sequenceOrdinal']), (5, 1))
+        self.assertEqual(rows, self.db.records()[:-1])
+
+    def test_locked_m4_requires_unchanged_prior_outputs_and_no_nonzero_write(self):
+        before = self.locked_m4()
+        self.reader.reset_mock()
+        for change in (lambda b: b['outputs']['entries'][5].update(atMs=1041),
+                       lambda b: b['outputs']['entries'][11].update(reason='driver_write', pwm=-10),
+                       lambda b: b['outputs']['entries'][-1].update(motor=4),
+                       lambda b: b['outputs'].update(dropped=1),
+                       lambda b: b['terminalRecord'].update(elapsedMs=501),
+                       lambda b: b['terminalRecord'].update(ordinal=1),
+                       lambda b: b['terminalRecord'].update(targetReached=True),
+                       lambda b: b['terminalRecord'].update(state='completed'),
+                       lambda b: b['terminalRecord'].update(outputOff=False),
+                       lambda b: b['capability'].update(sequenceLocked=False),
+                       lambda b: b['initialStatus'].update(state='ARMED')):
+            invalid = deepcopy(before)
+            change(invalid)
+            change(invalid['afterDisarm'])
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.maintain(evidence('6'*32), m4_before=invalid)
+        for change in (lambda b: b['afterDisarm']['terminalRecord'].update(endedAtMs=2501),
+                       lambda b: b['afterDisarm']['outputs']['entries'][-1].update(atMs=2502),
+                       lambda b: b['afterDisarm']['initialStatus'].update(state='ARMED'),
+                       lambda b: b['initialStatus'].update(uptimeMs=2800)):
+            invalid = deepcopy(before)
+            change(invalid)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.maintain(evidence('6'*32), m4_before=invalid)
+        self.reader.capability.assert_not_called()
+        rows = self.db.records()
+        for key in ('fullStatusReceipt', 'collectionStatusReceipt'):
+            for angle in (218.99, 219.51):
+                invalid = deepcopy(rows)
+                invalid[-1]['result']['m4PreflightEvidence'][key]['json']['shoulderAngle']['angleDeg'] = angle
+                with self.subTest(receipt=key, angle=angle), self.assertRaisesRegex(ValueError, 'v2_m4_angle_changed'):
+                    verify_m4_before(self.db.connection, invalid, {}, before)
+        for change in (lambda r: r[-2]['result'].update(plannedStopConfirmed=False),
+                       lambda r: r[-1]['result'].update(plannedStopConfirmed=True),
+                       lambda r: r[-1]['result']['outputBaseline'].update(verifiedOffSequence=10),
+                       lambda r: r[-1]['result']['stopHostBounds'].update(latest=31.),
+                       lambda r: r[-1]['result']['m4PreflightEvidence'].update(verified=False)):
+            invalid = deepcopy(rows)
+            change(invalid)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_m4_before(self.db.connection, invalid, {}, before)
+        with self.assertRaises(ValueError):
+            verify_m4_before(self.db.connection, rows, {rows[-1]['commandId']: {}}, before)
+
+    def test_locked_m4_rejects_different_wrist_pulse_or_shoulder_target(self):
+        for args in (dict(pwm=-178), dict(duration=1050), dict(target=218.75)):
+            self.db = self.journal()
+            before = self.locked_m4(**args)
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, 'v2_m4_(previous_required|request_changed)'):
+                verify_m4_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_locked_m4_revalidates_stop_history_after_later_boot(self):
+        self.maintain(evidence('6'*32), m4_before=self.locked_m4())
+        self.maintain(evidence('5'*32))
+        for i, reason in ((-1, 'v2_m4_history_changed'), (-3, 'v2_lookup_history_changed')):
+            self.db.connection.execute('SAVEPOINT mock_history')
+            self.db.connection.execute('INSERT INTO action_history(command_id,before_json,after_json) VALUES (?,?,?)',
+                                       (self.db.records()[i]['commandId'], '{}', '{}'))
+            with self.assertRaisesRegex(ValueError, reason):
+                check_entry(self.db, '5'*32, 5)
+            self.db.connection.execute('ROLLBACK TO mock_history')
+            self.db.connection.execute('RELEASE mock_history')
+        self.assert_read_only_cli()
 
     def locked_m5(self, *, previous=None):
         before = evidence()

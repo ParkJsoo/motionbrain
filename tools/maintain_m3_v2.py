@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """기본은 이력 대조만 한다. --append는 새 V2 부팅의 정지 근거만 별도 추가한다.
-미결 M5 잠금이나 확정 취소 후 최초 정비는 재부팅 전 GET 원본을 각각 locked_before,
-cancelled_before로 전달하는 로컬 append_maintenance 호출에서만 가능하다.
+미결 M5 잠금, 확정 취소, 무출력 M4 잠금 후 최초 정비는 재부팅 전 GET 원본을 각각
+locked_before, cancelled_before, m4_before로 전달하는 로컬 append_maintenance 호출에서만 가능하다.
 이후 부팅부터 이 도구가 해당 근거를 재검증한다."""
 import argparse
 import json
@@ -41,10 +41,11 @@ def main(argv=None):
                 proof = json.loads(last[1]) if last else {}
                 locked, cancellations = proof.get('lockedBefore'), proof.get('cancelledHistory')
                 checkpoints = _manual_history(db)
-                if locked is not None or checkpoints or cancellations:
+                m4 = proof.get('m4LockedBefore')
+                if locked is not None or checkpoints or cancellations or m4 is not None:
                     _review(db, rows, resolutions, last[0], restarting=True)
                 verify_prior(rows, resolutions, prior, locked_before=locked, checkpoints=checkpoints,
-                             cancelled_history=cancellations)
+                             cancelled_history=cancellations, m4_before=m4)
             finally:
                 db.close()
             result = dict(commandCount=len(rows), priorVerified=True, hardwareCalls=0,

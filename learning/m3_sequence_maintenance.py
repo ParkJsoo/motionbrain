@@ -48,7 +48,8 @@ def _events(rows, start, checkpoints):
     yield from rows[start:]
 
 
-def verify_prior(rows, resolutions, prior, *, locked_before=None, checkpoints=(), cancelled_history=None):
+def verify_prior(rows, resolutions, prior, *, locked_before=None, checkpoints=(), cancelled_history=None,
+                 m4_before=None):
     """감독 상승 직후의 과거 증거만 검증한다. 당시 자세나 승인을 재사용하지 않는다."""
     from learning.m3_return_review import verify_resample_before
 
@@ -58,6 +59,8 @@ def verify_prior(rows, resolutions, prior, *, locked_before=None, checkpoints=()
     # 정상 종료한 V2 부팅 후 재부팅했을 때도 과거 미결 원행부터 대조한다.
     seen = {row['request']['action']['bootId'] for row in rows[:size]}
     locked_boot = locked_before['capability']['bootId'] if locked_before is not None else None
+    m4_boot = m4_before['capability']['bootId'] if m4_before is not None else None
+    m4_matched = False
     matched = False
     cancellations = dict(cancelled_history or {})
     events = _events(rows, size, checkpoints)
@@ -82,10 +85,14 @@ def verify_prior(rows, resolutions, prior, *, locked_before=None, checkpoints=()
                 _require(digest(saved) == digest(entries[saved[0]['sequence']-1:saved[-1]['sequence']]),
                          'v2_lock_output_history_changed')
             matched = True
+        elif boot == m4_boot:
+            _verify_locked_m4(list(group), boot, resolutions, m4_before)
+            m4_matched = True
         else:
             _progress(group, boot, resolutions, cancelled_before=cancellations.pop(boot, None))
     _require(not cancellations, 'v2_cancel_history_missing')
     _require(locked_before is None or matched, 'v2_lock_history_missing')
+    _require(m4_before is None or m4_matched, 'v2_m4_history_missing')
     # 위 검사가 미결 원행과 이후의 감독 계측 4건을 차례로 검증했다.
     return rows[size-5]
 
@@ -160,8 +167,107 @@ def verify_cancelled_before(db, rows, resolutions, before):
     _review(db, rows, resolutions, boot, restarting=True, cancelled_before=before)
 
 
+def _m4_stop_history(db, row):
+    """계획 정지 예약 후 해당 미결을 저장한 마지막 전이를 재검증한다."""
+    pair = db.execute('SELECT before_json, after_json FROM action_history WHERE command_id=? '
+                      'ORDER BY id DESC LIMIT 1', (row['commandId'],)).fetchone()
+    reserved = dict(row['result'], reason='planned_stop_reserved')
+    del reserved['stopHostBounds'], reserved['lookupOutstandingAtStop']
+    _require(pair and digest(_decode_json(pair[0].encode())) == digest(dict(row, result=reserved))
+             and digest(_decode_json(pair[1].encode())) == digest(row), 'v2_m4_history_changed')
+
+
+def _verify_locked_m4(rows, boot, resolutions, before):
+    """M2 정상 종료 뒤 비영 쓰기 없이 잠긴 M4의 마지막 출력 구간만 인정한다."""
+    from learning.action_execution import BoundedActionExecutor, checked_record, finite, selected_output_window
+    from learning.postclose_cycle import M4_MIN_DELTA
+
+    _require(len(rows) >= 2 and all(not isinstance(r, tuple) and r['phase'] == 'known_terminal'
+             for r in rows[:-1]) and not isinstance(rows[-1], tuple), 'v2_m4_history_missing')
+    cursor, ordinal = _progress(rows[:-1], boot, resolutions)
+    prior = rows[-2]['result']['action']['record']
+    _expect(prior, 'v2_m4_previous_required', motor=2, requestedPwm=178, durationMs=1200,
+            state='completed', reason='planned_stop')
+    row = rows[-1]
+    request = _request(row, boot)
+    _expect(request, 'v2_m4_request_changed', kind='shoulder', motor=4, durationMs=1500,
+            percent=75, targetDegrees=218.5)
+    _require(row['phase'] == 'outcome_unknown' and row['commandId'] not in resolutions and ordinal <= 32,
+             'v2_m4_unknown_required')
+    raw = before['terminalRecord']
+    record = checked_record(raw, request)
+    _expect(record, 'v2_m4_record_changed', ordinal=ordinal, state='outcome_unknown',
+            reason='output_unconfirmed', outputOff=True, overrunMs=0, targetReached=False)
+    _require(digest(raw) == digest(dict(record, taskSuccess=None, visuallySettled=None)),
+             'v2_m4_record_changed')
+    start, end = record['startedAtMs'], record['endedAtMs']
+    _require(0 < end-start == record['elapsedMs'] <= request['durationMs'], 'v2_m4_time_invalid')
+    result = row['result']
+    stop, pre = result['stopHostBounds'], result['m4PreflightEvidence']
+    expected = BoundedActionExecutor._result(
+        row['commandId'], 'outcome_unknown', 'ValueError', True,
+        outputBaseline=dict(verifiedOffSequence=cursor, dropped=0), m4PreflightEvidence=pre,
+        plannedStopAttempted=True, plannedStopConfirmed=False, stopHostBounds=stop, lookupOutstandingAtStop=False)
+    _require(digest(result) == digest(expected), 'v2_m4_result_changed')
+    _expect(pre, 'v2_m4_preflight_changed', schemaVersion='motionbrain.m4_preflight.v1',
+            verified=True, maximumAgeMs=20, request=request)
+    _expect(stop, 'v2_m4_stop_changed', method='stop_round_trip', evidenceRef='host-journal:causal-http')
+    full, compact = pre['fullStatusReceipt'], pre['collectionStatusReceipt']
+    for receipt, path in ((full, '/status'), (compact, '/collection_status')):
+        _expect(receipt, 'v2_m4_preflight_changed', device='controller', method='GET', path=path,
+                query={}, status=200, hostClockId=stop['clockId'])
+        angle = receipt['json']['shoulderAngle']['angleDeg']
+        _require(finite(angle) and M4_MIN_DELTA < angle-request['targetDegrees'] <= 1, 'v2_m4_angle_changed')
+    times = [row['request']['createdMonotonic'], full['requestStartedMonotonic'], full['receivedMonotonic'],
+             compact['requestStartedMonotonic'], compact['receivedMonotonic'], stop['earliest'], stop['latest']]
+    _require(_hex(stop['clockId'], 32) and all(map(finite, times)) and 0 <= times[0] and times == sorted(times)
+             and finite(row['expiresAt']) and times[4] < row['expiresAt']
+             and (times[-1]-times[4])*1000 >= record['elapsedMs']-1, 'v2_m4_stop_time_invalid')
+    _expect(full['json'], 'v2_m4_preflight_changed', state='ARMED')
+    _expect(full['json']['shoulderAngle'], 'v2_m4_preflight_changed', motorDefaultSpeed=204, active=False)
+    preflight = _idle(compact['json'], boot, cursor, state='ARMED')
+    _require(prior['endedAtMs'] <= full['json']['uptimeMs'] <= preflight <= start
+             and compact['json']['shoulderAngle']['ageMs'] <= 20, 'v2_m4_preflight_changed')
+
+    log = before['outputs']
+    last = cursor + 7
+    first_off = _initial_outputs(log, boot, last)
+    saved = [e for r in rows[:-1] for e in r['result']['action']['outputLog']['entries']]
+    _require(digest(saved) == digest(log['entries'][5:cursor]) and first_off <= saved[0]['atMs'],
+             'v2_m4_output_history_changed')
+    off = selected_output_window(log, record, cursor, 0)['entries']
+    _require([e['motor'] for e in off] == [4, 4, 1, 2, 3, 4, 5]
+             and all(e['pwm'] == 0 and e['reason'] == 'forced_off' for e in off), 'v2_m4_off_unverified')
+    # DISARM 직후와 재부팅 직전의 두 기록 사이에 추가 출력이나 잠금 해제가 없어야 한다.
+    _idle_capability(before['capability'], boot, ordinal, locked=True)
+    previous = end
+    for data in (before['afterDisarm'], before):
+        _expect(data, 'v2_m4_read_required', schemaVersion=AFTER_SCHEMA)
+        seconds = data['readDurationSeconds']
+        _require(finite(seconds) and 0 < seconds <= 4 and
+                 all(digest(data[k]) == digest(before[k]) for k in ('terminalRecord', 'outputs', 'capability'))
+                 and digest(data['initialCapability']) == digest(before['capability']), 'v2_m4_read_changed')
+        initial = _idle(data['initialStatus'], boot, last)
+        _require(previous < initial, 'v2_m4_time_invalid')
+        previous = _idle(data['outputStatus'], boot, last)
+        _uptime(initial, previous, seconds)
+
+
+def verify_m4_before(db, rows, resolutions, before):
+    """동일 부팅에서 확인만 한다. 구동 재개는 새 부팅의 별도 정비가 필요하다."""
+    _require(rows and isinstance(before, dict), 'v2_m4_history_missing')
+    boot = rows[-1]['request']['action']['bootId']
+    _review(db, rows[:-1], resolutions, boot, restarting=True)
+    proof = _decode_json(db.execute('SELECT proof_json FROM m3_sequence_maintenance WHERE boot_id=?',
+                                    (boot,)).fetchone()[0].encode())
+    _require('m4LockedBefore' not in proof and digest(proof['after']['outputs']['entries'])
+             == digest(before['outputs']['entries'][:5]), 'v2_m4_history_changed')
+    _verify_locked_m4(rows[proof['commandCount']:], boot, resolutions, before)
+    _m4_stop_history(db, rows[-1])
+
+
 def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected,
-                       locked_before=None, cancelled_before=None):
+                       locked_before=None, cancelled_before=None, m4_before=None):
     """원장 잠금 안에서 이력과 새 GET 5건을 대조한다. 명령·해결 기록을 수정하지 않는다."""
     _require(motor_disconnected is True and devices_connected is True, 'current_setup_required')
     with journal.lock, journal.connection:
@@ -169,6 +275,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
         resolutions = _resolutions(db)
         previous = db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
         cancellations = {}
+        _require(m4_before is None or previous and locked_before is None and cancelled_before is None,
+                 'v2_m4_history_missing')
         _require(cancelled_before is None or previous and locked_before is None, 'v2_cancel_history_missing')
         if previous:
             old = _decode_json(previous[1].encode())
@@ -180,16 +288,20 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
                 prefix = rows[:-1]
             else:
                 locked_before = old.get('lockedBefore')
-            if cancelled_before is not None:
+            if m4_before is not None:
+                verify_m4_before(db, rows, resolutions, m4_before)
+            elif cancelled_before is not None:
                 verify_cancelled_before(db, rows, resolutions, cancelled_before)
                 cancellations[previous[0]] = cancelled_before
             else:
                 _review(db, prefix, resolutions, previous[0], restarting=True)
+            if m4_before is None:
+                m4_before = old.get('m4LockedBefore')
         else:
             _require(locked_before is None and digest(rows) == prior['snapshotSha256'], 'v2_history_without_maintenance')
         checkpoints = _manual_history(db)
         unknown = verify_prior(rows, resolutions, prior, locked_before=locked_before, checkpoints=checkpoints,
-                               cancelled_history=cancellations)
+                               cancelled_history=cancellations, m4_before=m4_before)
         after = collect_after(reader)
         boot = _boot(after)
         _require(all(validate_row(row)['bootId'] != boot for row in rows), 'maintenance_boot_already_seen')
@@ -199,6 +311,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
                      prior=prior, after=after)
         if locked_before is not None:
             proof['lockedBefore'] = locked_before
+        if m4_before is not None:
+            proof['m4LockedBefore'] = m4_before
         if checkpoints:
             proof['manualHistorySha256'] = digest(checkpoints)
         if cancellations:
@@ -568,6 +682,7 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
     _require(digest(proof) == record[1] and _boot(proof['after']) == boot
              and type(size) is int and 5 <= size <= len(rows), 'v2_maintenance_changed')
     locked = proof.get('lockedBefore')
+    m4 = proof.get('m4LockedBefore')
     checkpoints = _manual_history(db)
     if pending_manual is not None:
         checkpoints.append(pending_manual)
@@ -575,7 +690,8 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
     _require(proof.get('manualHistorySha256') == (digest(past) if past else None),
              'manual_history_changed')
     original = verify_prior(rows[:size], _prior_resolutions(resolutions, rows[size:]), proof['prior'],
-                            locked_before=locked, checkpoints=past, cancelled_history=proof.get('cancelledHistory'))
+                            locked_before=locked, checkpoints=past, cancelled_history=proof.get('cancelledHistory'),
+                            m4_before=m4)
     _require(digest(original) == proof['originalRowSha256'] and digest(rows[:size]) == proof['snapshotSha256']
              and all(validate_row(row)['bootId'] != boot for row in rows[:size]), 'v2_prior_changed')
     active = (p for p in checkpoints if p['bootId'] == boot)
@@ -588,6 +704,11 @@ def _review(db, rows, resolutions, boot, *, restarting=False, pending_manual=Non
     if locked is not None:
         cid = locked['terminalRecord']['commandId']
         reviewed.append(next(row for row in rows[:size] if row['commandId'] == cid))
+    if m4 is not None:
+        cid = m4['terminalRecord']['commandId']
+        unknown = next(row for row in rows[:size] if row['commandId'] == cid)
+        _m4_stop_history(db, unknown)
+        reviewed.append(unknown)
     # verify_prior가 마지막 사건과 동일 부팅의 전체 출력을 검증한 과거 행만 반환한다.
     history = proof.get('cancelledHistory', {})
     for row in rows[:size]:
