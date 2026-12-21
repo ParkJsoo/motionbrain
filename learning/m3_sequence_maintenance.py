@@ -443,6 +443,11 @@ def append_manual_checkpoint(journal, reader):
         return dict(checkpointSha256=digest(proof), cursor=last, ordinal=ordinal, executionAuthorized=False)
 
 
+def _first_wrist_lookup(row):
+    # 영상 로그의 표시와 독립적으로 원장의 조회 순번으로 정비 경로를 고른다.
+    return row['request']['action']['motor'] == 2 and row['result']['lookupFailure']['poll'] == 1
+
+
 def _lookup_history(db, row):
     """미결 저장 후 실제 취소 응답만 추가된 원장 이력을 확인한다."""
     pair = db.execute('SELECT before_json, after_json FROM action_history WHERE command_id=? '
@@ -451,6 +456,89 @@ def _lookup_history(db, row):
     del pending['cancelApplied'], pending['cancelRecord']
     _require(pair and digest(_decode_json(pair[0].encode())) == digest(dict(row, result=pending))
              and digest(_decode_json(pair[1].encode())) == digest(row), 'v2_lookup_history_changed')
+    if _first_wrist_lookup(row):
+        from learning.action_execution import BoundedActionExecutor
+
+        dispatch = BoundedActionExecutor._result(row['commandId'], 'outcome_unknown', 'dispatch_reserved', True,
+                                                  outputBaseline=dict(verifiedOffSequence=5, dropped=0))
+        reserved = dict(row, phase='dispatching', result=dispatch)
+        prior = db.execute('SELECT before_json, after_json FROM action_history WHERE command_id=? '
+                           'ORDER BY id DESC LIMIT 1 OFFSET 1', (row['commandId'],)).fetchone()
+        _require(prior and digest(_decode_json(prior[0].encode())) == digest(reserved)
+                 and digest(_decode_json(prior[1].encode())) == digest(dict(row, result=pending)),
+                 'v2_lookup_dispatch_changed')
+
+
+def _verify_before_first_pair(row, before, record, cursor):
+    """첫 조회가 실패한 M2 상승에서만 늦게 도착한 원본 두 쌍을 정비 근거로 대조한다."""
+    from learning.action_execution import finite
+    from learning.dual_view_policy import usable
+
+    host = before['hostAction']
+    _expect(record, 'v2_first_lookup_required', motor=2, ordinal=1, requestedPwm=178, durationMs=1200)
+    _expect(host['lookupFailure'], 'v2_first_lookup_required', poll=1)
+    _expect(host, 'v2_first_lookup_required', clearanceReviewMs=500, observedRunningPairs=0)
+    _require(cursor == 5 and 'dispatchRefresh' not in host, 'v2_first_lookup_required')
+    checks, trace = host['startPoseChecks'], host['motionFeedback']
+    _require(isinstance(checks, list) and len(checks) == 3 and len(trace) >= 2, 'v2_lookup_start_missing')
+    boundary, paused = host['offConfirmedAt'], host['gripperPausedAt']
+    pause, release = host['gripperPauseConfirmedAt'], host['gripperReleaseAfterAckAt']
+    ack = trace[0]['acknowledged']
+    times = [boundary, checks[0]['queryStartedAt'], checks[0]['offConfirmedAt'], row['request']['createdMonotonic'],
+             checks[1]['queryStartedAt'], checks[1]['offConfirmedAt'], paused, checks[2]['queryStartedAt'],
+             checks[2]['offConfirmedAt'], pause, ack, release, trace[0]['at']]
+    angles = [c['shoulderDeg'] for c in checks]
+    _require(all(map(finite, times+angles)) and 0 <= boundary and times == sorted(times)
+             and pause < ack and all(0 < a < 360 for a in angles) and max(angles)-min(angles) <= .4,
+             'v2_lookup_start_invalid')
+    # 26차 조회 주기는 50ms다. ACK 후의 첫 검사와 조회 자체에 소요된 시간보다
+    # 앞서 제어기가 정지했다면 취소 적용 증거와 모순된다.
+    off = before['outputs']['entries'][-5]['atMs'] - record['startedAtMs']
+    delay = (trace[0]['at']-ack)*1_000_000 + 50_000 + host['lookupFailure']['elapsedUs']
+    _require(delay <= (off+1)*1000 and (trace[-1]['at']-ack)*1000 <= off+1
+             and record['elapsedMs'] < host['clearanceReviewMs'], 'v2_first_lookup_time_invalid')
+
+    decisions = before.get('captureDecisions')
+    _require(isinstance(decisions, list) and len(decisions) == 4, 'v2_lookup_decisions_required')
+    frames = [[d['frameId'], d['nearFrameId']] for d in decisions]
+    _require(all(isinstance(f, str) and f for ids in frames for f in ids)
+             and len({f for ids in frames for f in ids}) == 8, 'v2_lookup_frames_changed')
+    _expect(host, 'v2_lookup_frames_changed', admissionPairs=frames[:2], alignedPoseAdmissions=[frames[:2]])
+    clocks = ('extClock', 'nearClock')
+    admitted = min(decisions[1][k]['sourceEarliest'] for k in clocks)
+    deadline = admitted + .69
+    reserve = host['dispatchVisualRemainingMs']
+    _require(finite(reserve) and 400 <= reserve <= 690
+             and checks[2]['offConfirmedAt'] <= deadline-reserve/1000 <= pause
+             and trace[-1]['at'] < deadline, 'v2_lookup_deadline_changed')
+    for sample in trace:
+        _expect(sample, 'v2_lookup_feedback_changed', postAckPair=False, frames=frames[1],
+                modelReason='clear_before_descent', visualDeadline=deadline)
+    for i, decision in enumerate(decisions):
+        active = i >= 2
+        _expect(decision, 'v2_lookup_decision_changed', action='wrist/up', modelAction='wrist/up',
+                activeCommandId=row['commandId'] if active else None, activeAcknowledgedAt=ack if active else None,
+                candidateVerifiedOffAt=boundary, unsafeMotionCommandId=None, closeCommandId=None,
+                reason='visual_continue' if active else 'clear_before_descent')
+        at = decision['decidedAt']
+        _require(not decision.get('fault') and decision.get('motionDecision') == ('continue' if active else None)
+                 and usable(decision, ack if active else boundary, at, .69, .69)
+                 and (active or usable(decision, boundary, checks[2]['offConfirmedAt'], .69, .69))
+                 and (trace[-1]['at'] < at < before['afterDisarm']['at'] if active else at <= paused)
+                 and all(finite(t) and 0 <= t <= admitted for t in
+                         (decision['lastUnsafeHold'], decision['lastDissent']['wrist/up'])),
+                 'v2_lookup_decision_changed')
+        if i:
+            previous = decisions[i-1]
+            _require(previous['decidedAt'] < at and all(
+                previous[k]['sourceEarliest'] < decision[k]['sourceEarliest'] for k in clocks),
+                'v2_lookup_decision_time_invalid')
+            fields = ('frameId', 'nearFrameId', 'extClock', 'nearClock', 'activeCommandId', 'action', 'reason',
+                      'candidateVerifiedOffAt', 'closeCommandId', 'features')
+            saved = decision['previousPair']
+            _require(isinstance(saved, dict) and all(k in saved and k in previous for k in fields)
+                     and digest([saved[k] for k in fields]) == digest([previous[k] for k in fields]),
+                     'v2_lookup_frames_changed')
 
 
 def _verify_lookup_cancel(row, before, record, cursor, last, initial):
@@ -525,7 +613,11 @@ def _verify_lookup_cancel(row, before, record, cursor, last, initial):
     # 해당 순번의 가장 이른 검사 이후 시작해 제어기 취소 전에 끝나야 한다.
     _require(len(trace) >= poll and (trace[poll-1]['at']-ack)*1_000_000+us
              <= (record['elapsedMs']+1)*1000, 'v2_lookup_time_invalid')
-    _require(pairs and (previous-ack)*1000 <= record['elapsedMs']+1, 'v2_lookup_ack_required')
+    _require((previous-ack)*1000 <= record['elapsedMs']+1, 'v2_lookup_ack_required')
+    if _first_wrist_lookup(row):
+        _verify_before_first_pair(row, before, record, cursor)
+    else:
+        _require(pairs and 'captureDecisions' not in before, 'v2_first_lookup_required')
 
 
 def _verify_cancelled(row, before, boot, cursor, ordinal, history, previous):
