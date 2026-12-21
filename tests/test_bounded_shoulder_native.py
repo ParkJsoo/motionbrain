@@ -254,7 +254,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         from learning.m4_round_trip import STEP, sensor_degrees
 
         # 격자의 모든 목표에 대해 실제 센서가 표현 가능한 시작점과 첫 한 단계 변동을 쓴다.
-        for eighths in range(1716, 1749):
+        for eighths in range(1684, 1749):
             target = eighths / 8
             start = sensor_degrees(round((target + .75 + 24.35) / STEP))
             with self.subTest(target=target):
@@ -262,6 +262,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                 self.assertFalse(status['sequenceLocked'])
                 self.assertTrue(rec['commandId'].startswith('auto-m4-204-d3e970a1'))
                 self.assertEqual(status['depthDescentGrid'], 'd3e970a1')
+                self.assertEqual(status['depthDescentMinEighths'], 1684)
                 self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 75, 1500))
                 self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached']),
                                  ('planned_stop', 502, False))

@@ -71,7 +71,7 @@ bool Executor::validRequest(const Request& r) {
   if (isDepthDescent(r)) {
     const float eighths = r.targetDegrees * 8.f;
     return !r.pwm && r.percent == 75 && r.durationMs == 1500 &&
-           r.targetDegrees >= 214.5f && r.targetDegrees <= 218.5f && eighths == floorf(eighths);
+           r.targetDegrees >= 210.5f && r.targetDegrees <= 218.5f && eighths == floorf(eighths);
   }
   if (r.kind == Kind::Shoulder)
     return !strncmp(r.commandId, "auto-m4-", 8) && !r.pwm;

@@ -161,6 +161,19 @@ class ActionHTTPTest(unittest.TestCase):
             port.preflight(action)
         self.assertEqual(self.requests, [])
 
+    def test_lower_grid_refuses_legacy_capability_and_off_grid_before_post(self):
+        from learning.action_execution import SEQUENCE_V2
+        port = self.port(required_profile=SEQUENCE_V2, allow_rolled_history=True)
+        action = dict(request(), commandId='auto-m4-204-d3e970a1'+'a'*24, kind='shoulder',
+                      motor=4, pwm=0, percent=75, durationMs=1500)
+        cap = dict(profile=SEQUENCE_V2, shoulderSpeedBinding=True, depthDescentGrid='d3e970a1')
+        port.reader.capability = Mock(return_value=cap)
+        for target, minimum in [(213.625,None),(214.375,1716),(210.375,1684),(213.5625,1684)]:
+            cap['depthDescentMinEighths'] = minimum
+            with self.assertRaisesRegex(DeviceReadError, 'depth_descent_grid_unavailable'):
+                port.preflight(dict(action,targetDegrees=target))
+        self.assertEqual(self.requests, [])
+
     def test_m4_age_and_soft_range_require_verified_status(self):
         port=self.port();r={**request(), 'kind':'shoulder','motor':4,'pwm':0,'targetDegrees':234.25,'percent':75}
         port.preflight(r)

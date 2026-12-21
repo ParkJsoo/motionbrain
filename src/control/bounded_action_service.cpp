@@ -562,7 +562,7 @@ void appendStatusJson(String& json) {
   json += bounded::STOP_RESERVE_MS;
   json += ",\"shoulderDownCutoffMs\":";
   json += bounded::SHOULDER_DOWN_CUTOFF_MS;
-  json += ",\"depthDescentGrid\":\"d3e970a1\"";
+  json += ",\"depthDescentGrid\":\"d3e970a1\",\"depthDescentMinEighths\":1684";
   json += ",\"graspClose\":\"c105e001\"";
   json += ",\"graspRamp\":\"c105e002\"";
   json += ",\"sequenceLocked\":";

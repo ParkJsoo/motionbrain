@@ -75,7 +75,9 @@ class BoundedActionHTTP:
                 capability.get('profile') != SEQUENCE_V2 or capability.get('graspClose') != 'c105e001'):
             raise DeviceReadError('grasp_close_unavailable')
         if r['commandId'].startswith('auto-m4-204-d3e970a1') and (
-                capability.get('profile') != SEQUENCE_V2 or capability.get('depthDescentGrid') != 'd3e970a1'):
+                capability.get('profile') != SEQUENCE_V2 or capability.get('depthDescentGrid') != 'd3e970a1'
+                or not 210.5 <= r['targetDegrees'] <= 218.5 or (r['targetDegrees']*8) % 1
+                or r['targetDegrees'] < 214.5 and capability.get('depthDescentMinEighths') != 1684):
             raise DeviceReadError('depth_descent_grid_unavailable')
         if self.required_profile is not None and capability.get("profile") != self.required_profile:
             raise DeviceReadError("controller_profile_mismatch")

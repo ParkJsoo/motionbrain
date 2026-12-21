@@ -125,7 +125,7 @@ static void rejectDepthVariants(const bounded::Request& request) {
   using namespace bounded;
   for (int i = 0; i < 9; ++i) {
     auto bad = request;
-    if (i == 0) bad.targetDegrees = 214.375f;
+    if (i == 0) bad.targetDegrees = 210.375f;
     if (i == 1) bad.targetDegrees = 218.625f;
     if (i == 2) bad.targetDegrees = 216.0625f;
     if (i == 3) bad.targetDegrees = 219.f;
