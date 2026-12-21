@@ -599,7 +599,8 @@ class _VisualStep:
                 return 'visual_progress_unverified'
             if prior.get('shoulderReentry'):
                 from learning.sequence_approach import shoulder_reentry_gain
-                if not all(shoulder_reentry_gain(prior['start'], p['features'], band, prior['wristSlope'])
+                if not all(shoulder_reentry_gain(prior['start'], p['features'], band, prior['wristSlope'],
+                                                depth_step=prior.get('depthStep', False))
                            for p in pairs):
                     return 'shoulder_reentry_unverified'
             if prior.get('wristDescending') and prior['label'] == 'wrist/down':
@@ -620,7 +621,8 @@ class _VisualStep:
     def _stable_pair(self, first, second):
         from learning.sequence_approach import stable_pair
         timings = getattr(self.catalog, 'timings', {})
-        side = any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up'))
+        side = (timings.get('shoulder/down', {}).get('depthStep', False)
+                or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
         if side and first.get('reason') != second.get('reason'):
             return False
         depth = any('nearReviewMs' in timings.get(label, {}) for label in ('wrist/down', 'shoulder/down'))
@@ -943,9 +945,11 @@ def _verify_transition(step, result, previous, closing, intentional):
                         previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if 'clearanceReviewMs' in getattr(step.catalog, 'timings', {}).get('wrist/up', {}):
                     previous['wristDescending'] = step.label == 'wrist/down' or bool(prior and prior['wristDescending'])
-                    if step.label == 'shoulder/down':
-                        previous['shoulderReentry'] = True
-                        previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
+                shoulder = getattr(step.catalog, 'timings', {}).get('shoulder/down', {})
+                if step.label == 'shoulder/down' and shoulder.get('nearReviewMs'):
+                    previous['shoulderReentry'] = True
+                    previous['depthStep'] = shoulder.get('depthStep', False)
+                    previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if getattr(step.catalog, 'brake_band', None) is not None:
                     from learning.sequence_approach import LATERAL
                     # 선택·전송 직전 검사는 여러 번 실행된다. 확인된 출력 전이에서만 갱신한다.

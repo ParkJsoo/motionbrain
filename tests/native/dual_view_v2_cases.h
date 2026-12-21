@@ -130,7 +130,12 @@ static int sequenceV2(const char* mode) {
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
-  const int initialRaw = is("m4-reentry-long") ? 2775 : is("m4-reentry-low") ? 2771 :
+  const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);
+  const bool depthBlocked = is("m4-reentry-depth-close") || is("m4-reentry-depth-far") ||
+                            is("m4-reentry-depth-reverse");
+  const int initialRaw = is("m4-reentry-depth-far") ? 2764 : is("m4-reentry-depth-reverse") ? 2740 :
+                         is("m4-reentry-depth-close") ? 2756 : depthStep ? 2761 :
+                         is("m4-reentry-long") ? 2775 : is("m4-reentry-low") ? 2771 :
                          is("m4-reentry-too-close") ? 2768 : 2772;
   const auto angle = [](int raw) { return raw * (360.f / 4096.f) - 24.35f; };
   shoulderAngleSensor.angle = stepCase ? angle(initialRaw) : is("m4-reentry") ? 219.19f : 220.f;
@@ -175,6 +180,7 @@ static int sequenceV2(const char* mode) {
       r.pwm = 0;
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
       if (is("m4-reentry-target")) r.targetDegrees = 218.625f;
+      if (depthStep) r.targetDegrees = 217.5f;
       if (is("m4-reentry-speed")) r.percent = 76;
       if (is("m4-reentry-duration")) r.durationMs = 1400;
       std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
@@ -201,7 +207,7 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(other).code == SubmitCode::Conflict);
     std::strcpy(other.commandId, "seq-v2-ffffffffffffffffffffffffffffffff");
     other.motor = 3; other.pwm = 178; other.kind = Kind::Pulse; other.targetDegrees = 0; other.percent = 0;
-    assert(BoundedActions::submit(other).code == (is("m4-reentry-too-close")
+    assert(BoundedActions::submit(other).code == ((is("m4-reentry-too-close") || depthBlocked)
            ? SubmitCode::SafetyBlocked : SubmitCode::Busy));
     const bool planned = (is("chain") && i%2 == 0) || is("m4-stop") || is("base-stop") ||
                          is("m4-reentry") || (stepCase && !is("m4-reentry-arrive") && !is("m4-reentry-miss"));
@@ -218,7 +224,8 @@ static int sequenceV2(const char* mode) {
       if (m4) {
         shoulderAngleSensor.sampleAt = nowMs;
         if (stepCase && ms == 32)
-          shoulderAngleSensor.angle = angle(is("m4-reentry-threshold") ? 2767 : initialRaw - 1);
+          shoulderAngleSensor.angle = angle(is("m4-reentry-threshold") ? 2767 :
+                                             is("m4-reentry-depth-threshold") ? 2755 : initialRaw - 1);
         if (is("m4-reentry-arrive") && ms == 232) shoulderAngleSensor.angle = angle(2767);
         if (ms == 600 && !i) {
           assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);

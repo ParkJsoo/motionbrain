@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import (BRAKE_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
+from learning.joint_timing import (BRAKE_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
                                    SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing)
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
@@ -339,6 +339,55 @@ class TimingTest(unittest.TestCase):
         plan['profiles']['wrist/down'] = self.plan['profiles']['wrist/down']
         with self.assertRaises(ValueError):
             load_policy(plan)
+
+    def depth_plan(self):
+        plan = self.shoulder_plan()
+        profile = plan['profiles']['shoulder/down']
+        profile['command']['targetDegrees'] = 217.5
+        return dict(plan, profiles={'shoulder/down': profile}, jointTiming=DEPTH_PROFILE, maxActions=1)
+
+    def test_depth_step_only_accepts_one_new_bounded_descent(self):
+        plan = self.depth_plan()
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(catalog.timings, load_policy(plan).timings)
+        self.assertEqual(set(catalog.eligible_at(218.32)), {'shoulder/down'})
+        self.assertEqual(catalog.timings['shoulder/down']['quietReviewMs'], 500)
+        f = dict(scene(sx=24.5, sy=24, nx=-5, ny=24, gap=133), objectHeight=63, distalDepth=[42]*3)
+        pair1 = dict(action='hold', reason='outside_demonstrated_visual_extent', features=f)
+        pair2 = dict(action='hold', reason='side_path_unavailable', features=dict(f, sy=23))
+        step = SimpleNamespace(catalog=catalog)
+        self.assertFalse(_VisualStep._stable_pair(step, pair1, pair2))
+        self.assertTrue(_VisualStep._stable_pair(step, pair2, pair2))
+        for angle in (217.49, 217.98, 218.51, 219.19):
+            self.assertNotIn('shoulder/down', catalog.eligible_at(angle))
+        for change in (dict(maxActions=2), dict(profiles=dict(plan['profiles'], **self.plan['profiles']))):
+            with self.assertRaisesRegex(ValueError, 'single_shoulder'):
+                load_policy(dict(plan, **change))
+        plan['profiles']['shoulder/down']['command']['targetDegrees'] = 218.5
+        with self.assertRaisesRegex(ValueError, 'shoulder_reentry'):
+            load_policy(plan)
+
+    def test_depth_step_reserves_width_before_and_during_motion(self):
+        policy = load_policy(self.depth_plan())
+        f = dict(scene(sx=21.5, sy=10, nx=-5.19, ny=23.65, gap=133),
+                 objectHeight=63, distalDepth=[30,31,31])
+        result = policy.decide(f)
+        self.assertEqual(result['action'], 'shoulder/down')
+        self.assertAlmostEqual(result['sideRoomPx'], 13.5-40*3/11)
+        self.assertEqual(policy.decide(f, eligible=[])['action'], 'hold')
+        for change in (dict(nx=-6), dict(sx=22.5), dict(sy=-1), dict(leftMargin=11),
+                       dict(distalDepth=[27,31,31]), dict(distalDepth=None)):
+            self.assertEqual(policy.decide(dict(f, **change))['action'], 'hold')
+        active = dict(label='shoulder/down', startFeatures=f)
+        self.assertEqual(policy.decide(f, active_action=active)['motionDecision'], 'continue')
+        for change in (dict(sx=22.5), dict(sy=14, distalDepth=[35]*3)):
+            vote = policy.decide(dict(f, **change), active_action=active)
+            self.assertEqual(vote['motionDecision'], 'planned_stop')
+        for change in (dict(nx=-7), dict(distalDepth=None), dict(sy=6)):
+            self.assertNotIn('motionDecision', policy.decide(dict(f, **change), active_action=active))
+        edge = dict(active, startFeatures=dict(f, sy=1))
+        self.assertEqual(policy.decide(dict(f, sy=-.5), active_action=edge)['motionDecision'], 'planned_stop')
+        self.assertEqual(policy.decide(dict(f, sy=-2), active_action=edge)['reason'], 'visual_motion_reversed')
 
     def shoulder_review(self, profile_name=SHOULDER_ONSET_PROFILE, *, submit_ms=65):
         plan = dict(self.shoulder_plan(), jointTiming=profile_name)

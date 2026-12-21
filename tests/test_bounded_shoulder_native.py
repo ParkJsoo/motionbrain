@@ -165,9 +165,10 @@ class BoundedShoulderNativeTest(unittest.TestCase):
     def test_v2_reentry_one_sensor_step_before_first_pwm(self):
         from learning.action_execution import check_v2_shoulder
 
-        for case in ('step', 'low'):  # 시작 raw 2772 또는 2771에서 첫 표본만 한 단계 하락
+        for case in ('step', 'low', 'depth'):  # 첫 표본만 한 단계 하락
             with self.subTest(case=case):
                 (status, rec, log), = self.v2_case('m4-reentry-' + case)
+                self.assertEqual(rec['targetDegrees'], 217.5 if case == 'depth' else 218.5)
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
                 self.assertFalse(status['sequenceLocked'])
                 self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached'], rec['cancelApplied']),
@@ -176,13 +177,14 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                 check_v2_shoulder(rec, entries)
 
     def test_v2_reentry_first_sample_can_stop_without_drive_and_other_commands_keep_lead(self):
-        (status, rec, log), = self.v2_case('m4-reentry-too-close')
-        self.assertTrue(status['sequenceLocked'])
-        self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
-        self.assertFalse(any(e['pwm'] for e in log['entries']))
+        for case in ('too-close', 'depth-close', 'depth-far', 'depth-reverse'):
+            (status, rec, log), = self.v2_case('m4-reentry-' + case)
+            self.assertTrue(status['sequenceLocked'])
+            self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
+            self.assertFalse(any(e['pwm'] for e in log['entries']))
         # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다. 재진입 조건 중
         # 하나라도 달라지면 기존 선행량과 무출력 잠금을 그대로 확인한다.
-        for case in ('threshold', 'long', 'target', 'speed', 'duration'):
+        for case in ('threshold', 'depth-threshold', 'long', 'target', 'speed', 'duration'):
             with self.subTest(case=case):
                 (status, rec, log), = self.v2_case('m4-reentry-' + case)
                 entries = [e for e in log['entries'] if e['actionOrdinal']]

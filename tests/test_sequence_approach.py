@@ -520,10 +520,16 @@ class VisualSequenceTest(unittest.TestCase):
                 choices['shoulder/down'] = dict(motorDefaultSpeed=204, command=dict(
                     kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=218.5, durationMs=1500))
                 self.policy.responses['shoulder/down'].update(delta=[-2,12,0,.92,-.5], progressChannels=[1])
+            if scenario.startswith('wrist_shoulder_depth'):
+                from learning.joint_timing import DEPTH_PROFILE
+                timing = DEPTH_PROFILE
+                choices = {'shoulder/down': choices['shoulder/down']}
+                choices['shoulder/down']['command']['targetDegrees'] = 217.5
             self.menu = Catalog(choices)
             self.menu.sequence_v2 = True
             self.menu.timings = self.policy.timings = check_joint_timing(
-                dict(jointTiming=timing, responsePolicy={}, controllerProfile='dual_view_sequence_v2'), choices)
+                dict(jointTiming=timing, responsePolicy={}, controllerProfile='dual_view_sequence_v2',
+                     maxActions=1), choices)
             self.menu.brake_band = self.policy.center_band
             self.policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
             for k, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
@@ -541,12 +547,21 @@ class VisualSequenceTest(unittest.TestCase):
         self.cursor = 5
         self.boundaries = []
         self.boot = 'a'*32
+        budget = 5 if scenario.startswith('side_drift') else 3
+        if scenario.startswith('wrist_shoulder_depth'):
+            budget = 1
         return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
-                           self.menu, self, self.boot, self.pose, 5 if scenario.startswith('side_drift') else 3,
+                           self.menu, self, self.boot, self.pose, budget,
                            self.record, sleep=self.clock.sleep,
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
+        if self.scenario.startswith('wrist_shoulder_depth'):
+            if self.rows:
+                self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
+                if self.scenario != 'wrist_shoulder_depth_stall':
+                    return 217.6, self.clock.now
+            return 218.32, self.clock.now
         if self.scenario.startswith('wrist_shoulder'):
             if len(self.rows) == 2:
                 self.assertGreaterEqual(self.clock.now, self.rows[-1]['action']['outputOffHostBounds']['latest']+.6)
@@ -572,6 +587,19 @@ class VisualSequenceTest(unittest.TestCase):
 
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
+        if self.scenario.startswith('wrist_shoulder_depth'):
+            state = dict(self.deep(21.5,10,24), distalDepth=[30,31,31])
+            if self.rows:
+                state = dict(self.deep(24.5,24,24), distalDepth=[42]*3)
+                if self.scenario.endswith('_drift'):
+                    state['sx'] += .5
+                if self.scenario.endswith('_jaw'):
+                    state['sideBox'] = [761,640,60,180]
+                if self.scenario.endswith('_short'):
+                    state['distalDepth'] = [41]*3
+            self.publish(state)
+            self.publish(state)
+            return
         if self.scenario.startswith('side_drift'):
             for _ in range(2):
                 self.publish(self.path[len(self.rows)])
@@ -633,6 +661,8 @@ class VisualSequenceTest(unittest.TestCase):
     def propose(self, request):
         if self.scenario.startswith('side_drift'):
             self.assertEqual(request['motor'], (3,3,5,2,2)[len(self.rows)])
+        elif self.scenario.startswith('wrist_shoulder_depth'):
+            self.assertEqual((request['motor'], request['targetDegrees']), (4, 217.5))
         elif self.scenario.startswith('wrist_shoulder'):
             self.assertEqual(request['motor'], (2,4)[len(self.rows)])
         else:
@@ -659,6 +689,8 @@ class VisualSequenceTest(unittest.TestCase):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
         if self.scenario.startswith('wrist_'):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
+        if self.scenario.startswith('wrist_shoulder_depth'):
+            target = dict(self.deep(22,14,24), distalDepth=[35]*3)
         if self.scenario.startswith('wrist_review') and not self.rows:
             target = ctx['startFeatures']
             if self.scenario == 'wrist_review_outside':
@@ -699,6 +731,14 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_depth_step_uses_settled_gain_and_both_horizontal_measurements(self):
+        for suffix, reason in [('', 'shoulder_reentry_observed'), ('_stall', 'shoulder_progress_unverified'),
+                               ('_drift', 'shoulder_reentry_unverified'), ('_jaw', 'shoulder_reentry_unverified'),
+                               ('_short', 'shoulder_reentry_unverified')]:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.run_sequence('wrist_shoulder_depth'+suffix), reason)
+                self.assertEqual([r['actionLabel'] for r in self.rows], ['shoulder/down'])
 
     def test_shoulder_reentry_ends_after_verified_angle_and_two_stable_pairs(self):
         for suffix, reason in [('', 'shoulder_reentry_observed'), ('_stall', 'shoulder_progress_unverified'),
