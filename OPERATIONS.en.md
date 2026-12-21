@@ -113,6 +113,8 @@ Add 400 ms for observation and 103 ms for shutdown, round up to 50 ms and apply 
 
 When multiple forearm marker pairs are visible, they must all agree with the wrist on the jaw tip. If a bright groove interrupts the upper surface, V2 checks the lower slope and the yellow marker. This check requires a continuous path of 6×6 pixel patches inside the dark jaw past the marker. Clipped candidates and thin wire connections are rejected.
 
+If thin projections along the green markers prevent wrist detection, V2 applies a 3×3 morphological opening to the marker mask only. Both checks must agree on one unclipped pair and the same jaw tip, with a continuous thick surface reaching the wrist rim. A single interior pixel near the brightness threshold on the lower face is tolerated only when all eight neighbors belong to the same jaw. Thickness and connectivity are checked on the original image.
+
 The controller retains up to 32 IDs per boot. Duplicate IDs cannot repeat motion. Cancellation, timeout or uncertain output blocks subsequent commands. The [M3 maintenance tool](tools/maintain_m3_v2.py) checks the historical unknown and supervised trials. Appending maintenance evidence requires disconnected motor power, a fresh V2 boot with no commands, IDLE and five outputs OFF. The original outcome remains unknown. Only new V2 commands on the reviewed boot can qualify.
 
 For a confirmed cancellation, compare the final cancellation receipt with the controller record, output sequence and all five outputs off before rebooting. With motor power disconnected, reboot only the controller. Verify the new boot and pass `cancelled_before` to `append_maintenance`. Maintenance preserves the cancellation and neither authorizes execution nor resends the command.

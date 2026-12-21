@@ -156,7 +156,8 @@ class DirectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'distal_mark' if name == 'marker' else 'edge_too_thin'):
                     checked(changed)
 
-    def test_v2_lower_face_must_connect_past_the_mark_without_a_wire(self):
+    @staticmethod
+    def lower_face_frame():
         rgb = approach_frame()
         rgb[890:] = 238
         cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
@@ -168,6 +169,57 @@ class DirectionTest(unittest.TestCase):
             rgb[620+top:621+bottom, 852+x] = 38
             if 5 <= x <= 14:
                 rgb[622+top:624+top, 852+x] = 238
+        return rgb
+
+    def test_v2_green_core_recovers_only_one_supported_pair_and_the_same_lower_face(self):
+        rgb = self.lower_face_frame()
+        rgb[420:470, 1350:1400] = 238
+        for x, y in ((1244, 513), (1308, 482)):
+            rgb[y, x:x+56] = (85, 150, 97)
+
+        def checked(image):
+            return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+
+        with self.assertRaisesRegex(ValueError, 'side_single_marker'):
+            observe_open_side(rgb, view_id=LEGACY_SIDE_VIEW)
+        self.assertEqual(checked(rgb)['toolPoint'], [852, 635.0])
+        # 손목 기준 색 범위에 들지 않는 두 번째 표식을 임의의 다른 점으로 대체하지 않는다.
+        mismatched = rgb.copy()
+        cv2.circle(mismatched, (1308, 482), 15, (47, 150, 53), -1)
+        with self.assertRaisesRegex(ValueError, 'core_unverified'):
+            checked(mismatched)
+        clipped = rgb.copy()
+        clipped[:513, 1244] = (85, 150, 97)
+        with self.assertRaisesRegex(ValueError, 'marker_clipped'):
+            checked(clipped)
+        bridge = rgb.copy()
+        bridge[620:652, 874] = 238
+        bridge[634, 874] = 38
+        with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+            checked(bridge)
+        # 표식 창 이후 손목까지 별개 물체가 가는 배선으로만 이어져 있다.
+        for thickness in (1, 5):
+            wire = rgb.copy()
+            wire[620:652, 904:1020] = 238
+            wire[634:634+thickness, 904:1020] = 38
+            with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                checked(wire)
+        # 원본에만 세 번째 후보가 있어도 원본의 두 창이 모두 같은 턱을 읽어야 한다.
+        for x, y in ((1244, 513), (1308, 482)):
+            rgb[y, x+46:x+56] = 238
+        rgb[442:462:4, 1362:1382] = (85, 150, 97)
+        self.assertEqual(checked(rgb)['trackingMode'], 'repeated_tip_cross_checked')
+        with patch('learning.open_side_approach._paired_marker_tip',
+                   side_effect=[(852,635.0), (852,635.0), (851,635.0)]):
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                checked(rgb)
+        cv2.circle(rgb, (1372, 451), 15, (85, 150, 97), -1)
+        rgb[451, 1372:1418] = (85, 150, 97)
+        with self.assertRaisesRegex(ValueError, 'core_unverified'):
+            checked(rgb)
+
+    def test_v2_lower_face_must_connect_past_the_mark_without_a_wire(self):
+        rgb = self.lower_face_frame()
 
         def checked(image):
             return observe_open_side(image, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
@@ -181,6 +233,13 @@ class DirectionTest(unittest.TestCase):
         split[643, 861] = 238
         with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
             checked(split)
+        speck = rgb.copy()
+        speck[640, 861] = 91
+        self.assertEqual(checked(speck)['toolPoint'], [852, 635.0])
+        for value, count in ((238, 1), (91, 2)):
+            speck[640, 861:861+count] = value
+            with self.assertRaisesRegex(ValueError, 'edge_too_thin'):
+                checked(speck)
         for x in (0, 1, 4, 6, 12, 22, 46):
             with self.subTest(x=x):
                 bridge = rgb.copy()

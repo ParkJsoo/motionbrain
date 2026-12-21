@@ -7,9 +7,11 @@ import numpy as np
 from learning.pink_prism_height import jaw_occluded_prism_candidate, open_scene_prism_candidate
 
 
-def _forearm_regions(hsv, *, green_core=False):
+def _forearm_pairs(hsv, *, green_core=False, verify_support=False):
     # 전완에 붙은 녹색 표식 두 개로 탐색 창의 중심·크기를 정한다.
     mask = cv2.inRange(hsv, (45, 24, 50), (90, 180, 230))
+    if verify_support:
+        _, original, bounds, centers_raw = cv2.connectedComponentsWithStats(mask)
     if green_core:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
@@ -27,13 +29,28 @@ def _forearm_regions(hsv, *, green_core=False):
         if 55 <= span <= 85 and 30 < dx < 82 and dy < 0:
             if left_clipped or right_clipped:
                 raise ValueError('side_forearm_marker_clipped')
+            if verify_support:
+                # 가는 돌기를 제거해도 원본에서 잘리거나 다른 성분과 합쳐진 표식은 제외한다.
+                for mark in (left, right):
+                    u, v = np.rint(mark).astype(int)
+                    label = original[v, u]
+                    x, y, w, h, area = bounds[label]
+                    if not label or not x or not y or x+w == mask.shape[1] or y+h == mask.shape[0]:
+                        raise ValueError('side_forearm_marker_clipped')
+                    if area < 220 or max(w, h) > 85 or np.linalg.norm(centers_raw[label]-mark) > 8:
+                        raise ValueError('side_forearm_core_unverified')
             pairs.append((left, right, span))
+    return pairs
+
+
+def _forearm_window(left, right, span):
     # 표식 축의 연장점은 창을 배치하는 용도다. 반환할 집게 끝은 원본 픽셀에서 측정한다.
-    out = []
-    for left, right, span in pairs:
-        cx, cy = left - 2.6 * (right - left) + (0., .22 * span)
-        out.append((cx, cy, span))
-    return out
+    cx, cy = left - 2.6 * (right - left) + (0., .22 * span)
+    return cx, cy, span
+
+
+def _forearm_regions(hsv, *, green_core=False):
+    return [_forearm_window(*pair) for pair in _forearm_pairs(hsv, green_core=green_core)]
 
 
 def _forearm_region(hsv):
@@ -162,7 +179,7 @@ def _sloping_jaw(component, left, tip_y):
     return labels[above-4, 7] != 0 and labels[above-4, 7] == labels[above+3, 15]
 
 
-def _lower_jaw_face(component, left, tip_y):
+def _lower_jaw_face(component, left, tip_y, *, hsv=None):
     """윗면에 밝은 홈이 난 경우 아래 경사면부터 표식 너머까지 원본 두께를 확인한다."""
     if tip_y < 28:
         return None
@@ -179,9 +196,20 @@ def _lower_jaw_face(component, left, tip_y):
     for x, minimum in enumerate((2, 5, 7, 9, 10)):
         if bottom[x]-top[x]+1 < minimum or not edge[top[x]:bottom[x]+1, x].all():
             return None
-    if (not edge[13:22, 4:].all() or not edge[9:22, 11:].all()
-            or any(not edge[13:bottom[x]+1, x].all() for x in range(5, 12))):
-        return None
+    required = np.zeros_like(edge, dtype=bool)
+    required[13:22, 4:] = True
+    required[9:22, 11:] = True
+    for x in range(5, 12):
+        required[13:bottom[x]+1, x] = True
+    gaps = np.argwhere(required & ~edge)
+    if gaps.size:
+        # 면 내부 명도 경계에 걸린 단 한 점만 허용한다. 원본에서 8방향 모두
+        # 같은 성분이어야 하며 아래 두께·표식 검사는 이 점을 채우지 않고 한다.
+        row, col = gaps[0]
+        if (len(gaps) != 1 or hsv is None or not 5 <= col < 11 or not 14 <= row < 21
+                or not 90 <= hsv[tip_y+row-15, left+col, 2] <= 92
+                or np.count_nonzero(edge[row-1:row+2, col-1:col+2]) != 8):
+            return None
     # 표식 오른쪽까지 6×6 면이 이어져야 한다. 얇은 배선으로 이어진 성분은 제외한다.
     solid = cv2.erode(patch.astype(np.uint8), np.ones((6, 6), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -197,7 +225,7 @@ def _lower_jaw_face(component, left, tip_y):
     return cv2.dilate(np.uint8(labels == labels[28, 9]), kernel, anchor=(0, 0))
 
 
-def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):
+def _verify_distal_edge(hsv, component, left, tip_y, *, wrist_rim, check_slope=False, require_lower=False):
     # 두 탐색 창이 같은 얇은 배선에 닿아도 끝점은 일치할 수 있다.
     # 끝을 읽은 5열 중 4열 이상에서 같은 턱 성분이 6행 이상 이어져야 한다.
     edge = component[max(0, tip_y-15):tip_y+16, left:left+12].astype(np.uint8)
@@ -206,22 +234,36 @@ def _verify_distal_edge(hsv, component, left, tip_y, *, check_slope=False):
     # 고리 모양 배선의 세로 부분을 지나서도 턱 안쪽의 두께가 유지돼야 한다.
     inner = cv2.erode(edge[:, 5:], np.ones((8, 5), np.uint8),
                       borderType=cv2.BORDER_CONSTANT, borderValue=0)
-    if np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
+    if require_lower or np.count_nonzero(solid.any(axis=0)) < 4 or not inner.any():
         if not check_slope:
             raise ValueError('side_jaw_edge_too_thin')
-        if not _sloping_jaw(component, left, tip_y):
-            face = _lower_jaw_face(component, left, tip_y)
+        if require_lower or not _sloping_jaw(component, left, tip_y):
+            face = _lower_jaw_face(component, left, tip_y, hsv=hsv)
             if face is None:
                 raise ValueError('side_jaw_edge_too_thin')
             # 표식 위쪽을 지나가는 다른 면과 얇은 선으로만 이어진 표식을 구분한다.
-            hsv = hsv[tip_y-28:tip_y+29, left:left+52]
-            component, left, tip_y = face, 0, 28
+            patch = hsv[tip_y-28:tip_y+29, left:left+52]
+            if not _has_distal_mark(patch, face, 0, 28, width=48):
+                raise ValueError('side_distal_mark_unverified')
+            # 표식 창 밖에서 별도 물체가 배선으로만 손목에 닿는 경우도 거부한다.
+            # 같은 6×6 턱 면을 원본 손목 창 끝까지 따라가 분홍 테두리와 대조한다.
+            window, rim = wrist_rim
+            kernel = np.ones((6, 6), np.uint8)
+            solid = cv2.erode(component.astype(np.uint8), kernel,
+                              borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            _, labels = cv2.connectedComponents(solid, connectivity=4)
+            jaw = labels[tip_y, left+9]
+            contact = cv2.dilate(np.uint8(labels == jaw), kernel, anchor=(2, 2))
+            if not jaw or np.count_nonzero(contact[window][rim]) < 8:
+                raise ValueError('side_jaw_edge_too_thin')
+            return
     # 기울어진 턱에서는 노란 표식의 오른쪽 끝이 40열을 넘을 수 있다.
     if not _has_distal_mark(hsv, component, left, tip_y, width=48):
         raise ValueError('side_distal_mark_unverified')
 
 
-def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False, check_slope=False):
+def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify_distal=False,
+                       check_slope=False, core_marks=None):
     # 표식 하나만으로 팔 방향을 외삽할 수 없다. 전완의 녹색 표식과
     # 손목에 붙은 작은 분홍 표식을 독립 판독하고 손목에 연결된 턱 윤곽을 찾는다.
     greens = list(_compact_patches(hsv, (45, 23, 50), (95, 170, 230), (16, 58, 15, 58, 220),
@@ -245,7 +287,8 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify
         # 서로 가까이 투영되더라도 별도 물체의 검은 윤곽을 턱으로 쓰지 않는다.
         rim = np.pad(patch.astype(np.uint8), 1)
         rim = cv2.dilate(rim, np.ones((3, 3), np.uint8)) > rim
-        around = labels[y-y0-1:y-y0+h+1, x-x0-1:x-x0+w+1][rim]
+        window = np.s_[y-y0-1:y-y0+h+1, x-x0-1:x-x0+w+1]
+        around = labels[window][rim]
         for label, (left, top, width, height, area) in enumerate(stats[1:], 1):
             if area < 1500 or width < 150 or np.count_nonzero(around == label) < 8:
                 continue
@@ -257,6 +300,12 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify
             tip = (int(x0 + left), float(y0 + np.median(ys)))
             dx, dy = wrist - tip
             if 150 <= dx <= 226 and abs(dy) < 114 and 168 <= np.hypot(dx, dy) <= 232:
+                # 전완 창을 만든 두 점이 손목 기준에서도 실제 같은 두 표식인지 확인한다.
+                if core_marks is not None and not all(
+                        130 < mark[0]-wx < 325 and 50 < wy-mark[1] < 240
+                        and sum(np.linalg.norm(mark-g) <= 2 for g, _, _ in greens) == 1
+                        for mark in core_marks):
+                    raise ValueError('side_forearm_core_unverified')
                 if marked_wrist and not _has_distal_mark(
                         hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0):
                     continue
@@ -265,7 +314,8 @@ def _single_marker_tip(rgb, hsv, *, marked_wrist=False, green_core=False, verify
                 # 교차 확인에서는 표식이 없는 경쟁 후보도 버려서 단일화하지 않는다.
                 if verify_distal:
                     _verify_distal_edge(hsv[y0:y1, x0:x1], labels == label, left, round(tip[1])-y0,
-                                        check_slope=check_slope)
+                                        check_slope=check_slope, require_lower=green_core,
+                                        wrist_rim=(window, rim))
                 candidates.append(tip)
     if not candidates:
         raise _SingleJawMissing('side_single_marker_jaw_missing_or_ambiguous')
@@ -357,6 +407,18 @@ def _wide_tip(rgb, hsv, *, green_core=False):
     return candidates[0]
 
 
+def _green_core_wrist_tip(rgb, hsv):
+    """원본에 손목 후보가 없을 때만 녹색 중심 한 쌍과 원본 턱 아래 면을 대조한다."""
+    pairs = _forearm_pairs(hsv, green_core=True, verify_support=True)
+    if len(pairs) != 1:
+        raise ValueError('side_forearm_core_unverified')
+    tip = _paired_marker_tip(rgb, *_forearm_window(*pairs[0]))
+    if _single_marker_tip(rgb, hsv, green_core=True, verify_distal=True,
+                          check_slope=True, core_marks=pairs[0][:2]) != tip:
+        raise ValueError('side_wrist_forearm_disagree')
+    return tip
+
+
 def repeated_forearm_tip(rgb, *, view_id):
     """같은 턱을 중복으로 가리킨 전완 후보만 V2의 별도 손목·말단 검사와 대조한다."""
     if view_id != LEGACY_SIDE_VIEW:
@@ -367,7 +429,13 @@ def repeated_forearm_tip(rgb, *, view_id):
         raise ValueError('multiple_forearm_pairs_required')
     # 탐색 창이 잘리거나 한 후보라도 다른 점을 가리키면 순서·다수결로 선택하지 않는다.
     tips = {_paired_marker_tip(rgb, *region) for region in regions}
-    if len(tips) != 1 or _single_marker_tip(rgb, hsv, verify_distal=True, check_slope=True) not in tips:
+    if len(tips) != 1:
+        raise ValueError('side_wrist_forearm_disagree')
+    try:
+        wrist = _single_marker_tip(rgb, hsv, verify_distal=True, check_slope=True)
+    except _SingleJawMissing:
+        wrist = _green_core_wrist_tip(rgb, hsv)
+    if wrist not in tips:
         raise ValueError('side_wrist_forearm_disagree')
     return tips.pop()
 
@@ -408,6 +476,11 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_rep
     else:
         try:
             (tip_x, tip_y), mode = observe_side_tip(rgb, view_id=view_id)
+        except _SingleJawMissing:
+            if check_repeated_tip is not True or view_id != LEGACY_SIDE_VIEW:
+                raise
+            tip_x, tip_y = _green_core_wrist_tip(rgb, cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
+            mode = 'green_core_tip_cross_checked'
         except _NearMarkerEdge as exc:
             if check_repeated_tip is not True or view_id != LEGACY_SIDE_VIEW:
                 raise
