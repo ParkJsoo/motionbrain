@@ -10,7 +10,8 @@ from learning.action_execution import (BoundedActionExecutor, SEQUENCE_V2, canon
                                        check_v2_shoulder, selected_output_window)
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
-from learning.m3_sequence_maintenance import append_maintenance
+from learning.m3_sequence_maintenance import append_maintenance, check_entry, _progress
+from learning.dual_view_policy import _stop_reason
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from tests.test_autonomous_output import profile
 from tests.test_m3_sequence_maintenance import BOOT, evidence, recovered
@@ -121,6 +122,62 @@ class SequenceTest(unittest.TestCase):
         self.assertTrue(result['cancelAttempted'])
         self.assertNotIn('plannedStopConfirmed', result)
         self.assertFalse(self.step(2)['dispatchAttempted'])
+
+    def timer_race(self, applied=False):
+        def feedback(*_):
+            self.port.clock.sleep(1.231)
+            return 'cancel'
+
+        def cancel(request):
+            self.port.cancels.append(request)
+            self.port.clock.sleep(.055)
+            self.port.last_record.update(state='completed', reason='duration_elapsed', outputOff=True,
+                                         elapsedMs=1101, endedAtMs=101101, cancelApplied=applied)
+            return self.port.last_record
+
+        def outputs():
+            log = original()
+            entries = log['entries']
+            entries.insert(-5, dict(entries[-5], motor=3, atMs=101100))
+            for index, entry in enumerate(entries, 1):
+                entry['sequence'] = index
+            return log
+
+        original = self.port.outputs
+        with patch.object(self.port, 'cancel', cancel), patch.object(self.port, 'outputs', outputs):
+            return self.step(1, motion_feedback=feedback)
+
+    def test_timer_before_cancel_still_ends_episode_but_preserves_next_cursor(self):
+        result = self.timer_race()
+        self.assertIs(result['cancelApplied'], False)
+        step = Mock(sequence_v2=True, timing={})
+        self.assertEqual(_stop_reason(step, result, closing=False, intentional=False,
+                                      finish_after=None, more_actions=True), 'timer_completed_before_cancel')
+        check_entry(self.core.journal, BOOT, 12)
+        self.assertTrue(self.core.stop_requested.is_set())
+        row = self.core.journal.records()[-1]
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+        self.assertEqual((len(self.port.posts), len(self.port.cancels)), (1, 1))
+        # 이전 호스트는 응답의 적용 여부를 별도로 보존하지 않았다.
+        del row['result']['cancelApplied']
+        self.assertEqual(_progress([row], BOOT), (12, 2))
+        for mutate in (lambda r: r.update(cancelConfirmed=True),
+                       lambda r: r.update(cancelApplied=True),
+                       lambda r: r.update(plannedStopConfirmed=True),
+                       lambda r: r['cancelHostBounds'].update(earliest=100.2),
+                       lambda r: r['cancelHostBounds'].update(clockId='other'),
+                       lambda r: r['cancelHostBounds'].update(latest=float('nan')),
+                       lambda r: r['action']['outputOffHostBounds'].update(latest=104.),
+                       lambda r: r['action']['outputLog']['entries'][-1].update(pwm=1)):
+            bad = deepcopy(row)
+            mutate(bad['result'])
+            with self.assertRaises(ValueError):
+                _progress([bad], BOOT)
+
+    def test_timer_with_contradictory_cancel_response_stays_locked(self):
+        self.assertEqual(self.timer_race(applied=True)['executionState'], 'outcome_unknown')
+        self.assertFalse(self.step(2)['dispatchAttempted'])
+        self.assertEqual(len(self.port.cancels), 1)
 
     def test_monitor_and_ordinal_required_before_submit(self):
         for i, change in enumerate((dict(lookup_worker=None), dict(motion_feedback=None),

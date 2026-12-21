@@ -99,7 +99,8 @@ def _request(row, boot):
 
 def _progress(rows, boot):
     """현재 부팅에서 실제 등록된 명령만 센다. 취소·실패·미결은 새 ID로 넘기지 않는다."""
-    from learning.action_execution import SCHEMA as RESULT_SCHEMA, checked_record, selected_output_window, check_v2_shoulder
+    from learning.action_execution import (SCHEMA as RESULT_SCHEMA, checked_record, selected_output_window,
+                                           check_v2_shoulder, timer_preceded_cancel)
     from learning.dual_view_policy import ACTIONS, transition_output
 
     cursor, ordinal = 5, 1
@@ -111,8 +112,7 @@ def _progress(rows, boot):
         if row['phase'] == 'not_sent':
             _expect(result, 'v2_unsent_unverified', dispatchAttempted=False)
             continue
-        _require(row['phase'] == 'known_terminal' and 'cancelAttempted' not in result,
-                 'v2_command_interrupted')
+        _require(row['phase'] == 'known_terminal', 'v2_command_interrupted')
         _expect(result, 'v2_dispatch_unverified', reason='controller_output_off', dispatchAttempted=True)
         record = checked_record(result['action']['record'], request)
         log = result['action']['outputLog']
@@ -131,6 +131,11 @@ def _progress(rows, boot):
             delta = request['targetDegrees'] - shoulder['angleDeg']
         label = next(k for k, pair in ACTIONS.items() if pair == (request['motor'], 1 if delta > 0 else -1))
         cursor = transition_output(result, label, request, cursor, None)['last']
+        # 이상 관측은 그 실행을 끝낸다. 새 실행의 이력 검증에서만, 타이머가
+        # 이미 끝낸 펄스를 실제 취소와 구분한다. 기존 원행은 변경하지 않는다.
+        if any(k in result for k in ('cancelAttempted', 'cancelConfirmed', 'cancelApplied',
+                                     'cancelRecord', 'cancelHostBounds', 'cancelError')):
+            _require(timer_preceded_cancel(result), 'v2_command_interrupted')
         ordinal += 1
     _require(ordinal <= 33, 'v2_registry_overflow')
     return cursor, ordinal

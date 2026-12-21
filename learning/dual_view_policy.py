@@ -826,6 +826,10 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
         return result['executionState']
     terminal = result['action']['record']
     if step.sequence_v2:
+        if result.get('cancelAttempted') and 'transitionOutputError' not in step.timing:
+            from learning.action_execution import timer_preceded_cancel
+            if timer_preceded_cancel(result):
+                return 'timer_completed_before_cancel'
         if result.get('cancelAttempted') or terminal['state'] != 'completed':
             return 'action_cancelled' if terminal['state'] == 'cancelled' else 'device_stopped'
         planned = terminal['reason'] == 'planned_stop'

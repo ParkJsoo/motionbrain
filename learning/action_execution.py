@@ -353,6 +353,35 @@ def check_v2_shoulder(record, entries):
         raise ValueError('sequence_shoulder_timing_unverified')
 
 
+def timer_preceded_cancel(result):
+    """Classify an already validated V2 pulse. Never infer OFF from host time alone."""
+    action = result['action']
+    rec = action['record']
+    if (result.get('cancelAttempted') is not True or result.get('cancelConfirmed') is not False
+            or result.get('cancelApplied', False) is not False or 'cancelRecord' in result
+            or 'cancelError' in result or 'plannedStopAttempted' in result or 'plannedStopConfirmed' in result
+            or rec.get('reason') != 'duration_elapsed' or rec.get('state') != 'completed'
+            or rec.get('kind') != 'pulse' or not rec['commandId'].startswith(V2_PREFIX)
+            or rec.get('outputOff') is not True or rec.get('overrunMs') != 0):
+        return False
+    start = action.get('startHostBounds')
+    end = action.get('outputOffHostBounds')
+    cancel = result.get('cancelHostBounds')
+    for bounds, method in ((start, 'submit_round_trip'), (end, 'terminal_round_trip'),
+                           (cancel, 'cancel_round_trip')):
+        if (not isinstance(bounds, dict) or bounds.get('method') != method
+                or bounds.get('evidenceRef') != 'host-journal:causal-http'
+                or not isinstance(bounds.get('clockId'), str) or not bounds['clockId']
+                or bounds['clockId'] != start['clockId']
+                or not all(finite(bounds.get(k)) for k in ('earliest', 'latest'))
+                or not 0 <= bounds['earliest'] <= bounds['latest']):
+            return False
+    # The cancel reply carried this terminal record. Even the latest possible
+    # start plus the full command budget must precede the first cancel write.
+    return (start['earliest'] == end['earliest'] and cancel['latest'] == end['latest']
+            and start['latest'] + rec['durationMs']/1000 < cancel['earliest'])
+
+
 def _check_sequence_pulse(record, entries):
     """A planned stop may end the ramp before the nominal PWM is reached."""
     motor, pwm = record['motor'], record['requestedPwm']
@@ -800,6 +829,11 @@ class BoundedActionExecutor:
         if (received < started or (record['ordinal'], record['startedAtMs']) != attempt.identity
                 or record['state'] not in KNOWN_TERMINAL):
             raise ValueError('visual_cancel_unverified')
+        if (getattr(self.port, 'required_profile', None) == SEQUENCE_V2
+                and record['reason'] == 'duration_elapsed'):
+            if reply.get('cancelApplied') is not False:
+                raise ValueError('inconsistent_timer_cancel')
+            attempt.cancel_timing['cancelApplied'] = False
         if reply.get('cancelApplied') is True:
             attempt.applied_cancel = record
         return record, received
@@ -824,7 +858,11 @@ class BoundedActionExecutor:
             confirmed = (attempt.applied_cancel is not None
                          and record['state'] == record['reason'] == 'cancelled')
             result.update(cancelAttempted=True, cancelConfirmed=confirmed, **attempt.cancel_timing)
-        return self._save(cid, "known_terminal", result)
+        saved = self._save(cid, "known_terminal", result)
+        if attempt.visual_cancel and getattr(self.port, 'required_profile', None) == SEQUENCE_V2:
+            # A late veto still ends this executor, even if the timer won.
+            self.stop_requested.set()
+        return saved
 
     def _handle_failure(self, attempt, exc, recover_cancel_reads):
         request = attempt.request

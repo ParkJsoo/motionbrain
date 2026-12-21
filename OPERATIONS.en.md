@@ -97,6 +97,8 @@ The [V2 policy](learning/sequence_approach.py) uses learned directions of change
 
 The controller retains up to 32 IDs per boot. Duplicate IDs cannot repeat motion. Cancellation, timeout or uncertain output blocks subsequent commands. The [M3 maintenance tool](tools/maintain_m3_v2.py) checks the historical unknown and supervised trials. Appending maintenance evidence requires disconnected motor power, a fresh V2 boot with no commands, IDLE and five outputs OFF. The original outcome remains unknown. Only new V2 commands on the reviewed boot can qualify.
 
+A late cancellation request still ends the V2 session. A new session may count the pulse as complete only when the full planned duration elapsed between the acceptance receipt and the cancellation request on the same host clock, and the controller recorded normal timer completion and contiguous OFF writes for all five axes. Applied cancellations and uncertain replies remain blocked.
+
 V2 disables manual drive and sets M4 default speed to 204. Lowering cuts output within 650 ms. Reaching target requires 600 ms of settling within the original command deadline. The [virtual clock tests](tests/test_bounded_shoulder_native.py) used 1,500 ms per leg, three friction levels, four velocity decay constants, two sensor phases and two initial raw readings. Round trips passed in 0/48 cases each at 1° and 2°, 4/48 at 3° and 1/48 at 4°. These trials exclude physical load, transport latency and vision. [Release replay](learning/postclose_cycle.py) rejects a planned stop as evidence of a settled return under load. Physical closure remains disabled.
 
 ### Sequential approach with the earlier dual-view model
