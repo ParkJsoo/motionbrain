@@ -778,6 +778,14 @@ class _VisualStep:
                 options['near_review_ms'] = timing['nearReviewMs']
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
                 options['near_review_ms'] = timing['clearanceReviewMs']
+                if timing.get('alignmentEdgeReviewMs'):
+                    from learning.sequence_approach import JITTER
+                    # 전송 직전 두 쌍 중 하나라도 중심 경계 양쪽의 흔들림 폭에
+                    # 걸리면 더 일찍 정지한다. 이탈·역행·만료는 feedback에서 우선한다.
+                    band = self.catalog.brake_band
+                    if any(abs(band - abs(p['features']['nx'])) <= JITTER for p in self.admission):
+                        options['near_review_ms'] = min(options['near_review_ms'], timing['alignmentEdgeReviewMs'])
+                self.timing['clearanceReviewMs'] = options['near_review_ms']
         self.feedback = self.control.feedback(
             self.label, self.boundary, self.trace, admitted_pair=self.admission[1], **options)
 

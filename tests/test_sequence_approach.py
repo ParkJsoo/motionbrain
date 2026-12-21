@@ -460,6 +460,8 @@ class VisualSequenceTest(unittest.TestCase):
             for k, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
                              ('elbow/down', [8,31,2.84,8.11,-.17])]:
                 self.policy.responses[k].update(delta=delta, progressChannels=[1,3])
+        if scenario.startswith('wrist_review'):
+            self.policy.center_band = self.menu.brake_band = 5.71
         if scenario.startswith('side_drift'):
             self.policy.center_band = self.menu.brake_band = 5.71
             self.path = [
@@ -510,6 +512,8 @@ class VisualSequenceTest(unittest.TestCase):
                 state = dict(self.deep(44,23,38), sideBox=[763,640,60,180])
         if self.scenario.startswith('wrist_'):
             state = [self.deep(39,22,38), self.deep(21,-4,27), self.deep(31,45,42)][len(self.rows)]
+            if self.scenario.startswith('wrist_review') and not self.rows:
+                state['nx'] = {'wrist_review_center': -3, 'wrist_review_outside': -5.77}.get(self.scenario, -5.57)
             if self.rows and self.scenario == 'wrist_no_gain':
                 state = self.deep(34,-4,27)
             if self.rows and self.scenario == 'wrist_near_still':
@@ -568,13 +572,22 @@ class VisualSequenceTest(unittest.TestCase):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
         if self.scenario.startswith('wrist_'):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
+        if self.scenario.startswith('wrist_review') and not self.rows:
+            target = ctx['startFeatures']
+            self.publish(target, ctx, cid, ack)
+            self.clock.sleep(.25)
         if self.scenario == 'unsafe':
             self.publish(scene(gap=60), ctx, cid, ack)
         self.publish(target, ctx, cid, ack)
+        if self.scenario == 'wrist_review_center' and not self.rows:
+            self.assertEqual(motion_feedback(request, ack), 'continue')
+            self.clock.sleep(.181)
         decision = motion_feedback(request, ack)
         planned = decision == 'planned_stop'
         self.assertEqual(decision, 'cancel' if self.scenario == 'unsafe' else 'planned_stop')
         self.clock.sleep(.01)
+        if self.scenario == 'wrist_review_late' and not self.rows:
+            self.publish(dict(target, nx=-5.93, ny=36.66), ctx, cid, ack)
         if self.scenario.startswith('side_drift') and not self.rows:
             # 정지 요청 중 뒤늦게 도착한 쌍도 활성 명령에 귀속된다.
             late = dict(self.deep(44,30,38.55), nx=-5.80, distalDepth=[58]*3)
@@ -594,6 +607,16 @@ class VisualSequenceTest(unittest.TestCase):
         return dict(commandId=cid, executionState='known_terminal', action=action, plannedStopAttempted=planned,
                     plannedStopConfirmed=planned and self.scenario != 'unconfirmed', cancelAttempted=not planned,
                     cancelConfirmed=not planned)
+
+    def test_wrist_review_brakes_earlier_at_edge_and_keeps_late_dissent(self):
+        for scenario, ms in [('wrist_review', 500), ('wrist_review_center', 680),
+                             ('wrist_review_outside', 500), ('wrist_review_late', 500)]:
+            with self.subTest(scenario=scenario):
+                late = scenario.endswith('_late')
+                self.assertEqual(self.run_sequence(scenario), 'unsafe_motion_before_off' if late else 'preclose_ready')
+                self.assertEqual(len(self.rows), 1 if late else 2)
+                self.assertEqual(self.rows[0]['clearanceReviewMs'], ms)
+                self.assertEqual(self.rows[0]['motionFeedback'][-1]['reason'], 'side_clearance_review')
 
     def test_wrist_reentry_requires_real_gain_and_never_cycles(self):
         self.assertEqual(self.run_sequence('wrist_gain'), 'preclose_ready')

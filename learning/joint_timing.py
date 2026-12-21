@@ -59,6 +59,9 @@ def check_joint_timing(plan, profiles):
                 or profiles['wrist/down']['command']['pwm'] != -178):
             raise ValueError('joint_timing_wrist_profile_mismatch')
         timings['wrist/up']['clearanceReviewMs'] = ONSET_MS['wrist/up']
+        # 근접 상승에서 첫 이동이 보인 외부 표본(수락 후 492ms)을 참고한
+        # 정지 검토 시점이다. 기동 여유·펄스 상한과 실제 진행 판정은 유지한다.
+        timings['wrist/up']['alignmentEdgeReviewMs'] = 500
         timings['wrist/down']['nearReviewMs'] = ONSET_MS['wrist/down']
     for label, timing in timings.items():
         command = profiles[label]['command']
