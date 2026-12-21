@@ -17,7 +17,7 @@ from tools.run_dual_view_policy import live_catalog
 def opened():
     return dict(scene(sx=20, sy=53, nx=-4, ny=20, gap=134), objectHeight=70, objectWidth=48,
                 distalDepth=[77]*3, bothVisible=True, contourDistances=[31., 41.],
-                edgeOverlapDepth=[61,61,62], sideOverlapDepth=None)
+                nearBox=[124,99,48,70], edgeOverlapDepth=[61,61,62], sideOverlapDepth=None)
 
 
 def held():

@@ -25,6 +25,12 @@ def partial():
                 leftMargin=-11, rightMargin=7, contourDistances=[2,12], sideOverlapDepth=[117]*3)
 
 
+def separating():
+    return dict(partial(), gap=94, nx=-8.3, leftMargin=-2, rightMargin=12,
+                contourDistances=[5,24], sy=94, sx=-8, ny=-12, distalDepth=[112]*3,
+                sideOverlapDepth=[112]*3)
+
+
 def regrip():
     p = plan()
     c = dict(p['tableGrip'], action=REGRIP, priorBoot='7'*32, closeId=V2_CLOSE_PREFIX+'1'*24,
@@ -94,6 +100,37 @@ class RegripTest(unittest.TestCase):
                 self.assertEqual(frame['unsafeMotionCommandId'],cid if reversed_motion else None)
         self.assertEqual(response_vote(self.policy,None,None,1.9,None,close)['reason'],'await_post_close_pair')
 
+    def test_open_checks_stationary_object_and_both_jaws(self):
+        active = dict(label=OPEN,startFeatures=partial())
+        self.assertEqual(self.policy.decide(dict(partial(),nx=-8.46,gap=70,leftMargin=-12),
+                                           active_action=active)['action'],'hold')
+        f = separating()
+        self.assertEqual(self.policy.decide(f,active_action=active)['action'],OPEN)
+        for change in (dict(nearBox=[127,99,48,70]), dict(nearBox=None), dict(bothVisible=False),
+                       dict(sideBox=[1,1,10,20]), dict(nx=-10.2), dict(gap=88),
+                       dict(gap=98,contourDistances=[2,30]), dict(gap=98,leftMargin=-6),
+                       dict(sx=-14,sy=100,distalDepth=[118]*3)):
+            vote = self.policy.decide(dict(f,**change),active_action=active)
+            self.assertEqual(vote['action'],'hold')
+            self.assertNotIn('motionDecision',vote)
+        self.assertEqual(self.policy.decide(f,eligible=[OPEN])['action'],'hold')
+        for label in (UP,DOWN,CLOSE):
+            self.assertEqual(self.policy.decide(f,active_action=dict(active,label=label))['action'],'hold')
+
+    def test_partial_release_needs_new_stable_observations_and_room(self):
+        f = separating()
+        event = dict(bootId='8'*32,commandId='seq-v2-'+'9'*32,lastFeatures=f)
+        self.p['tableGrip']['interruptedRelease'] = event
+        self.policy = controller(self.p)
+        self.menu = menu(self.p)
+        self.assertEqual(self.policy.decide(f,eligible=[OPEN])['reason'],'partial_release')
+        for change in (dict(gap=115),dict(gap=87),dict(sideOverlapDepth=None),
+                       dict(sx=-14,sy=100,distalDepth=[118]*3,sideOverlapDepth=[118]*3),
+                       dict(nearBox=[120,99,48,70]),dict(contourDistances=[2,24])):
+            self.assertEqual(self.policy.decide(dict(f,**change),eligible=[OPEN])['action'],'hold')
+        self.assertEqual(self.run_path([f,opened()],early=True),'table_released_close_locked')
+        self.assertEqual(len(self.rows),1)
+
     def test_release_overlap_and_reentry_window(self):
         a,b = [dict(partial(),sideOverlapDepth=[x]*3) for x in (115,119)]
         votes = [self.policy.decide(f,eligible=[OPEN]) for f in (a,b)]
@@ -104,6 +141,51 @@ class RegripTest(unittest.TestCase):
             self.assertEqual(self.policy.decide(f,eligible=[DOWN,CLOSE])['action'],'hold')
             vote = self.policy.decide(f,active_action=dict(label=DOWN,startFeatures=start))
             self.assertEqual(vote['reason'],'adjustment_motion_unverified')
+
+    def test_post_release_checks_both_edges_between_new_observations(self):
+        prior = dict(label=OPEN,commandId='id',start=partial(),releaseOutputVerified=True)
+        pairs = [dict(action=UP,reason='realign_with_wrist',
+                      features=dict(unbalanced(),nearBox=[x,99,48,70])) for x in (122,126)]
+        self.assertEqual(self.menu.transition(prior,pairs),'release_unverified')
+
+    def test_partial_release_timer_allows_new_alignment_then_close(self):
+        f = separating()
+        self.p['tableGrip']['interruptedRelease'] = dict(
+            bootId='8'*32,commandId='seq-v2-'+'9'*32,lastFeatures=f)
+        self.policy = controller(self.p)
+        self.menu = menu(self.p)
+        self.assertEqual(self.run_path([f,opened(),held()]),'grasp_candidate')
+        self.assertEqual([row['actionLabel'] for row in self.rows],[OPEN,CLOSE])
+
+    def test_cancelled_open_needs_exact_maintenance_and_no_intervening_manual_motion(self):
+        history = self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
+        self.run_path([partial(),opened(),held()])
+        close = self.rows[-1]
+        old, new = '8'*32, '6'*32
+        event = dict(bootId=old,commandId='seq-v2-'+'a'*32,lastFeatures=separating())
+        c = self.p['tableGrip']
+        request = dict(c['release']['command'],bootId=old,commandId=event['commandId'])
+        rec = dict(state='cancelled',ordinal=1,outputOff=True,commandId=event['commandId'])
+        cancelled = dict(commandId=event['commandId'],cancelConfirmed=True,action=dict(request=request,record=rec))
+        rows = [dict(phase='known_terminal',result=x) for x in (close,cancelled)]
+        terminal = dict(rec,taskSuccess=None,visuallySettled=None)
+        proof = dict(commandCount=2,snapshotSha256=digest(rows),executionAuthorized=False,
+                     cancelledHistory={old:dict(terminalRecord=terminal)})
+        c.update(closeId=close['commandId'],priorBoot=self.boot,interruptedRelease=event,
+                 maintenanceSha256=digest(proof),historySha256=digest(rows))
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = rows
+        journal.connection.execute.return_value.fetchall.return_value = [
+            (new,digest(proof),json.dumps(proof)),(old,'',''),(self.boot,'','')]
+        catalog = menu(dict(self.p,controllerBootId=new))
+        catalog.check_parent(journal,new,5)
+        history.return_value = [dict(commandCount=1)]
+        with self.assertRaisesRegex(ValueError,'manual_output_after_close'):
+            catalog.check_parent(journal,new,5)
+        history.return_value = []
+        event['commandId'] = 'seq-v2-'+'b'*32
+        with self.assertRaisesRegex(ValueError,'unverified_interrupted_release'):
+            catalog.check_parent(journal,new,5)
 
     def test_restart_binds_close_and_maintenance(self):
         history = self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
@@ -171,7 +253,7 @@ class RegripTest(unittest.TestCase):
         timer = label == OPEN and not self.early
         if timer:
             for i in range(13):
-                self.publish(dict(start,gap=71+i*4), active, cid, ack)
+                self.publish(dict(start,gap=start['gap']+i*(119-start['gap'])/12), active, cid, ack)
                 self.assertEqual(motion_feedback(req,ack),'continue')
             self.clock.sleep(.1)
         else:

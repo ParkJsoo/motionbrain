@@ -10,7 +10,7 @@ from learning.relative_response_policy import closed_by_controller
 from learning.sequence_approach import (JITTER, _descent_room, _jaw, _same_scene, observed_progress,
                                         side_progress)
 from learning.table_grip import (CLOSE, OPEN, REGRIP, TableGripCatalog, TableGripPolicy, after_grip,
-                                 centered, grip_profile, overlap, stable, table_scene)
+                                 centered, grip_profile, opening_scene, overlap, stable, table_scene)
 
 UP, DOWN = 'wrist/up', 'elbow/down'
 BUDGET = 6  # 열기 1회, 이격과 재진입 각 최대 2회, 닫기 1회
@@ -26,6 +26,14 @@ def regrip_profiles():
 
 def regrip_contract(plan):
     c = plan['tableGrip']
+    if 'interruptedRelease' in c:
+        event = c['interruptedRelease']
+        if (not isinstance(event, dict) or set(event) != {'bootId', 'commandId', 'lastFeatures'}
+                or not re.fullmatch(r'[0-9a-f]{32}', event['bootId'])
+                or event['bootId'] in (plan['controllerBootId'], c['priorBoot'])
+                or not re.fullmatch(r'seq-v2-[0-9a-f]{32}', event['commandId'])
+                or not isinstance(event['lastFeatures'], dict)):
+            raise ValueError('invalid_interrupted_release')
     if (c['action'] != REGRIP or c.get('tableSupported') is not True or 'jointTiming' in plan
             or plan.get('controllerProfile') != SEQUENCE_V2 or 'responsePolicy' not in plan
             or plan.get('profiles') != regrip_profiles() or c.get('release') != grip_profile(OPEN)
@@ -51,27 +59,43 @@ class RegripCatalog(TableGripCatalog):
         self.boot = plan['controllerBootId']
 
     def check_parent(self, journal, boot, cursor):
-        # check_entry가 전 부팅 이력을 검증한 직후, 정비 직전 닫기와 빈 새 부팅을 결속한다.
+        # check_entry가 검증한 닫기와 선택적인 단일 열기 취소만 허용한다.
         c = self.contract
+        event = c.get('interruptedRelease')
+        count = 2 if event else 1
         with journal.lock:
             rows = journal.records()
-            if any(cp['commandCount'] == len(rows) for cp in _manual_history(journal.connection)):
+            if any(cp['commandCount'] > len(rows)-count for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
             records = journal.connection.execute(
-                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 2'
+                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
+                (count+1,)
             ).fetchall()
-        if (cursor != 5 or boot != self.boot or not rows or rows[-1]['phase'] != 'known_terminal'
-                or digest(rows) != c['historySha256'] or len(records) != 2
-                or records[0][:2] != (boot, c['maintenanceSha256']) or records[1][0] != c['priorBoot']):
+        if (cursor != 5 or boot != self.boot or len(rows) < count
+                or any(row['phase'] != 'known_terminal' for row in rows[-count:])
+                or digest(rows) != c['historySha256'] or len(records) != count+1
+                or records[0][:2] != (boot, c['maintenanceSha256']) or records[count][0] != c['priorBoot']):
             raise ValueError('unverified_regrip_history')
         proof = _decode_json(records[0][2].encode())
-        parent = rows[-1]['result']
+        parent = rows[-count]['result']
         if (digest(proof) != c['maintenanceSha256'] or proof['commandCount'] != len(rows)
                 or proof['snapshotSha256'] != c['historySha256'] or proof['executionAuthorized'] is not False
                 or not closed_by_controller(parent) or parent['commandId'] != c['closeId']
                 or parent['action']['request']['bootId'] != c['priorBoot']
                 or parent['action']['record']['state'] != 'completed'):
             raise ValueError('unverified_regrip_close')
+        if event:
+            result = rows[-1]['result']
+            action = result['action']
+            record = action['record']
+            terminal = proof.get('cancelledHistory', {}).get(event['bootId'], {}).get('terminalRecord', {})
+            if (records[1][0] != event['bootId'] or result['commandId'] != event['commandId']
+                    or action['request'] != dict(c['release']['command'], bootId=event['bootId'],
+                                                 commandId=event['commandId'])
+                    or result.get('cancelConfirmed') is not True or record['state'] != 'cancelled'
+                    or record['ordinal'] != 1 or not record['outputOff']
+                    or terminal != dict(record, taskSuccess=None, visuallySettled=None)):
+                raise ValueError('unverified_interrupted_release')
 
     def menu(self, previous, angle):
         if not self.eligible_at(angle):
@@ -126,6 +150,9 @@ class RegripPolicy(TableGripPolicy):
         c = regrip_contract(plan)
         self.labels = list(plan['profiles'])
         self.closed = c['closedReference']
+        self.partial = c.get('interruptedRelease', {}).get('lastFeatures')
+        if self.partial is not None and not self._partial_scene(self.partial):
+            raise ValueError('partial_release_reference_unverified')
         self.last_grip = None
         # 마지막 제동 영상과 정지 영상 사이에 더 닫힌 양은 제동 여유로만 쓴다.
         cue = c['brakeReference']
@@ -138,9 +165,22 @@ class RegripPolicy(TableGripPolicy):
                 or any(self._direction(k) is None or self._direction(k)[2] <= 0 for k in (UP, DOWN))):
             raise ValueError('unverified_grip_response')
 
+    def _partial_scene(self, f):
+        # 마지막 구동 중 관측은 출발 자세가 아니다. 정지한 새 두 쌍에서 남은 여유를 확인한다.
+        return (opening_scene(self.anchor, self.closed, f) and opening_scene(self.anchor, self.partial, f)
+                and f['gap']-self.closed['gap'] >= 20 and self.anchor['gap']-f['gap'] >= 20
+                and f['sy'] >= self.anchor['sy']-JITTER
+                and min(f['contourDistances']) > 4 and overlap(f['sideOverlapDepth'], f['height']))
+
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
-        if compare_goal_set or not table_scene(self.anchor, f):
+        opening = active_action is not None and active_action['label'] == OPEN
+        partial_start = self.partial is not None and active_action is None and eligible == [OPEN] and close_receipt is None
+        if compare_goal_set or not (opening or partial_start or table_scene(self.anchor, f)):
             return self.result('hold', 'table_or_alignment_lost', f)
+        if partial_start:
+            if self._partial_scene(f):
+                return self.result(OPEN, 'partial_release', f)
+            return self.result('hold', 'release_start_unverified', f)
         if active_action is not None:
             label, start = active_action['label'], active_action['startFeatures']
             if close_receipt is not None or label not in self.labels:

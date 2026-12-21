@@ -91,10 +91,12 @@ class TableGripCatalog(LiveApproachCatalog):
 def stable(a, b, reason='table_close_trial'):
     if not alignment_stable(a, b):
         return False
+    if reason in ('regrip_release', 'table_release', 'partial_release') and not stationary_object(a, b):
+        return False
     fields = [('contourDistances', 2)]
     if reason == 'table_close_trial':
         fields.append(('edgeOverlapDepth', 3))
-    if reason in ('grasp_candidate', 'regrip_release'):
+    if reason in ('grasp_candidate', 'regrip_release', 'partial_release'):
         fields.append(('sideOverlapDepth', 3))
     return all(len(a.get(k) or []) == len(b.get(k) or []) == size
                and all(abs(x-y) <= JITTER for x, y in zip(a[k], b[k])) for k, size in fields)
@@ -105,12 +107,40 @@ def overlap(depths, height):
             and max(depths) < height-4 and max(depths)-min(depths) <= 4)
 
 
-def table_scene(anchor, f):
+def _table_geometry(anchor, f):
     # 4px 이내의 물체 위치, 세 밝기에서 일치한 말단, 탁상과의 영상상 여유.
     return (_same_scene(anchor, f) and _depth_verified(f)
             and f['height'] >= 2*f['width'] and f['height'] > max(f['distalDepth'])+4
-            and abs(f['sx']) <= f['width']/2+4 and abs(f['nx']) <= 8
+            and abs(f['sx']) <= f['width']/2+4
             and f['sy'] > 0 and 0 < f['gap'] <= anchor['gap']+5)
+
+
+def table_scene(anchor, f):
+    return _table_geometry(anchor, f) and abs(f['nx']) <= 8
+
+
+def stationary_object(start, f):
+    """열기 중 카메라에 고정된 좌표로 양쪽 영상의 물체 경계를 비교한다."""
+    def edges(box):
+        x, y, w, h = box
+        return np.array([x, y, x+w, y+h])
+
+    return bool(_same_scene(start, f) and all(
+        len(start.get(k) or []) == len(f.get(k) or []) == 4
+        and np.max(np.abs(edges(start[k])-edges(f[k]))) <= JITTER
+        for k in ('nearBox', 'sideBox')))
+
+
+def opening_scene(anchor, start, f):
+    # 턱이 벌어지면 턱 중심도 조금 바뀐다. 물체와 양쪽 턱의 간격을 따로 확인한다.
+    return (_table_geometry(anchor, f) and f['bothVisible'] and stationary_object(start, f)
+            and f['sy'] <= start['sy']+JITTER
+            and max(f['distalDepth']) <= max(start['distalDepth'])+JITTER
+            and (abs(f['nx']) <= 8 or (abs(f['nx']-start['nx']) <= JITTER and abs(f['nx']) <= 8+JITTER
+                 and (abs(start['nx']) > 8 or f['gap']-start['gap'] > JITTER)))
+            and all(f[k] >= start[k]-JITTER for k in ('leftMargin', 'rightMargin', 'gap'))
+            and len(f['contourDistances']) == len(start['contourDistances']) == 2
+            and all(b >= a-JITTER for a,b in zip(start['contourDistances'], f['contourDistances'])))
 
 
 class TableGripPolicy(SequenceApproachPolicy):
@@ -124,6 +154,7 @@ class TableGripPolicy(SequenceApproachPolicy):
         self.label = c['action']
         self.anchor = c['openReference']
         self.progress = 0
+        self.open_clearance = None
         self.braking = False
         self.labels = [self.label]
         self.boot = plan['controllerBootId']
@@ -137,7 +168,7 @@ class TableGripPolicy(SequenceApproachPolicy):
         evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
         if not evidence or not _near_evidence(evidence, encoded, near).get('nearContourDistancesPx'):
             raise ValueError('unverified_jaw_contours')
-        f.update(contourDistances=evidence['nearContourDistancesPx'],
+        f.update(contourDistances=evidence['nearContourDistancesPx'], nearBox=near['object']['bbox'],
                  bothVisible=near['nearClosingVisibilityGate']['passed'],
                  edgeOverlapDepth=evidence['edgeOverlapDepthPx'],
                  sideOverlapDepth=evidence['sideOverlapDepthPx'])
@@ -163,7 +194,13 @@ class TableGripPolicy(SequenceApproachPolicy):
                            f, forceVerified=False, retentionVerified=False)
 
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
-        if compare_goal_set or not table_scene(self.anchor, f):
+        if compare_goal_set:
+            return self.result('hold', 'table_or_alignment_lost', f)
+        if active_action is not None and self.label == OPEN:
+            if close_receipt is not None or active_action['label'] != OPEN:
+                return self.result('hold', 'grip_context_changed', f)
+            return self._moving(active_action['startFeatures'], f)
+        if not table_scene(self.anchor, f):
             return self.result('hold', 'table_or_alignment_lost', f)
         if active_action is not None:
             if close_receipt is not None or active_action['label'] != self.label:
@@ -188,11 +225,20 @@ class TableGripPolicy(SequenceApproachPolicy):
         sign = -1 if closing else 1
         progress = sign*(f['gap']-start['gap'])
         if (not _same_scene(start, f) or progress < self.progress-JITTER
+                or not closing and not opening_scene(self.anchor, start, f)
                 or closing and (not f['bothVisible'] or not overlap(f['edgeOverlapDepth'], f['height'])
                                 or f['sy'] < start['sy']-4
                                 or f['gap'] < min(r['gap'] for r in self.held)-5)):
             return self.result('hold', 'grip_motion_unverified', f)
-        # 한 세션에 한 번만 움직인다. 중간 영상이 덮여도 제동 판단은 유지한다.
+        if not closing:
+            # 한쪽이 물체를 다시 향하는 동안 반대쪽만 움직여도 전체 폭은 늘 수 있다.
+            distances = [*f['contourDistances'], f['leftMargin'], f['rightMargin'],
+                         -f['sy'], -max(f['distalDepth'])]
+            peak = self.open_clearance or distances
+            if any(v < best-JITTER for v, best in zip(distances, peak)):
+                return self.result('hold', 'grip_motion_unverified', f)
+            self.open_clearance = [max(v, best) for v, best in zip(distances, peak)]
+        # 중간 영상이 덮여도 제동 판단은 유지한다.
         self.progress = max(self.progress, progress)
         if closing:
             brake = (min(f['contourDistances']) <= UNRESOLVED_PX
@@ -216,6 +262,8 @@ def after_grip(prior, pairs, catalog):
     start = prior['start']
     if any(p.get('unsafeMotionCommandId') == prior['commandId'] for p in pairs):
         return 'unsafe_motion_before_off'
+    if prior['label'] == OPEN and not stationary_object(pairs[0]['features'], pairs[1]['features']):
+        return 'release_unverified'
     for pair in pairs:
         f = pair['features']
         if not table_scene(catalog.contract['openReference'], f) or not _same_scene(start, f):
@@ -224,7 +272,8 @@ def after_grip(prior, pairs, catalog):
             if (pair.get('closeCommandId') != prior['commandId'] or pair['action'] != 'hold'
                     or pair['reason'] != 'grasp_candidate' or start['gap']-f['gap'] <= JITTER):
                 return 'grasp_unverified'
-        elif (pair.get('closeCommandId') or not f['bothVisible'] or f['gap']-start['gap'] < 20
+        elif (pair.get('closeCommandId') or not opening_scene(catalog.contract['openReference'], start, f)
+              or f['gap']-start['gap'] < 20
               or min(f['leftMargin'], f['rightMargin']) < 3 or min(f['contourDistances']) <= UNRESOLVED_PX):
             return 'release_unverified'
     if prior['label'] == CLOSE:
