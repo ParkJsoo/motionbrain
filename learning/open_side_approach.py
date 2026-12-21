@@ -4,7 +4,8 @@ from itertools import combinations
 import cv2
 import numpy as np
 
-from learning.pink_prism_height import jaw_occluded_prism_candidate, open_scene_prism_candidate
+from learning.pink_prism_height import (_pink_mask, jaw_occluded_prism_candidate,
+                                       open_scene_prism_candidate)
 
 
 def _forearm_pairs(hsv, *, green_core=False, verify_support=False):
@@ -536,6 +537,48 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_rep
     return dict(box=list(box), toolPoint=[tip_x, tip_y],
                 trackingMode=mode,
                 sideOffsetPx=[tip_x - (bx + bw / 2), tip_y - by])
+
+
+def observe_table_side(rgb, *, view_id, anchor_box):
+    """탁상 집기 전용. 기준 상자는 위치 비교에만 쓰고 턱과 기둥은 현재 영상에서 읽는다."""
+    if view_id != LEGACY_SIDE_VIEW:
+        raise ValueError('unregistered_side_view')
+    if (not isinstance(anchor_box, (tuple, list)) or len(anchor_box) != 4
+            or any(type(v) is not int for v in anchor_box)):
+        raise ValueError('invalid_table_anchor')
+    ax, ay, aw, ah = anchor_box
+    if not (0 < ax < ax+aw < 1920 and 0 < ay < ay+ah < 1080 and 0.22 <= aw/ah <= 0.41):
+        raise ValueError('invalid_table_anchor')
+    try:
+        observed = observe_open_side(rgb, view_id=view_id, check_repeated_tip=True)
+    except ValueError as exc:
+        if str(exc) != 'side_single_upright_prism_required':
+            raise
+        tip, mode = observe_side_tip(rgb, view_id=view_id)
+        # 같은 턱 성분이 가린 내부 틈만 연결한다. 원본의 한쪽 세로 면은 이어져 있어야 한다.
+        box = jaw_occluded_prism_candidate(rgb, tip)
+        if mode != 'paired_markers' or box is None:
+            raise
+        x, y, w, h = box
+        if not (x <= tip[0] < x+w and y < tip[1] < y+h):
+            raise
+        pink = _pink_mask(rgb[y:y+h, x:x+w])
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(pink)
+        component = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        visible = labels == component
+        band = h//10
+        top, bottom = visible[:band], visible[-band:]
+        if (stats[component, cv2.CC_STAT_HEIGHT] != h
+                or min(top.mean(), bottom.mean()) < 0.8
+                or abs(np.nonzero(top)[1].mean()-np.nonzero(bottom)[1].mean()) > w/10
+                or visible[band:-band].sum(axis=1).min() < w/10):
+            raise
+        observed = dict(box=list(box), toolPoint=list(tip), trackingMode=mode,
+                        sideOffsetPx=[tip[0]-(x+w/2), tip[1]-y])
+    x, y, w, h = observed['box']
+    if max(abs(x-ax), abs(x+w-ax-aw), abs(y-ay), abs(y+h-ay-ah)) > 4:
+        raise ValueError('table_prism_moved')
+    return observed
 
 
 def observe_open_side_height(rgb, *, view_id):

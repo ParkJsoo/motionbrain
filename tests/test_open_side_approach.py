@@ -3,7 +3,8 @@ import unittest
 import cv2
 import numpy as np
 
-from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side, observe_open_start_side, observe_side_tip
+from learning.open_side_approach import (LEGACY_SIDE_VIEW, observe_open_side, observe_open_start_side,
+                                         observe_side_tip, observe_table_side)
 
 
 def scene(object_x=849, object_y=662, object_height=206):
@@ -16,6 +17,51 @@ def scene(object_x=849, object_y=662, object_height=206):
 
 
 class OpenSideApproachTest(unittest.TestCase):
+    def test_table_uses_current_prism_and_jaw_across_partial_occlusion(self):
+        frame = scene()
+        args = dict(view_id=LEGACY_SIDE_VIEW, anchor_box=[849, 662, 60, 206])
+        self.assertEqual(observe_table_side(frame, **args),
+                         observe_open_side(frame, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True))
+        frame = scene(747, 385, 186)
+        frame[451:507, 762:1030] = 38
+        with self.assertRaisesRegex(ValueError, 'single_upright_prism'):
+            observe_open_side(frame, view_id=LEGACY_SIDE_VIEW, check_repeated_tip=True)
+        args['anchor_box'] = [746, 386, 61, 185]
+        self.assertEqual(observe_table_side(frame, **args),
+                         dict(box=[747, 385, 60, 186], toolPoint=[762, 478.5],
+                              trackingMode='paired_markers', sideOffsetPx=[-15, 93.5]))
+        args['anchor_box'] = [742, 385, 60, 186]
+        with self.assertRaisesRegex(ValueError, 'table_prism_moved'):
+            observe_table_side(frame, **args)
+
+    def test_table_requires_connected_upright_ends_and_real_jaw(self):
+        args = dict(view_id=LEGACY_SIDE_VIEW, anchor_box=[747, 385, 60, 186])
+        for case in ('absent', 'gap', 'thin', 'tilt', 'top', 'bottom', 'gray', 'other', 'markers'):
+            with self.subTest(case=case):
+                frame = scene(747, 385, 186)
+                frame[451:507, 762:1030] = 38
+                if case == 'absent':
+                    frame[385:571, 747:807] = 238
+                    frame[451:507, 762:1030] = 38
+                elif case == 'gap':
+                    frame[451:507, 747:762] = 238
+                elif case == 'thin':
+                    frame[451:507, 747:758] = 238
+                elif case == 'tilt':
+                    frame[385:408, 747:757] = frame[551:571, 797:807] = 238
+                elif case == 'top':
+                    frame[385:408, 747:765] = 238
+                elif case == 'bottom':
+                    frame[551:571, 747:765] = 238
+                elif case == 'gray':
+                    frame[425:451, 762:807] = 148
+                elif case == 'other':
+                    frame[200:386, 150:210] = (235, 23, 106)
+                elif case == 'markers':
+                    cv2.circle(frame, (1282, 291), 15, (85, 150, 97), -1)
+                with self.assertRaises(ValueError):
+                    observe_table_side(frame, **args)
+
     def test_unknown_view_abstains_even_when_legacy_scene_is_visible(self):
         frame = scene()
         self.assertEqual(observe_side_tip(frame), observe_side_tip(frame, view_id=LEGACY_SIDE_VIEW))
