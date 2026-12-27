@@ -279,7 +279,7 @@ class PostcloseTests(unittest.TestCase):
             report = cycle.replay_postclose(profiles, self.start, history)
             return report['action'], report['reason']
 
-        self.assertEqual(replay(), ('gripper/open', 'model_proposal_supported'))
+        self.assertEqual(replay(), ('hold', 'settling_interval_missing'))
         for flags in (dict(plannedStopAttempted=True, plannedStopConfirmed=False),
                       dict(plannedStopConfirmed=True), dict(plannedStopAttempted=True, plannedStopConfirmed=True)):
             with self.subTest(flags=flags):
@@ -337,7 +337,7 @@ class PostcloseTests(unittest.TestCase):
     def test_replay_cannot_substitute_motion_for_an_explicit_stage_end(self):
         row = self.steps[2]['pairs'][-2]
         row['proposal'] = 'gripper/open'
-        self.assertEqual(self.run_history(3)['action'], 'gripper/open')
+        self.assertEqual(self.run_history(3)['visualProposal'], 'gripper/open')
         for proposal in ('advance', 'ambiguous', 'shoulder/down', None):
             with self.subTest(proposal=proposal):
                 row['proposal'] = proposal
@@ -348,12 +348,70 @@ class PostcloseTests(unittest.TestCase):
     def test_every_prefix_and_final_hold(self):
         for i, label in enumerate(cycle.LABELS):
             r = self.run_history(i)
-            self.assertEqual(r['action'], label, r)
+            if i == 3:
+                self.assertEqual((r['action'], r['visualProposal']), ('hold', label))
+            else:
+                self.assertEqual(r['action'], label, r)
             self.assertFalse(r['complete'] or r['controlEligible'])
         r = self.run_history()
         self.assertTrue(r['complete'], r)
         self.assertEqual(r['action'], 'hold')
         self.assertFalse(r['controlEligible'])
+
+    def test_model_open_is_never_physical_load_transfer_evidence(self):
+        for delayed in (False, True):
+            start, history = episode(simulation=delayed)
+            history[2].update(tableSupported=True, loadTransferVerified=True, virtualSupport=dict(supported=True))
+            before = cycle.replay_postclose(PROFILES, start, history[:3])
+            self.assertEqual(before['action'], 'hold')
+            self.assertEqual(before['visualProposal'], 'gripper/open')
+            self.assertEqual(before['reason'], 'load_transfer_unverified' if delayed else 'settling_interval_missing')
+            self.assertFalse(before['releaseAllowed'] or before['loadTransferVerified'])
+            self.assertTrue(before['visualReturnObserved'])
+            self.assertFalse(before['visualReleaseObserved'])
+            self.assertEqual(before['loadReturn']['position'], 'table_height_between_jaws')
+            after = cycle.replay_postclose(PROFILES, start, history)
+            self.assertTrue(after['visualReleaseObserved'] and after['complete'])
+            self.assertFalse(after['releaseAllowed'] or after['loadTransferVerified'])
+            self.assertEqual(after['loadReturn'], before['loadReturn'])
+            history[3]['pairs'][0]['fault'] = True
+            failed = cycle.replay_postclose(PROFILES, start, history)
+            self.assertFalse(failed['visualReleaseObserved'] or failed['complete'])
+            self.assertEqual(failed['loadReturn'], before['loadReturn'])
+
+    def test_return_observations_do_not_equate_height_or_angle_with_support(self):
+        table = self.start['pairs'][-1]
+        def assess(rows, angles=(191.77, 191.77), at=8.):
+            return cycle.assess_load_return(table, rows, after=3., decision_at=at,
+                                            table_deg=191.77, stopped_degrees=angles)
+        for rise, position in ((8, 'above_table_between_jaws'), (6, 'table_height_between_jaws'),
+                               (1, 'table_height_between_jaws'), (0, 'table_height_between_jaws')):
+            rows = [sample(4.4+.25*i, 60, rise, 'hold', 'lower') for i in range(15)]
+            result = assess(rows)
+            self.assertEqual(result['position'], position)
+            self.assertFalse(result['releaseAllowed'] or result['loadTransferVerified'])
+            self.assertEqual(result['support'], 'unknown')
+        self.assertEqual(assess(rows, ())['reason'], 'return_angle_unavailable')
+        self.assertEqual(assess(rows, (191.77,))['reason'], 'two_off_angles_required')
+        self.assertEqual(assess(rows, (190.28, 190.28))['reason'], 'table_pose_lost')
+        self.assertEqual(assess(rows, (191.77, 192.0))['reason'], 'post_stop_drift')
+        self.assertEqual(assess(rows, at=9.)['reason'], 'expired_return_observation')
+        self.assertEqual(assess(rows, at=7.9)['position'], 'unknown')
+        self.assertIn('observation_gap', assess(rows[:3]+rows[6:])['blockers'])
+        self.assertEqual(assess([])['reason'], 'no_return_pairs')
+        self.assertIn('two_new_pairs_required', assess(rows[-1:])['blockers'])
+        for field in ('unsafeMotionCommandId', 'activeAcknowledgedAt'):
+            table[field] = 'unexpected'
+            self.assertEqual(assess(rows)['reason'], 'invalid_table_reference')
+            del table[field]
+        set_jaws(table, 60)
+        self.assertEqual(assess(rows)['position'], 'unknown')
+        set_jaws(table, 100)
+        rows[1]['previousCommandId'] = 'other'
+        self.assertEqual(assess(rows)['reason'], 'invalid_return_observation')
+        rows[1]['previousCommandId'] = 'lower'
+        set_jaws(rows[2], 60, (8, 5))
+        self.assertEqual(assess(rows)['reason'], 'one_sided_close')
 
     def test_lower_cannot_advance_on_incomplete_or_over_limit_output(self):
         for fault, expected in (

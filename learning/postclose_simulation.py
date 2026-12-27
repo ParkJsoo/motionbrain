@@ -10,7 +10,8 @@ from learning.device_adapter import DeviceReadError
 from learning.gazebo_action_port import GazeboActionPort
 from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
-from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, MAX_STOP_DRIFT_DEG, STAGES,
+from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, M4_SETTLE_SECONDS,
+                                      MAX_STOP_DRIFT_DEG, STAGES,
                                       _between, _check_motion, _check_table_pose, _open_scene,
                                       _off, _require, _sequence, _stationary_context, _votes,
                                       replay_postclose, route_blockers)
@@ -271,16 +272,20 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             verdict = replay_postclose(profiles, start, history, approach_id=approach_id)
             report.update(stage=verdict['stage'], verdict=verdict,
                           visualReturnObserved=verdict['visualReturnObserved'])
-            if verdict['complete'] or verdict['action'] == 'hold':
+            label = verdict['action']
+            if (verdict['stage'] == 'release' and verdict.get('visualProposal') == 'gripper/open'
+                    and verdict['reason'] == 'load_transfer_unverified'):
+                # 가상 탁상의 지지 가정은 이 모의 포트의 다음 제출에만 사용한다.
+                _require(_virtual_support(history[-1], start['bootId'], cursor), 'virtual_support_unconfirmed')
+                report['virtualSupportAssumed'] = True
+                label = verdict['visualProposal']
+            if verdict['complete'] or label == 'hold':
                 return dict(report, complete=verdict['complete'], reason=verdict['reason'],
                             sameEpisodeSimulationComplete=bool(approach_id and verdict['complete']))
             stage = verdict['stage']
             _require(len(history) < len(STAGES) and STAGES[len(history)] == stage, 'invalid_stage')
             window = history[-1] if history else start
-            if stage == 'release':
-                _require(_virtual_support(window, start['bootId'], cursor), 'virtual_support_unconfirmed')
-                report['virtualSupportAssumed'] = True
-            result = _command(executor, observer, profiles, catalog, start, window, stage, verdict['action'], cursor)
+            result = _command(executor, observer, profiles, catalog, start, window, stage, label, cursor)
             actions.append(result)
             if (result['executionState'] != 'known_terminal' or result.get('cancelAttempted')
                     or result.get('replayed') or result['action']['record']['state'] != 'completed'):
@@ -289,7 +294,7 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             settled = deepcopy(observer.settle(stage, deepcopy(result)))
             _require(len(executor.port.entries) == cursor and executor.port.active is None,
                      'unexpected_simulation_output')
-            delay = 1.2 if result['action']['request']['motor'] == 4 else .6
+            delay = M4_SETTLE_SECONDS if result['action']['request']['motor'] == 4 else .6
             _require(min(settled['pairs'][0][k]['sourceEarliest'] for k in CLOCKS)
                      > result['action']['outputOffHostBounds']['latest'] + delay, 'settling_interval_missing')
             _require(settled['endOff']['at'] <= executor.clock.monotonic(), 'future_stop_observation')

@@ -1,7 +1,7 @@
 """고정 측면 구도의 닫기 이후 단계 재생. 제어기 호출·출력 권한이 없는 개발용 정책.
 
 호출자는 동일 회차의 원본 해시, 연속 관측(가림·결측 포함), 정지 조회와 모델
-투표를 보존한다. 수동 시연에서는 assess_window만 독립적으로 비교할 수 있다.
+투표를 보존한다. 수동 시연의 영상·각도 진단과 실행기 명령 검증을 분리한다.
 영상상 복귀는 접촉력이나 물체의 하중이 탁자로 옮겨갔다는 증명이 아니다.
 """
 from itertools import combinations
@@ -39,6 +39,7 @@ M4_MIN_DELTA = .4 + 360 / 4096 + .005
 TIP_ABOVE_TOP_PX = 20
 MAX_TIP_RANGE_PX = 2
 MAX_STOP_DRIFT_DEG = .18
+M4_SETTLE_SECONDS = 1.2
 
 
 def _require(ok, reason):
@@ -193,6 +194,14 @@ def _retained(origin, row):
         raise _HoldRejected('object_slipped', row, shiftPx=shift, gapChangePx=gap_change)
 
 
+def _source_span(pairs):
+    return min(pairs[-1][k]['sourceEarliest'] for k in CLOCKS) - max(pairs[0][k]['sourceLatest'] for k in CLOCKS)
+
+
+def _maximum_gap(pairs):
+    return max(b[k]['sourceLatest']-a[k]['sourceEarliest'] for a, b in zip(pairs, pairs[1:]) for k in CLOCKS)
+
+
 def _window(stage, baseline, pairs, after, before_open):
     _require(stage in STAGES and isinstance(pairs, list) and len(pairs) >= 2, 'two_new_pairs_required')
     base = _check_pair(baseline, baseline, 0)
@@ -219,8 +228,7 @@ def _window(stage, baseline, pairs, after, before_open):
         if stage in ('close', 'lift', 'lower'):
             _held(row)
         prev = row
-    span = min(pairs[-1][k]['sourceEarliest'] for k in CLOCKS) - max(
-        pairs[0][k]['sourceLatest'] for k in CLOCKS)
+    span = _source_span(pairs)
     metrics = dict(count=len(pairs), spanSeconds=span,
                    risePx=[base['bottom']-o['bottom'] for o in objects])
     if stage == 'lift':
@@ -241,8 +249,7 @@ def _window(stage, baseline, pairs, after, before_open):
                 _require(opened['accepted'], opened['evidence'].get('reason', 'release_unverified'))
     if stage in ('lift', 'lower', 'retreat'):
         _require(span >= POLICY['minimumSourceSeparationSeconds'], 'observation_span_too_short')
-        metrics['maximumGapSeconds'] = max(b[k]['sourceLatest']-a[k]['sourceEarliest']
-                                           for a, b in zip(pairs, pairs[1:]) for k in CLOCKS)
+        metrics['maximumGapSeconds'] = _maximum_gap(pairs)
         _require(metrics['maximumGapSeconds'] <= AGE, 'observation_gap')
     if stage == 'retreat':
         ranges = [max(row[k] for row in pairs)-min(row[k] for row in pairs) for k in ('tipX', 'tipY')]
@@ -357,6 +364,86 @@ def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_r
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
         return dict(verdict, accepted=False, reason='invalid_jaw_evidence')
     return verdict
+
+
+def assess_load_return(table, pairs, *, after, decision_at, table_deg, stopped_degrees):
+    """열기 전까지의 관측만으로 탁상 복귀와 지지 불명을 구분한다.
+
+    table은 같은 회차의 닫기 전 외부 기준이다. 현재의 양안·M4만 정지 뒤 창에 넣는다.
+    각도는 호출자가 5축 OFF와 센서 유효성을 확인한 시간 순서의 값이다. 단독 호출은
+    구동 이력이나 기계 정지를 인증하지 않는다. 한 쌍의 위치 단서와 전이 조건을 분리한다.
+    """
+    out = dict(action='hold', releaseAllowed=False, loadTransferVerified=False, controlEligible=False,
+               position='unknown', support='unknown', blockers=[], pairs=[])
+    blockers = out['blockers']
+    try:
+        _require(finite(after) and finite(decision_at) and 0 < after < decision_at, 'invalid_return_clock')
+        _require(isinstance(pairs, list) and pairs, 'no_return_pairs')
+        base = _check_pair(table, table, 0)
+        _require(table['decidedAt'] < after and table.get('unsafeMotionCommandId') is None
+                 and table.get('activeAcknowledgedAt') is None
+                 and table['near']['nearClosingVisibilityGate']['passed'] is True, 'invalid_table_reference')
+        _jaw_transition(table, released=True)
+        prev = table
+        for row in pairs:
+            _sequence(prev, row)
+            _require(row['decidedAt'] <= decision_at and row.get('unsafeMotionCommandId') is None
+                     and row.get('activeAcknowledgedAt') is None
+                     and row.get('previousCommandId') == pairs[0].get('previousCommandId'),
+                     'invalid_return_observation')
+            obj = _check_pair(row, table, after)
+            _held(row)
+            _jaw_transition(row, released=False)
+            rise = base['bottom']-obj['bottom']
+            dx = obj['center'][0]-base['center'][0]
+            out['pairs'].append(dict(frames=[row['frameId'], row['nearFrameId']], risePx=rise,
+                                     shiftXPx=dx, gapPx=row['near']['state'][2],
+                                     contoursPx=list(row['jawEvidence']['nearContourDistancesPx'])))
+            prev = row
+        tolerance = POLICY['maximumTableBottomDifferencePx']
+        centered_x = all(abs(p['shiftXPx']) <= POLICY['maximumTableCenterXDifferencePx'] for p in out['pairs'])
+        if len(pairs) == 1:
+            # 한 쌍에서는 위치만 판독한다.
+            at_table = centered_x and abs(out['pairs'][0]['risePx']) <= tolerance
+        else:
+            at_table = final_table_stability(base, [r['external']['object'] for r in pairs])['accepted']
+        if at_table:
+            out['position'] = 'table_height_between_jaws'
+        elif centered_x and all(p['risePx'] > tolerance for p in out['pairs']):
+            out['position'] = 'above_table_between_jaws'
+            blockers.append('above_table')
+        else:
+            blockers.append('table_position_unverified')
+        if not (finite(table_deg) and 0 <= table_deg < 360 and isinstance(stopped_degrees, (list, tuple))
+                and stopped_degrees and all(finite(v) and 0 <= v < 360 for v in stopped_degrees)):
+            blockers.append('return_angle_unavailable')
+        else:
+            out['angleDeltaDeg'] = [v-table_deg for v in stopped_degrees]
+            if max(map(abs, out['angleDeltaDeg'])) > .5:
+                blockers.append('table_pose_lost')
+            if len(stopped_degrees) < 2:
+                blockers.append('two_off_angles_required')
+            elif round(max(stopped_degrees)-min(stopped_degrees), 10) > MAX_STOP_DRIFT_DEG:
+                blockers.append('post_stop_drift')
+        out['settledPairs'] = sum(min(r[k]['sourceEarliest'] for k in CLOCKS) > after + M4_SETTLE_SECONDS
+                                  for r in pairs)
+        if out['settledPairs'] != len(pairs):
+            blockers.append('settling_interval_missing')
+        if not usable(pairs[-1], after, decision_at, AGE, AGE):
+            blockers.append('expired_return_observation')
+        if len(pairs) < 2:
+            blockers.append('two_new_pairs_required')
+        else:
+            out.update(spanSeconds=_source_span(pairs), maximumGapSeconds=_maximum_gap(pairs))
+            if out['spanSeconds'] < POLICY['minimumSourceSeparationSeconds']:
+                blockers.append('observation_span_too_short')
+            if out['maximumGapSeconds'] > AGE:
+                blockers.append('observation_gap')
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
+        blockers.append(str(exc) if isinstance(exc, ValueError) else 'invalid_return_evidence')
+    # 같은 높이에서 물체를 집게가 지지할 수도 있다. 개방 후 장면으로 이 판단을 바꾸지 않는다.
+    blockers.append('load_transfer_unverified')
+    return dict(out, reason=blockers[0])
 
 
 def route_blockers(profiles, state):
@@ -512,7 +599,8 @@ def replay_postclose(profiles, start, history, *, approach_id=None):
     approach_id는 모의 실행기가 검증한 첫 명령이다. 이 함수는 선행 접근도 하중 지지도 인증하지 않는다.
     """
     out = dict(stage='close', action='hold', complete=False, controlEligible=False, checks=[],
-               visualReturnObserved=False, loadTransferVerified=False)
+               visualReturnObserved=False, loadTransferVerified=False, releaseAllowed=False,
+               loadReturn=None, visualReleaseObserved=False)
     try:
         _require(isinstance(history, list) and len(history) <= len(STAGES), 'invalid_history')
         catalog = Catalog(profiles)
@@ -550,6 +638,8 @@ def replay_postclose(profiles, start, history, *, approach_id=None):
             if i == len(history):
                 _votes(rows, label, boundary, ready_at, eligible)
                 timing.require_dispatch_reserve(rows[-1], ready_at)
+                if stage == 'release':
+                    return dict(out, visualProposal=label, reason=out['loadReturn']['reason'])
                 return dict(out, action=label, reason='model_proposal_supported')
             step = history[i]
             result = step['result']
@@ -571,6 +661,11 @@ def replay_postclose(profiles, start, history, *, approach_id=None):
             _stationary_context(rows, (STAGES+('done',))[i+1], boundary, result['commandId'], bank)
             angle = _off(step['endOff'], boot, cursor, rows[-1]['decidedAt'])
             current_state = step['endOff']['state']
+            if stage == 'lower':
+                out['loadReturn'] = assess_load_return(
+                    table, rows, after=end, decision_at=step['endOff']['at'],
+                    table_deg=SequencePort._shoulder_angle(start['off']['state']),
+                    stopped_degrees=(first_angle, angle))
             if label.startswith('shoulder/'):
                 target = profiles[label]['command']['targetDegrees']
                 _require(max(abs(v-target) for v in (first_angle, angle)) <= .5,
@@ -591,6 +686,8 @@ def replay_postclose(profiles, start, history, *, approach_id=None):
             elif stage == 'lower':
                 before_open = rows[-1]
                 out['visualReturnObserved'] = True
+            elif stage == 'release':
+                out['visualReleaseObserved'] = True
         return dict(out, stage='done', complete=True, reason='visual_cycle_replayed')
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError, DeviceReadError) as exc:
         return dict(out, reason=str(exc))

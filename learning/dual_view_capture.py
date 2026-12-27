@@ -80,12 +80,19 @@ def policy_example(episode_file, episode, index, plan):
         if len(matches) != 1:
             raise ValueError('demonstration_pair_missing')
         selected[view] = matches[0]
-        start, end = matches[0]['sourceHostBounds']
-        available = matches[0]['availableHostTime']
-        at = press['hostBounds'][0]
-        if not all(finite(t) for t in (start, end, available, at)) or not 0 <= start <= end <= available < at:
+    at = press['hostBounds'][0]
+    side, folder, binding = manual_pair_sources(episode_file, episode, selected['external'], selected['gripper'],
+                                                at, plan)
+    return label, thumbnail(side), thumbnail(gripper_image(folder, binding))
+
+
+def manual_pair_sources(episode_file, episode, side, near, at, plan):
+    """외부 영상과 집게 원본의 경로·연결 기록을 반환한다. JPEG 읽기 시 해시를 대조한다."""
+    for row in (side, near):
+        lo, hi = row['sourceHostBounds']
+        received = row['availableHostTime']
+        if not all(finite(t) for t in (lo, hi, received, at)) or not 0 <= lo <= hi <= received < at:
             raise ValueError('demonstration_not_precommand')
-    side, near = selected['external'], selected['gripper']
     if not re.fullmatch(r'external-stream/frame-[0-9]{4}\.bgra\.lzbitmap', side['file']) or not re.fullmatch(
             r'gripper(?:-[0-9]{2})?/capture-[0-9]{4}/esp32-frame\.jpg', near['file']):
         raise ValueError('demonstration_frame_path_invalid')
@@ -109,8 +116,7 @@ def policy_example(episode_file, episode, index, plan):
             or record['persistedAt'] != metadata['persistedAt'] or record['persistedAt'] >= at
             or any(record['context'].get(k) != v for k, v in plan['scene'].items())):
         raise ValueError('demonstration_receipt_mismatch')
-    return (label, thumbnail(side_image(side_path.parent, frame, plan['external'])),
-            thumbnail(gripper_image(near_path.parent, binding)))
+    return side_image(side_path.parent, frame, plan['external']), near_path.parent, binding
 
 
 def load_policy(plan):
