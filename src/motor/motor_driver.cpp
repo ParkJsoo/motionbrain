@@ -1,6 +1,7 @@
 #include "control/whole_arm_service.h"
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 #include "control/bounded_action_service.h"
+#include "motion/robot_arm.h"
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
 #endif
@@ -737,12 +738,15 @@ void MotorControl::update() {
     uint32_t elapsed = currentTime - lastUpdateTime_[i];
     uint32_t interval = RAMP_INTERVAL_MS;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-    // V2 베이스와 별도 등록한 집게 닫기만 간격을 줄인다. 지연된 단계는 몰아서 쓰지 않는다.
+    // 수동 열기는 첫 유지 요청이 승인된 뒤에만 가속한다. 지연된 단계는 몰아서 쓰지 않는다.
+    const bool manualGripOpen = !actionOrdinal_ && i == MOTOR_1 - 1 && targetSpeed_[i] != 0 &&
+                                (targetSpeed_[i] > 0) == RobotArm::GRIPPER_OPEN_IS_FORWARD;
     const auto* grip = actionOrdinal_ && i == MOTOR_1 - 1 && targetSpeed_[i] < 0
                      ? BoundedActions::executor() : nullptr;
     const bool graspRamp = grip && grip->graspRampActive(actionOrdinal_);
     if (graspRamp) interval = 35;
-    if (actionOrdinal_ && i == MOTOR_5 - 1 && targetSpeed_[i] != 0)
+    if ((manualGripOpen && manualGripRenewed_) ||
+        (actionOrdinal_ && i == MOTOR_5 - 1 && targetSpeed_[i] != 0))
       interval = RAMP_INTERVAL_MS / 2;
 #endif
     if (elapsed < interval) {
@@ -781,7 +785,7 @@ void MotorControl::update() {
     setMotorSpeedInternal(motorId, newSpeed);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     // 락 대기나 선점으로 늦어진 쓰기 이후에도 다음 단계까지 간격을 보장한다.
-    if (actionOrdinal_ && (motorId == MOTOR_5 || graspRamp) && newSpeed) {
+    if (newSpeed && (manualGripOpen || (actionOrdinal_ && (motorId == MOTOR_5 || graspRamp)))) {
       lastUpdateTime_[i] = millis();
       continue;
     }
@@ -969,6 +973,9 @@ void MotorControl::forceMotorOutputOff(uint8_t motorId) {
   currentSpeed_[index] = 0;
   enabled_[index] = false;
   lastUpdateTime_[index] = 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (motorId == MOTOR_1) manualGripRenewed_ = false;
+#endif
 
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   writeBoundedPwm(motorId, 0, bounded::OutputReason::ForcedOff);

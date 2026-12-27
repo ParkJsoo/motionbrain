@@ -334,6 +334,9 @@ private:
   // 점진적 속도 변경 설정
   static const uint8_t RAMP_STEP_SIZE = 10;      // 속도 변경 단계 크기 (한 번에 변경할 속도)
   static const uint32_t RAMP_INTERVAL_MS = 50;   // 속도 변경 간격 (밀리초)
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool manualGripRenewed_ = false;  // 현재 M1 조작에서 유지 요청까지 승인됐는지
+#endif
   
   // 모터 상태 배열
   bool enabled_[NUM_MOTORS];           // 각 모터 활성화 여부

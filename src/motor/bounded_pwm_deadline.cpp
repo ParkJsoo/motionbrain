@@ -113,6 +113,7 @@ bool MotorControl::armManualDeadline(uint8_t motor, uint32_t at, bool start) {
     m.channel = PWM_CHANNELS[motor-1];
     m.acceptedAt = at;
     m.armed = true;
+    if (motor == MOTOR_1) manualGripRenewed_ = !start;
   }
   xSemaphoreGive(guard.mutex);
   return ok;

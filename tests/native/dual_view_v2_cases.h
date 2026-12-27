@@ -1,5 +1,5 @@
 // 실제 수동 갱신 토큰과 PWM 경로를 연결하고 HTTP 디스패치만 모의한다.
-static int manualV2(const bounded::Request& action, bool conflict) {
+static int manualV2(const bounded::Request& action, const char* mode) {
   using namespace BoundedActions;
   struct WebPort : manual_control::Port {
     bool joint = true, shoulder = false;
@@ -45,7 +45,100 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     BoundedActions::tick();
     motorControl.update();
   };
-  if (conflict) {
+  if (named(mode, "manual-grip") || named(mode, "manual-grip-stop")) {
+    auto start = [&](uint8_t axis, bool forward, uint8_t percent) {
+      port.axis = gesture.motor = axis;
+      port.positive = gesture.forward = forward;
+      port.percent = gesture.percent = percent;
+      assert(press());
+      auto hold = gesture;
+      hold.start = false;
+      std::strcpy(hold.leaseId, leases.state(axis)->leaseId);
+      step(0);
+      return hold;
+    };
+    auto stop = [&]() {
+      leases.invalidate(port.axis, port);
+      assert(motorControl.stop(port.axis));
+      step(0);
+      assert(!duty[port.axis-1] && !motorControl.hasPendingOutput());
+    };
+    if (named(mode, "manual-grip")) {
+      // 1ms 가상 루프에서 같은 버튼을 250ms마다 갱신한다. 첫 구간은 millis 순환을 지난다.
+      auto measure = [&](uint8_t axis, int percent) {
+        auto hold = start(axis, percent > 0, std::abs(percent));
+        const int target = std::abs(percent) * 255 / 100;
+        int reached = -1, previous = 0;
+        for (int t = 0; t <= 1300; ++t) {
+          if (t) step(1);
+          if (t && t % 250 == 0) {
+            ++hold.sequence;
+            assert(leases.execute(hold, port, sent, reason));
+          }
+          const int value = duty[axis-1];
+          assert(value >= previous && value <= previous + 10 && value <= target);
+          assert(motorControl.getSpeed(axis) == (percent > 0 ? value : -value));
+          if (value == target && reached < 0) reached = t;
+          previous = value;
+        }
+        std::printf("[%d,%d,%d,%d]\n", axis, percent, previous, reached);
+        stop();
+      };
+      for (int percent : {80, 50, 100, 1, 10, -80, -100}) measure(1, percent);
+      measure(2, 80);
+      return 0;
+    }
+    // 시작 응답만 전달된 채 갱신이 사라지면 기존 속도와 만료 시각을 지킨다.
+    start(1, true, 100);
+    for (int t = 1; t < 750; ++t) {
+      step(1);
+      assert(duty[0] == 10u * (1 + t / 50));
+    }
+    step(1);
+    assert(!duty[0] && !motorControl.hasPendingOutput());
+    auto hold = start(1, true, 80);
+    assert(duty[0] == 10);
+    auto wrong = hold;
+    wrong.sequence = 1;
+    wrong.forward = false;
+    assert(!leases.execute(wrong, port, sent, reason));
+    step(49);
+    assert(duty[0] == 10);
+    step(1);
+    assert(duty[0] == 20);
+    step(130); // 중간 단계 몰아쓰기 금지
+    assert(duty[0] == 30);
+    gripWriteDelayMs = 30;
+    step(50);
+    gripWriteDelayMs = 0;
+    assert(duty[0] == 40);
+    ++hold.sequence;
+    assert(leases.execute(hold, port, sent, reason));
+    step(24);
+    assert(duty[0] == 40);
+    step(1);
+    assert(duty[0] == 50);
+    stop();
+    ++hold.sequence;
+    assert(!leases.execute(hold, port, sent, reason));
+    hold = start(1, true, 100);
+    step(25);
+    assert(duty[0] == 10);
+    step(25);
+    assert(duty[0] == 20);
+    ++hold.sequence;
+    assert(leases.execute(hold, port, sent, reason));
+    step(749);
+    assert(duty[0] == 30);
+    ++nowMs;
+    timer.callback(nullptr);
+    assert(!duty[0]);
+    step(0);
+    ++hold.sequence;
+    assert(!leases.execute(hold, port, sent, reason) && !motorControl.hasPendingOutput());
+    return 0;
+  }
+  if (named(mode, "manual-conflict")) {
     auto result = submit(action);
     assert(result.code == bounded::SubmitCode::Accepted);
     step(60);
@@ -301,7 +394,8 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   assert(writes.size() == 5);
-  if (is("manual") || is("manual-conflict")) return manualV2(r, is("manual-conflict"));
+  if (is("manual") || is("manual-conflict") || is("manual-grip") || is("manual-grip-stop"))
+    return manualV2(r, mode);
   const bool m4 = !std::strncmp(mode, "m4-", 3);
   const bool grasp = !std::strncmp(mode, "grasp-", 6);
   const bool ramp = !std::strncmp(mode, "grasp-ramp", 10);

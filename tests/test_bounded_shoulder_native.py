@@ -98,6 +98,15 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self.v2_case(mode), [])
 
+    def test_v2_renewed_manual_open_ramp(self):
+        # 축, 부호 있는 입력 백분율, 최대 PWM 크기, 첫 출력부터 목표 도달까지 걸린 ms
+        self.assertEqual(self.v2_case('manual-grip'), [
+            [1, 80, 204, 625], [1, 50, 127, 425], [1, 100, 255, 750],
+            [1, 1, 2, 0], [1, 10, 25, 100],
+            [1, -80, 204, 1000], [1, -100, 255, 1250], [2, 80, 204, 1000],
+        ])
+        self.assertEqual(self.v2_case('manual-grip-stop'), [])
+
     def test_v2_grasp_reserved_close_and_verified_release(self):
         rows = self.v2_case('grasp-cycle')
         self.assertEqual(len(rows), 7)
