@@ -23,7 +23,7 @@ def depth_profile():
 
 def check_route(c, boot):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart', 'calibration'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
@@ -44,6 +44,8 @@ def check_route(c, boot):
                        for x in path)
                 or [x['label'] for x in path] != [UP]*(len(path)-1)+[DOWN]):
             raise ValueError('invalid_side_recovery')
+    if 'calibration' in r and 'recoveryRestart' not in r:
+        raise ValueError('calibration_requires_restart')
     if 'recoveryRestart' in r:
         step = r['recoveryRestart']
         if ('sideRecovery' not in r or not isinstance(step, dict)
@@ -196,6 +198,8 @@ def depth_menu(catalog, prior, angle):
         return []
     menu = catalog.eligible_at(angle)
     if not prior:
+        if 'calibration' in catalog.depth:
+            return [SHOULDER] if SHOULDER in menu else []
         if 'sideRecovery' in catalog.depth:
             return [UP] if UP in menu and SHOULDER in menu else []
         return [SHOULDER, UP] if SHOULDER in menu else []
@@ -203,6 +207,10 @@ def depth_menu(catalog, prior, angle):
     if SHOULDER in menu and (labels.count(SHOULDER) >= 4 or prior.get('lastTarget') is not None
             and catalog._command_at(SHOULDER, angle)['targetDegrees'] >= prior['lastTarget']):
         menu.remove(SHOULDER)
+    if 'calibration' in catalog.depth:
+        if not labels or any(k != SHOULDER for k in labels):
+            return []
+        return [k for k in menu if k in (SHOULDER, CLOSE)]
     if 'sideRecovery' in catalog.depth:
         # 한 번의 이격 구간 뒤에는 M4·닫기만 허용한다. M3 재하강 금지.
         if not labels or labels[0] != UP:
@@ -242,7 +250,8 @@ def _during(policy, a, f, limits):
     if (not isinstance(limits, (tuple, list)) or len(limits) != 3
             or not all(low <= x < float('inf') for x, low in zip(limits, policy.descent_limits))
             or not _near(a) or not centered(a) or min(reserves(a, limits)) < 0 or not _same_scene(a, f)
-            or min(f['sy']-a['sy'], _jaw(f)[1]-_jaw(a)[1], f['ny']-a['ny']) < -JITTER
+            or min(f['sy']-a['sy'], _jaw(f)[1]-_jaw(a)[1], f['ny']-a['ny'],
+                   f.get('rawNear', f)['ny']-a.get('rawNear', a)['ny']) < -JITTER
             or all(y-x < -JITTER for x, y in zip(a['distalDepth'], f['distalDepth']))):
         return policy.result('hold', 'depth_motion_unverified', f)
     if (not centered(f) or min(reserves(f, limits)) < 0 or max(f['distalDepth']) >= 70
@@ -269,6 +278,11 @@ def choose(policy, f, eligible, active, history):
     ref = policy.contract['completedRelease']['settled']
     if not route_scene(policy.anchor, ref, f) or not clear(f) or not _near(f):
         return policy.result('hold', 'depth_scene_unverified', f)
+    registered = 'calibration' in policy.contract['depthRoute']
+    if registered:
+        from learning.table_calibration import open_gap
+        if not open_gap(policy, f) or active and active['label'] != SHOULDER:
+            return policy.result('hold', 'calibrated_scene_unverified', f)
     if active:
         if active['label'] == SHOULDER:
             return _during(policy, active['startFeatures'], f, active.get('descentLimits'))
@@ -278,7 +292,11 @@ def choose(policy, f, eligible, active, history):
     eligible = eligible or []
     moves = (history if history is not None else policy.history)[policy.depth_steps:]
     recovery = 'sideRecovery' in policy.contract['depthRoute']
-    if recovery and not moves:
+    if registered:
+        eligible = [k for k in eligible if k == SHOULDER or moves and k == CLOSE]
+        if not moves and not all(stable(a, f, 'realign_with_wrist') for a in policy.start_pair):
+            return policy.result('hold', 'depth_start_changed', f)
+    elif recovery and not moves:
         if eligible == [UP] and _withdrawal_start(policy, f):
             return policy.result(UP, 'realign_with_wrist', f, alignmentEdge=True)
         return policy.result('hold', 'recovery_start_changed', f)

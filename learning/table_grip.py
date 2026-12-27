@@ -120,6 +120,15 @@ def _wrist_view(f):
 
 
 def stable(a, b, reason='table_close_trial'):
+    if a and b and ('rawNear' in a or 'rawNear' in b):
+        if 'rawNear' not in a or 'rawNear' not in b:
+            return False
+        # 원본에서 불안정한 관측을 배율 변환으로 통과시키지 않는다.
+        first, second = dict(a), dict(b)
+        first.update(first.pop('rawNear'))
+        second.update(second.pop('rawNear'))
+        if not stable(first, second, reason):
+            return False
     if reason == 'realign_with_wrist' and a and b and ('pinkBottom' in a or 'pinkBottom' in b):
         if 'pinkBottom' not in a or 'pinkBottom' not in b:
             return False
@@ -154,7 +163,8 @@ def _table_geometry(anchor, f, *, withdrawal=None):
 
 
 def table_scene(anchor, f):
-    return _table_geometry(anchor, f) and abs(f['nx']) <= 8
+    return (_table_geometry(anchor, f) and abs(f['nx']) <= 8
+            and abs(f.get('rawNear', f)['nx']) <= 8)
 
 
 def stationary_object(start, f):
@@ -266,7 +276,9 @@ class TableGripPolicy(SequenceApproachPolicy):
         label = label or self.label
         closing = label == CLOSE
         sign = -1 if closing else 1
-        progress = sign*(f['gap']-start['gap'])
+        if ('rawNear' in start) != ('rawNear' in f):
+            return self.result('hold', 'grip_motion_unverified', f)
+        progress = sign*(f.get('rawNear', f)['gap']-start.get('rawNear', start)['gap'])
         if (not _same_scene(start, f) or progress < self.progress-JITTER
                 or not closing and not opening_scene(self.anchor, start, f)
                 or closing and (not f['bothVisible'] or not overlap(f['edgeOverlapDepth'], f['height'])
@@ -313,7 +325,9 @@ def after_grip(prior, pairs, catalog):
         return 'release_unverified'
     for pair in pairs:
         f = pair['features']
-        if not table_scene(catalog.contract['openReference'], f) or not _same_scene(start, f):
+        anchor = (catalog.route.anchor if 'calibration' in catalog.contract.get('depthRoute', {})
+                  else catalog.contract['openReference'])
+        if not table_scene(anchor, f) or not _same_scene(start, f):
             return 'table_or_alignment_lost'
         if prior['label'] == CLOSE:
             if (pair.get('closeCommandId') != prior['commandId'] or pair['action'] != 'hold'

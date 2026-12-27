@@ -515,6 +515,96 @@ class RegripTest(unittest.TestCase):
         self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
         return c
 
+    def calibrated_start(self):
+        from tools.run_dual_view_policy import live_catalog
+        old = self.side_recovery()
+        route = self.p['tableGrip']['depthRoute']
+        route['recoveryRestart'] = dict(priorBoot='6'*32, priorCursor=69, maintenanceSha256='4'*64)
+        raw = dict(old, sideBox=[759,649,60,180], gap=147.7, sx=18, nx=-2.4, ny=15)
+        route['calibration'] = dict(boot=self.boot, samples=[
+            dict(source=str(i)*64, scales=[1.044,1.032], features=dict(raw)) for i in (1,2)])
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return raw
+
+    def test_recalibration_requires_two_consistent_views_on_verified_restart(self):
+        self.calibrated_start()
+        route = self.menu.depth
+        cal = route['calibration']
+        a,b = cal['samples']
+        for record, change in [(cal,dict(boot='0'*32)), (b,dict(source=a['source'])),
+                               (a,dict(scales=[1.02,1.05])), (b,dict(scales=[1.051]*2)),
+                               (b['features'],dict(sideBox=[759,652,60,180])),
+                               (a['features'],dict(nx=-4.3)), (a['features'],dict(gap=149)),
+                               (b['features'],dict(bothVisible=False))]:
+            with self.subTest(change=change), patch.dict(record,change), self.assertRaises(ValueError):
+                controller(self.p)
+        del route['recoveryRestart']
+        with self.assertRaisesRegex(ValueError,'calibration_requires_restart'):
+            controller(self.p)
+
+    def test_recalibration_keeps_clearance_and_fixed_scale(self):
+        raw = self.calibrated_start()
+        from learning.table_calibration import calibrated
+        with patch('learning.table_grip.TableGripPolicy.observe',return_value=raw):
+            start = self.policy.observe(None,None)
+        self.assertAlmostEqual(start['gap'],147.7/1.044)
+        self.assertEqual(start['rawNear']['gap'],147.7)
+        self.assertEqual(self.menu.menu(None,212.95), ['shoulder/down'])
+        self.assertEqual(self.menu.depth['sideRecovery'][-1]['after'][-1]['sx'],30)
+        for change in (dict(nx=-4.3),dict(leftMargin=12),dict(gap=149),dict(sideBox=[760,640,60,180]),
+                       dict(sx=21),dict(contourDistances=[32,42.3])):
+            f = calibrated(self.policy,dict(raw,**change))
+            vote = self.policy.decide(f,eligible=list(self.p['profiles']))
+            self.assertEqual(vote['action'],'hold')
+        active = dict(label='shoulder/down',startFeatures=start,descentLimits=self.policy.descent_limits)
+        self.assertEqual(self.policy.decide(start,active_action=active)['motionDecision'],'continue')
+        self.assertEqual(self.policy.decide(calibrated(self.policy,dict(raw,gap=149)),
+                                           active_action=active)['action'],'hold')
+
+    def test_recalibration_cannot_mask_reverse_motion_or_ambiguous_grip(self):
+        from learning.table_calibration import calibrated
+        from learning.visual_servo import descent_cost
+        raw = self.calibrated_start()
+        a = calibrated(self.policy,raw)
+        b = calibrated(self.policy,dict(raw,ny=12.92))
+        self.assertFalse(stable(a,b,'realign_with_wrist'))
+        active = dict(label='shoulder/down',startFeatures=a,descentLimits=self.policy.descent_limits)
+        self.assertEqual(self.policy.decide(b,active_action=active)['reason'],'depth_motion_unverified')
+        with self.assertRaisesRegex(ValueError,'unverified_descent_response'):
+            descent_cost(a,dict(b,sy=45,distalDepth=[69]*3))
+        for changes in (dict(gap=67.5),dict(gap=62,contourDistances=[4.16,2])):
+            self.assertFalse(self.policy._held(calibrated(self.policy,dict(held(),**changes))))
+
+    def test_recalibrated_close_checks_raw_gap_reversal(self):
+        from learning.table_calibration import calibrated
+        raw = self.calibrated_start()
+        f = dict(opened(),sideBox=raw['sideBox'],gap=147.7,nx=-2.9)
+        start = calibrated(self.policy,f)
+        for gap,reason in [(130,'visual_continue'),(132.08,'grip_motion_unverified')]:
+            observed = calibrated(self.policy,dict(f,gap=gap))
+            self.assertEqual(self.policy._moving(start,observed,label=CLOSE)['reason'],reason)
+
+    def test_recalibration_runs_descent_then_checks_close_in_new_scene(self):
+        from learning.table_calibration import calibrated
+        raw = self.calibrated_start()
+        goal = dict(opened(),sideBox=raw['sideBox'],gap=147.7,nx=-2.9)
+        end = dict(held(),sideBox=raw['sideBox'],gap=62.5)
+        self.angles = [212.95,212.12,212.12]
+        self.assertEqual(self.run_path([calibrated(self.policy,x) for x in (raw,goal,end)]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',CLOSE])
+
+    def test_finger_scale_is_independent_of_object(self):
+        import numpy as np
+        from learning.table_calibration import finger_scales
+        frame = np.random.default_rng(37).integers(0,256,(240,320),dtype=np.uint8)
+        shifted = frame.copy()
+        shifted[:,115:200] = 0
+        self.assertEqual(finger_scales(frame,shifted),[1.,1.])
+        shifted[:120,:110] = 0
+        with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+            finger_scales(frame,shifted)
+
     def test_recovery_withdraws_then_descends_without_another_elbow(self):
         ref = self.side_recovery()
         ref['pinkBottom'] = 168

@@ -300,6 +300,24 @@ def adjustment_scene(contract, f, label):
 
 
 class RegripPolicy(TableGripPolicy):
+    def observe(self, side, near):
+        raw = super().observe(side, near)
+        if 'calibration' not in self.contract.get('depthRoute', {}):
+            return raw
+        from learning.table_calibration import calibrated
+        return calibrated(self, raw)
+
+    def _ready(self, f):
+        from learning.table_calibration import other_scale
+        return (super()._ready(f) and
+                ('rawNear' not in f or super()._ready(other_scale(self, f))))
+
+    def _held(self, f):
+        from learning.table_calibration import other_scale
+        return (super()._held(f) and
+                ('calibration' not in self.contract.get('depthRoute', {}) or
+                 'rawNear' in f and super()._held(other_scale(self, f))))
+
     def configure(self, plan):
         super().configure(plan)
         c = regrip_contract(plan)
@@ -338,6 +356,9 @@ class RegripPolicy(TableGripPolicy):
                 raise ValueError('unverified_release_geometry')
             # 턱 간격 기준만 교체한다. 닫기의 측면 겹침과 깊이는 새 영상으로 다시 검사한다.
             self.anchor = dict(self.anchor, gap=ref['gap'])
+            if 'calibration' in c.get('depthRoute', {}):
+                from learning.table_calibration import register
+                register(self, c['depthRoute']['calibration'])
 
     @staticmethod
     def _wrist_needed(f):
