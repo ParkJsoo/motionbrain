@@ -582,8 +582,12 @@ def main(argv=None):
                     if p['external']['viewConfigurationId'] == 'wide-side-manual-20261121':
                         from learning.wide_side_stop import WideSideStop
                         side_stop = WideSideStop(root, p['external'], p['maxAge'])
+                    def record_pre_lift(verdict):
+                        with (root/'pre-lift.json').open('x') as evidence:
+                            json.dump(verdict, evidence, allow_nan=False)
                     outcome = run_actions(control, catalog, executor, p['controllerBootId'], pose, p['maxActions'],
                                           record, on_active=on_active, sync_dispatch=sync_dispatch,
+                                          record_pre_lift=record_pre_lift,
                                           gripper_gate=gripper_gate, side_stop=side_stop,
                                           finish_after=('shoulder/up' if terminal_pick else
                                                         'elbow/up' if 'developmentPick' in p else None),

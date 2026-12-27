@@ -3,7 +3,8 @@ import numpy as np
 
 from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_CLOSE_PREFIX, V2_PREFIX, finite
 from learning.autonomous_output import LiveApproachCatalog, output_check
-from learning.dual_view_policy import Catalog, PoseRejected
+from learning.dual_view_policy import Catalog, PoseRejected, usable
+from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_table_side
 from learning.relative_response_policy import closed_by_controller, normalized
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _same_scene,
@@ -340,3 +341,55 @@ def after_grip(prior, pairs, catalog):
     if prior['label'] == CLOSE:
         return 'grasp_candidate'
     return 'table_released' if prior['releaseOutputVerified'] else 'table_released_close_locked'
+
+
+def _table_object(f):
+    x, y, w, h = f['sideBox']
+    if (not all(finite(v) for v in (x, y, w, h)) or not 0 <= x < x+w <= 1920
+            or not 0 <= y < y+h <= 1080 or h < 2*w):
+        raise ValueError('invalid_table_object')
+    return dict(center=[x+w/2, y+h/2], bottom=y+h, bbox=f['sideBox'], upright=True)
+
+
+def pre_lift_check(step, prior, reason):
+    """V2 닫기 종단. 같은 출력 순번에서 얻은 두 쌍만 심사하고 다음 명령은 만들지 않는다."""
+    pairs = step.close_pairs or ()
+    out = dict(state='hold', controlEligible=False, commandId=prior['commandId'],
+               cursor=prior['last'], reason=reason or 'grasp_unverified',
+               frames=[[p['frameId'], p['nearFrameId']] for p in pairs])
+    if reason != 'grasp_candidate':
+        return out
+    if len(pairs) != 2 or any(p.get('preLiftDissent') is not False for p in pairs):
+        return dict(out, reason='grip_not_continuous')
+    first, last = pairs
+    features = [p['features'] for p in pairs]
+    if not stationary_object(*features):
+        return dict(out, reason='unstable_grasp')
+    control = step.control
+    if (not all(finite(p.get('decidedAt')) and usable(p, step.boundary, p['decidedAt'],
+                                                      control.age, control.skew) for p in pairs)
+            or not first['decidedAt'] < last['decidedAt'] <= control.clock()
+            or any(first[k]['sourceLatest'] >= last[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))):
+        return dict(out, reason='invalid_grasp_clock')
+    try:
+        raw = [f.get('rawNear', f) for f in features]
+        metrics = stability(_table_object(prior['start']), [_table_object(f) for f in features],
+                            [[f['nx'], f['ny'], f['gap']] for f in raw])
+    except (ValueError, KeyError, TypeError):
+        return dict(out, reason='unstable_grasp')
+    angle, at = step.off_pose()
+    latest = control.latest()
+    now = control.clock()
+    if (getattr(step.off_pose, 'cursor', prior['last']) != prior['last']
+            or not finite(at) or not last['decidedAt'] <= at <= now
+            or not all(usable(p, step.boundary, now, control.age, control.skew) for p in pairs)):
+        return dict(out, reason='expired_or_changed_grasp_epoch')
+    if (not finite(angle) or not finite(step.starting_angle)
+            or round(abs(angle-step.starting_angle), 10) > MAX_STOP_DRIFT_DEG):
+        return dict(out, reason='post_stop_drift')
+    if (not latest or latest.get('fault') or latest.get('preLiftDissent') is not False
+            or latest.get('closeCommandId') != prior['commandId']
+            or latest.get('candidateVerifiedOffAt') != step.boundary):
+        return dict(out, reason='grip_not_continuous')
+    return dict(out, state='lift_candidate', offAt=[step.boundary, at],
+                stoppedDegrees=[step.starting_angle, angle], **metrics)

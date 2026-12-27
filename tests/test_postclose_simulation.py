@@ -153,6 +153,9 @@ class SimulatedCycleTest(unittest.TestCase):
         result = simulate_postclose(PROFILES, self.port.start, self.executor, self.port, approach=approach)
         self.assertTrue(result['complete'], result['reason'])
         self.assertTrue(result['approachBound'] and result['sameEpisodeSimulationComplete'])
+        candidate = result['verdict']['checks'][0]['preLift']
+        self.assertEqual(candidate['state'], 'lift_candidate')
+        self.assertFalse(candidate['controlEligible'])
         self.assertTrue(result['visualReturnObserved'] and result['virtualSupportAssumed'])
         self.assertFalse(result['loadTransferVerified'] or result['controlEligible'])
         self.assertEqual(self.port.submit_count, 6)
@@ -361,6 +364,12 @@ class SimulatedCycleTest(unittest.TestCase):
             row['external'] = deepcopy(self.port.steps[1]['pairs'][0]['external'])
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual(self.port.submit_count, 3)
+
+    def test_slip_between_close_frames_blocks_lift_even_when_last_frame_matches(self):
+        set_jaws(self.port.steps[0]['pairs'][0], 60, top=40)
+        result = self.cycle()
+        self.assertEqual((result['reason'], self.port.submit_count), ('object_slipped', 1))
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
 
     def test_one_sided_close_does_not_submit_lift(self):
         set_jaws(self.port.steps[0]['pairs'][1], 60, (8, 5))

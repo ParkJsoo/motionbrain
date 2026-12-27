@@ -24,6 +24,7 @@ from learning.near_gripper_tip_observer import (FRAGMENT_SCHEMA, POSTCLOSE_SCHEM
                                                 needs_extended_tip_window, validate_observation)
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
 from learning.pink_prism_height import pink_prism_box
+from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
 from learning.sequence_approach import JITTER
 from learning.stationary_pick_policy import UNRESOLVED_PX, stationary_pick_evidence
 from learning.supervised_transport import SequencePort
@@ -40,7 +41,6 @@ M4_MIN_DELTA = .4 + 360 / 4096 + .005
 # 이격의 개발용 영상 기준. 물리적 여유 거리로 환산하지 않는다.
 TIP_ABOVE_TOP_PX = 20
 MAX_TIP_RANGE_PX = 2
-MAX_STOP_DRIFT_DEG = .18
 M4_SETTLE_SECONDS = 1.2
 
 
@@ -389,6 +389,14 @@ def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_r
         return dict(verdict, accepted=False, reason=str(exc), failedPair=exc.pair)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
         return dict(verdict, accepted=False, reason='invalid_jaw_evidence')
+    if stage == 'close':
+        try:
+            _require(_maximum_gap(pairs) <= AGE, 'observation_gap')
+            verdict['preLift'] = dict(state='lift_candidate', controlEligible=False, **stability(
+                baseline['external']['object'], [r['external']['object'] for r in pairs],
+                [r['near']['state'] for r in pairs]))
+        except ValueError as exc:
+            return dict(verdict, accepted=False, reason=str(exc))
     return verdict
 
 

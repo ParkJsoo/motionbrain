@@ -11,6 +11,7 @@ from statistics import median
 from learning import postclose_cycle as cycle
 from learning.action_execution import finite
 from learning.m4_round_trip import sensor_degrees
+from learning.pre_lift import stability
 
 
 def require(test, reason):
@@ -357,13 +358,7 @@ def _pre_lift(table_stop, close, rows):
         require(len(views) >= 2, 'two_new_pairs_required')
         require(cycle._maximum_gap(observed) <= cycle.AGE
                 and at-close['samples'][-1]['earliest'] <= cycle.AGE, 'observation_gap')
-        for a, b in combinations(observed, 2):
-            cycle._retained(a, b)
-        require(cycle.final_table_stability(objects[0], objects)['accepted'], 'unstable_grasp')
-        # 탁상 높이를 유지하며 이동 전후의 중심이 상대 물체 폭 안에 있는지 검사한다.
-        require(all(abs(o['bottom']-base['bottom']) <= cycle.POLICY['maximumTableBottomDifferencePx']
-                    and 2*abs(o['center'][0]-base['center'][0]) < min(o['bbox'][2], base['bbox'][2])
-                    for o in objects), 'close_object_displaced')
+        out.update(stability(base, objects, [r['near']['state'] for r in observed]))
         x = median(r['external']['object']['center'][0] for r in views)
         out.update(state='lift_candidate', graspXPx=x, shiftFromOpenPx=x-base['center'][0])
     except ValueError as exc:

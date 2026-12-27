@@ -587,6 +587,7 @@ class _VisualStep:
     trace: list = field(default_factory=list, init=False)
     published: bool = field(default=False, init=False)
     menu: Optional[list] = field(default=None, init=False)
+    close_pairs: Optional[tuple] = field(default=None, init=False)
 
     @property
     def sequence_v2(self):
@@ -749,7 +750,12 @@ class _VisualStep:
                 label = sample['action']
                 if self.sequence_v2:
                     pairs = control.admission(sample, boundary)
+                    after_close = grip and previous and previous['label'] == 'gripper/close'
+                    if after_close:
+                        self.close_pairs = pairs
                     if not pairs or not self._stable_pair(*pairs):
+                        if after_close and pairs:
+                            return 'unstable_grasp'
                         self.sleep(.02)
                         continue
                     if grip and previous and not self.catalog.regrip:
@@ -1176,7 +1182,7 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
                 lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
-                recover_cancel_reads=False, overlap_pose_with_capture=False):
+                recover_cancel_reads=False, overlap_pose_with_capture=False, record_pre_lift=None):
     """One owner at a time. Only confirmed transitions carry over to the next step."""
     close_id = None
     lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
@@ -1196,6 +1202,13 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             overlap_pose_with_capture=overlap_pose_with_capture, refresh_expired_dispatch=refresh_expired_dispatch,
             terminal_pick=terminal_pick, close_id=close_id)
         reason = step.select(previous, cancelled, lift)
+        if (sequence_v2 and getattr(catalog, 'table_grip', False) is True
+                and previous and previous['label'] == 'gripper/close'):
+            from learning.table_grip import pre_lift_check
+            verdict = pre_lift_check(step, previous, reason)
+            if record_pre_lift is not None:
+                record_pre_lift(dict(verdict, bootId=boot))
+            return verdict['reason']
         if reason is not None:
             return reason
         if index == max_actions:

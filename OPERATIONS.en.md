@@ -235,6 +235,8 @@ After [revising marker and overlap detection (Korean)](docs/relative-action-sele
 
 Replaying the same trials with [split closing and pre-lift checks in v3 (Korean)](docs/relative-action-selection.md#분할-닫기와-들기-전-판단) resulted in a hold for the dropped object (0/56 pairs passed the jaw checks) and a lift candidate for the retained object (30/30). Both trials informed development. A candidate cannot drive the motors.
 
+[The V2 post-close check (Korean)](docs/relative-action-selection.md#v2-닫기-종료와-모의-들기-전-검사) records its verdict in `pre-lift.json`. It checks all five outputs and M4 drift across two fresh image pairs and retains intervening observation failures. Execution ends at `grasp_candidate` on success. The approach-to-retreat test used simulated table support.
+
 [Table return assessment (Korean)](docs/relative-action-selection.md#닫는-동안-이동한-물체의-탁상-복귀-판정) kept the original table height and used the verified post-close horizontal reference. The retained object's final horizontal offset changed from 16px to 0.5px. The external view distinguished both raised intervals from the final table height. The open-gripper visibility check blocked the combined assessment. Relative position ranges also overlapped in the gripper view, and the M4 readings had a gap.
 
 ### Sequential approach with the earlier dual-view model

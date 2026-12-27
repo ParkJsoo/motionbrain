@@ -229,6 +229,22 @@ def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None, sequenc
             if vote.get('activeCommandId') and vote['action'] == 'hold' and not intentional:
                 stops['unsafeMotion'] = vote['activeCommandId']
             vote['unsafeMotionCommandId'] = stops.get('unsafeMotion')
+            cid = vote.get('closeCommandId')
+            boundary = vote.get('candidateVerifiedOffAt')
+            if cid and not vote.get('activeCommandId') and finite(boundary) and earliest > boundary:
+                # 제어기가 OFF 확인 중 건너뛴 영상도 직전 쌍과 첫 후보에서 벗어나면 보류한다.
+                from learning.table_grip import stable, stationary_object
+                key = cid, boundary
+                f = vote.get('features')
+                if stops.get('graspEpoch') != key:
+                    stops.update(graspEpoch=key, firstGrasp=f, lastGrasp=f)
+                if (vote.get('reason') != 'grasp_candidate' or vote['modelAction'] != 'hold'
+                        or not usable(vote, boundary, vote['decidedAt'], max_age, max_skew)
+                        or not all(stable(ref, f, 'grasp_candidate') and stationary_object(ref, f)
+                                   for ref in (stops['firstGrasp'], stops['lastGrasp']))):
+                    stops['preLiftDissent'] = key
+                stops['lastGrasp'] = f
+                vote['preLiftDissent'] = stops.get('preLiftDissent') == key
 
 
 def _send_context(mailbox, value):
@@ -847,6 +863,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     if sequence_v2:
                         previous_pair.update(features=vote.get('features'), reason=vote.get('reason'),
                                              profile=vote.get('profile'))
+                        if vote['closeCommandId']:
+                            previous_pair.update(decidedAt=vote['decidedAt'],
+                                                 preLiftDissent=vote.get('preLiftDissent'))
                     for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
                         if key in vote:
                             previous_pair[key] = vote[key]

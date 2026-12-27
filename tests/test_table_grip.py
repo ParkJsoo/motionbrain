@@ -115,16 +115,28 @@ class TableGripTest(unittest.TestCase):
         self.assertEqual(vote(gap=81)['motionDecision'], 'planned_stop')
         self.assertEqual(p.decide(held(), close_receipt={})['reason'], 'grip_context_changed')
 
-    def cycle(self, label, end, *, unsafe=False, missing=False):
+    def cycle(self, label, end, *, unsafe=False, missing=False, final=None):
         self.clock = FakeClock()
         self.frames, self.stops, self.rows, self.dissent = [], {}, [], {}
         self.label, self.end = label, end
         self.unsafe, self.missing = unsafe, missing
         p = plan(label, V2_CLOSE_PREFIX+'1'*24 if label == OPEN else None)
         self.policy = policy(p)
-        control = VisualControl(lambda: self.frames[-1], .69, .69, clock=self.clock.monotonic)
-        outcome = run_actions(control, menu(p), self, v2.BOOT, lambda: (214.5, self.clock.now), 1,
-                              self.rows.append, sleep=self.clock.sleep, on_off_pose=self.after, on_active=lambda *a: None)
+        self.latest_delay = 0.
+
+        def latest():
+            self.clock.sleep(self.latest_delay)
+            return self.frames[-1]
+        control = VisualControl(latest, .69, .69, clock=self.clock.monotonic)
+        self.checks = []
+
+        def pose():
+            if final and self.rows and self.frames[-1].get('closeCommandId'):
+                return final()
+            return 214.5, self.clock.now
+
+        outcome = run_actions(control, menu(p), self, v2.BOOT, pose, 1, self.rows.append, sleep=self.clock.sleep,
+                              on_off_pose=self.after, on_active=lambda *a: None, record_pre_lift=self.checks.append)
         self.assertEqual(len(self.rows), 1)
         return outcome
 
@@ -178,6 +190,57 @@ class TableGripTest(unittest.TestCase):
                       outputSequenceBounds=dict(first=6, last=11))
         return dict(commandId=cid, executionState='known_terminal', action=action,
                     plannedStopAttempted=True, plannedStopConfirmed=True)
+
+    def test_close_checks_two_stationary_views_and_same_off_epoch(self):
+        self.assertEqual(self.cycle(CLOSE, held()), 'grasp_candidate')
+        verdict, = self.checks
+        self.assertEqual(verdict['state'], 'lift_candidate')
+        self.assertEqual(verdict['commandId'], self.rows[0]['commandId'])
+        self.assertEqual(verdict['cursor'], 11)
+        self.assertEqual(len(verdict['frames']), 2)
+        self.assertFalse(verdict['controlEligible'])
+        self.assertEqual(self.cycle(CLOSE, [held(), dict(held(), nearBox=[127,99,48,70])]), 'grip_not_continuous')
+        self.assertEqual(self.cycle(CLOSE, held(), final=lambda: (214.69, self.clock.now)), 'post_stop_drift')
+
+        def late():
+            self.clock.sleep(.6)
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=late), 'expired_or_changed_grasp_epoch')
+
+        def lock_wait():
+            self.clock.sleep(.58)
+            self.latest_delay = .019
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=lock_wait), 'expired_or_changed_grasp_epoch')
+
+        def lost():
+            self.publish(opened())
+            self.publish(held())
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=lost), 'grip_not_continuous')
+        self.assertEqual(self.checks[0]['state'], 'hold')
+
+        def moved():
+            self.publish(dict(held(), sideBox=[763, 640, 60, 180]))
+            self.assertEqual(self.frames[-1]['reason'], 'grasp_candidate')
+            self.publish(held())
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=moved), 'grip_not_continuous')
+        self.cycle(OPEN, opened())
+        self.assertFalse(self.checks)
+
+    def test_dissent_stays_with_close_and_off_boundary(self):
+        stops = {}
+
+        def vote(reason, boundary=2., cid='a'):
+            v = dict(pair('hold', 3., 1), closeCommandId=cid, candidateVerifiedOffAt=boundary,
+                     decidedAt=3.01, reason=reason, features=held())
+            effective_vote(v, {}, .69, .69, stops=stops, sequence_v2=True)
+            return v['preLiftDissent']
+        self.assertTrue(vote('grasp_unverified'))
+        self.assertTrue(vote('grasp_candidate'))
+        self.assertFalse(vote('grasp_candidate', 2.1))
+        self.assertFalse(vote('grasp_candidate', cid='b'))
 
     def test_no_lift_no_retry_and_no_contact_claim(self):
         self.assertEqual(self.cycle(CLOSE, held()), 'grasp_candidate')
