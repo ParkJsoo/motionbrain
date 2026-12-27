@@ -42,15 +42,16 @@ def slipped_object():
     return cycle.NearGripperTipObserver(policy_version=3).observe(raw.tobytes())
 
 
-def set_jaws(row, gap, half_widths=(8, 8)):
+def set_jaws(row, gap, half_widths=(8, 8), *, top=80, depth=64, dx=0):
     """근접 영상은 합성 픽셀을 판독한다. 외부 표식 턱의 3열 투영은 별도 합성값이다."""
     image = np.full((240, 320, 3), 180, np.uint8)
     for x, w in zip((160-gap//2, 160+gap//2), half_widths):
         cv2.rectangle(image, (x-w, 20), (x+w, 95), (30, 30, 30), -1)
-    cv2.rectangle(image, (140, 80), (179, 120), (100, 20, 240), -1)
+    cv2.rectangle(image, (140+dx, top), (179+dx, top+40), (100, 20, 240), -1)
     raw = cv2.imencode('.png', image)[1].tobytes()
     n = cycle.NearGripperTipObserver(policy_version=3).observe(raw)
-    evidence = _near_evidence(dict(sideJawComponentVerified=True, sideOverlapDepthPx=[63, 64, 64]), raw, n)
+    evidence = _near_evidence(dict(sideJawComponentVerified=True, sideOverlapDepthPx=[depth-1, depth, depth],
+                                   sideDistalDepthPx=[depth+1, depth+2, depth+2]), raw, n)
     row.update(near=n, nearSha256=n['imageSha256'], jawEvidence=evidence)
     row['jawBinding'] = cycle._jaw_binding(row)
 
@@ -62,15 +63,17 @@ def sample(t, gap, rise, label, parent):
                 external=dict(imageSha256='a'*64, object=obj),
                 extClock=stamp, nearClock=stamp.copy(), decidedAt=t+.06, frameId=f'side:{round(t*100)}',
                 nearFrameId=f'cam:{round(t*100)}', policyAction=label, action=label, modelAction=label,
-                previousCommandId=parent, tipY=610, trackingMode='paired_markers')
+                previousCommandId=parent, tipX=700, tipY=610, trackingMode='paired_markers')
     set_jaws(row, gap)
     return row
 
 
-def episode():
+def episode(*, simulation=False):
     catalog = cycle.Catalog(PROFILES)
     rows = [sample(t, 100, 0, cycle.LABELS[0], None) for t in (1., 1.2)]
     for r in rows:
+        if simulation:
+            set_jaws(r, 116, top=85, depth=74)
         r.update(stage="close", bankSha256="e"*64, candidateVerifiedOffAt=.8,
                  eligibleActions=catalog.eligible_at(200), lastDissent={})
     start = dict(bankSha256="e"*64, bootId=BOOT, cursor=5, clockId='host', pairs=rows, off=off(.8, 5, 200))
@@ -109,7 +112,8 @@ def episode():
                 verified=True, request=req.copy(), fullStatusReceipt=dict(status=200,
                 json=dict(shoulderAngle=dict(motorDefaultSpeed=100))))
         following = (cycle.LABELS+('hold',))[i+1]
-        rows = [sample(t+.7+j*.25, 100 if i>=3 else 60, 30 if i==1 else 0, following, cid)
+        wait = (1.85 if m == 4 else 1.25) if simulation else .7
+        rows = [sample(t+wait+j*.25, 100 if i>=3 else 60, 30 if i==1 else 0, following, cid)
                 for j in range(2 if i in (0,3) else 14)]
         angle = (200,220,200,200,220)[i]
         for r in rows:
@@ -141,6 +145,52 @@ class PostcloseTests(unittest.TestCase):
         report = self.run_history(1)
         self.assertEqual((report['action'], report['reason']), ('hold', 'one_sided_close'))
         self.assertEqual(report['checks'][-1]['failedPair']['frames'], [row['frameId'], row['nearFrameId']])
+
+    def test_each_source_interval_is_bound_to_jaw_measurement(self):
+        for key in cycle.CLOCKS:
+            stamp = self.steps[0]['pairs'][-1][key]
+            original = stamp['sourceEarliest']
+            stamp['sourceEarliest'] += .01
+            self.assertEqual(self.run_history(1)['reason'], 'jaw_evidence_unbound')
+            stamp['sourceEarliest'] = original
+
+    def test_hidden_hold_or_changed_observer_blocks_return_and_final_completion(self):
+        for i in (2, 4):
+            row = self.steps[i]['pairs'][6]
+            for field in ('nearObservationMode', 'sideObservationMode'):
+                row[field] = 'fallback'
+                self.assertEqual(self.run_history()['reason'], 'observation_mode_changed')
+                del row[field]
+            row['unsafeMotionCommandId'] = row['previousCommandId']
+            self.assertEqual(self.run_history()['reason'], 'unsafe_motion_before_off')
+            del row['unsafeMotionCommandId']
+
+    def test_retreat_checks_actual_tip_range_and_both_off_readings(self):
+        for axis, value in (('tipX', 690), ('tipY', 400)):
+            step = self.steps[-1]
+            for row in step['pairs'][::2]:
+                row[axis] = value
+            self.assertEqual(self.run_history()['reason'], 'retreat_tip_unstable')
+            self.steps[-1] = copy.deepcopy(self.source[1][-1])
+        step = self.steps[-1]
+        for key, angle in (('off', 219.5), ('endOff', 220.5)):
+            step[key]['state']['shoulderAngle']['angleDeg'] = angle
+        self.assertEqual(self.run_history()['reason'], 'post_stop_drift')
+        step['off']['state']['shoulderAngle']['angleDeg'] = 220.32
+        self.assertTrue(self.run_history()['complete'])
+
+    def test_gap_upper_bound_must_fit_even_when_shortest_possible_gap_fits(self):
+        for key in cycle.CLOCKS:
+            step = copy.deepcopy(self.source[1][-1])
+            self.steps[-1] = step
+            # 650ms 최소 간격에 두 노출 구간의 불확실성 120ms가 더해진다.
+            a, b = step['pairs'][-2:]
+            t = a[key]['sourceEarliest']
+            a[key].update(sourceLatest=t+.04, availableAt=t+.05)
+            b[key].update(sourceEarliest=t+.69, sourceLatest=t+.77, availableAt=t+.78)
+            b['decidedAt'] = t+.79
+            step['endOff']['at'] = t+.8
+            self.assertEqual(self.run_history()['reason'], 'observation_gap')
 
     def test_each_transition_requires_bound_and_consistent_jaw_evidence(self):
         for i, field, value, reason in (
@@ -217,6 +267,7 @@ class PostcloseTests(unittest.TestCase):
             for clock in cycle.CLOCKS:
                 for key in pair[clock]:
                     pair[clock][key] += .4
+            pair['jawBinding'] = cycle._jaw_binding(pair)
 
         def replay(*, speed=204, duration=1200, **flags):
             profiles['shoulder/down']['command']['durationMs'] = duration
@@ -370,7 +421,9 @@ class PostcloseTests(unittest.TestCase):
         raw = cv2.imencode('.jpg',image)[1].tobytes()
         sample_row = dict(self.steps[0]['pairs'][0], fault=True, proposal='ambiguous', lastUnsafeHold=1.25,
                           nearestMse=.005, nearestBankRows=[9, 16])
+        sample_row['unsafeMotionCommandId'] = 'previous'
         pair = cycle.prism_pair(rgb,raw,180,cycle.LEGACY_SIDE_VIEW,sample_row)
+        self.assertEqual(pair['unsafeMotionCommandId'], 'previous')
         sample_row['nearestBankRows'].clear()
         self.assertEqual((pair['proposal'], pair['nearestMse'], pair['nearestBankRows']),
                          ('ambiguous', .005, [9, 16]))
@@ -391,11 +444,13 @@ class PostcloseTests(unittest.TestCase):
         p = dict(PROFILES)
         del p['shoulder/down']
         self.assertIn('lower_profile_missing', cycle.replay_postclose(p, self.start, self.steps[:1])['blockers'])
-        self.steps[0]['endOff']['state']['shoulderAngle']['angleDeg'] = 229.92
+        for key in ('off', 'endOff'):
+            self.steps[0][key]['state']['shoulderAngle']['angleDeg'] = 229.92
         self.assertIn('lift_pose_unsupported', self.run_history(1)['blockers'])
 
     def test_changed_menu_between_off_checks_or_at_submit_invalidates_lift(self):
-        self.steps[0]['off']['state']['shoulderAngle']['angleDeg'] = 229.92
+        # 0.1° 이동은 정지 허용차 안이지만 200° 하강 목표를 지나 후보가 바뀐다.
+        self.steps[0]['off']['state']['shoulderAngle']['angleDeg'] = 200.1
         self.assertEqual(self.run_history(1)['reason'], 'pose_candidate_menu_changed')
         for change in ('submission', 'previous_stop', 'future_check'):
             with self.subTest(change=change):
@@ -530,12 +585,14 @@ class PostcloseTests(unittest.TestCase):
         for row in self.start['pairs']:
             for key in ('sourceEarliest', 'sourceLatest'):
                 row['nearClock'][key] -= .185
+            row['jawBinding'] = cycle._jaw_binding(row)
         self.assertEqual(self.run_history()['reason'], 'insufficient_visual_time_before_submit')
 
     def test_no_release_proposal_if_reserve_already_lost_at_final_off(self):
         for row in self.steps[2]['pairs'][-2:]:
             for key in ('sourceEarliest', 'sourceLatest'):
                 row['nearClock'][key] -= .225
+            row['jawBinding'] = cycle._jaw_binding(row)
         result = self.run_history(3)
         self.assertEqual((result['stage'], result['action'], result['reason']),
                          ('release', 'hold', 'insufficient_visual_time_before_submit'))
@@ -671,6 +728,7 @@ class PostcloseTests(unittest.TestCase):
             for field in ('sourceEarliest', 'sourceLatest', 'availableAt'):
                 second[key][field] += .88
         second['decidedAt'] += .88
+        second['jawBinding'] = cycle._jaw_binding(second)
         step['endOff']['at'] += .88
         self.assertGreater(second['decidedAt']-first['nearClock']['sourceEarliest'], cycle.AGE)
         result = self.run_history(4)
