@@ -972,6 +972,21 @@ class MaintenanceSequenceTests(unittest.TestCase):
                           stopHostBounds=dict(action['outputOffHostBounds'], earliest=32.25, method='stop_round_trip'))
         self.db.save(cid, 'known_terminal', result)
 
+    def test_general_gripper_and_low_pwm_are_replayed_after_reboot(self):
+        from learning.action_execution import V2_PWM_CLOSE_PREFIX
+        fresh = evidence()
+        for key in ('initialCapability', 'capability'):
+            fresh[key].update(fullScalePwm=255, graspPwm='c105e0ff')
+        self.maintain(fresh)
+        self.gripper(1, prefix=V2_PWM_CLOSE_PREFIX, pwm=-255, timer=True)
+        self.gripper(2, prefix=V2_PWM_CLOSE_PREFIX, pwm=-255, blocked=True)
+        self.gripper(3, pwm=1, timer=True)
+        self.gripper(4, prefix=V2_PWM_CLOSE_PREFIX, pwm=-1, blocked=True)
+        self.maintain(evidence('8'*32))
+        check_entry(self.db, '8'*32, 5)
+        self.gripper(5, '8'*32, pwm=1, blocked=True)
+        self.gripper(6, '8'*32, prefix=V2_PWM_CLOSE_PREFIX, pwm=-255, blocked=True)
+
     def test_full_open_timer_before_unapplied_brake(self):
         from learning.action_execution import V2_RAMP_PREFIX, verified_release_output
         self.maintain()

@@ -14,7 +14,7 @@ class ManualLeaseUI(unittest.TestCase):
         names = ('manualLease', 'commandHeaders', 'commandFetch', 'motorStart', 'motorStop',
                  'motorStopNow', 'refreshMotorLease', 'jointStart', 'jointStop', 'jointStopNow',
                  'refreshJointLease', 'stopAllMotors', 'initJoystick', 'refreshJoystickLeases',
-                 'handleGlobalDrag')
+                 'handleGlobalDrag', 'updateMotorStatus')
         functions = []
         source = (ROOT/'src/network/web_server.cpp').read_text()
         for value in embedded_scripts(source):
@@ -27,7 +27,7 @@ class ManualLeaseUI(unittest.TestCase):
         result = subprocess.run(['node', str(ROOT/'tests/controller_ui_manual_lease_fixture.cjs')],
                                 input=json.dumps(functions), text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['checks'], 14)
+        self.assertEqual(json.loads(result.stdout)['checks'], 15)
         self.assertIn('onclick=\\"motorStopNow(', source)
 
 class ProxyLeaseContract(unittest.TestCase):

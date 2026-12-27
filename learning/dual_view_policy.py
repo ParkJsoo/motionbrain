@@ -7,7 +7,8 @@ from typing import Callable, Optional
 import numpy as np
 from PIL import Image
 
-from learning.action_execution import FIELDS, SCHEMA as ACTION_RESULT_SCHEMA, canonical_request, finite
+from learning.action_execution import (AUTO_M4_PREFIX, FIELDS, SCHEMA as ACTION_RESULT_SCHEMA,
+                                       canonical_request, finite, simulated_m4_pwm)
 from learning.supervised_transport import JOINTS
 from learning.whole_arm_release import fresh_pair_after
 
@@ -503,6 +504,8 @@ def shoulder_drive_limit(request, evidence):
         receipt = evidence['fullStatusReceipt']
         speed = receipt['json']['shoulderAngle']['motorDefaultSpeed']
         if (receipt['status'] == 200 and type(speed) is int and 1 <= speed <= 255
+                and (not request['commandId'].startswith(AUTO_M4_PREFIX)
+                     or request['commandId'].startswith(f'{AUTO_M4_PREFIX}{speed:03d}-'))
                 and speed * request['percent'] >= 100):
             return speed * request['percent'] // 100
     except (KeyError, TypeError):
@@ -528,7 +531,7 @@ def transition_output(result, label, request, cursor, previous):
     limit = abs(request['pwm'])
     if motor == 4:
         limit = (shoulder_drive_limit(request, result.get('m4PreflightEvidence')) if cursor is not None
-                 else round(255 * request['percent'] / 100))
+                 else simulated_m4_pwm(request))
     driven = [e for e in writes if e['pwm']]
     if (not driven or any(e['motor'] != motor or not 0 < sign * e['pwm'] <= limit
                           or (e['atMs'] - rec['startedAtMs']) % 2**32 >= request['durationMs'] for e in driven)

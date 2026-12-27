@@ -244,16 +244,12 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
   correctionAttempts_ = 0;
   const float initialError = targetDegrees - currentDegrees_;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  const bool reentryProfile = sequenceDurationMs == 1500 && percent == 75;
-  // 예전 프로필은 명령 ID에 하강 표식이 없으므로 종전 조건으로만 식별한다.
-  const bool legacyDepth = reentryProfile &&
-                           (targetDegrees == 217.5f || targetDegrees == 216.875f || targetDegrees == 216.125f);
-  const bool depthStep = depthDescent || legacyDepth;
-  const bool shortReentry = (depthStep || (reentryProfile && targetDegrees == 218.5f)) &&
-                            initialError < 0 && initialError >= -1.0f;
+  // 특정 실험 각도와 같아도 일반 명령을 전용 하강으로 취급하지 않는다.
+  (void)sequenceDurationMs;
+  const bool shortReentry = initialError < 0 && initialError >= -1.0f;
   // 호스트의 최종 OFF 확인과 실제 시작 사이에도 한 표본이 바뀔 수 있다.
   constexpr float minReentry = SETTLED_SUCCESS_TOLERANCE_DEGREES + 360.f / 4096.f + 0.005f;
-  if ((depthStep && !shortReentry) || (shortReentry && -initialError <= minReentry)) {
+  if ((depthDescent && !shortReentry) || (shortReentry && -initialError <= minReentry)) {
     if (message && messageSize) snprintf(message, messageSize, "Invalid shoulder reentry travel");
     return false;
   }
@@ -556,7 +552,8 @@ bool ShoulderAngleController::sensorAllowsMotion() const {
 }
 
 uint8_t ShoulderAngleController::correctionPercent() const {
-  return directionUp_ ? UP_CORRECTION_PERCENT : DOWN_CORRECTION_PERCENT;
+  const uint8_t correction = directionUp_ ? UP_CORRECTION_PERCENT : DOWN_CORRECTION_PERCENT;
+  return requestedPercent_ < correction ? requestedPercent_ : correction;
 }
 
 uint32_t ShoulderAngleController::correctionPulseMs() const {

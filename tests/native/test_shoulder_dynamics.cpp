@@ -159,9 +159,26 @@ static void reverseStuck(){
   assert(r.controller.getLastStopReason()==ShoulderAngleStopReason::TARGET_MISSED);
   assert(r.corrections()==6);
 }
+static void fullScaleLowCorrection() {
+  Rig r;
+  r.plant = false;
+  char message[120];
+  assert(r.motor.getDefaultSpeed() == 255);
+  assert(r.controller.startAbsolute(r.sensor.angle - 1.f, 1, message, sizeof(message)));
+  r.sensor.angle -= .09f;  // 첫 표본에서 제동 창에 진입한 뒤 목표에 못 미쳐 보정
+  int peak = 0;
+  for (int i = 0; i < 1100 && r.controller.isActive(); ++i) {
+    r.tick();
+    const int speed = std::abs(r.motor.getSpeed(4));
+    if (speed > peak) peak = speed;
+  }
+  assert(r.corrections() > 0 && peak == 2 && !r.controller.isActive());
+  r.off();
+}
 int main(int argc,char** argv){
   assert(argc==2);
-  if(!std::strcmp(argv[1],"recover"))recover();
+  if(!std::strcmp(argv[1],"full-low"))fullScaleLowCorrection();
+  else if(!std::strcmp(argv[1],"recover"))recover();
   else if(!std::strcmp(argv[1],"no_motion"))noMotion();
   else if(!std::strcmp(argv[1],"timeout"))timeout();
   else if(!std::strcmp(argv[1],"faults"))faults();

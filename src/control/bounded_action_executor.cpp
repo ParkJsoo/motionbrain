@@ -1,5 +1,6 @@
 #include "bounded_action_executor.h"
 
+#include "motor/pwm_scale.h"
 #include <math.h>
 #include <string.h>
 
@@ -62,7 +63,7 @@ bool Executor::validRequest(const Request& r) {
       !strncmp(r.commandId, "sample-m3-", 10)) return false;
   if (!strncmp(r.commandId, "auto-m4-", 8)) {
     // auto-m4-DDD-<32 hex>. The speed is part of the durable request identity.
-    if (r.kind != Kind::Shoulder || r.motor != 4 || r.percent < 75 || r.percent > 100 ||
+    if (r.kind != Kind::Shoulder || r.motor != 4 || r.percent < (MOTIONBRAIN_LEGACY_PWM_SCALE ? 75 : 1) || r.percent > 100 ||
         r.durationMs < 1000 || r.durationMs > 1500 || strlen(r.commandId) != 44 ||
         strspn(r.commandId + 8, "0123456789") != 3 || r.commandId[11] != '-' ||
         strspn(r.commandId + 12, "0123456789abcdef") != 32) return false;
@@ -70,7 +71,7 @@ bool Executor::validRequest(const Request& r) {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   if (isDepthDescent(r)) {
     const float eighths = r.targetDegrees * 8.f;
-    return !r.pwm && r.percent == 75 && r.durationMs == 1500 &&
+    return !r.pwm && r.percent == 60 && r.durationMs == 1500 &&
            r.targetDegrees >= 210.5f && r.targetDegrees <= 218.5f && eighths == floorf(eighths);
   }
   if (r.kind == Kind::Shoulder)
@@ -79,8 +80,11 @@ bool Executor::validRequest(const Request& r) {
       strncmp(r.commandId, "seq-v2-", 7) || strspn(r.commandId+7, "0123456789abcdef") != 32) return false;
   if (!strncmp(r.commandId+7, "c105e001", 8) || hasGraspRampId(r))
     return r.motor == 1 && r.pwm == -GRASP_PWM && r.durationMs == GRASP_DURATION_MS;
-  return (r.motor == 2 || r.motor == 3 || r.motor == 5 || (r.motor == 1 && r.pwm > 0)) &&
-         (r.pwm >= 153 || r.pwm <= -153) && r.pwm >= -255 && r.pwm <= 255 &&
+  // 기존 두 실험 ID는 정확히 -153만 허용한다. 일반 닫기도 같은 잠금과 타이머를 쓴다.
+  const bool close = !strncmp(r.commandId, "seq-v2-c105e0ff", 15);
+  if (close != (r.motor == 1 && r.pwm < 0)) return false;
+  return (r.motor == 1 || r.motor == 2 || r.motor == 3 || r.motor == 5) &&
+         r.pwm && r.pwm >= -255 && r.pwm <= 255 &&
          r.durationMs >= 1000 && r.durationMs <= 1500;
 #else
   if (!strncmp(r.commandId, "seq-v2-", 7)) return false;
@@ -146,7 +150,8 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
     // Synchronous admission after duplicate lookup, before reservation or output.
     const char* digits = request.commandId + 8;
     const int expected = 100 * (digits[0]-'0') + 10 * (digits[1]-'0') + (digits[2]-'0');
-    if (port_.motorDefaultSpeed() != expected || expected * request.percent / 100 < 153)
+    if (port_.motorDefaultSpeed() != expected ||
+        (MOTIONBRAIN_LEGACY_PWM_SCALE && expected * request.percent / 100 < 153))
       return {SubmitCode::SafetyBlocked, nullptr};
   }
   // Reserve the ID before invoking any output-capable operation.

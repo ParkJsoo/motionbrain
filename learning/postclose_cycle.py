@@ -12,7 +12,8 @@ import re
 
 import numpy as np
 
-from learning.action_execution import canonical_request, check_v2_shoulder, checked_record, finite, selected_outputs
+from learning.action_execution import (V2_M4_IDS, canonical_request, check_v2_shoulder, checked_record, finite,
+                                       m4_bound_speed, selected_outputs)
 from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
@@ -553,9 +554,9 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
         _require(rec['targetReached'] and rec['reason'] == 'target_reached'
                  and result.get('plannedStopAttempted', False) is False
                  and result.get('plannedStopConfirmed', False) is False, 'shoulder_not_settled')
-        if cid.startswith('auto-m4-204-'):
+        if cid.startswith(V2_M4_IDS):
             speed = result['m4PreflightEvidence']['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed']
-            _require(type(speed) is int and speed == 204 and 1000 <= req['durationMs'] <= 1500,
+            _require(type(speed) is int and speed == m4_bound_speed(cid) and 1000 <= req['durationMs'] <= 1500,
                      'sequence_shoulder_limits')
             check_v2_shoulder(rec, writes)
     transition_output(result, label, req, cursor, None)

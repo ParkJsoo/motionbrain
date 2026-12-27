@@ -63,6 +63,21 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return [json.loads(line) for line in out.stdout.splitlines()]
 
+    def test_full_scale_pwm_and_ordinary_angle(self):
+        from learning.action_execution import selected_output_window
+        for mode, peak in [('close-full', -255), ('open-full', 255), ('pulse-low', 1),
+                           ('m4-full', 255), ('m4-general-angle', 153)]:
+            with self.subTest(mode=mode):
+                (status, record, log), = self.v2_case(mode)
+                self.assertEqual(status['fullScalePwm'], 255)
+                self.assertEqual(status['graspPwm'], 'c105e0ff')
+                self.assertFalse(status['sequenceLocked'])
+                self.assertTrue(record['outputOff'])
+                rows = [e for e in log['entries'] if e['actionOrdinal'] == record['ordinal']]
+                self.assertEqual(max((e['pwm'] for e in rows), key=abs), peak)
+                self.assertEqual([e['pwm'] for e in rows[-5:]], [0]*5)
+                selected_output_window(log, record, 5, 0)
+
     def test_sequence_v2_planned_stop_and_32_ids(self):
         (first, planned, _), (last, complete, log) = self.v2_case('chain')
         self.assertEqual(first['profile'], 'dual_view_sequence_v2')
@@ -227,7 +242,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         (_, rec, log), = self.v2_case('m4-reentry')
         self.assertEqual((rec['state'], rec['reason'], rec['targetReached']),
                          ('completed', 'planned_stop', False))
-        self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (218.5, 75, 1500))
+        self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (218.5, 60, 1500))
         entries = [e for e in log['entries'] if e['actionOrdinal']]
         self.assertTrue(any(e['pwm'] for e in entries))
         self.assertTrue(all(-153 <= e['pwm'] <= 0 for e in entries))
@@ -236,7 +251,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
     def test_v2_reentry_one_sensor_step_before_first_pwm(self):
         from learning.action_execution import check_v2_shoulder
 
-        targets = {'step': 218.5, 'low': 218.5, 'depth': 217.5,
+        targets = {'step': 218.5, 'low': 218.5, 'target': 218.625, 'speed': 218.5, 'duration': 218.5, 'depth': 217.5,
                    'depth-first': 216.875, 'depth-next': 216.125}
         for case, target in targets.items():  # 첫 표본만 한 단계 하락
             with self.subTest(case=case):
@@ -260,10 +275,10 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             with self.subTest(target=target):
                 (status, rec, log), = self.v2_case(f'm4-reentry-grid-{eighths}-{start:.8f}')
                 self.assertFalse(status['sequenceLocked'])
-                self.assertTrue(rec['commandId'].startswith('auto-m4-204-d3e970a1'))
+                self.assertTrue(rec['commandId'].startswith('auto-m4-255-d3e970a1'))
                 self.assertEqual(status['depthDescentGrid'], 'd3e970a1')
                 self.assertEqual(status['depthDescentMinEighths'], 1684)
-                self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 75, 1500))
+                self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 60, 1500))
                 self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached']),
                                  ('planned_stop', 502, False))
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
@@ -297,9 +312,8 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             self.assertTrue(status['sequenceLocked'])
             self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
             self.assertFalse(any(e['pwm'] for e in log['entries']))
-        # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다. 재진입 조건 중
-        # 하나라도 달라지면 기존 선행량과 무출력 잠금을 그대로 확인한다.
-        for case in ('threshold', 'depth-threshold', 'long', 'target', 'speed', 'duration'):
+        # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다.
+        for case in ('threshold', 'depth-threshold', 'long'):
             with self.subTest(case=case):
                 (status, rec, log), = self.v2_case('m4-reentry-' + case)
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
@@ -348,7 +362,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                     first += len(rows) == 2
                     both += len(rows) == 2 and rows[1][-1] == '1'
                 totals.append((first, both))
-            self.assertEqual(totals, [(24, 0), (20, 0), (16, 4),
+            self.assertEqual(totals, [(24, 10), (20, 0), (16, 4),
                                       (10, 0) if mode == 'table' else (14, 1)])
 
     def test_speed_binding_at_admission_without_replaying_existing_ids(self):

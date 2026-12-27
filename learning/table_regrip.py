@@ -1,7 +1,7 @@
 """탁상 지지를 유지한 채 열고, 새 정지 관측마다 정렬 또는 닫기 한 번을 선택한다."""
 import re
 
-from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, finite, verified_release_output
+from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, V2_SERVO_PREFIX, finite, verified_release_output
 from learning.action_journal import digest
 from learning.artifacts import _decode_json
 from learning.joint_timing import pulse_timing
@@ -33,11 +33,16 @@ def regrip_contract(plan):
     profiles = regrip_profiles(released=released)
     if depth:
         from learning.table_depth import depth_profile, check_route
-        check_route(c, plan['controllerBootId'])
+        supplied = plan.get('profiles')
+        shoulder = supplied.get('shoulder/down') if isinstance(supplied, dict) else None
+        speed = shoulder.get('motorDefaultSpeed') if isinstance(shoulder, dict) else None
+        if type(speed) is not int or speed not in V2_SERVO_PREFIX:
+            raise ValueError('invalid_table_regrip_contract')
+        check_route(c, plan['controllerBootId'], V2_SERVO_PREFIX[speed])
         budget = 7 if 'sideRecovery' in c['depthRoute'] else 9
         if 'settledOnset' in c['depthRoute']:
             budget = 2
-        profiles['shoulder/down'] = depth_profile()
+        profiles['shoulder/down'] = depth_profile(speed=speed)
     if released:
         event = c['completedRelease']
         if (not isinstance(event, dict) or set(event) != {'commandId', 'start', 'settled'}

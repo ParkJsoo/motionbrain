@@ -65,6 +65,35 @@ class OutputLimitsTest(unittest.TestCase):
                     with self.assertRaises(PoseRejected):
                         menu.validate(dict(entry['command'], bootId=BOOT, commandId='forged'))
 
+    def test_v2_full_scale_commands_and_legacy_binding_cannot_mix(self):
+        from learning.action_execution import canonical_request
+        from learning.dual_view_policy import shoulder_drive_limit
+        for label in ('shoulder/up', 'shoulder/down'):
+            for percent in range(1, 101):
+                entry = profile(label, 255)
+                entry['command']['percent'] = percent
+                menu = LiveApproachCatalog({label: entry})
+                menu.sequence_v2 = True
+                cid = menu.command_id(label, 'b'*32)
+                req = canonical_request(dict(entry['command'], commandId=cid, bootId=BOOT))
+                self.assertEqual(cid, 'auto-m4-255-' + 'b'*32)
+                self.assertEqual(menu.review()[label]['plannedPwmMagnitude'], percent*255//100)
+                if percent < 60:  # 일반 명령 범위와 기존 양안 접근 계획은 별개다.
+                    with self.assertRaisesRegex(PoseRejected, 'pwm_out_of_range'):
+                        menu.request(label, 200, BOOT, cid)
+                    continue
+                self.assertEqual(menu.request(label, 200, BOOT, cid), req)
+                status = dict(motorDefaultSpeed=255)
+                evidence = dict(schemaVersion='motionbrain.m4_preflight.v1', verified=True, request=req,
+                                fullStatusReceipt=dict(status=200, json=dict(shoulderAngle=status)))
+                menu.validate_preflight_output(req, evidence)
+                self.assertEqual(shoulder_drive_limit(req, evidence), percent*255//100)
+                status['motorDefaultSpeed'] = 204
+                with self.assertRaises(ValueError):
+                    menu.validate_preflight_output(req, evidence)
+                with self.assertRaises(ValueError):
+                    menu.validate(dict(req, commandId='auto-m4-204-' + 'b'*32))
+
     def test_m4_uses_scaled_limit_not_percent_or_raw_default(self):
         for label in ('shoulder/up', 'shoulder/down'):
             for speed in (None, True, 100, 203, 204, 255, 256):
@@ -134,6 +163,26 @@ class VisualDescentTest(unittest.TestCase):
 
     def request(self, angle):
         return self.menu.request(self.label, angle, BOOT, self.cid)
+
+    def test_old_and_new_servo_plans_keep_pwm_without_rebinding_defaults(self):
+        from learning.action_execution import canonical_request, SEQUENCE_V2
+        from learning.joint_timing import check_joint_timing, VISUAL_SERVO, servo_profiles
+        plan = dict(controllerProfile=SEQUENCE_V2, responsePolicy={}, maxActions=1, jointTiming=VISUAL_SERVO)
+        self.assertEqual(servo_profiles()[self.label]['motorDefaultSpeed'], 255)
+        for speed, percent, other in [(255, 60, 75), (204, 75, 60)]:
+            profiles = servo_profiles(speed=speed)
+            menu = LiveApproachCatalog(profiles)
+            menu.sequence_v2 = True
+            menu.timings = check_joint_timing(plan, profiles)
+            cid = menu.command_id(self.label, 'b'*32)
+            self.assertEqual(cid, f'auto-m4-{speed}-d3e970a1' + 'b'*24)
+            req = menu.request(self.label, 217.7, BOOT, cid)
+            self.assertEqual((req['percent'], menu.review()[self.label]['plannedPwmMagnitude']), (percent, 153))
+            with self.assertRaises(ValueError):
+                canonical_request(dict(req, percent=other))
+            profiles[self.label]['command']['percent'] = other
+            with self.assertRaisesRegex(ValueError, 'visual_servo_profile_mismatch'):
+                check_joint_timing(plan, profiles)
 
     def test_grid_limits_and_measured_start_envelope(self):
         self.assertEqual(self.cid, 'auto-m4-204-d3e970a1'+'b'*24)
@@ -254,6 +303,16 @@ class PlanTest(unittest.TestCase):
         self.bind()
         code, report = self.check()
         self.assertEqual((code, report['commissioned']), (0, ['elbow/down', 'wrist/up']))
+
+    def test_legacy_mixed_plan_cannot_move_another_axis_before_incompatible_shoulder(self):
+        shoulder = profile('shoulder/up', 255)
+        shoulder['command']['percent'] = 60
+        self.plan['profiles'] = {'wrist/up': profile('wrist/up', 178), 'shoulder/up': shoulder}
+        self.bind()
+        for name in ('dual_view_timer_v1', SEQUENCE_PROFILE):
+            self.plan['controllerProfile'] = name
+            with self.assertRaisesRegex(ValueError, 'legacy_shoulder_percent_unavailable'):
+                self.check('--execute')
 
     def test_m4_speed_must_be_bound_to_response_model(self):
         self.plan['profiles'] = {'shoulder/up': profile('shoulder/up', 200)}

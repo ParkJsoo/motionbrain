@@ -176,7 +176,7 @@ public:
     if (count < 6 || count > log.count()) return false;
     const bool pulse = request.kind == bounded::Kind::Pulse;
     const bool planned = reason == bounded::Reason::PlannedStop;
-    const int limit = pulse ? direction * request.pwm : motorDefaultSpeed() * request.percent / 100;
+    const int limit = pulse ? direction * request.pwm : motor_pwm::fromPercent(request.percent);
     uint32_t previous = 0;
     int peak = 0;
     bool off = false;
@@ -361,9 +361,7 @@ void init() {
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   port.deadlineReady = motorControl.initBoundedDeadline();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  // 웹 수동 조작과 자율 동작에서 동일한 기본 속도를 유지한다.
-  // 75%에서 정수 PWM 153을 내는 최소 기준 속도.
-  port.deadlineReady = port.deadlineReady && motorControl.setDefaultSpeed(204);
+  port.deadlineReady = port.deadlineReady && motorControl.getDefaultSpeed() == motor_pwm::FULL_SCALE;
 #endif
 #endif
 }
@@ -565,6 +563,7 @@ void appendStatusJson(String& json) {
   json += ",\"depthDescentGrid\":\"d3e970a1\",\"depthDescentMinEighths\":1684";
   json += ",\"graspClose\":\"c105e001\"";
   json += ",\"graspRamp\":\"c105e002\"";
+  json += ",\"fullScalePwm\":255,\"graspPwm\":\"c105e0ff\"";
   json += ",\"sequenceLocked\":";
   json += !core || core->sequenceLocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT

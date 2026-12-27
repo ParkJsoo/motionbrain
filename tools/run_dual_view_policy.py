@@ -15,7 +15,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2, finite
+from learning.action_execution import (BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2,
+                                       V2_M4_DESCENT_PERCENT, finite, v2_m4_scale_matches)
 from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -48,6 +49,9 @@ def live_catalog(plan, profiles, *, policy=None):
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
         raise ValueError('unsupported_controller_profile')
+    if profile != SEQUENCE_V2 and any(
+            cmd['motor'] == 4 and cmd['percent'] < 75 for cmd, _, _ in catalog.profiles.values()):
+        raise ValueError('legacy_shoulder_percent_unavailable')
     if profile in (SEQUENCE_PROFILE, SEQUENCE_V2):
         if (plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
                 or plan.get('asyncActionLookup') is not True or 'developmentPick' in plan
@@ -62,7 +66,8 @@ def live_catalog(plan, profiles, *, policy=None):
                     or plan.get('recoverCancelledReads', False) is not False
                     or not finite(plan.get('minDispatchVisualReserve')) or plan['minDispatchVisualReserve'] < .4
                     or any(not finite(plan.get(k)) or not 0 < plan[k] <= .69 for k in ('maxAge', 'maxSkew'))
-                    or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
+                    or any(v[0]['motor'] == 4 for v in catalog.profiles.values())
+                    and catalog.default_speed not in V2_M4_DESCENT_PERCENT):
                 raise ValueError('invalid_v2_approach_plan')
             if plan.get('jointTiming') in BRAKING_PROFILES:
                 policy = policy or load_policy(plan)
@@ -468,6 +473,8 @@ def main(argv=None):
                 # A mixed plan must not move another axis first on an incompatible controller.
                 if capability.get('shoulderSpeedBinding') is not True:
                     raise ValueError('shoulder_speed_binding_unavailable')
+                if controller_profile == SEQUENCE_V2 and not v2_m4_scale_matches(capability, catalog.default_speed):
+                    raise ValueError('shoulder_scale_unavailable')
                 with port._deadline():
                     speed = port.reader.status().get('shoulderAngle', {}).get('motorDefaultSpeed')
                 if type(speed) is not int or speed != catalog.default_speed:

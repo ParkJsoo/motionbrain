@@ -884,8 +884,8 @@ void MotionBrainWebServer::handleRoot() {
   server_.sendContent("</div>");
   server_.sendContent("<div class=\"default-speed\">");
   server_.sendContent("<div class=\"default-speed-row\">");
-#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  server_.sendContent("<span>V2 manual control &middot; 100% = PWM 204 &middot; DISARM before switching to autonomous control</span>");
+#if !MOTIONBRAIN_LEGACY_PWM_SCALE
+  server_.sendContent("<span>100% = PWM 255 &middot; 80% = PWM 204 &middot; 60% = PWM 153</span>");
 #else
   server_.sendContent("<label>Default Speed:</label>");
   server_.sendContent("<input type=\"number\" id=\"default-speed\" min=\"1\" max=\"255\" step=\"1\" value=\"100\" oninput=\"validateDefaultSpeed()\" onchange=\"validateDefaultSpeed()\">");
@@ -1101,8 +1101,8 @@ function manualLease(map, key, motor, action, percent, clear, stopUrl, refresh, 
   server_.sendContent("function stopAllMotors() { const owners=manualLease.owners||{};for(const motorId of Object.keys(owners)){const entry=owners[motorId];if(entry)entry.cancel();}if(typeof activeJoysticks==='object'){for(const id of Object.keys(activeJoysticks)){const joy=activeJoysticks[id];joy.blocked=true;if(joy.handle){joy.handle.classList.remove('active');joy.handle.style.transform='translate(-50%, -50%)';}document.getElementById('joy-speed-'+id).textContent='0%';document.getElementById('joy-direction-'+id).textContent='STOPPED';delete activeJoysticks[id];}} }");
   server_.sendContent("function motorStopNow(motorId) { const owners=manualLease.owners||{};if(owners[motorId])owners[motorId].cancel();else commandFetch('/motor?action=stop&id='+motorId,{method:'POST'},false).catch(()=>{}); }");
   // motorForward/motorReverse 제거됨 — motorStart/motorStop으로 대체 (CSRF 헤더 포함)
-  server_.sendContent("function updateMotorStatus(data) { if (data.motors) { for (let i = 1; i <= MOTOR_COUNT; i++) { const motor = data.motors[\"M\" + i]; if (motor) { const statusEl = document.getElementById(\"motor-status-\" + i); const joySpeedEl = document.getElementById(\"joy-speed-\" + i); const joyDirectionEl = document.getElementById(\"joy-direction-\" + i); if (motor.enabled) { const statusText = motor.direction.toUpperCase() + \" (\" + motor.speed + \")\"; if (statusEl) { statusEl.textContent = statusText; statusEl.className = \"motor-status active\"; } if (joySpeedEl) joySpeedEl.textContent = Math.abs(motor.speed) + '%'; if (joyDirectionEl) joyDirectionEl.textContent = motor.direction.toUpperCase(); } else { if (statusEl) { statusEl.textContent = \"STOPPED\"; statusEl.className = \"motor-status\"; } if (joySpeedEl) joySpeedEl.textContent = '0%'; if (joyDirectionEl) joyDirectionEl.textContent = 'STOPPED'; } } } } }");
-  server_.sendContent("function initJoystick(motorId) { const area = document.getElementById('joystick-' + motorId); const handle = document.getElementById('handle-' + motorId); if (!area || !handle) return; const isVertical = motorId >= 1 && motorId <= 4; const isHorizontal = motorId === 5; let centerX = 0; let centerY = 0; let radius = 0; function updateCenter() { const rect = area.getBoundingClientRect(); centerX = rect.left + rect.width / 2; centerY = rect.top + rect.height / 2; radius = rect.width / 2 - 10; } function updateJoystick(clientX, clientY) { if (area.classList.contains('disabled')) return; const dx = clientX - centerX; const dy = clientY - centerY; let x = 0; let y = 0; let speedPercent = 0; let isForward = false; if (isVertical) { const distance = Math.abs(dy); const limitedDistance = Math.min(distance, radius); y = dy < 0 ? -limitedDistance : limitedDistance; speedPercent = Math.round((limitedDistance / radius) * 100); isForward = dy < 0; } else if (isHorizontal) { const distance = Math.abs(dx); const limitedDistance = Math.min(distance, radius); x = dx < 0 ? -limitedDistance : limitedDistance; speedPercent = Math.round((limitedDistance / radius) * 100); isForward = dx < 0; } handle.style.transform = 'translate(calc(-50% + ' + x + 'px), calc(-50% + ' + y + 'px))'; const direction = isForward ? 'FORWARD' : (speedPercent < 5 ? 'STOPPED' : 'REVERSE'); document.getElementById('joy-speed-' + motorId).textContent = speedPercent + '%'; document.getElementById('joy-direction-' + motorId).textContent = direction; const joy=activeJoysticks[motorId];if(!joy)return;joy.percent=speedPercent;if(speedPercent>5&&!joy.blocked){const action=isForward?'forward':'reverse';let entry=joystickActive[motorId];if(entry&&entry.action!==action){entry.cancel();return;}if(!entry){const created=manualLease(joystickActive,motorId,motorId,action,()=>joy.percent,()=>{joy.blocked=true;document.getElementById('joy-speed-'+motorId).textContent='0%';document.getElementById('joy-direction-'+motorId).textContent='STOPPED';},'/motor?action=stop&id='+motorId,null);if(!created)joy.blocked=true;}}else if(joystickActive[motorId])joystickActive[motorId].cancel(); } function getTouchPoint(e, storedTouchId, joystickArea) { if (e.touches && storedTouchId !== null) { for (let i = 0; i < e.touches.length; i++) { if (e.touches[i].identifier === storedTouchId) { return { x: e.touches[i].clientX, y: e.touches[i].clientY }; } } return null; } if (e.clientX !== undefined && e.clientY !== undefined) { const rect = joystickArea.getBoundingClientRect(); if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) { return { x: e.clientX, y: e.clientY }; } } return null; } function findTouchInArea(e, joystickArea) { if (e.touches && e.touches.length > 0) { const rect = joystickArea.getBoundingClientRect(); const usedTouchIds = new Set(); for (let id in activeJoysticks) { if (activeJoysticks[id] && activeJoysticks[id].touchId !== null) { usedTouchIds.add(activeJoysticks[id].touchId); } } for (let i = 0; i < e.touches.length; i++) { const touch = e.touches[i]; if (touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top && touch.clientY <= rect.bottom) { if (!usedTouchIds.has(touch.identifier)) { return touch.identifier; } } } } return null; } function startDrag(e) { if (currentMode !== 'joystick' || area.classList.contains('disabled') || activeJoysticks[motorId]) return; e.preventDefault(); updateCenter(); let currentTouchId = null; if (e.touches && e.touches.length > 0) { currentTouchId = findTouchInArea(e, area); if (currentTouchId === null) return; } const joyObj = { area: area, handle: handle, updateCenter: updateCenter, updateJoystick: updateJoystick, motorId: motorId, touchId: currentTouchId }; joyObj.getTouchPoint = function(e) { return getTouchPoint(e, joyObj.touchId, joyObj.area); }; activeJoysticks[motorId] = joyObj; handle.classList.add('active'); const point = getTouchPoint(e, currentTouchId, area); if (point) updateJoystick(point.x, point.y); } area.addEventListener('mousedown', startDrag); area.addEventListener('touchstart', startDrag, { passive: false }); }");
+  server_.sendContent("function updateMotorStatus(data) { if (data.motors) { for (let i = 1; i <= MOTOR_COUNT; i++) { const motor = data.motors[\"M\" + i]; if (motor) { const statusEl = document.getElementById(\"motor-status-\" + i); const joySpeedEl = document.getElementById(\"joy-speed-\" + i); const joyDirectionEl = document.getElementById(\"joy-direction-\" + i); if (motor.enabled) { const statusText = motor.direction.toUpperCase() + \" (PWM \" + motor.speed + \")\"; if (statusEl) { statusEl.textContent = statusText; statusEl.className = \"motor-status active\"; } if (joySpeedEl) joySpeedEl.textContent = 'PWM ' + Math.abs(motor.speed); if (joyDirectionEl) joyDirectionEl.textContent = motor.direction.toUpperCase(); } else { if (statusEl) { statusEl.textContent = \"STOPPED\"; statusEl.className = \"motor-status\"; } if (joySpeedEl) joySpeedEl.textContent = 'PWM 0'; if (joyDirectionEl) joyDirectionEl.textContent = 'STOPPED'; } } } } }");
+  server_.sendContent("function initJoystick(motorId) { const area = document.getElementById('joystick-' + motorId); const handle = document.getElementById('handle-' + motorId); if (!area || !handle) return; const isVertical = motorId >= 1 && motorId <= 4; const isHorizontal = motorId === 5; let centerX = 0; let centerY = 0; let radius = 0; function updateCenter() { const rect = area.getBoundingClientRect(); centerX = rect.left + rect.width / 2; centerY = rect.top + rect.height / 2; radius = rect.width / 2 - 10; } function updateJoystick(clientX, clientY) { if (area.classList.contains('disabled')) return; const dx = clientX - centerX; const dy = clientY - centerY; let x = 0; let y = 0; let speedPercent = 0; let isForward = false; if (isVertical) { const distance = Math.abs(dy); const limitedDistance = Math.min(distance, radius); y = dy < 0 ? -limitedDistance : limitedDistance; speedPercent = Math.round((limitedDistance / radius) * 100); isForward = dy < 0; } else if (isHorizontal) { const distance = Math.abs(dx); const limitedDistance = Math.min(distance, radius); x = dx < 0 ? -limitedDistance : limitedDistance; speedPercent = Math.round((limitedDistance / radius) * 100); isForward = dx < 0; } handle.style.transform = 'translate(calc(-50% + ' + x + 'px), calc(-50% + ' + y + 'px))'; const direction = speedPercent <= 5 ? 'STOPPED' : (isForward ? 'FORWARD' : 'REVERSE'); document.getElementById('joy-speed-' + motorId).textContent = speedPercent + '%'; document.getElementById('joy-direction-' + motorId).textContent = direction; const joy=activeJoysticks[motorId];if(!joy)return;joy.percent=speedPercent;if(speedPercent>5&&!joy.blocked){const action=isForward?'forward':'reverse';let entry=joystickActive[motorId];if(entry&&entry.action!==action){entry.cancel();return;}if(!entry){const created=manualLease(joystickActive,motorId,motorId,action,()=>joy.percent,()=>{joy.blocked=true;document.getElementById('joy-speed-'+motorId).textContent='0%';document.getElementById('joy-direction-'+motorId).textContent='STOPPED';},'/motor?action=stop&id='+motorId,null);if(!created)joy.blocked=true;}}else if(joystickActive[motorId])joystickActive[motorId].cancel(); } function getTouchPoint(e, storedTouchId, joystickArea) { if (e.touches && storedTouchId !== null) { for (let i = 0; i < e.touches.length; i++) { if (e.touches[i].identifier === storedTouchId) { return { x: e.touches[i].clientX, y: e.touches[i].clientY }; } } return null; } if (e.clientX !== undefined && e.clientY !== undefined) { const rect = joystickArea.getBoundingClientRect(); if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) { return { x: e.clientX, y: e.clientY }; } } return null; } function findTouchInArea(e, joystickArea) { if (e.touches && e.touches.length > 0) { const rect = joystickArea.getBoundingClientRect(); const usedTouchIds = new Set(); for (let id in activeJoysticks) { if (activeJoysticks[id] && activeJoysticks[id].touchId !== null) { usedTouchIds.add(activeJoysticks[id].touchId); } } for (let i = 0; i < e.touches.length; i++) { const touch = e.touches[i]; if (touch.clientX >= rect.left && touch.clientX <= rect.right && touch.clientY >= rect.top && touch.clientY <= rect.bottom) { if (!usedTouchIds.has(touch.identifier)) { return touch.identifier; } } } } return null; } function startDrag(e) { if (currentMode !== 'joystick' || area.classList.contains('disabled') || activeJoysticks[motorId]) return; e.preventDefault(); updateCenter(); let currentTouchId = null; if (e.touches && e.touches.length > 0) { currentTouchId = findTouchInArea(e, area); if (currentTouchId === null) return; } const joyObj = { area: area, handle: handle, updateCenter: updateCenter, updateJoystick: updateJoystick, motorId: motorId, touchId: currentTouchId }; joyObj.getTouchPoint = function(e) { return getTouchPoint(e, joyObj.touchId, joyObj.area); }; activeJoysticks[motorId] = joyObj; handle.classList.add('active'); const point = getTouchPoint(e, currentTouchId, area); if (point) updateJoystick(point.x, point.y); } area.addEventListener('mousedown', startDrag); area.addEventListener('touchstart', startDrag, { passive: false }); }");
   server_.sendContent("function refreshJoystickLeases() { if(currentMode!=='joystick')return;for(const motorId in joystickActive){const entry=joystickActive[motorId];if(entry)entry.refresh();} }");
   server_.sendContent("function handleGlobalDrag(e) { let shouldPreventDefault = false; const isMouseEvent = e.type === 'mousemove'; let mouseHandled = false; for (let motorId in activeJoysticks) { const joy = activeJoysticks[motorId]; if (joy && joy.area && !joy.area.classList.contains('disabled')) { if (isMouseEvent && joy.touchId !== null) continue; if (isMouseEvent && mouseHandled) continue; joy.updateCenter(); const point = joy.getTouchPoint(e); if (point) { shouldPreventDefault = true; if (isMouseEvent) mouseHandled = true; joy.updateJoystick(point.x, point.y); } } } if (shouldPreventDefault && e.touches && e.touches.length > 0) { e.preventDefault(); } } function handleGlobalEndDrag(e) { const endedTouchIds = new Set(); if (e.changedTouches) { for (let i = 0; i < e.changedTouches.length; i++) { endedTouchIds.add(e.changedTouches[i].identifier); } } let shouldPreventDefault = false; const isMouseEvent = e.type === 'mouseup'; for (let motorId in activeJoysticks) { const joy = activeJoysticks[motorId]; if (joy && joy.area) { let shouldEnd = false; if (isMouseEvent) { if (joy.touchId === null) { shouldEnd = true; } } else if (e.type === 'touchend' || e.type === 'touchcancel') { if (joy.touchId !== null && endedTouchIds.has(joy.touchId)) { shouldEnd = true; shouldPreventDefault = true; } } if (shouldEnd) { const handle = joy.handle; delete activeJoysticks[motorId]; handle.classList.remove('active'); handle.style.transform = 'translate(-50%, -50%)'; document.getElementById('joy-speed-' + joy.motorId).textContent = '0%'; document.getElementById('joy-direction-' + joy.motorId).textContent = 'STOPPED'; if (joystickActive[joy.motorId]) { joystickActive[joy.motorId].cancel(); } } } } if (shouldPreventDefault && e.changedTouches && e.changedTouches.length > 0) { e.preventDefault(); } } document.addEventListener('mousemove', handleGlobalDrag); document.addEventListener('touchmove', handleGlobalDrag, { passive: false }); document.addEventListener('mouseup', handleGlobalEndDrag); document.addEventListener('touchend', handleGlobalEndDrag, { passive: false }); document.addEventListener('touchcancel', handleGlobalEndDrag, { passive: false });");
   server_.sendContent("window.addEventListener(\"load\", function() { updateTokenStatus(); if (document.getElementById('default-speed')) validateDefaultSpeed(); initCameraFeed(); initVisionOverlay(); for (let i = 1; i <= MOTOR_COUNT; i++) { initJoystick(i); } });");
@@ -1611,7 +1611,7 @@ void MotionBrainWebServer::handleMotor() {
     uint8_t motorId = (uint8_t)motorIdInt;
 
     uint8_t percent = 100;
-    if (percentStr.length() > 0) {
+    if (server_.hasArg("percent")) {
       long pv = 0;
       if (!NumericValidation::integer(percentStr.c_str(), 0, 100, pv) || percentStr != String(pv)) {
         sendErrorJson(400, "Invalid percent value (0-100)", percentStr);
@@ -1643,7 +1643,7 @@ void MotionBrainWebServer::handleMotor() {
     uint8_t motorId = (uint8_t)motorIdInt;
 
     uint8_t percent = 100;
-    if (percentStr.length() > 0) {
+    if (server_.hasArg("percent")) {
       long pv = 0;
       if (!NumericValidation::integer(percentStr.c_str(), 0, 100, pv) || percentStr != String(pv)) {
         sendErrorJson(400, "Invalid percent value (0-100)", percentStr);
@@ -1746,7 +1746,7 @@ void MotionBrainWebServer::handleJoint() {
 
   String percentStr = server_.arg("percent");
   uint8_t percent = 50;
-  if (percentStr.length() > 0) {
+  if (action != "stop" && server_.hasArg("percent")) {
     long pVal = 0;
     if (!NumericValidation::integer(percentStr.c_str(), 0, 100, pVal) || percentStr != String(pVal)) {
       sendErrorJson(400, "Invalid 'percent' value (0-100)", percentStr);
@@ -1854,19 +1854,16 @@ void MotionBrainWebServer::handleBase() {
       return;
     }
 
-    float degrees = degreesStr.toFloat();
-    if (degrees <= 0.0f && degreesStr != "0" && degreesStr != "0.0") {
+    float degrees;
+    long percent = AngleController::DEFAULT_SPEED;
+    if (!NumericValidation::real(degreesStr.c_str(), AngleController::MIN_TARGET_DEGREES,
+                                 AngleController::MAX_TARGET_DEGREES, degrees)) {
       sendErrorJson(400, "Invalid degrees value", degreesStr);
       return;
     }
-
-    int percent = AngleController::DEFAULT_SPEED;
-    if (percentStr.length() > 0) {
-      percent = percentStr.toInt();
-      if ((percent == 0 && percentStr != "0") || percent < 1 || percent > 100) {
-        sendErrorJson(400, "Percent must be 1-100", percentStr);
-        return;
-      }
+    if (server_.hasArg("percent") && !NumericValidation::integer(percentStr.c_str(), 1, 100, percent)) {
+      sendErrorJson(400, "Percent must be 1-100", percentStr);
+      return;
     }
 
     MotionDirection direction;
@@ -1876,12 +1873,6 @@ void MotionBrainWebServer::handleBase() {
       direction = MotionDirection::RIGHT;
     } else {
       sendErrorJson(400, "Direction must be left or right", directionStr);
-      return;
-    }
-
-    if (degrees < AngleController::MIN_TARGET_DEGREES ||
-        degrees > AngleController::MAX_TARGET_DEGREES) {
-      sendErrorJson(400, "Degrees must be between 3 and 180", degreesStr);
       return;
     }
 
@@ -1924,18 +1915,15 @@ void MotionBrainWebServer::handleShoulder() {
       sendErrorJson(400, "Missing degrees");
       return;
     }
-    const float degrees = degreesStr.toFloat();
-    if (!isfinite(degrees) || degrees < ShoulderAngleController::SOFT_MIN_DEGREES ||
-      degrees > ShoulderAngleController::SOFT_MAX_DEGREES)
-    {
+    float degrees;
+    if (!NumericValidation::real(degreesStr.c_str(), ShoulderAngleController::SOFT_MIN_DEGREES,
+                                 ShoulderAngleController::SOFT_MAX_DEGREES, degrees)) {
       sendErrorJson(400, "Shoulder target outside soft limits", degreesStr);
       return;
     }
-    int percent = ShoulderAngleController::MIN_DRIVE_PERCENT;
-    if (percentStr.length() > 0) {
-      percent = percentStr.toInt();
-    }
-    if (percent < ShoulderAngleController::MIN_DRIVE_PERCENT || percent > 100) {
+    long percent = MOTIONBRAIN_LEGACY_PWM_SCALE ? ShoulderAngleController::MIN_DRIVE_PERCENT : 60;
+    if (server_.hasArg("percent") &&
+        !NumericValidation::integer(percentStr.c_str(), ShoulderAngleController::MIN_DRIVE_PERCENT, 100, percent)) {
       sendErrorJson(400, "Shoulder percent outside allowed range", percentStr);
       return;
     }
@@ -2034,7 +2022,7 @@ void MotionBrainWebServer::handleSequence() {
   else if (action == "add") {
     String jointStr = server_.arg("joint");
     String dirStr   = server_.arg("direction");
-    int    speed    = server_.arg("speed").toInt();
+    long speed = 0;
     String durationStr = server_.arg("duration");
     String degreesStr = server_.arg("degrees");
 
@@ -2054,8 +2042,8 @@ void MotionBrainWebServer::handleSequence() {
       sendErrorJson(400, "Invalid direction for joint", dirStr);
       return;
     }
-    if (speed < 1 || speed > 100) {
-      sendErrorJson(400, "Speed must be 1-100", String(speed));
+    if (!NumericValidation::integer(server_.arg("speed").c_str(), 1, 100, speed)) {
+      sendErrorJson(400, "Speed must be 1-100");
       return;
     }
 
@@ -2070,18 +2058,17 @@ void MotionBrainWebServer::handleSequence() {
         return;
       }
 
-      float degrees = degreesStr.toFloat();
-      if ((degrees <= 0.0f && degreesStr != "0" && degreesStr != "0.0") ||
-          degrees < AngleController::MIN_TARGET_DEGREES ||
-          degrees > AngleController::MAX_TARGET_DEGREES) {
+      float degrees;
+      if (!NumericValidation::real(degreesStr.c_str(), AngleController::MIN_TARGET_DEGREES,
+                                   AngleController::MAX_TARGET_DEGREES, degrees)) {
         sendErrorJson(400, "Degrees must be between 3 and 180", degreesStr);
         return;
       }
       command.targetDegrees = degrees;
       command.durationMs = 0;
     } else {
-      long duration = durationStr.toInt();
-      if (duration <= 0) {
+      long duration;
+      if (!NumericValidation::integer(durationStr.c_str(), 1, INT32_MAX, duration)) {
         sendErrorJson(400, "Duration must be > 0", durationStr);
         return;
       }

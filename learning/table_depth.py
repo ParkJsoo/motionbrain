@@ -3,7 +3,7 @@ import re
 
 from learning.action_execution import checked_record, finite
 from learning.action_journal import digest
-from learning.autonomous_output import SERVO_PREFIX
+from learning.autonomous_output import descent_profile
 from learning.dual_view_policy import transition_output
 from learning.postclose_cycle import M4_MIN_DELTA
 from learning.artifacts import _decode_json
@@ -16,12 +16,11 @@ SHOULDER = 'shoulder/down'
 FLOOR = 210.5
 
 
-def depth_profile():
-    return dict(motorDefaultSpeed=204, command=dict(kind='shoulder', motor=4, pwm=0,
-                percent=75, targetDegrees=FLOOR, durationMs=1500))
+def depth_profile(*, speed=255):
+    return descent_profile(FLOOR, speed)
 
 
-def check_route(c, boot):
+def check_route(c, boot, servo_prefix):
     r = c['depthRoute']
     if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart', 'calibration', 'settledOnset'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
@@ -33,7 +32,7 @@ def check_route(c, boot):
     if 'settledDescent' in r:
         step = r['settledDescent']
         if (not isinstance(step, dict) or set(step) != {'source', 'before', 'after'}
-                or not re.fullmatch(SERVO_PREFIX+'[a-f0-9]{24}', step['source'])):
+                or not re.fullmatch(servo_prefix+'[a-f0-9]{24}', step['source'])):
             raise ValueError('invalid_settled_descent')
     if 'sideRecovery' in r:
         path = r['sideRecovery']
@@ -46,7 +45,7 @@ def check_route(c, boot):
             raise ValueError('invalid_side_recovery')
     if 'settledOnset' in r:
         from learning.table_onset import check_contract
-        check_contract(r)
+        check_contract(r, servo_prefix)
     if 'calibration' in r and 'recoveryRestart' not in r:
         raise ValueError('calibration_requires_restart')
     if 'recoveryRestart' in r:

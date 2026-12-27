@@ -350,6 +350,19 @@ static void numeric() {
     assert(!NumericValidation::integer(text, -255, 255, integer));
     assert(integer == 42); // Rejection does not return a partial or clamped value.
   }
+  char tab[] = "1\t10 ";
+  char suffix[] = "1x", extra[] = "1 10 50", invalid[] = "250 abc", nan[] = "nan 100";
+  const char* values[2];
+  float value;
+  assert(NumericValidation::fields(tab, values) == 2 &&
+         NumericValidation::integer(values[1], 1, 100, integer) && integer == 10);
+  assert(NumericValidation::fields(suffix, values) == 1 &&
+         !NumericValidation::integer(values[0], 1, 5, integer));
+  assert(!NumericValidation::fields(extra, values));
+  assert(NumericValidation::fields(invalid, values) == 2 &&
+         !NumericValidation::integer(values[1], 1, 100, integer));
+  assert(NumericValidation::fields(nan, values) == 2 &&
+         !NumericValidation::real(values[0], 3, 180, value));
   assert(NumericValidation::integer("-255", -255, 255, integer) && integer == -255);
   assert(NumericValidation::integer("255", -255, 255, integer) && integer == 255);
   assert(NumericValidation::integer("0007", 1, 10000, integer) && integer == 7);

@@ -5,7 +5,7 @@ import copy
 import math
 import re
 
-from learning.action_execution import canonical_request, checked_record
+from learning.action_execution import canonical_request, checked_record, simulated_m4_pwm
 from learning.gazebo_action_port import JOINTS, standard_motor_coefficients
 from learning.gazebo_transport import velocity_confirmed
 
@@ -88,7 +88,7 @@ class DeadlineDriver:
             start_angle = 180 + math.degrees(position)
             if start_angle == request['targetDegrees']:
                 raise ValueError('engine_shoulder_already_at_target')
-            pwm = (1 if request['targetDegrees'] > start_angle else -1) * round(255*request['percent']/100)
+            pwm = (1 if request['targetDegrees'] > start_angle else -1) * simulated_m4_pwm(request)
         self.owner = message['owner']
         ordinal = len(self.rows)+1
         record = {k: v for k, v in request.items() if k != 'pwm'}

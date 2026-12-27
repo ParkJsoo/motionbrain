@@ -38,6 +38,11 @@ function fireDoc(type,extra={}){for(const f of docListeners[type]||[])f({type,pr
 function beginDrag(id,touchId=null){const area=element('joystick-'+id),x=id*200+50,y=20;area.listeners[touchId===null?'mousedown':'touchstart']({preventDefault(){},clientX:x,clientY:y,touches:touchId===null?undefined:[{identifier:touchId,clientX:x,clientY:y}]});}
 (async()=>{
  let checks=0;
+ global.MOTOR_COUNT=5;
+ updateMotorStatus({motors:{M1:{enabled:true,speed:-255,direction:'reverse'},M4:{enabled:false,speed:0}}});
+ assert.equal(element('joy-speed-1').textContent,'PWM 255');
+ assert.equal(element('motor-status-1').textContent,'REVERSE (PWM -255)');
+ assert.equal(element('joy-speed-4').textContent,'PWM 0');checks++;
  // GET still pending at release: even a new-generation snapshot cannot issue START.
  delaySnapshot=true;motorStart(3,'forward');await settle();motorStop(3);await settle();const noStart=phase('start').length;snapshotReplies.shift()();await settle();assert.equal(phase('start').length,noStart);checks++;
  // Late successful START cannot bind its token to the next gesture.

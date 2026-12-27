@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "system/system_init.h"
 #include "applied_output_log.h"
+#include "pwm_scale.h"
 
 #ifndef MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
 #define MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER 0
@@ -116,7 +117,7 @@ public:
   /**
    * 모터 정방향 구동 (속도 비율 지정)
    * @param motorId 모터 번호 (1 ~ 5, M1 ~ M5)
-   * @param percent 속도 비율 (0 ~ 100, 기본 속도의 퍼센트)
+   * @param percent 속도 비율 (0 ~ 100, 일반·V2는 PWM 255 기준)
    * @return 성공 여부
    */
   bool forward(uint8_t motorId, uint8_t percent);
@@ -131,7 +132,7 @@ public:
   /**
    * 모터 역방향 구동 (속도 비율 지정)
    * @param motorId 모터 번호 (1 ~ 5, M1 ~ M5)
-   * @param percent 속도 비율 (0 ~ 100, 기본 속도의 퍼센트)
+   * @param percent 속도 비율 (0 ~ 100, 일반·V2는 PWM 255 기준)
    * @return 성공 여부
    */
   bool reverse(uint8_t motorId, uint8_t percent);

@@ -36,8 +36,7 @@ MotorControl::MotorControl() {
     driverError_[i] = false;
   }
   
-  // 기본 속도 초기화 (기본값: 100)
-  defaultSpeed_ = 100;
+  defaultSpeed_ = motor_pwm::BOOT_SCALE;
 }
 
 /**
@@ -134,6 +133,7 @@ bool MotorControl::init() {
  */
 bool MotorControl::setDefaultSpeed(uint8_t speed) {
   if (m4GoalOwned_) return false;
+  if (!MOTIONBRAIN_LEGACY_PWM_SCALE && speed != motor_pwm::FULL_SCALE) return false;
   // 속도 범위 검증 (1-255만 유효, 0은 모터가 움직이지 않으므로 기본 속도로는 무의미)
   if (speed == 0) {
     DebugLog::error("Default speed cannot be 0 - motors will not move. Valid range: 1-255");
@@ -188,8 +188,8 @@ bool MotorControl::forward(uint8_t motorId, uint8_t percent) {
     return false;
   }
 
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
+  // 잘못된 입력을 최대 출력 명령으로 바꾸지 않는다.
+  if (percent > 100) return false;
 
   // 속도 비율을 실제 속도로 변환
   uint8_t speed = percentToSpeed(percent);
@@ -241,8 +241,8 @@ bool MotorControl::reverse(uint8_t motorId, uint8_t percent) {
     return false;
   }
 
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
+  // 잘못된 입력을 최대 출력 명령으로 바꾸지 않는다.
+  if (percent > 100) return false;
 
   // 속도 비율을 실제 속도로 변환 (음수로)
   uint8_t speed = percentToSpeed(percent);
@@ -1025,18 +1025,7 @@ SystemState MotorControl::getCurrentState() const {
  * 속도 비율을 실제 속도로 변환
  */
 uint8_t MotorControl::percentToSpeed(uint8_t percent) const {
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
-  
-  // 기본 속도의 퍼센트 계산
-  // 예: 기본 속도 100, 비율 50% -> 50
-  // 예: 기본 속도 200, 비율 50% -> 100
-  uint16_t speed = (uint16_t)defaultSpeed_ * percent / 100;
-  
-  // 최대값 제한
-  if (speed > 255) speed = 255;
-  
-  return (uint8_t)speed;
+  return motor_pwm::fromPercent(percent > 100 ? 100 : percent, defaultSpeed_);
 }
 
 bool MotorControl::beginM4Goal(int16_t pwm) {

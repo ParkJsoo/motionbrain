@@ -52,6 +52,14 @@ class ClosePreflightTest(unittest.TestCase):
             port.preflight(action)
         port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001')
         self.assertEqual(port.preflight(action)['verifiedOffSequence'], 5)
+        full = dict(action, commandId='seq-v2-c105e0ff'+'c'*24, pwm=-255)
+        with self.assertRaisesRegex(DeviceReadError, 'grasp_pwm_unavailable'):
+            port.preflight(full)
+        port.reader.capability.return_value.update(graspPwm='c105e0ff')
+        with self.assertRaisesRegex(DeviceReadError, 'full_scale_pwm_unavailable'):
+            port.preflight(full)
+        port.reader.capability.return_value.update(fullScalePwm=255)
+        self.assertEqual(port.preflight(full)['verifiedOffSequence'], 5)
         ramp = dict(action, commandId='seq-v2-c105e002'+'a'*24)
         with self.assertRaisesRegex(DeviceReadError, 'grasp_ramp_unavailable'):
             port.preflight(ramp)
@@ -173,6 +181,52 @@ class ActionHTTPTest(unittest.TestCase):
             with self.assertRaisesRegex(DeviceReadError, 'depth_descent_grid_unavailable'):
                 port.preflight(dict(action,targetDegrees=target))
         self.assertEqual(self.requests, [])
+
+    def test_pre_v2_firmware_rejects_new_shoulder_range_before_post(self):
+        from learning.action_execution import SEQUENCE_PROFILE
+        for profile in ('dual_view_timer_v1', SEQUENCE_PROFILE):
+            port = self.port(required_profile=profile, allow_rolled_history=True)
+            port.reader.capability = Mock(return_value=dict(profile=profile, shoulderSpeedBinding=True))
+            for cid, percent in [('generic', 1), ('auto-m4-255-'+'f'*32, 60)]:
+                action = dict(request(), commandId=cid, kind='shoulder', motor=4, pwm=0,
+                              targetDegrees=213.25, percent=percent, durationMs=1500)
+                with self.assertRaisesRegex(DeviceReadError, 'legacy_shoulder_percent_unavailable'):
+                    port.preflight(action)
+                with self.assertRaisesRegex(DeviceReadError, 'matching_preflight_required'):
+                    port.submit(action)
+        self.assertFalse(self.requests)
+
+    def test_v2_m4_preflight_requires_matching_grid_and_device_speed_before_post(self):
+        from learning.action_execution import SEQUENCE_V2
+        port = self.port(required_profile=SEQUENCE_V2, allow_rolled_history=True)
+        cap = dict(port.reader.capability(), profile=SEQUENCE_V2, shoulderSpeedBinding=True,
+                   depthDescentGrid='d3e970a1', depthDescentMinEighths=1684, stopOverrun=False,
+                   sequenceLocked=False, stopReserveMs=100, shoulderDownCutoffMs=650)
+        port.reader.capability = Mock(return_value=cap)
+        self.state['shoulderAngle'].update(softMinDeg=121., angleDeg=214.)
+        self.collection['shoulderAngle'] = self.state['shoulderAngle'].copy()
+        for speed, percent, wrong in [(255, 60, 204), (204, 75, 255)]:
+            action = dict(request(), commandId=f'auto-m4-{speed}-d3e970a1'+'a'*24, kind='shoulder',
+                          motor=4, pwm=0, targetDegrees=213.25, percent=percent, durationMs=1500)
+            self.state['shoulderAngle']['motorDefaultSpeed'] = speed
+            cap.pop('fullScalePwm', None)
+            if speed == 204:
+                cap['fullScalePwm'] = 255
+            with self.assertRaisesRegex(DeviceReadError, 'shoulder_scale_unavailable'):
+                port.preflight(action)
+            cap.pop('fullScalePwm', None)
+            if speed == 255:
+                cap['fullScalePwm'] = 255
+            port.preflight(action)
+            self.assertTrue(port.m4_preflight_evidence['verified'])
+            self.state['shoulderAngle']['motorDefaultSpeed'] = wrong
+            with self.assertRaisesRegex(DeviceReadError, 'shoulder_default_speed_changed'):
+                port.preflight(action)
+            with self.assertRaisesRegex(DeviceReadError, 'matching_preflight_required'):
+                port.submit(action)
+            with self.assertRaisesRegex(DeviceReadError, 'depth_descent_grid_unavailable'):
+                port.preflight(dict(action, targetDegrees=213.3125))
+        self.assertFalse(any(method=='POST' for method, _, _ in self.requests))
 
     def test_m4_age_and_soft_range_require_verified_status(self):
         port=self.port();r={**request(), 'kind':'shoulder','motor':4,'pwm':0,'targetDegrees':234.25,'percent':75}

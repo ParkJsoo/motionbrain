@@ -16,7 +16,7 @@ constexpr uint32_t PULSE_CUTOFF_LEAD_MS = 3;
 constexpr uint32_t SHOULDER_DOWN_CUTOFF_MS = 650;
 // 기존 왕복과 같은 각도라도 근접 하강은 명령 ID에서 구분한다.
 inline bool isDepthDescent(const Request& r) {
-  constexpr char prefix[] = "auto-m4-204-d3e970a1";
+  constexpr char prefix[] = "auto-m4-255-d3e970a1";
   return !strncmp(r.commandId, prefix, sizeof(prefix) - 1);
 }
 #endif

@@ -489,6 +489,23 @@ class RegripTest(unittest.TestCase):
         self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
         return a
 
+    def test_legacy_and_full_scale_depth_plans_do_not_share_command_ids(self):
+        from learning.table_depth import depth_profile
+        from tools.run_dual_view_policy import live_catalog
+        self.resume_descent()
+        label = 'shoulder/down'
+        step = self.p['tableGrip']['depthRoute']['settledDescent']
+        for speed, percent, wrong in [(255, 60, 204), (204, 75, 255)]:
+            self.p['profiles'][label] = depth_profile(speed=speed)
+            step['source'] = f'auto-m4-{speed}-d3e970a1' + 'a'*24
+            catalog = live_catalog(self.p, self.p['profiles'], policy=self.policy)
+            req = catalog.request(label, 214.45, self.boot, step['source'])
+            self.assertEqual(req['percent'], percent)
+            self.assertEqual(catalog.review()[label]['plannedPwmMagnitude'], 153)
+            step['source'] = f'auto-m4-{wrong}-d3e970a1' + 'a'*24
+            with self.assertRaisesRegex(ValueError, 'invalid_settled_descent'):
+                live_catalog(self.p, self.p['profiles'], policy=self.policy)
+
     def test_settled_descent_recovers_center_before_descending_and_closing(self):
         a = self.resume_descent()
         self.assertAlmostEqual(self.menu.descent_limits[1], .9)
@@ -628,7 +645,7 @@ class RegripTest(unittest.TestCase):
                       startHostBounds=dict(clockId='clock',earliest=1.,latest=1.1),
                       outputOffHostBounds=dict(clockId='clock',latest=1.6),
                       outputSequenceBounds=dict(first=6,last=11))
-        receipt = dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=204,angleDeg=212.95)))
+        receipt = dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=255,angleDeg=212.95)))
         evidence = dict(verified=True,schemaVersion='motionbrain.m4_preflight.v1',request=req,
                         fullStatusReceipt=receipt,collectionStatusReceipt=receipt)
         result = dict(action=action,commandId=cid,executionState='known_terminal',plannedStopConfirmed=True,
@@ -637,6 +654,8 @@ class RegripTest(unittest.TestCase):
         def check(cursor=11):
             return verified_parent(self.menu,[row],self.boot,cursor)
         self.assertEqual(check(),([],5))
+        with patch.dict(receipt['json']['shoulderAngle'], motorDefaultSpeed=204), self.assertRaises(ValueError):
+            check()
         with self.assertRaises(ValueError):
             check(12)
         for obj,change in [(result,dict(cancelAttempted=True)),(rec,dict(targetReached=True)),
@@ -1094,7 +1113,7 @@ class RegripTest(unittest.TestCase):
                       outputOffHostBounds=dict(clockId='clock',latest=1.7),
                       outputSequenceBounds=dict(first=6,last=11))
         evidence = dict(verified=True,schemaVersion='motionbrain.m4_preflight.v1',request=req,
-                        fullStatusReceipt=dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=204))))
+                        fullStatusReceipt=dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=255))))
         row['result'] = dict(action=action,commandId=cid,plannedStopConfirmed=True,
                              plannedStopAttempted=True,automaticRetry=False,m4PreflightEvidence=evidence)
         def saved(boot,angle,rows):

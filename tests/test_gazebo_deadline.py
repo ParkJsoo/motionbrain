@@ -215,6 +215,16 @@ class GazeboDeadlineAdmissionTest(unittest.TestCase):
 
 
 class GazeboDeadlineStopTest(unittest.TestCase):
+    def test_shoulder_pwm_uses_the_bound_speed_and_integer_conversion(self):
+        for speed, percent, expected in ((255, 1, 2), (255, 60, 153), (255, 100, 255), (204, 75, 153)):
+            with self.subTest(speed=speed, percent=percent):
+                clock = ClockedDriver()
+                command = message(f'auto-m4-{speed}-' + 'a'*32, duration_ms=1500)
+                command['request'].update(kind='shoulder', motor=4, pwm=0,
+                                          percent=percent, targetDegrees=181)
+                clock.accept(command)
+                self.assertEqual(clock.row(command['request']['commandId'])['pwm'], expected)
+
     def test_shoulder_target_crossing_stops_at_current_engine_tick(self):
         clock = ClockedDriver()
         command = message()

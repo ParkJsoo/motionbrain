@@ -157,7 +157,7 @@ bool AngleController::startRelative(MotionDirection direction, float targetDegre
     return false;
   }
 
-  if (targetDegrees < MIN_TARGET_DEGREES || targetDegrees > MAX_TARGET_DEGREES) {
+  if (!isfinite(targetDegrees) || targetDegrees < MIN_TARGET_DEGREES || targetDegrees > MAX_TARGET_DEGREES) {
     if (message != nullptr && messageSize > 0) {
       snprintf(message, messageSize, "Target angle must be %.0f-%.0f deg",
                MIN_TARGET_DEGREES, MAX_TARGET_DEGREES);

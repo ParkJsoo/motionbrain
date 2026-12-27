@@ -1,12 +1,22 @@
 """일반 양안 자율 명령의 출력·시간 검사. 관측과 과거 기록은 원래 후보를 보존한다."""
 import re
 
-from learning.action_execution import AUTO_M4_PREFIX, V2_PREFIX, canonical_request, finite
+from learning.action_execution import (AUTO_M4_PREFIX, V2_PREFIX, V2_M4_DESCENT_PERCENT,
+                                       V2_M4_IDS, V2_SERVO_IDS, V2_SERVO_PREFIX, canonical_request, finite)
 from learning.attended_collection_profile import ordinary_output_limits, planned_pwm
 from learning.dual_view_policy import ACTIONS, Catalog, PoseRejected, shoulder_drive_limit
 
-SERVO_PREFIX = 'auto-m4-204-d3e970a1'
+SERVO_PREFIX = V2_SERVO_PREFIX[255]
 SERVO_MIN, SERVO_MAX = 214.5, 218.5
+
+
+def descent_profile(target_degrees, speed=255):
+    """새 하강과 과거 원장의 표기를 구분하면서 동일한 PWM 153을 요구한다."""
+    if type(speed) is not int or speed not in V2_M4_DESCENT_PERCENT:
+        raise ValueError('unknown_descent_speed')
+    return dict(motorDefaultSpeed=speed, command=dict(
+        kind='shoulder', motor=4, pwm=0, percent=V2_M4_DESCENT_PERCENT[speed],
+        targetDegrees=target_degrees, durationMs=1500))
 
 
 def output_check(command, default_speed, sequence):
@@ -75,9 +85,8 @@ class LiveApproachCatalog(Catalog):
         limit = timing.get('maxStartDeltaDeg')
         if (self.sequence_v2 is not True or self.sequence_mode or timing['visualServo'] is not True
                 or not finite(limit) or limit != 1. or 'nextTargetDegrees' in timing
-                or self.default_speed != 204 or 'shoulder/down' not in self.profiles
-                or self.profiles['shoulder/down'][0] != dict(kind='shoulder', motor=4, pwm=0,
-                        percent=75, targetDegrees=self.servo_min, durationMs=1500)):
+                or self.default_speed not in V2_M4_DESCENT_PERCENT or 'shoulder/down' not in self.profiles
+                or self.profiles['shoulder/down'][0] != descent_profile(self.servo_min, self.default_speed)['command']):
             raise PoseRejected('visual_descent_profile_mismatch')
         return True
 
@@ -121,10 +130,10 @@ class LiveApproachCatalog(Catalog):
         if label == 'shoulder/down' and self._visual_descent():
             if not isinstance(nonce, str) or not re.fullmatch('[0-9a-f]{32}', nonce):
                 raise PoseRejected('invalid_visual_descent_nonce')
-            return SERVO_PREFIX + nonce[8:]
+            return V2_SERVO_PREFIX[self.default_speed] + nonce[8:]
         if ACTIONS[label][0] == 4 and self.default_speed is not None:
             cid = f'{AUTO_M4_PREFIX}{self.default_speed:03d}-{nonce}'
-            if cid.startswith(SERVO_PREFIX):
+            if cid.startswith(V2_SERVO_IDS):
                 raise PoseRejected('reserved_visual_descent_id')
             return cid
         if self.sequence_v2:
@@ -135,7 +144,7 @@ class LiveApproachCatalog(Catalog):
         if request.get('motor') == 4 and self._visual_descent():
             command = canonical_request(request)
             target = command['targetDegrees']
-            if (not command['commandId'].startswith(SERVO_PREFIX)
+            if (not command['commandId'].startswith(V2_SERVO_IDS)
                     or not self.servo_min <= target <= SERVO_MAX or (target*8) % 1
                     or command != dict(self.profiles['shoulder/down'][0], targetDegrees=target,
                                        bootId=command['bootId'], commandId=command['commandId'])):
@@ -146,11 +155,11 @@ class LiveApproachCatalog(Catalog):
                 command = second.validate(request)
             else:
                 command = super().validate(request)
-            if command['commandId'].startswith(SERVO_PREFIX):
+            if command['commandId'].startswith(V2_SERVO_IDS):
                 raise PoseRejected('reserved_visual_descent_id')
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
-        if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, 'auto-m4-204-')):
+        if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, *V2_M4_IDS)):
             raise PoseRejected('sequence_v2_id_required')
         errors = output_check(command, self.default_speed, self.sequence_mode)['violations']
         if errors:

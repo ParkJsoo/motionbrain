@@ -3,6 +3,8 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   using namespace BoundedActions;
   struct WebPort : manual_control::Port {
     bool joint = true, shoulder = false;
+    uint8_t axis = 0, percent = 0;
+    bool positive = false;
     bool armDeadline(uint8_t motor, uint32_t at, bool start) override {
       return motorControl.armManualDeadline(motor, at, start);
     }
@@ -10,6 +12,10 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     uint64_t controlEpoch(uint8_t motor) const override { return motorControl.controlEpoch(motor); }
     void expired(uint8_t motor) override { motorControl.hardStop(motor); }
     bool dispatch() override {
+      if (axis) {
+        return beforeLegacyCommand(CommandType::MOTOR_RUN, true) &&
+               (positive ? motorControl.forward(axis, percent) : motorControl.reverse(axis, percent));
+      }
       return beforeLegacyCommand(joint ? CommandType::JOINT_RUN : CommandType::MOTOR_RUN, true) &&
              (shoulder ? robotArm.shoulderUp(100) : joint ? robotArm.baseRight(100) : motorControl.reverse(5, 100));
     }
@@ -44,6 +50,35 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     assert(!press() && !leases.anyActive());
     return 0;
   }
+  // 수동 갱신 중 실제 드라이버의 다섯 축·양방향 출력을 검사한다.
+  for (int motor = 1; motor <= 5; ++motor) {
+    for (bool positive : {false, true}) {
+      port.axis = gesture.motor = motor;
+      port.positive = gesture.forward = positive;
+      port.percent = gesture.percent = 100;
+      shoulderAngleSensor.sampleAt = nowMs;
+      assert(press());
+      auto hold = gesture;
+      hold.start = false;
+      std::strcpy(hold.leaseId, leases.state(motor)->leaseId);
+      for (int i = 1; i <= 27; ++i) {
+        shoulderAngleSensor.sampleAt = nowMs;
+        if (i % 10 == 0) {
+          ++hold.sequence;
+          assert(leases.execute(hold, port, sent, reason));
+        }
+        step(50);
+      }
+      assert(duty[motor-1] == 255 && motorControl.getSpeed(motor) == (positive ? 255 : -255));
+      leases.invalidate(motor, port);
+      assert(motorControl.stop(motor));
+      step(1);
+      assert(!duty[motor-1] && !motorControl.hasPendingOutput());
+    }
+  }
+  port.axis = 0;
+  gesture.forward = false;
+  gesture.motor = 5;
   assert(!beforeLegacyCommand(CommandType::JOINT_RUN));
   assert(press());
   assert(!manualOutputAllowed(4, false) && !manualOutputAllowed(5, true));
@@ -137,7 +172,7 @@ static void rejectDepthVariants(const bounded::Request& request) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   auto wrongSpeed = request;
-  wrongSpeed.commandId[10] = '5';
+  wrongSpeed.commandId[10] = '4';
   assert(BoundedActions::submit(wrongSpeed).code == SubmitCode::SafetyBlocked);
   assert(!BoundedActions::executor()->registry().count() && writes.size() == 5);
 }
@@ -192,7 +227,7 @@ static int sequenceV2(const char* mode) {
   systemState.state = SystemState::ARMED;
   assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_RUN));
   assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_SET_DEFAULT_SPEED));
-  assert(motorControl.getDefaultSpeed() == 204);
+  assert(motorControl.getDefaultSpeed() == 255);
   const auto* executor = BoundedActions::executor();
   Request r;
   std::strcpy(r.bootId, executor->bootId());
@@ -204,7 +239,7 @@ static int sequenceV2(const char* mode) {
     auto bad = r;
     if (i == 0) bad.motor = 1; // 닫기
     if (i == 1) bad.motor = 4;
-    if (i == 2) bad.pwm = 152;
+    if (i == 2) bad.pwm = 0;
     if (i == 3) bad.pwm = -256;
     if (i == 4) bad.durationMs = 999;
     if (i == 5) bad.durationMs = 1501;
@@ -226,19 +261,28 @@ static int sequenceV2(const char* mode) {
       r.kind = Kind::Shoulder;
       r.motor = 4;
       r.targetDegrees = stepCase || is("m4-reentry") ? 218.5f : (i ? 220.f : 216.f);
-      r.percent = 75;
+      r.percent = 60;
       r.pwm = 0;
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
+      if (is("m4-full")) {
+        r.targetDegrees = 236.f;
+        r.percent = 100;
+      }
+      if (is("m4-general-angle")) {
+        shoulderAngleSensor.angle = 212.f;
+        r.targetDegrees = 217.5f;  // 구형 실험과 같은 숫자여도 일반 상승 허용
+      }
       if (is("m4-reentry-target")) r.targetDegrees = 218.625f;
       if (depthStep) r.targetDegrees = 217.5f;
       if (is("m4-reentry-depth-first")) r.targetDegrees = 216.875f;
       if (is("m4-reentry-depth-next")) r.targetDegrees = 216.125f;
       if (is("m4-reentry-speed")) r.percent = 76;
       if (is("m4-reentry-duration")) r.durationMs = 1400;
-      std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
+      std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-%032x", i);
+      if (depthStep) std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-d3e970a1%024x", i);
       if (grid) {
         r.targetDegrees = eighths / 8.f;
-        std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-d3e970a1%024x", i);
+        std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-d3e970a1%024x", i);
         rejectDepthVariants(r);
       }
     } else {
@@ -251,6 +295,11 @@ static int sequenceV2(const char* mode) {
         r.motor = 5;
         r.pwm = is("base-left") ? 204 : -204;
         r.durationMs = is("base-extended") ? 1500 : 1420;
+      }
+      if (is("close-full") || is("open-full") || is("pulse-low")) {
+        r.motor = 1;
+        r.pwm = is("close-full") ? -255 : is("open-full") ? 255 : 1;
+        if (r.pwm < 0) std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e0ff%024x", i);
       }
       if (grasp && (i == 0 || i == 6)) {
         std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e001%024x", i);
@@ -328,10 +377,16 @@ static int sequenceV2(const char* mode) {
           assert(BoundedActions::submit(other).code == SubmitCode::Busy);
         }
         if (ms == 500 && i) shoulderAngleSensor.angle = 220.f;
-        if (ms == 700 && !i && !stepCase && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
-        if (!i && ms >= 650) assert(!duty[3]);
+        if (is("m4-full") || is("m4-general-angle")) {
+          if (ms == 600) shoulderAngleSensor.angle += 1.f;
+        } else {
+          if (ms == 700 && !i && !stepCase && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
+          if (!i && ms >= 650) assert(!duty[3]);
+        }
       }
       if (is("stall") && ms < 151) continue;
+      if ((is("m4-full") || is("m4-general-angle")) && ms == 1390)
+        assert(BoundedActions::stopTarget(*a.record));
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
         if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel"))
           assert(BoundedActions::cancelTarget(*a.record));
@@ -358,6 +413,11 @@ static int sequenceV2(const char* mode) {
     assert(executor->find(first->request.bootId, first->request.commandId).record == first);
     assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
     assert(applied == (planned && (!stepCase || a.record->state == State::Completed)));
+    if (is("close-full")) {
+      auto repeat = r;
+      repeat.commandId[38] = 'f';
+      assert(BoundedActions::submit(repeat).code == SubmitCode::SafetyBlocked);
+    }
     if (grasp && (i != 5 || partialOpen)) {
       // 다른 관절, 계획 정지된 열기, 출력·시간이 다른 열기는 해제 근거가 아니다.
       // 지정된 정상 타이머 열기(i == 5)에서 실제 +153에 도달해야 다음 닫기가 허용된다.

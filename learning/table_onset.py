@@ -6,7 +6,6 @@ import cv2
 import numpy as np
 
 from learning.action_execution import checked_record, finite
-from learning.autonomous_output import SERVO_PREFIX
 from learning.dual_view_policy import VisualControl, transition_output, usable
 from learning.sequence_approach import JITTER
 from learning.table_calibration import calibrated, open_gap
@@ -14,12 +13,12 @@ from learning.table_grip import centered, stable, stationary_object
 from learning.visual_servo import _near, reserves
 
 
-def check_contract(route):
+def check_contract(route, servo_prefix):
     step = route['settledOnset']
     if ('calibration' not in route or not isinstance(step, dict)
             or set(step) != {'commandId', 'startDeg', 'settledDeg', 'before', 'after', 'images'}
             or not isinstance(step['commandId'], str)
-            or not re.fullmatch(SERVO_PREFIX+'[a-f0-9]{24}', step['commandId'])
+            or not re.fullmatch(servo_prefix+'[a-f0-9]{24}', step['commandId'])
             or not all(finite(step[k]) for k in ('startDeg', 'settledDeg'))
             or abs(step['startDeg']-step['settledDeg']) > .4):
         raise ValueError('invalid_settled_onset')

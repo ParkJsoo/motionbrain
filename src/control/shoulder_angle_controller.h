@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <stdint.h>
+#include "motor/pwm_scale.h"
 
 // Commissioning candidate only; the default firmware retains 35% / 250 ms.
 #ifndef MOTIONBRAIN_ENABLE_BOUNDED_SHOULDER_DOWN_CORRECTION
@@ -54,8 +55,7 @@ public:
   static constexpr float CORRECTION_CUTOFF_ERROR_DEGREES = 0.20f;
   static constexpr uint8_t UP_CORRECTION_PERCENT = 75;
 #if MOTIONBRAIN_ENABLE_BOUNDED_SHOULDER_DOWN_CORRECTION
-  // Relative to MotorControl::getDefaultSpeed(), NOT 255. At defaultSpeed=100,
-  // this requests PWM 75; at 255, PWM 191. The timer still includes ramp time.
+  // 과거 실험 빌드는 해당 기본 속도로 환산한다. 가속 시간도 타이머에 포함한다.
   // This increases bounded output energy; it is not physical validation.
   static constexpr uint8_t DOWN_CORRECTION_PERCENT = 75;
 #else
@@ -74,8 +74,12 @@ public:
   // attempts for small moves that settle just outside acceptance.
   static constexpr uint8_t MAX_CORRECTION_ATTEMPTS = 6;
   static constexpr uint8_t DEFAULT_PERCENT = 100;
-  static constexpr uint8_t MIN_DRIVE_PERCENT = 75;
+  static constexpr uint8_t MIN_DRIVE_PERCENT = MOTIONBRAIN_LEGACY_PWM_SCALE ? 75 : 1;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  static constexpr uint8_t SLOW_PERCENT = 60;
+#else
   static constexpr uint8_t SLOW_PERCENT = 75;
+#endif
   static constexpr uint32_t SENSOR_STALE_MS = 150;
   static constexpr uint32_t COMMAND_TIMEOUT_MS = 10000;
   static constexpr uint32_t PROGRESS_GRACE_MS = 900;

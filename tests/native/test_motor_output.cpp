@@ -45,6 +45,27 @@ static void assertMatches(const MotorControl& driver) {
 }
 static void advance(MotorControl& driver, uint32_t ms) { nowMs += ms; driver.update(); }
 
+static void fullScale() {
+  MotorControl driver;
+  assert(driver.init() && driver.getDefaultSpeed() == 255);
+  assert(!driver.setDefaultSpeed(204));
+  systemState.state = SystemState::ARMED;
+  for (uint8_t motor = 1; motor <= 5; ++motor) {
+    for (int percent = 1; percent <= 100; ++percent) {
+      for (int sign : {-1, 1}) {
+        assert(sign > 0 ? driver.forward(motor, percent) : driver.reverse(motor, percent));
+        for (int i = 0; i < 26; ++i) advance(driver, 50);
+        const int expected = sign * (255 * percent / 100);
+        assert(driver.getSpeed(motor) == expected && writes.back().signedPwm == expected);
+        driver.hardStop(motor);
+      }
+    }
+  }
+  assert(!driver.forward(1, 101) && !driver.reverse(4, 0));
+  assert(!driver.hasPendingOutput());
+  assertMatches(driver);
+}
+
 static void ramp() {
   MotorControl driver;
   assert(driver.init());
@@ -146,7 +167,8 @@ static void overflowAndWrap() {
 
 int main(int argc, char** argv) {
   assert(argc == 2);
-  if (!strcmp(argv[1], "ramp")) ramp();
+  if (!strcmp(argv[1], "full")) fullScale();
+  else if (!strcmp(argv[1], "ramp")) ramp();
   else if (!strcmp(argv[1], "force")) forceOff();
   else if (!strcmp(argv[1], "overflow")) overflowAndWrap();
   else return 2;

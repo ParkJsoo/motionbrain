@@ -12,11 +12,11 @@ import urllib.request
 from contextlib import nullcontext
 
 from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_OUTPUT_PROFILE, M3_RETURN_PROFILE,
-                                       M3_SAMPLE_PROFILE,
-                                       M3_WINDOW_PROFILE, SEQUENCE_PROFILE, SEQUENCE_V2, STOP_RESERVE_MS,
-                                       V2_CLOSE_IDS, V2_RAMP_PREFIX, V2_PREFIX, canonical_request, finite,
-                                       m3_measurement_profile, m3_output_initial_off, m3_window_request, output_snapshot_cursor,
-                                       sequence_approach, wrist_setup)
+                                       M3_SAMPLE_PROFILE, M3_WINDOW_PROFILE, SEQUENCE_PROFILE, SEQUENCE_V2,
+                                       STOP_RESERVE_MS, V2_CLOSE_IDS, V2_M4_IDS, V2_PREFIX, V2_PWM_CLOSE_PREFIX,
+                                       V2_RAMP_PREFIX, V2_SERVO_IDS, canonical_request, finite, m3_measurement_profile,
+                                       m3_output_initial_off, m3_window_request, m4_bound_speed, output_snapshot_cursor,
+                                       sequence_approach, v2_m4_scale_matches, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
 
@@ -69,12 +69,18 @@ class BoundedActionHTTP:
         prepared = self._request("/actions", r, token)
         prepared_cancel = self._request("/actions/cancel", {k:r[k] for k in ("bootId", "commandId")}, token)
         capability = self.reader.capability()
+        if r['commandId'].startswith(V2_PWM_CLOSE_PREFIX) and capability.get('graspPwm') != 'c105e0ff':
+            raise DeviceReadError('grasp_pwm_unavailable')
+        if (r['commandId'].startswith(V2_PREFIX) and
+                (abs(r['pwm']) < 153 or r['commandId'].startswith(V2_PWM_CLOSE_PREFIX))
+                and (type(capability.get('fullScalePwm')) is not int or capability['fullScalePwm'] != 255)):
+            raise DeviceReadError('full_scale_pwm_unavailable')
         if r['commandId'].startswith(V2_RAMP_PREFIX) and capability.get('graspRamp') != 'c105e002':
             raise DeviceReadError('grasp_ramp_unavailable')
         if r['commandId'].startswith(V2_CLOSE_IDS) and (
                 capability.get('profile') != SEQUENCE_V2 or capability.get('graspClose') != 'c105e001'):
             raise DeviceReadError('grasp_close_unavailable')
-        if r['commandId'].startswith('auto-m4-204-d3e970a1') and (
+        if r['commandId'].startswith(V2_SERVO_IDS) and (
                 capability.get('profile') != SEQUENCE_V2 or capability.get('depthDescentGrid') != 'd3e970a1'
                 or not 210.5 <= r['targetDegrees'] <= 218.5 or (r['targetDegrees']*8) % 1
                 or r['targetDegrees'] < 214.5 and capability.get('depthDescentMinEighths') != 1684):
@@ -88,6 +94,8 @@ class BoundedActionHTTP:
                     or capability.get('stopOverrun') is not False or type(capability.get('m3CutoffMs')) is not int
                     or capability['m3CutoffMs'] != M3_OUTPUT_CUTOFF_MS):
                 raise DeviceReadError('m3_output_profile_mismatch')
+        if r['kind'] == 'shoulder' and r['percent'] < 75 and capability.get('profile') != SEQUENCE_V2:
+            raise DeviceReadError('legacy_shoulder_percent_unavailable')
         if r['commandId'].startswith(AUTO_M4_PREFIX) and (
                 capability.get('profile') not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2)
                 or capability.get('shoulderSpeedBinding') is not True):
@@ -98,9 +106,11 @@ class BoundedActionHTTP:
                     or capability.get('shoulderSpeedBinding') is not True
                     or capability.get('stopReserveMs') != STOP_RESERVE_MS
                     or capability.get('shoulderDownCutoffMs') != 650 or capability.get('recordCapacity') != 32
-                    or not r['commandId'].startswith((V2_PREFIX, 'auto-m4-204-'))
+                    or not r['commandId'].startswith((V2_PREFIX, *V2_M4_IDS))
                     or not 1000 <= r['durationMs'] <= 1500):
                 raise DeviceReadError('sequence_v2_profile_mismatch')
+            if r['motor'] == 4 and not v2_m4_scale_matches(capability, m4_bound_speed(r['commandId'])):
+                raise DeviceReadError('shoulder_scale_unavailable')
             self.sequence_count = capability.get('recordCount')
         sequence = sequence_approach(r)
         wrist = wrist_setup(r)
@@ -153,6 +163,10 @@ class BoundedActionHTTP:
             raise DeviceReadError("controller_safety_or_idle_unverified")
         if r["kind"] == "shoulder":
             m4 = status.get("shoulderAngle", {})
+            if r["commandId"].startswith(AUTO_M4_PREFIX) and (
+                    type(m4.get("motorDefaultSpeed")) is not int
+                    or m4["motorDefaultSpeed"] != m4_bound_speed(r["commandId"])):
+                raise DeviceReadError("shoulder_default_speed_changed")
             if (any(m4.get(k) is not True for k in ("available", "sensorConnected", "sensorFresh", "sensorReady"))
                     or m4.get("active") is not False or not finite(m4.get("ageMs")) or m4["ageMs"] < 0
                     or (not compact_m4 and m4['ageMs'] > 20)

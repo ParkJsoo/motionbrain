@@ -28,10 +28,16 @@ SEQUENCE_V2 = 'dual_view_sequence_v2'
 V2_PREFIX = 'seq-v2-'
 V2_CLOSE_PREFIX = 'seq-v2-c105e001'
 V2_RAMP_PREFIX = 'seq-v2-c105e002'
-V2_CLOSE_IDS = (V2_CLOSE_PREFIX, V2_RAMP_PREFIX)
+V2_PWM_CLOSE_PREFIX = 'seq-v2-c105e0ff'
+V2_CLOSE_IDS = (V2_CLOSE_PREFIX, V2_RAMP_PREFIX, V2_PWM_CLOSE_PREFIX)
 STOP_RESERVE_MS = 100
 PULSE_CUTOFF_LEAD_MS = 3
 AUTO_M4_PREFIX = 'auto-m4-'
+# 시각 하강의 PWM 153은 유지한다. 과거 속도 결속은 저장된 ID에서만 읽고 재해석하지 않는다.
+V2_M4_DESCENT_PERCENT = {255: 60, 204: 75}
+V2_M4_IDS = tuple(f'{AUTO_M4_PREFIX}{speed}-' for speed in V2_M4_DESCENT_PERCENT)
+V2_SERVO_PREFIX = {speed: f'{AUTO_M4_PREFIX}{speed}-d3e970a1' for speed in V2_M4_DESCENT_PERCENT}
+V2_SERVO_IDS = tuple(V2_SERVO_PREFIX.values())
 M3_OUTPUT_PROFILE = 'm3_output_measurement_v1'
 M3_OUTPUT_PREFIX = 'measure-m3-'
 M3_RETURN_PROFILE = 'm3_return_measurement_v1'
@@ -42,6 +48,25 @@ M3_MEASUREMENT_PREFIXES = (M3_OUTPUT_PREFIX, M3_RETURN_PREFIX, M3_SAMPLE_PREFIX)
 M3_OUTPUT_CUTOFF_MS = 1100
 M3_OUTPUT_DEADLINE_MS = 1200
 M3_OUTPUT_PWM = 178
+
+
+def m4_bound_speed(command_id):
+    """canonical_request로 검증한 자율 M4 ID의 배율을 읽는다."""
+    return int(command_id.removeprefix(AUTO_M4_PREFIX).split('-', 1)[0])
+
+
+def simulated_m4_pwm(request):
+    """가상 포트도 펌웨어와 동일한 정수 연산 및 자율 명령의 속도 결속을 사용한다."""
+    cid = request['commandId']
+    scale = m4_bound_speed(cid) if cid.startswith(AUTO_M4_PREFIX) else 255
+    return scale * request['percent'] // 100
+
+
+def v2_m4_scale_matches(capability, speed):
+    """구형 V2는 204 기본 속도이며 신형만 fullScalePwm을 광고한다."""
+    if 'fullScalePwm' not in capability:
+        return speed == 204
+    return type(capability['fullScalePwm']) is int and capability['fullScalePwm'] == speed == 255
 
 
 def m3_measurement_profile(cid):
@@ -82,22 +107,29 @@ def canonical_request(request):
         if r["motor"] == 4 or r["pwm"] == 0 or r["targetDegrees"] != 0 or r["percent"] != 0:
             raise ValueError("invalid_pulse")
     elif r["kind"] == "shoulder":
-        if r["motor"] != 4 or r["pwm"] != 0 or not 75 <= r["percent"] <= 100:
+        if r["motor"] != 4 or r["pwm"] != 0 or not 1 <= r["percent"] <= 100:
             raise ValueError("invalid_shoulder")
     else:
         raise ValueError("unsupported_action_kind")
     if r['commandId'].startswith(V2_PREFIX):
         close = r['commandId'].startswith(V2_CLOSE_IDS)
         if (not re.fullmatch(V2_PREFIX + r'[0-9a-f]{32}', r['commandId'])
-                or r['kind'] != 'pulse' or not 153 <= abs(r['pwm']) <= 255
+                or r['kind'] != 'pulse' or not 1 <= abs(r['pwm']) <= 255
                 or not 1000 <= r['durationMs'] <= 1500
                 or close != (r['motor'] == 1 and r['pwm'] < 0)
-                or close and (r['pwm'], r['durationMs']) != (-153, 1500)):
+                or r['commandId'].startswith((V2_CLOSE_PREFIX, V2_RAMP_PREFIX))
+                and (r['pwm'], r['durationMs']) != (-153, 1500)):
             raise ValueError('invalid_sequence_v2_request')
     if r['commandId'].startswith(AUTO_M4_PREFIX):
         match = re.fullmatch(AUTO_M4_PREFIX + r'([0-9]{3})-[0-9a-f]{32}', r['commandId'])
         if not match or r['motor'] != 4 or not 1 <= int(match[1]) <= 255:
             raise ValueError('invalid_autonomous_shoulder_id')
+        speed = int(match[1])
+        if speed != 255 and r['percent'] < 75:
+            raise ValueError('invalid_shoulder')
+        if r['commandId'].startswith(V2_SERVO_IDS) and (
+                r['percent'] != V2_M4_DESCENT_PERCENT[speed] or r['durationMs'] != 1500):
+            raise ValueError('invalid_visual_descent_request')
     if r['commandId'].startswith(M3_MEASUREMENT_PREFIXES):
         prefix = next(p for p in M3_MEASUREMENT_PREFIXES if r['commandId'].startswith(p))
         pwm = -M3_OUTPUT_PWM if prefix == M3_RETURN_PREFIX else M3_OUTPUT_PWM
@@ -209,7 +241,7 @@ def checked_record(record, request):
         if state == "completed" and measurement:
             valid = reason == 'm3_stop_window' and M3_OUTPUT_CUTOFF_MS <= elapsed <= M3_OUTPUT_DEADLINE_MS
         elif state == 'completed' and reason == 'planned_stop':
-            valid = (request['commandId'].startswith((V2_PREFIX, 'auto-m4-204-'))
+            valid = (request['commandId'].startswith((V2_PREFIX, *V2_M4_IDS))
                      and not reached and 0 < elapsed <= request['durationMs'])
         elif state == 'completed' and request['commandId'].startswith(V2_PREFIX):
             valid = (reason == 'duration_elapsed' and not reached
