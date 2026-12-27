@@ -815,14 +815,18 @@ void MotionBrainWebServer::handleRoot() {
   server_.sendContent("input[type=\"range\"]::-webkit-slider-thumb { appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--cyan); cursor: pointer; border: 2px solid #0f172a; box-shadow: 0 0 0 4px rgba(56,189,248,0.16); }");
   server_.sendContent("input[type=\"range\"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: var(--cyan); cursor: pointer; border: 2px solid #0f172a; }");
   server_.sendContent(".default-speed { margin-bottom: 14px; padding: 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--panel-3); }");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   server_.sendContent(".default-speed-row { display: flex; gap: 10px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }");
   server_.sendContent(".default-speed-row button { flex: 0 0 96px; }");
+#endif
   server_.sendContent("label { color: var(--muted); font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.8px; }");
   server_.sendContent("input[type=\"number\"] { width: 82px; padding: 8px; border: 1px solid #334155; border-radius: 6px; background: #0d141d; color: var(--text); font-weight: 800; }");
   server_.sendContent("input[type=\"number\"]:invalid { border-color: var(--red); }");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   server_.sendContent(".validation-message { font-size: 12px; color: #fca5a5; min-height: 16px; margin-top: 2px; }");
   server_.sendContent(".validation-message.valid { color: #86efac; }");
   server_.sendContent(".validation-message.hidden { display: none; }");
+#endif
   server_.sendContent("input[type='number'].warning { border-color: var(--amber); }");
   server_.sendContent(".message { padding: 10px 12px; border-radius: 6px; margin-top: 10px; display: none; font-size: 13px; font-weight: 700; }");
   server_.sendContent(".message.success { background: rgba(34,197,94,0.12); color: #bbf7d0; border: 1px solid rgba(34,197,94,0.35); }");
@@ -884,16 +888,17 @@ void MotionBrainWebServer::handleRoot() {
   server_.sendContent("<button class=\"mode-button\" id=\"mode-joystick\" onclick=\"switchMode('joystick')\">Joystick</button>");
   server_.sendContent("</div>");
   server_.sendContent("<div class=\"default-speed\">");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   server_.sendContent("<div class=\"default-speed-row\">");
-#if !MOTIONBRAIN_LEGACY_PWM_SCALE
-  server_.sendContent("<span>100% = PWM 255 &middot; 80% = PWM 204 &middot; 60% = PWM 153</span>");
-#else
   server_.sendContent("<label>Default Speed:</label>");
   server_.sendContent("<input type=\"number\" id=\"default-speed\" min=\"1\" max=\"255\" step=\"1\" value=\"100\" oninput=\"validateDefaultSpeed()\" onchange=\"validateDefaultSpeed()\">");
   server_.sendContent("<button id=\"btn-set-speed\" onclick=\"setDefaultSpeed()\" style=\"padding: 8px 16px;\">Set</button>");
+  server_.sendContent("</div>");
+  server_.sendContent("<div class=\"validation-message hidden\" id=\"speed-validation\"></div>");
+#else
+  server_.sendContent("<span>100% = PWM 255 &middot; 80% = PWM 204 &middot; 60% = PWM 153</span>");
 #endif
   server_.sendContent("</div>");
-  server_.sendContent("<div class=\"validation-message hidden\" id=\"speed-validation\"></div></div>");
   
   // 모터 목록 (M1~M5) 전송 - 버튼 모드
   const char* motorNames[] = {"Gripper", "Wrist", "Elbow", "Shoulder", "Base"};
@@ -1002,7 +1007,7 @@ void MotionBrainWebServer::handleRoot() {
   server_.sendContent("function updateStatus() { fetch(\"/status\").then(r => { if (!r.ok) { throw new Error(\"HTTP \" + r.status + \": \" + r.statusText); } return r.text(); }).then(text => { try { const data = JSON.parse(text); const state = data.state || \"UNKNOWN\"; const badge = document.getElementById(\"state-badge\"); if (badge) { badge.textContent = state; badge.className = \"status-badge \" + (stateColors[state] || \"state-LOADING\"); } const motorEl = document.getElementById(\"motor\"); if (motorEl) motorEl.textContent = data.motorEnabled ? \"ACTIVE\" : \"IDLE\"; setMetric('link-status', 'ONLINE', 'ok'); const teleop = data.teleop || {}; const teleopText = teleop.controlActive ? 'ACTIVE' : (teleop.deadman ? 'READY' : (teleop.connected ? 'STANDBY' : 'OFFLINE')); setMetric('teleop-status', teleopText, teleop.connected ? 'ok' : 'hot'); const sensor = data.sensor || {}; const sensorText = sensor.connected ? (sensor.simulated ? 'SIM' : 'LIVE') : 'STALE'; setMetric('sensor-status', sensorText, sensor.connected ? (sensor.simulated ? 'warn' : 'ok') : 'hot'); setMetric('light-status', data.light ? 'ON' : 'OFF', data.light ? 'warn' : ''); const lastUpdate = document.getElementById(\"last-update\"); if (lastUpdate) lastUpdate.textContent = new Date().toLocaleTimeString(); updateButtons(state); if (data.motors) updateMotorStatus(data); } catch (e) { console.error(\"JSON parse error:\", e, \"Response:\", text); } }).catch(err => { setMetric('link-status', 'OFFLINE', 'hot'); console.error(\"Status update error:\", err); }); }");
   server_.sendContent("function updateButtons(state) { const btnArm = document.getElementById(\"btn-arm\"); const btnDisarm = document.getElementById(\"btn-disarm\"); const btnStop = document.getElementById(\"btn-stop\"); btnArm.disabled = (state === \"ARMED\" || state === \"FAULT\" || state === \"BOOT\"); btnDisarm.disabled = (state !== \"ARMED\"); btnStop.disabled = (state === \"IDLE\"); const isArmed = (state === \"ARMED\"); if (btnStop) { btnStop.textContent = (state === \"FAULT\") ? \"RECOVER\" : \"STOP\"; } for (let i = 1; i <= MOTOR_COUNT; i++) { const joystickArea = document.getElementById(\"joystick-\" + i); if (joystickArea) { if (isArmed) { joystickArea.classList.remove(\"disabled\"); } else { joystickArea.classList.add(\"disabled\"); } } } }");
   server_.sendContent("function updateSpeedValue(motorId) { const slider = document.getElementById(\"speed-\" + motorId); const value = document.getElementById(\"speed-value-\" + motorId); value.textContent = slider.value + \"%\"; }");
-#if !MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   server_.sendContent("function validateDefaultSpeed() { const speedInput = document.getElementById(\"default-speed\"); const btnSet = document.getElementById(\"btn-set-speed\"); const validationMsg = document.getElementById(\"speed-validation\"); const value = speedInput.value.trim(); if (value === \"\") { btnSet.disabled = true; validationMsg.textContent = \"Please enter a speed value (1-255)\"; validationMsg.className = \"validation-message\"; speedInput.style.borderColor = \"#f44336\"; return false; } if (value.indexOf(\".\") !== -1 || value.indexOf(\",\") !== -1) { btnSet.disabled = true; validationMsg.textContent = \"Please enter an integer (no decimals)\"; validationMsg.className = \"validation-message\"; speedInput.style.borderColor = \"#f44336\"; return false; } const speed = parseInt(value); if (isNaN(speed)) { btnSet.disabled = true; validationMsg.textContent = \"Please enter a valid number\"; validationMsg.className = \"validation-message\"; speedInput.style.borderColor = \"#f44336\"; return false; } if (speed < 1 || speed > 255) { btnSet.disabled = true; validationMsg.textContent = \"Speed must be between 1 and 255\"; validationMsg.className = \"validation-message\"; speedInput.style.borderColor = \"#f44336\"; return false; } btnSet.disabled = false; validationMsg.textContent = \"Valid speed value\"; validationMsg.className = \"validation-message valid\"; speedInput.style.borderColor = \"#4caf50\"; return true; }");
   server_.sendContent("function setDefaultSpeed() { if (!validateDefaultSpeed()) { return; } const speedInput = document.getElementById(\"default-speed\"); const btnSet = document.getElementById(\"btn-set-speed\"); const speed = parseInt(speedInput.value); btnSet.disabled = true; commandFetch(\"/motor?action=default&speed=\" + speed, { method: \"POST\" }).then(data => { btnSet.disabled = false; showMessage(data.message || data.error || \"Default speed set\", !data.success); if (data.success) { const validationMsg = document.getElementById(\"speed-validation\"); validationMsg.textContent = \"Speed set successfully\"; validationMsg.className = \"validation-message valid\"; } }).catch(err => { btnSet.disabled = false; showMessage(\"Error: \" + err.message, true); }); }");
 #endif

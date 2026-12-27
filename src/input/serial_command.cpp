@@ -472,14 +472,18 @@ void SerialCommand::handleHelp() {
   DebugLog::info("  motor stop <id>               - Stop specific motor");
   DebugLog::info("  motor stop all               - Stop all motors (stay ARMED)");
   DebugLog::info("  motor status                 - Show all motor status");
-  DebugLog::info("  motor default <speed>        - Set default speed (0-255)");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
+  DebugLog::info("  motor default <speed>        - Set default speed (1-255)");
+#endif
   DebugLog::info("");
   DebugLog::info("Examples:");
   DebugLog::info("  motor forward 1        - M1 forward at default speed");
   DebugLog::info("  motor forward 1 50     - M1 forward at 50%% speed");
   DebugLog::info("  motor reverse 5        - M5 reverse at default speed");
   DebugLog::info("  motor stop 2           - Stop M2");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   DebugLog::info("  motor default 150      - Set default speed to 150");
+#endif
   DebugLog::info("");
   DebugLog::info("=== Joint Control Commands (Phase 2-A) ===");
   DebugLog::info("  joint gripper open [%%]  - Open gripper (M1)");
@@ -979,7 +983,9 @@ void SerialCommand::handleMotor(const char* args) {
     DebugLog::info("  motor stop <id>");
     DebugLog::info("  motor stop all");
     DebugLog::info("  motor status");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
     DebugLog::info("  motor default <speed>");
+#endif
     return;
   }
   
@@ -1105,7 +1111,11 @@ void SerialCommand::handleMotor(const char* args) {
   }
   else {
     DebugLog::warn("Unknown motor action: %s", action);
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
     DebugLog::info("Available actions: forward, reverse, stop, status, default");
+#else
+    DebugLog::info("Available actions: forward, reverse, stop, status");
+#endif
   }
 }
 
