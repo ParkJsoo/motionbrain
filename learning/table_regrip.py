@@ -327,8 +327,8 @@ class RegripPolicy(TableGripPolicy):
                 return self.result('hold', 'onset_finger_mismatch', vote['features'], detail=str(exc))
         return vote
 
-    def observe(self, side, near):
-        raw = super().observe(side, near)
+    def observe(self, side, near, *, postclose=False):
+        raw = super().observe(side, near, postclose=postclose)
         if 'calibration' not in self.contract.get('depthRoute', {}):
             return raw
         from learning.table_calibration import calibrated

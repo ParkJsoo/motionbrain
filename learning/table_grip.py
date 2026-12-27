@@ -4,12 +4,15 @@ import numpy as np
 from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_CLOSE_PREFIX, V2_PREFIX, finite
 from learning.autonomous_output import LiveApproachCatalog, output_check
 from learning.dual_view_policy import Catalog, PoseRejected, usable
+from learning.near_gripper_tip_observer import MOUNT_SCHEMA, NearGripperTipObserver, needs_extended_tip_window
 from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
-from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_table_side
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip, observe_table_side
+from learning.pink_prism_height import pink_prism_box
 from learning.relative_response_policy import closed_by_controller, normalized
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _same_scene,
                                         alignment_stable)
-from learning.stationary_pick_policy import _marked_jaw_projection, _near_evidence, UNRESOLVED_PX
+from learning.stationary_pick_policy import (_marked_jaw_projection, _near_evidence, stationary_pick_evidence,
+                                             UNRESOLVED_PX)
 
 CLOSE, OPEN = 'gripper/close', 'gripper/open'
 REGRIP = 'release_align_close'
@@ -121,6 +124,8 @@ def _wrist_view(f):
 
 
 def stable(a, b, reason='table_close_trial'):
+    if a and b and a.get('closedObserver') != b.get('closedObserver'):
+        return False
     if a and b and ('rawNear' in a or 'rawNear' in b):
         if 'rawNear' not in a or 'rawNear' not in b:
             return False
@@ -192,11 +197,35 @@ def opening_scene(anchor, start, f, *, withdrawal=None):
             and all(b >= a-JITTER for a,b in zip(start['contourDistances'], f['contourDistances'])))
 
 
+def _closed_side(rgb, view_id, anchor):
+    # 닫힌 턱이 가린 부분은 원본의 위·아래 분홍 성분과 등록 높이로만 판독한다.
+    if view_id != LEGACY_SIDE_VIEW:
+        raise ValueError('unregistered_side_view')
+    tip, mode = observe_side_tip(rgb, view_id=view_id)
+    box = pink_prism_box(rgb, anchor[3])
+    if mode != 'paired_markers' or box is None or box[3] < 2*box[2]:
+        raise ValueError('closed_prism_unverified')
+    x, y, w, _ = box
+    return dict(box=list(box), sideOffsetPx=[tip[0]-x-w/2, tip[1]-y],
+                trackingMode=mode, toolPoint=list(tip))
+
+
 class TableGripPolicy(SequenceApproachPolicy):
-    def observe(self, side, near):
+    def _observe_vote(self, side, near, close_receipt, active_action):
+        # 구동 중과 전송 직전에는 기존 접근 관측기만 사용한다.
+        if (active_action is None and close_receipt is not None and closed_by_controller(close_receipt)
+                and close_receipt['action']['record']['state'] == 'completed'
+                and close_receipt['action']['request']['bootId'] == self.boot):
+            return self.observe(side, near, postclose=True)
+        return self.observe(side, near)
+
+    def observe(self, side, near, *, postclose=False):
         rgb = np.asarray(side.convert('RGB'))
-        observed = observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox'])
-        return dict(self._features_from_side(rgb, near, observed), sideTracking=observed['trackingMode'])
+        observed = (_closed_side(rgb, self.view_id, self.anchor['sideBox']) if postclose else
+                    observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox']))
+        tips = NearGripperTipObserver(policy_version=6) if postclose else None
+        return dict(self._features_from_side(rgb, near, observed, tip_observer=tips),
+                    sideTracking=observed['trackingMode'])
 
     def configure(self, plan):
         c = grip_contract(plan)
@@ -214,12 +243,21 @@ class TableGripPolicy(SequenceApproachPolicy):
             raise ValueError('invalid_table_grip_reference')
 
     def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
-        evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
-        if not evidence or not _near_evidence(evidence, encoded, near).get('nearContourDistancesPx'):
+        if near.get('schemaVersion') == MOUNT_SCHEMA:
+            f['closedObserver'] = near['observationContractSha256']
+            evidence = stationary_pick_evidence(rgb, encoded, f['sideBox'], near, view_id=self.view_id,
+                                                extended_tips=needs_extended_tip_window(near))
+            if evidence['sideJawComponentVerified'] is not True:
+                raise ValueError('postclose_side_overlap_unverified')
+        else:
+            evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
+            if evidence:
+                _near_evidence(evidence, encoded, near)
+        if not evidence or not evidence.get('nearContourDistancesPx'):
             raise ValueError('unverified_jaw_contours')
         f.update(contourDistances=evidence['nearContourDistancesPx'], nearBox=near['object']['bbox'],
                  bothVisible=near['nearClosingVisibilityGate']['passed'],
-                 edgeOverlapDepth=evidence['edgeOverlapDepthPx'],
+                 edgeOverlapDepth=evidence.get('edgeOverlapDepthPx'),
                  sideOverlapDepth=evidence['sideOverlapDepthPx'])
         if ('pinkBottom' in getattr(self, 'recovery_reference', {}) and f['bothVisible']
                 and near.get('objectFragments', {}).get('mode') == 'single_visible_component'):
@@ -244,6 +282,11 @@ class TableGripPolicy(SequenceApproachPolicy):
                 or receipt['action']['request']['bootId'] != self.boot
                 or not receipt['commandId'].startswith(prefix)):
             return self.result('hold', 'grip_context_changed', f)
+        if 'closedObserver' in f:
+            ax, ay, aw, ah = self.anchor['sideBox']
+            x, y, w, h = f['sideBox']
+            if max(abs(x-ax), abs(x+w-ax-aw), abs(y-ay), abs(y+h-ay-ah)) > 4:
+                return self.result('hold', 'table_or_alignment_lost', f)
         return self.result('hold', 'grasp_candidate' if self._held(f) else 'grasp_unverified',
                            f, forceVerified=False, retentionVerified=False)
 

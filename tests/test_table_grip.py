@@ -1,6 +1,8 @@
 """두 영상과 V2 출력 증거를 분리해서 탁상 지지 파지 한 번을 검증한다."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from learning.action_execution import V2_CLOSE_PREFIX
 from learning.dual_view_capture import effective_vote, verified_close_receipt
@@ -9,6 +11,7 @@ from learning.table_grip import CLOSE, OPEN, TableGripPolicy, grip_profile, stab
 from tests import test_v2_execution as v2
 from tests.test_action_execution import FakeClock, LookupWorkerFixture
 from tests.test_dual_view_policy import pair
+from tests.test_closed_gripper_perception import near_image, side_image
 from tests.test_relative_response_policy import artifact
 from tests.test_sequence_approach import scene
 from tools.run_dual_view_policy import live_catalog
@@ -241,6 +244,40 @@ class TableGripTest(unittest.TestCase):
         self.assertTrue(vote('grasp_candidate'))
         self.assertFalse(vote('grasp_candidate', 2.1))
         self.assertFalse(vote('grasp_candidate', cid='b'))
+
+    def test_extended_tips_only_after_verified_close_never_start_motion(self):
+        self.cycle(CLOSE, held())
+        receipt = verified_close_receipt(v2.BOOT, self.rows[0])
+        policy = self.policy
+        policy.anchor = dict(policy.anchor, sideBox=[900, 650, 54, 180])
+        side = Image.fromarray(side_image(offset=10))
+        img = near_image()
+        img[8:33, 130:190] = (10, 165, 210)
+        img[47:60, 150:163] = 30
+        near = Image.fromarray(img[:, :, ::-1])
+        observed = dict(box=policy.anchor['sideBox'], sideOffsetPx=[0, 65],
+                        toolPoint=[890, 718], trackingMode='paired_markers')
+        with patch('learning.table_grip.observe_table_side', return_value=observed):
+            def read(**kw):
+                result = policy.predict(side, near, eligible=[CLOSE], **kw)
+                self.assertEqual(result['action'], 'hold')
+                return result
+            self.assertEqual(read()['detail'], 'near_tip_missing_or_ambiguous')
+            features = read(close_receipt=receipt)['features']
+            self.assertEqual(features['sideOverlapDepth'], [86]*3)
+            self.assertEqual(features['contourDistances'], [2., 2.])
+            self.assertEqual(features['gap'], 58.)
+            self.assertIn('closedObserver', features)
+            shifted = dict(features, sideBox=[905, 650, 54, 180])
+            self.assertEqual(policy._post_close(shifted, receipt, V2_CLOSE_PREFIX)['reason'],
+                             'table_or_alignment_lost')
+            self.assertFalse(stable(features, dict(features, closedObserver='other'), 'grasp_candidate'))
+            for kw in ({}, dict(close_receipt={}), dict(close_receipt=receipt, active_action={'label': CLOSE})):
+                self.assertEqual(read(**kw)['detail'], 'near_tip_missing_or_ambiguous')
+            with patch('learning.table_grip.pink_prism_box', return_value=None):
+                self.assertEqual(read(close_receipt=receipt)['detail'], 'closed_prism_unverified')
+            side = Image.fromarray(side_image(offset=10, mark=False))
+            self.assertEqual(read(close_receipt=receipt)['detail'], 'postclose_side_overlap_unverified')
 
     def test_no_lift_no_retry_and_no_contact_claim(self):
         self.assertEqual(self.cycle(CLOSE, held()), 'grasp_candidate')
