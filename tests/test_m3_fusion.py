@@ -57,6 +57,37 @@ class PairedFusion(unittest.TestCase):
         set_angle(self.stops[-1], 2689)
         self.assertTrue(self.last('load_transfer_candidate')['oneCountMargin'])
 
+    def test_m4_change_must_exceed_variation_within_either_pre_lift_stop(self):
+        for i in (0, 1):
+            self.stops = align(*record())
+            set_angle(self.stops[-1], 2689)
+            before = self.stops[i]
+            before['samples'][-1].update(raw=2689, deg=round(sensor_degrees(2689), 2))
+            state = self.last('table_height_only', 'm4_within_rest_variation')
+            self.assertEqual(state['m4MarginAboveRestCounts'], 0)
+            report = check(self, self.stops, self.rows)
+            self.assertEqual(report['positionEvidence'][-1]['m4Comparison'], 'within_rest_variation')
+            self.assertEqual(report['preLift']['m4Rest']['windows'][i]['spreadCounts'], 1)
+            set_angle(self.stops[-1], 2690)
+            self.assertEqual(self.last('load_transfer_candidate')['m4MarginAboveRestCounts'], 1)
+
+    def test_old_rest_samples_only_veto_and_do_not_move_the_table_reference(self):
+        self.stops[0]['after'] -= 1.
+        set_angle(self.stops[-1], 2689)
+        old = check(self, self.stops, self.rows)
+        self.assertEqual(old['assessment'], 'load_transfer_candidate')
+        self.stops[0]['samples'][-4].update(raw=2689, deg=round(sensor_degrees(2689), 2))
+        changed = check(self, self.stops, self.rows)
+        self.assertEqual(changed['assessment'], 'table_height_only')
+        self.assertEqual(changed['windows'][0], old['windows'][0])
+        self.assertEqual(changed['preLift']['m4Rest']['spreadCounts'], 1)
+
+    def test_closing_shift_is_not_within_stop_variation(self):
+        set_angle(self.stops[1], 2689)
+        set_angle(self.stops[-1], 2689)
+        self.stops[0]['samples'][0].update(raw=2690, deg=round(sensor_degrees(2690), 2))
+        self.assertEqual(self.last('load_transfer_candidate')['m4MarginAboveRestCounts'], 1)
+
     def test_near_missing_reversed_or_only_one_pair_overlapping(self):
         for top in (80, 83, 77):
             self.rows = deepcopy(shifted_views())

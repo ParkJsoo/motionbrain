@@ -157,7 +157,25 @@ def _position_window(table, grasp_x, stop, rows):
                 jawIssues=dict(measured_issues), m4=sensor)
 
 
-def _position_evidence(stops, rows, grasp_x):
+def _rest_variation(table, closed):
+    """이미 검증한 두 정지 구간 안에서만 변동을 잰다. 오래된 표본은 후보 취소에만 쓴다."""
+    windows = []
+    for stop in (table, closed):
+        samples = [s for s in stop['samples'] if s['earliest'] > stop['after'] + cycle.M4_SETTLE_SECONDS]
+        raw = [s['raw'] for s in samples]
+        windows.append(dict(stage=stop['stage'], cursor=stop['cursor'], count=len(raw),
+                            rawRange=[min(raw), max(raw)], spreadCounts=max(raw)-min(raw),
+                            maxGapSeconds=max(b['end']-a['end'] for a, b in zip(samples, samples[1:]))))
+    return dict(windows=windows, spreadCounts=max(w['spreadCounts'] for w in windows))
+
+
+def _m4_margin(lift, lower, rest):
+    gap = lower['m4']['rawRange'][0] - lift['m4']['rawRange'][1]
+    return dict(m4SeparationCounts=gap, oneCountMargin=gap == 1,
+                m4MarginAboveRestCounts=gap-rest['spreadCounts'])
+
+
+def _position_evidence(stops, rows, grasp_x, rest):
     """검증한 파지 중심을 고정하고, 일부 구간의 관측 누락을 다음 구간으로 메우지 않는다."""
     if grasp_x is None:
         return []
@@ -173,11 +191,13 @@ def _position_evidence(stops, rows, grasp_x):
         if stop['stage'] == 'lift':
             lift = item
         elif 'external' in item and 'external' in lift:
-            gap = item['m4']['rawRange'][0] - lift['m4']['rawRange'][1]
-            item.update(liftCursor=lift['cursor'], m4SeparationCounts=gap, oneCountMargin=gap == 1)
+            item.update(liftCursor=lift['cursor'], **_m4_margin(lift, item, rest))
+            gap = item['m4SeparationCounts']
             short = any(w['external']['state'] == 'insufficient_observation' for w in (item, lift))
             if short or lift['m4']['blockers'] or item['m4']['blockers']:
                 item['m4Comparison'] = 'unverified'
+            elif gap > 0 and item['m4MarginAboveRestCounts'] <= 0:
+                item['m4Comparison'] = 'within_rest_variation'
             else:
                 item['m4Comparison'] = 'not_separated' if gap <= 0 else 'one_count' if gap == 1 else 'separated'
             item['nearComparison'] = 'unverified'
@@ -248,13 +268,13 @@ def _lower(table, closed, raised, views, stop, samples, at, table_angle, early, 
     return result['position'], result['blockers']
 
 
-def _fusion(closing, lift, lower, trajectory, views):
+def _fusion(closing, lift, lower, trajectory, views, rest):
     """현재 파지의 직전 들기와 비교한다. 신호 일치도는 하중의 직접 측정이 아니다."""
     raw_min, raw_max = lift['m4']['rawRange']
     left, right = lower['m4']['rawRange']
     y0, y1 = closing['nearYRangePx']
     y_margin = lower['nearYRangePx'][0] - lift['nearYRangePx'][1]
-    raw_margin = left - raw_max
+    margin = _m4_margin(lift, lower, rest)
     lower.update(m4DeltaFromLiftDeg=round(lower['m4']['medianDeg'] - lift['m4']['medianDeg'], 5),
                  nearDeltaFromLiftPx=[x-y for x, y in zip(lower['nearMedianPx'], lift['nearMedianPx'])],
                  m4RangesDisjoint=right < raw_min or left > raw_max)
@@ -269,8 +289,10 @@ def _fusion(closing, lift, lower, trajectory, views):
         reasons.append('continuous_grip_unverified')
     if not lift['transitionAccepted']:
         reasons.append('lift_observation_span_too_short')
-    if raw_margin <= 0:
+    if margin['m4SeparationCounts'] <= 0:
         reasons.append('m4_not_separated_upward')
+    elif margin['m4MarginAboveRestCounts'] <= 0:
+        reasons.append('m4_within_rest_variation')
     if y_margin <= 0:
         reasons.append('near_y_not_separated_downward')
     y = [r['near']['state'][1] for r in views]
@@ -294,8 +316,7 @@ def _fusion(closing, lift, lower, trajectory, views):
     else:
         state = 'return_unverified'
     return dict(state=state, liftCursor=lift['cursor'], candidateBlockers=reasons,
-                nearYSeparationPx=y_margin, m4SeparationCounts=raw_margin,
-                oneCountMargin=raw_margin == 1)
+                nearYSeparationPx=y_margin, **margin)
 
 
 def _stages(stops):
@@ -335,6 +356,7 @@ def _pre_lift(table_stop, close, rows):
         out['openVisibilityVerified'] = all(r['near']['nearClosingVisibilityGate']['passed'] is True
                                             for r in references)
         views, _, at, _ = _window(close, rows)
+        out['m4Rest'] = _rest_variation(table_stop, close)
         # 마지막 정지 조회보다 늦은 관측은 후보를 취소할 수만 있다.
         observed = [r for r in rows if _start(r) > close['after'] + cycle.M4_SETTLE_SECONDS
                     and r['decidedAt'] <= close['until']]
@@ -369,7 +391,7 @@ def _pre_lift(table_stop, close, rows):
 def assess_m3_return(stops, rows):
     """하강마다 그 정지 구간의 끝까지 관측한 근거를 고정한다. 출력 검증은 재생기가 맡는다."""
     out = dict(hold('load_transfer_unverified'), windows=[], position='unknown',
-               assessment='unknown', schema='motionbrain.manual_m3_return.v3')
+               assessment='unknown', schema='motionbrain.manual_m3_return.v4')
     try:
         last = _stages(stops)
         require(rows and all(type(s['cursor']) is int and s['cursor'] > 0 and finite(s['after'])
@@ -386,6 +408,7 @@ def assess_m3_return(stops, rows):
         out['closeSegments'] = [_close_segment(s) for s in stops[1:last+1]]
         out['preLift'] = _pre_lift(stops[0], stops[last], rows)
         grasp_x = out['preLift'].get('graspXPx')
+        rest = out['preLift'].get('m4Rest')
         stops = [stops[0], *stops[last:]]
         if len(stops) < 4:
             out['reason'] = 'interrupted_before_return' if stops[-1].get('interrupted') else 'before_lift'
@@ -393,7 +416,7 @@ def assess_m3_return(stops, rows):
         interrupted = stops[-1].get('interrupted') is True
         if stops[-1]['stage'] == 'lift':
             stops = stops[:-1]
-        out['positionEvidence'] = _position_evidence(stops, rows, grasp_x)
+        out['positionEvidence'] = _position_evidence(stops, rows, grasp_x, rest)
         for index, stop in enumerate(stops):
             stage = stop['stage']
             views, samples, at, early = _window(stop, rows)
@@ -442,6 +465,7 @@ def assess_m3_return(stops, rows):
                 item['pauseMs'] = stop['nextMs'] - stop['offMs']
             if stage == 'close':
                 closing = item
+                require(rest is not None, 'pre_lift_grip_unverified')
             elif stage == 'lift':
                 item['transitionAccepted'] = result['accepted']
                 lift = item
@@ -452,7 +476,7 @@ def assess_m3_return(stops, rows):
                 trajectory = _trajectory(segment, closed, table, stops[:index+1])
                 out['trajectory'] = trajectory
                 item['blockers'] = blockers
-                item['fusion'] = _fusion(closing, lift, item, trajectory, views)
+                item['fusion'] = _fusion(closing, lift, item, trajectory, views, rest)
                 if out['preLift']['state'] != 'lift_candidate':
                     item['fusion']['candidateBlockers'].append('pre_lift_grip_unverified')
                     if item['fusion']['state'] == 'load_transfer_candidate':

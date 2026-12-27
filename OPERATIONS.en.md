@@ -229,7 +229,7 @@ In a separate [three-cycle measurement under one grasp (Korean)](docs/relative-a
 
 After [revising marker and overlap detection (Korean)](docs/relative-action-selection.md#닫힌-턱의-표식과-투영-깊이-재검증), replay verified jaw overlap in all 91 pairs from the same final return. The third raised interval remains too short.
 
-[Replay combining both views with M4 (Korean)](docs/relative-action-selection.md#두-영상과-m4로-하중-이전-후보-판정) flagged the first two returns under one grasp as possible load transfers. The second had a gap of just one raw M4 count between ranges. The third raised interval was too short, and relative positions in the gripper view overlapped in the earlier single demonstration. Support remains unknown and automatic release is disabled in all four cases.
+[Initial replay combining both views with M4 (Korean)](docs/relative-action-selection.md#두-영상과-m4로-하중-이전-후보-판정) flagged the first two returns under one grasp as possible load transfers. The second had a gap of just one raw M4 count between ranges. The third raised interval was too short, and relative positions in the gripper view overlapped in the earlier single demonstration. Support remains unknown and automatic release is disabled in all four cases.
 
 [Two new manual trials (Korean)](docs/relative-action-selection.md#새-파지에서-높이-들기와-탁상-직전-및-안착-비교) yielded one dropped object and one observation of all three states. Both trials had two separate closing intervals, so the frozen replay stopped at input validation. In the second trial the external view showed bottom-edge rises of +134px when raised, +16px just above the table and −1px when set down. Relative position ranges in the gripper view overlapped, and a one-count M4 difference also occurred at rest. Load transfer remains unverified.
 
@@ -238,6 +238,8 @@ Replaying the same trials with [split closing and pre-lift checks in v3 (Korean)
 [The V2 post-close check (Korean)](docs/relative-action-selection.md#v2-닫기-종료와-모의-들기-전-검사) records its verdict in `pre-lift.json`. It checks all five outputs and M4 drift across two fresh image pairs and retains intervening observation failures. Execution ends at `grasp_candidate` on success. The approach-to-retreat test used simulated table support.
 
 [Table return assessment (Korean)](docs/relative-action-selection.md#닫는-동안-이동한-물체의-탁상-복귀-판정) kept the original table height and used the verified post-close horizontal reference. The retained object's final horizontal offset changed from 16px to 0.5px. The external view distinguished both raised intervals from the final table height. The open-gripper visibility check blocked the combined assessment. Relative position ranges also overlapped in the gripper view, and the M4 readings had a gap.
+
+[Replay v4 accounts for M4 variation before lifting (Korean)](docs/relative-action-selection.md#들기-전-m4-변동을-반영한-하중-이전-후보). Only the first of three returns under the same grasp remained a candidate. The second changed by one count, also observed at rest. The third raised interval was too short. Physical support and automatic release remain unverified.
 
 ### Sequential approach with the earlier dual-view model
 
