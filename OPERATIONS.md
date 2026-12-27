@@ -229,6 +229,8 @@ M4 기본 속도는 255다. M4 하강은 650ms 안에 출력을 차단하며, �
 
 [표식과 겹침 재검증](docs/relative-action-selection.md#닫힌-턱의-표식과-투영-깊이-재검증) 후 같은 마지막 안착 영상 91쌍 모두에서 외부 턱 겹침을 확인했다. 세 번째 공중 관측 시간은 여전히 부족하다.
 
+[두 영상과 M4를 결합한 재생](docs/relative-action-selection.md#두-영상과-m4로-하중-이전-후보-판정)에서 같은 파지의 첫 두 안착을 하중 이전 후보로 분류했다. 두 번째는 M4 원시값 범위 차이가 한 칸이었다. 세 번째는 공중 관측 시간 부족, 이전 단일 시연은 집게 안 상대 위치 범위 중첩으로 보류했다. 네 경우 모두 실제 지지는 미확인이며 자동 해제 권한이 없다.
+
 ### 기존 양안 모델의 연속 접근 시험
 
 `pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 이 버전의 팔꿈치 하강은 PWM +95, 550ms 전용이어서 일반 자율 접근 기준과 양립하지 않는다. 해당 방향이 등록된 계획은 차단하며 다른 프로필로 자동 전환하지 않는다. 기존 시험은 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.

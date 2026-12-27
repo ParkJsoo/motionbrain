@@ -9,6 +9,7 @@ import numpy as np
 from learning import perception_replay as capture
 from learning import postclose_cycle as cycle
 from learning.action_execution import SEQUENCE_V2, finite, output_snapshot_cursor
+from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadError
@@ -32,44 +33,74 @@ def _initial_off(entries, uptime):
     require(not any(latest.values()), 'initial_output_not_off')
 
 
-def _outputs(before, log):
+def _new_entries(before, snapshots, log):
+    """인접한 두 원장이 실제로 겹치고 보존된 출력 내용이 같을 때만 이어 붙인다."""
     boot, cursor = before['boot'], before['cursor']
     base = before['ring']
-    for ring in (base, log):
+    require(type(cursor) is int and cursor == output_snapshot_cursor(base), 'output_gap')
+    entries = []
+    rings = (base, *snapshots, log)
+    for ring in rings:
         require(ring['evidence'] == 'driver_write' and ring['bootId'] == boot
                 and ring['clockDomain'] == 'controller_boot_millis', 'wrong_output_source')
-    require(type(cursor) is int and cursor == output_snapshot_cursor(base) < output_snapshot_cursor(log)
-            and log['dropped'] < cursor, 'output_gap')
+    for ring in rings[1:]:
+        end = output_snapshot_cursor(ring)
+        require(base['dropped'] <= ring['dropped'] < cursor < end, 'output_gap')
+        shared = cursor-ring['dropped']
+        require(digest(base['entries'][-shared:]) == digest(ring['entries'][:shared]),
+                'output_history_changed')
+        entries.extend(ring['entries'][shared:])
+        base, cursor = ring, end
+    return entries
+
+
+def _manual_write(entry, previous):
+    require(all(type(entry[k]) is int for k in ('motor', 'atMs', 'pwm', 'actionOrdinal'))
+            and entry['actionOrdinal'] == 0 and previous <= entry['atMs'] < 2**32
+            and abs(entry['pwm']) <= 255
+            and entry['reason'] == ('driver_write' if entry['pwm'] else 'forced_off'),
+            'invalid_manual_write')
+    return entry['atMs']
+
+
+def _outputs(before, log, *, snapshots=()):
+    boot, cursor = before['boot'], before['cursor']
+    entries = _new_entries(before, snapshots, log)
     BoundedActionHTTP.verify_off_cursor(before['state'], boot, cursor, state='IDLE')
-    shared = cursor-log['dropped']
-    require(shared <= len(base['entries']) and base['entries'][-shared:] == log['entries'][:shared],
-            'output_history_changed')
     stops = [dict(stage='table', cursor=cursor, samples=[])]
     writes = {}
     previous = before['state']['uptimeMs']
     require(finite(before['at']), 'invalid_initial_clock')
-    _initial_off(base['entries'], previous)
+    _initial_off(before['ring']['entries'], previous)
     active = None
-    for e in log['entries'][shared:]:
-        seq, ms, motor, pwm = (e[k] for k in ('sequence', 'atMs', 'motor', 'pwm'))
-        require(all(type(e[k]) is int for k in ('motor', 'atMs', 'pwm', 'actionOrdinal'))
-                and e['actionOrdinal'] == 0 and previous <= ms < 2**32 and abs(pwm) <= 255
-                and e['reason'] == ('driver_write' if pwm else 'forced_off'), 'invalid_manual_write')
-        previous = ms
+    for i, e in enumerate(entries):
+        seq, motor, pwm = (e[k] for k in ('sequence', 'motor', 'pwm'))
+        previous = _manual_write(e, previous)
         if active is None:
-            stops[-1]['nextMs'] = ms
-            if motor == 1 and pwm > 0 and len(stops) >= 4:
-                break  # 개방 시작 시각만 경계로 쓴다.
-            stage, label = [('close', 'gripper/close'), ('lift', 'elbow/up'),
-                            ('lower', 'elbow/down')][min(len(stops)-1, 2)]
-            active = cycle.ACTIONS[label]
+            prior = stops[-1]['stage']
+            stops[-1]['nextMs'] = previous
+            if prior == 'lower' and motor == 1 and pwm >= 0:
+                # 개방 또는 STOP·DISARM의 첫 출력만 관측 종료 경계로 쓴다.
+                if not pwm:
+                    group = entries[i:i+5]
+                    require(len(group) == 5, 'incomplete_manual_stop')
+                    for axis, write in enumerate(group, 1):
+                        previous = _manual_write(write, previous)
+                        require(write['motor'] == axis and not write['pwm'], 'invalid_manual_stop')
+                break
+            if prior == 'table':
+                stage, active = 'close', cycle.ACTIONS['gripper/close']
+            elif prior == 'close' or (prior == 'lower' and pwm < 0):
+                stage, active = 'lift', cycle.ACTIONS['elbow/up']
+            else:
+                stage, active = 'lower', cycle.ACTIONS['elbow/down']
             require(pwm != 0, 'unexpected_stop')
         require(motor == active[0] and pwm*active[1] >= 0, 'not_manual_m3_sequence')
         writes[seq] = e
         if not pwm:
-            stops.append(dict(stage=stage, cursor=seq, offMs=ms, samples=[]))
+            stops.append(dict(stage=stage, cursor=seq, offMs=previous, samples=[]))
             active = None
-    require(len(stops) >= 4 and active is None, 'incomplete_m3_return')
+    require(stops[-1]['stage'] == 'lower' and active is None, 'incomplete_m3_return')
     return stops, writes
 
 
@@ -103,9 +134,9 @@ def _readback(row, boot, cursor, writes):
     return dict(start=row['start'], end=row['end'], deg=angle, raw=a['raw'])
 
 
-def align(before, log, readings):
+def align(before, log, readings, *, snapshots=()):
     """제어기 시계 오프셋은 닫기 전에 고정한다. 이후 조회는 구간 일치 여부만 검사한다."""
-    stops, writes = _outputs(before, log)
+    stops, writes = _outputs(before, log, snapshots=snapshots)
     boot, cursor = before['boot'], before['cursor']
     initial = list(takewhile(lambda r: r['state']['outputProof']['sequenceAfter'] == cursor, readings))
     require(len(initial) >= 2, 'initial_clock_missing')
@@ -188,13 +219,21 @@ def _rows(folder, plan, stops, height):
     return rows
 
 
-def replay(folder, before, log, readings, height):
+def load_observations(folder, before, log, readings, height, *, snapshots=()):
     plan = capture.read(folder/'plan.json')
     require(plan['controllerBootId'] == before['boot'] and plan['controllerProfile'] == SEQUENCE_V2
             and not (folder/'actions.jsonl').exists(), 'manual_v2_capture_required')
-    stops = align(before, log, readings)
-    rows = _rows(folder, plan, stops, height)
-    return assess_m3_return(stops, rows)
+    stops = align(before, log, readings, snapshots=snapshots)
+    return stops, _rows(folder, plan, stops, height)
+
+
+def replay(folder, before, log, readings, height, *, snapshots=()):
+    return assess_m3_return(*load_observations(folder, before, log, readings, height, snapshots=snapshots))
+
+
+def _ring(path):
+    snapshot = capture.read(path)
+    return snapshot.get('ring', snapshot)
 
 
 def main():
@@ -202,14 +241,15 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('--before', required=True, type=Path)
     parser.add_argument('--output-snapshot', required=True, type=Path)
+    parser.add_argument('--intermediate-snapshot', type=Path, action='append', default=[],
+                        help='시작과 최종 출력 기록 사이의 원장. 저장 순서대로 반복 지정한다.')
     parser.add_argument('--readback', required=True, type=Path)
     parser.add_argument('--reference-height', required=True, type=int)
     args = parser.parse_args()
     try:
-        snapshot = capture.read(args.output_snapshot)
-        report = replay(args.capture, capture.read(args.before), snapshot.get('ring', snapshot),
+        report = replay(args.capture, capture.read(args.before), _ring(args.output_snapshot),
                         [_decode_json(line) for line in args.readback.read_bytes().splitlines()],
-                        args.reference_height)
+                        args.reference_height, snapshots=[_ring(p) for p in args.intermediate_snapshot])
     except (KeyError, ValueError, TypeError, IndexError, OSError, DeviceReadError,
             AttributeError, OverflowError) as exc:
         report = hold(str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'invalid_replay')

@@ -229,6 +229,8 @@ In a separate [three-cycle measurement under one grasp (Korean)](docs/relative-a
 
 After [revising marker and overlap detection (Korean)](docs/relative-action-selection.md#닫힌-턱의-표식과-투영-깊이-재검증), replay verified jaw overlap in all 91 pairs from the same final return. The third raised interval remains too short.
 
+[Replay combining both views with M4 (Korean)](docs/relative-action-selection.md#두-영상과-m4로-하중-이전-후보-판정) flagged the first two returns under one grasp as possible load transfers. The second had a gap of just one raw M4 count between ranges. The third raised interval was too short, and relative positions in the gripper view overlapped in the earlier single demonstration. Support remains unknown and automatic release is disabled in all four cases.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.
