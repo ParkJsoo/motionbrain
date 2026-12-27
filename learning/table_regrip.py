@@ -115,6 +115,17 @@ class RegripCatalog(TableGripCatalog):
                 raise ValueError('unverified_regrip_history')
             if boot != self.boot:
                 raise ValueError('unverified_regrip_boot')
+            records = journal.connection.execute(
+                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
+                (-1 if self.resuming else count+1+int(bool(self.depth)),)
+            ).fetchall()
+            if recovery and 'recoveryRestart' in self.depth:
+                from learning.table_depth import recovery_restart
+                boot, cursor, records = recovery_restart(
+                    self.depth['recoveryRestart'], rows, records, boot, cursor, c['shoulderDeg'])
+                if journal.connection.execute(
+                        'SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?', (boot,)).fetchone():
+                    raise ValueError('recovery_setup_withdrawn')
             # 전체 원장을 먼저 고정한다. 출력 경로를 역추적할 때만 미전송 꼬리를 제외한다.
             if recovery:
                 end = len(rows)
@@ -125,10 +136,6 @@ class RegripCatalog(TableGripCatalog):
             if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)-len(recovery)
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
-            records = journal.connection.execute(
-                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
-                (-1 if self.resuming else count+1+int(bool(self.depth)),)
-            ).fetchall()
         if self.depth:
             from learning.table_depth import restart
             if recovery:

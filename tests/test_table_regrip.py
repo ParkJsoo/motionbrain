@@ -639,6 +639,70 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(moved['action'],'hold')
         self.assertIsNotNone(self.menu.transition(None,[votes[0],moved]))
 
+    def test_recovery_restart_binds_unsent_to_previous_boot_and_full_new_proof(self):
+        import hashlib
+        from learning.action_execution import BoundedActionExecutor
+        from learning.m3_sequence_maintenance import POWERED_IDLE
+        from tests.test_m3_sequence_maintenance import evidence, proposal
+        self.side_recovery()
+        old, boot = '3'*32, self.menu.boot
+        rows = [dict(phase='known_terminal') for _ in range(20)]
+        for i in (7,8):
+            request = proposal(i,bootId=old,motor=2,pwm=178)
+            cid = request['action']['commandId']
+            rows.append(dict(phase='not_sent',commandId=cid,request=request,
+                             result=BoundedActionExecutor._result(cid,'not_sent','ValueError'),
+                             fingerprint=hashlib.sha256(json.dumps(request['action'],sort_keys=True).encode()).hexdigest()))
+        initial, after = evidence(boot), evidence(boot)
+        for group in (initial,after):
+            for key in ('initialStatus','outputStatus'):
+                group[key]['shoulderAngle']['angleDeg'] = 212.87
+                if group is after:
+                    group[key]['uptimeMs'] += 200
+        owners = dict(leases=dict(schemaVersion='motionbrain.manual_control_leases.v1',bootId=boot,
+                                  motors=[dict(motor=i,active=False) for i in range(1,6)]),
+                      sequence=dict(messageType='sequence_status',state='IDLE',faultLatched=False,
+                                    sensorBlocked=False,baseAngleActive=False,
+                                    sequence=dict(state='IDLE',totalCount=0,remainingMs=0)))
+        proof = dict(schemaVersion=POWERED_IDLE,commandCount=len(rows),snapshotSha256=digest(rows),
+                     executionAuthorized=False,motorDisconnected=False,devicesConnected=True,
+                     originalOutcomeChanged=False,trainingEligible=False,expectedBoot=boot,attended=True,
+                     initialIdle=initial,after=after,owners=owners,inspectionSeconds=.8)
+        step = dict(priorBoot=old,priorCursor=69,maintenanceSha256=digest(proof))
+        self.menu.depth['recoveryRestart'] = step
+        self.menu.contract['historySha256'] = digest(rows)
+        controller(self.p)
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = rows
+        db = journal.connection.execute.return_value
+        db.fetchone.return_value = None
+        records = [(boot,digest(proof),json.dumps(proof)),(old,self.menu.depth['maintenanceSha256'],'{}')]
+        db.fetchall.return_value = records
+        self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
+        trace = self.enterContext(patch('learning.table_regrip.check_outputs',side_effect=StopIteration))
+        with self.assertRaises(StopIteration):
+            self.menu.check_parent(journal,boot,5)
+        self.assertEqual(trace.call_args.args[1],rows[:-2])
+        self.assertEqual(trace.call_args.args[3:],(old,69))
+        with self.assertRaisesRegex(ValueError,'depth_restart_changed'):
+            self.menu.check_parent(journal,boot,69)
+        with patch.dict(step,priorBoot=boot), self.assertRaisesRegex(ValueError,'invalid_recovery_restart'):
+            controller(self.p)
+        with patch.dict(self.menu.contract,shoulderDeg=213.5), self.assertRaisesRegex(ValueError,'recovery_restart_changed'):
+            self.menu.check_parent(journal,boot,5)
+        db.fetchone.return_value = (1,)
+        with self.assertRaisesRegex(ValueError,'recovery_setup_withdrawn'):
+            self.menu.check_parent(journal,boot,5)
+        db.fetchone.return_value = None
+        db.fetchall.return_value = records[:1]
+        with self.assertRaisesRegex(ValueError,'recovery_restart_changed'):
+            self.menu.check_parent(journal,boot,5)
+        rows.pop()
+        self.menu.contract['historySha256'] = digest(rows)
+        with self.assertRaisesRegex(ValueError,'depth_restart_history_changed'):
+            self.menu.check_parent(journal,boot,5)
+        trace.assert_called_once()
+
     def test_pink_bottom_needs_a_shared_visible_edge(self):
         from PIL import Image
         from learning.table_grip import pink_bottom

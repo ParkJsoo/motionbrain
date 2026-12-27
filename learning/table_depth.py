@@ -23,7 +23,7 @@ def depth_profile():
 
 def check_route(c, boot):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
@@ -44,6 +44,16 @@ def check_route(c, boot):
                        for x in path)
                 or [x['label'] for x in path] != [UP]*(len(path)-1)+[DOWN]):
             raise ValueError('invalid_side_recovery')
+    if 'recoveryRestart' in r:
+        step = r['recoveryRestart']
+        if ('sideRecovery' not in r or not isinstance(step, dict)
+                or set(step) != {'priorBoot', 'priorCursor', 'maintenanceSha256'}
+                or not isinstance(step['priorBoot'], str) or not re.fullmatch('[a-f0-9]{32}', step['priorBoot'])
+                or step['priorBoot'] in (boot, r['releaseBoot'], c['priorBoot'])
+                or type(step['priorCursor']) is not int or step['priorCursor'] <= 5
+                or not isinstance(step['maintenanceSha256'], str)
+                or not re.fullmatch('[a-f0-9]{64}', step['maintenanceSha256'])):
+            raise ValueError('invalid_recovery_restart')
 
 
 def recovery_pose(policy, route):
@@ -105,7 +115,7 @@ def resume_descent(catalog, rows, records):
     return rows[:-1], records[i+1:]
 
 
-def restart(route, rows, records, boot, cursor):
+def _restart_proof(route, rows, records, boot, cursor):
     if cursor != 5 or not records or records[0][:2] != (boot, route['maintenanceSha256']):
         raise ValueError('depth_restart_changed')
     proof = _decode_json(records[0][2].encode())
@@ -115,6 +125,23 @@ def restart(route, rows, records, boot, cursor):
         raise ValueError('depth_restart_history_changed')
     from learning.m3_sequence_maintenance import verify_setup
     verify_setup(proof, boot)
+    return proof
+
+
+def recovery_restart(step, rows, records, boot, cursor, angle):
+    """새 부팅은 미전송까지 포함한 전체 원장에 결속한다. 출력은 직전 부팅에서만 찾는다."""
+    from learning.m3_sequence_maintenance import POWERED_IDLE
+    proof = _restart_proof(step, rows, records, boot, cursor)
+    if (proof['schemaVersion'] != POWERED_IDLE or len(records) < 2 or records[1][0] != step['priorBoot']
+            or any(abs(group[k]['shoulderAngle']['angleDeg']-angle) > .4
+                   for group in (proof['initialIdle'], proof['after'])
+                   for k in ('initialStatus', 'outputStatus'))):
+        raise ValueError('recovery_restart_changed')
+    return step['priorBoot'], step['priorCursor'], records[1:]
+
+
+def restart(route, rows, records, boot, cursor):
+    _restart_proof(route, rows, records, boot, cursor)
     # check_entry가 새 부팅을 확인했다. 그 바로 앞 부팅의 열기와 모든 보정을 별도로 대조한다.
     return route['releaseBoot'], route['releaseCursor']
 
