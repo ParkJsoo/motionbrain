@@ -15,6 +15,7 @@ public:
     return leases.permits(motor, forward, epoch, now);
   }
   bool hasManualControlLeases() const { return leases.anyActive(); }
+  void expireManualLeases() { if (port) leases.tick(*port); }
   void clearManualControlLeases() { ++clears; if (port) leases.clear(*port); }
 #else
   bool hasManualControlLeases() const { return manual; }

@@ -430,6 +430,8 @@ void tick() {
   if (!core) return;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   if (systemState.getState() != SystemState::ARMED) releaseOwner();
+  // 주 루프에서 드라이버가 만료 축을 정리해 세대를 바꾸기 전에 만료를 기록한다.
+  if (controlOwner == ControlOwner::Manual) webServer.expireManualLeases();
   if (controlOwner == ControlOwner::Manual &&
       (!port.allowed() || teleopAdapter.isDeadmanHeld() || teleopAdapter.isControlActive())) {
     webServer.clearManualControlLeases();

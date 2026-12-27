@@ -17,8 +17,9 @@ static const uint8_t reversePins[5] = {17, 21, 25, 32, 13};
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t pin, uint8_t mode) { assert(pin < 40 && mode == OUTPUT); }
 void digitalWrite(uint8_t pin, uint8_t value) { assert(pin < 40); pins[pin] = value; }
-void ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
+uint32_t ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
   assert(channel < 5 && frequency == 1000 && resolution == 8);
+  return frequency;
 }
 void ledcAttachPin(uint8_t pin, uint8_t channel) { assert(pin < 40 && channel < 5); }
 void ledcWrite(uint8_t channel, uint32_t duty) {

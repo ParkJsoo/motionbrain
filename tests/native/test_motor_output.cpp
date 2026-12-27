@@ -17,8 +17,10 @@ static const uint8_t reversePins[5] = {17, 21, 25, 32, 13};
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t pin, uint8_t mode) { assert(pin < 40 && mode == OUTPUT); }
 void digitalWrite(uint8_t pin, uint8_t value) { assert(pin < 40); pins[pin] = value; }
-void ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
+static int failedChannel = -1;
+uint32_t ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
   assert(channel < 5 && frequency == 1000 && resolution == 8);
+  return channel == failedChannel ? 0 : frequency;
 }
 void ledcAttachPin(uint8_t pin, uint8_t channel) { assert(pin < 40 && channel < 5); }
 void ledcWrite(uint8_t channel, uint32_t duty) {
@@ -167,7 +169,15 @@ static void overflowAndWrap() {
 
 int main(int argc, char** argv) {
   assert(argc == 2);
-  if (!strcmp(argv[1], "full")) fullScale();
+  if (!strcmp(argv[1], "setup-failure")) {
+    for (failedChannel = 0; failedChannel < 5; ++failedChannel) {
+      MotorControl driver;
+      memset(pins, HIGH, sizeof(pins));
+      assert(!driver.init() && writes.empty() && !driver.hasPendingOutput());
+      for (int i=0; i<5; ++i) assert(!pins[forwardPins[i]] && !pins[reversePins[i]]);
+    }
+  }
+  else if (!strcmp(argv[1], "full")) fullScale();
   else if (!strcmp(argv[1], "ramp")) ramp();
   else if (!strcmp(argv[1], "force")) forceOff();
   else if (!strcmp(argv[1], "overflow")) overflowAndWrap();

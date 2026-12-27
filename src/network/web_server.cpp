@@ -63,8 +63,9 @@ public:
 #endif
   void expired(uint8_t motor) override {
     if (driver_) driver_->hardStop(motor);
-    eventLog.push("web", "MANUAL_LEASE_EXPIRED", EventSeverity::WARN,
-                  "manual command refresh missed");
+    char detail[48];
+    snprintf(detail, sizeof(detail), "M%u manual command refresh missed", motor);
+    eventLog.push("web", "MANUAL_LEASE_EXPIRED", EventSeverity::WARN, detail);
   }
 private:
   MotorControl* driver_;
@@ -1281,6 +1282,16 @@ void MotionBrainWebServer::handleStatus() {
       json += "\",";
       int16_t speed = motorControl_->getSpeed(i);
       bool enabled = motorControl_->isEnabled(i);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+      const auto output = motorControl_->outputRegisters(i);
+      json += "\"pwmDutyRaw\":";
+      json += String(output.dutyRaw);
+      json += ",\"pwmRouted\":";
+      json += output.pwmRouted ? "true" : "false";
+      json += ",\"directionBits\":";
+      json += String(output.directionBits);
+      json += ",";
+#endif
       json += "\"speed\":";
       json += String(speed);
       json += ",";

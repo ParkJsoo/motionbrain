@@ -1,6 +1,8 @@
 #include "control/whole_arm_service.h"
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 #include "control/bounded_action_service.h"
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
 #endif
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
@@ -17,6 +19,25 @@ extern SafetyMonitor safetyMonitor;
 const uint8_t MotorControl::PWM_CHANNELS[MotorControl::NUM_MOTORS] = {
   PWM_CHANNEL_M1, PWM_CHANNEL_M2, PWM_CHANNEL_M3, PWM_CHANNEL_M4, PWM_CHANNEL_M5
 };
+
+const uint8_t MotorControl::PWM_PINS[MotorControl::NUM_MOTORS] = {
+  PIN_PWMA_1, PIN_PWMB_1, PIN_PWMA_2, PIN_PWMB_2, PIN_PWMA_3
+};
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) const {
+  if (!motorId || motorId > NUM_MOTORS) return {0, false, 0};
+  const uint8_t dir1[] = {PIN_AIN1_1, PIN_BIN1_1, PIN_AIN1_2, PIN_BIN1_2, PIN_AIN1_3};
+  const uint8_t dir2[] = {PIN_AIN2_1, PIN_BIN2_1, PIN_AIN2_2, PIN_BIN2_2, PIN_AIN2_3};
+  const uint8_t i = motorId - 1;
+  const uint8_t channel = PWM_CHANNELS[i];
+  const auto& route = GPIO.func_out_sel_cfg[PWM_PINS[i]];
+  const bool routed = channel < 8 && route.func_sel == LEDC_HS_SIG_OUT0_IDX + channel && !route.inv_sel;
+  const uint64_t levels = GPIO.out | (static_cast<uint64_t>(GPIO.out1.val) << 32);
+  const auto bits = static_cast<uint8_t>(((levels >> dir1[i]) & 1) | (((levels >> dir2[i]) & 1) << 1));
+  return {ledcRead(channel), routed, bits};
+}
+#endif
 
 /**
  * MotorControl 생성자
@@ -74,39 +95,7 @@ bool MotorControl::init() {
   
   DebugLog::debug("GPIO pins configured");
   
-  // 2. PWM 채널 설정 (5개 모터만 사용)
-  // ESP32의 ledcSetup은 항상 성공하므로 별도 체크 불필요
-  // 하지만 로그는 남기고 진행
-  ledcSetup(PWM_CHANNEL_M1, PWM_FREQUENCY, PWM_RESOLUTION);  // M1: 그리퍼
-  ledcSetup(PWM_CHANNEL_M2, PWM_FREQUENCY, PWM_RESOLUTION);  // M2: 손목
-  ledcSetup(PWM_CHANNEL_M3, PWM_FREQUENCY, PWM_RESOLUTION);  // M3: 팔꿈치
-  ledcSetup(PWM_CHANNEL_M4, PWM_FREQUENCY, PWM_RESOLUTION);  // M4: 어깨
-  ledcSetup(PWM_CHANNEL_M5, PWM_FREQUENCY, PWM_RESOLUTION);  // M5: 베이스
-  
-  // PWM 핀 연결
-  // ESP32의 ledcAttachPin은 항상 성공하므로 별도 체크 불필요
-  ledcAttachPin(PIN_PWMA_1, PWM_CHANNEL_M1);  // M1: 그리퍼
-  ledcAttachPin(PIN_PWMB_1, PWM_CHANNEL_M2);  // M2: 손목
-  ledcAttachPin(PIN_PWMA_2, PWM_CHANNEL_M3);  // M3: 팔꿈치
-  ledcAttachPin(PIN_PWMB_2, PWM_CHANNEL_M4);  // M4: 어깨
-  ledcAttachPin(PIN_PWMA_3, PWM_CHANNEL_M5);  // M5: 베이스
-  
-  DebugLog::debug("PWM channels configured (freq: %d Hz, resolution: %d-bit)", 
-                  PWM_FREQUENCY, PWM_RESOLUTION);
-  
-  // 3. 모든 PWM 출력을 0으로 설정 (5개 모터만)
-  ledcWrite(PWM_CHANNEL_M1, 0);  // M1: 그리퍼
-  recordActualWrite(MOTOR_1, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M2, 0);  // M2: 손목
-  recordActualWrite(MOTOR_2, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M3, 0);  // M3: 팔꿈치
-  recordActualWrite(MOTOR_3, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M4, 0);  // M4: 어깨
-  recordActualWrite(MOTOR_4, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M5, 0);  // M5: 베이스
-  recordActualWrite(MOTOR_5, 0, bounded::OutputReason::ForcedOff, 0);
-  
-  // 5. 모든 방향 핀을 LOW로 설정
+  // PWM 설정이 실패해도 모든 방향을 LOW로 유지한다.
   digitalWrite(PIN_AIN1_1, LOW);
   digitalWrite(PIN_AIN2_1, LOW);
   digitalWrite(PIN_BIN1_1, LOW);
@@ -117,7 +106,28 @@ bool MotorControl::init() {
   digitalWrite(PIN_BIN2_2, LOW);
   digitalWrite(PIN_AIN1_3, LOW);
   digitalWrite(PIN_AIN2_3, LOW);
-  
+
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    if (!ledcSetup(PWM_CHANNELS[i], PWM_FREQUENCY, PWM_RESOLUTION)) {
+      DebugLog::error("M%u LEDC setup failed", i+1);
+      return false;
+    }
+  }
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    ledcAttachPin(PWM_PINS[i], PWM_CHANNELS[i]);
+    ledcWrite(PWM_CHANNELS[i], 0);
+    recordActualWrite(i+1, 0, bounded::OutputReason::ForcedOff, 0);
+  }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  for (uint8_t i = 1; i <= NUM_MOTORS; ++i) {
+    const auto output = outputRegisters(i);
+    if (!output.pwmRouted || output.dutyRaw || output.directionBits) {
+      DebugLog::error("M%u LEDC or direction initialization failed", i);
+      return false;
+    }
+  }
+#endif
+
   DebugLog::motor("INIT", "TB6612FNG initialized - all motors stopped (PWM=0, direction pins=LOW)");
   DebugLog::info("Motor control ready (Phase 1-5: Step 1 - Power connection only)");
 

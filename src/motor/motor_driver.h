@@ -170,6 +170,15 @@ public:
   uint8_t pwmChannel(uint8_t motorId) const { return PWM_CHANNELS[motorId-1]; }
 #endif
   bool hardStop(uint8_t motorId);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 주 루프의 진단용 순차 읽기. 핀 전압이나 축의 회전 여부는 알 수 없다.
+  struct OutputRegisters {
+    uint32_t dutyRaw;
+    bool pwmRouted;
+    uint8_t directionBits;
+  };
+  OutputRegisters outputRegisters(uint8_t motorId) const;
+#endif
 
   /**
    * 모든 모터 즉시 정지 (상태 무시, PWM=0, 방향 핀=LOW)
@@ -316,6 +325,7 @@ private:
   static const uint8_t PWM_CHANNEL_M5 = 4;  // 모터 M5 (베이스) PWM 채널
   // PWM 채널 배열 — emergencyStop/update 루프에서 산술 의존 방지
   static const uint8_t PWM_CHANNELS[NUM_MOTORS];
+  static const uint8_t PWM_PINS[NUM_MOTORS];
   
   // PWM 설정
   static const uint32_t PWM_FREQUENCY = 1000;  // 1kHz

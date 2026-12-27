@@ -22,7 +22,7 @@ static std::vector<Write> writes;
 uint32_t millis(){return nowMs;}
 void pinMode(uint8_t,uint8_t){}
 void digitalWrite(uint8_t p,uint8_t v){assert(p<40);pins[p]=v;}
-void ledcSetup(uint8_t,uint32_t,uint8_t){}
+uint32_t ledcSetup(uint8_t,uint32_t,uint8_t){ return 1000; }
 void ledcAttachPin(uint8_t,uint8_t){}
 void ledcWrite(uint8_t channel,uint32_t duty){
   assert(duty<=255);

@@ -152,6 +152,16 @@ private:
   uint8_t correctionAttempts_;
   ShoulderAngleStopReason lastStopReason_;
   bool manualGuardBlocked_;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  struct ManualFeedback {
+    int16_t peak = 0;
+    uint32_t start = 0, last = 0, samples = 0;
+    float firstDeg = 0, lastDeg = 0;
+  } feedback_;
+  uint32_t feedbackCursor_ = 0;
+  void observeManualDrive();
+  void recordManualWrite(int16_t speed, uint32_t at);
+#endif
 
   bool sensorAllowsMotion() const;
   uint8_t correctionPercent() const;

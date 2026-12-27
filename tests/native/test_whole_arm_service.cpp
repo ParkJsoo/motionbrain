@@ -59,7 +59,7 @@ int esp_timer_start_periodic(esp_timer_handle_t h, uint64_t us) { assert(h==&tim
 void esp_timer_delete(esp_timer_handle_t) {}
 void pinMode(uint8_t, uint8_t) {}
 void digitalWrite(uint8_t, uint8_t) { clockMs+=firstPinDelayMs; firstPinDelayMs=0; }
-void ledcSetup(uint8_t, uint32_t, uint8_t) {}
+uint32_t ledcSetup(uint8_t, uint32_t, uint8_t) { return 1000; }
 void ledcAttachPin(uint8_t, uint8_t) {}
 void ledcWrite(uint8_t channel, uint32_t value) {
   assert(channel<5 && value<=70);++halWrites;duty[channel]=value;

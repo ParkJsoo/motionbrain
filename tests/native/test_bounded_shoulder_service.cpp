@@ -16,6 +16,8 @@
 #include "peripheral/shoulder_angle_sensor.h"
 #include "safety/safety_monitor.h"
 #include <esp_timer.h>
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -48,9 +50,19 @@ static std::vector<Write> writes;
 
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t, uint8_t) {}
-void digitalWrite(uint8_t p, uint8_t v) { assert(p < 40); pins[p] = v; }
-void ledcSetup(uint8_t, uint32_t, uint8_t) {}
-void ledcAttachPin(uint8_t, uint8_t) {}
+FakeGPIO GPIO{};
+void digitalWrite(uint8_t p, uint8_t v) {
+  assert(p < 40);
+  pins[p] = v;
+  auto& out = p < 32 ? GPIO.out : GPIO.out1.val;
+  if (v) out |= 1u << (p % 32);
+  else out &= ~(1u << (p % 32));
+}
+uint32_t ledcRead(uint8_t channel) { return duty[channel] == 255 ? 256 : duty[channel]; }
+uint32_t ledcSetup(uint8_t, uint32_t, uint8_t) { return 1000; }
+void ledcAttachPin(uint8_t pin, uint8_t channel) {
+  GPIO.func_out_sel_cfg[pin].func_sel = LEDC_HS_SIG_OUT0_IDX + channel;
+}
 void ledcWrite(uint8_t channel, uint32_t value) {
   assert(channel < 5 && value <= 255);
   if (channel == 4 && value == 40) nowMs += baseWriteDelayMs;

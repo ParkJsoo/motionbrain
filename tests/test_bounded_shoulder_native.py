@@ -94,7 +94,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         self.assertEqual(race['reason'], 'duration_elapsed')
 
     def test_v2_ui_lease_and_sequence_ownership(self):
-        for mode in ('manual', 'manual-conflict'):
+        for mode in ('manual', 'manual-conflict', 'route-failure'):
             with self.subTest(mode=mode):
                 self.assertEqual(self.v2_case(mode), [])
 

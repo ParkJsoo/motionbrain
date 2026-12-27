@@ -246,6 +246,7 @@ bool ShoulderAngleController::startAbsolute(float targetDegrees, uint8_t percent
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   // 특정 실험 각도와 같아도 일반 명령을 전용 하강으로 취급하지 않는다.
   (void)sequenceDurationMs;
+  observeManualDrive();
   const bool shortReentry = initialError < 0 && initialError >= -1.0f;
   // 호스트의 최종 OFF 확인과 실제 시작 사이에도 한 표본이 바뀔 수 있다.
   constexpr float minReentry = SETTLED_SUCCESS_TOLERANCE_DEGREES + 360.f / 4096.f + 0.005f;
@@ -570,12 +571,64 @@ bool ShoulderAngleController::applyDrive(uint8_t percent) {
   return success;
 }
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+// 관측 구간의 양 끝만 보존한다. 새 측정이 없으면 각도를 추정하지 않는다.
+void ShoulderAngleController::recordManualWrite(int16_t speed, uint32_t at) {
+  auto& f = feedback_;
+  if (f.peak && (!speed || (speed > 0) != (f.peak > 0))) {
+    char detail[96];
+    if (f.samples) {
+      snprintf(detail, sizeof(detail), "peak=%d n=%lu first=%.2f last=%.2f",
+               f.peak, static_cast<unsigned long>(f.samples), f.firstDeg, f.lastDeg);
+    } else {
+      snprintf(detail, sizeof(detail), "peak=%d n=0", f.peak);
+    }
+    eventLog.push("shoulder_angle", "M4_MANUAL_FEEDBACK", EventSeverity::INFO, detail);
+    f = ManualFeedback{};
+  }
+  if (!speed) return;
+  if (!f.peak) f.start = at;
+  if (abs(speed) > abs(f.peak)) f.peak = speed;
+}
+
+void ShoulderAngleController::observeManualDrive() {
+  // 타이머 OFF도 포함한다. 루프 사이에 시작·종료된 짧은 출력도 n=0으로 남긴다.
+  const auto& log = motorControl_->outputLog();
+  const uint32_t end = log.dropped() + log.count();
+  const uint32_t pending = end - feedbackCursor_;
+  if (pending > log.count()) {
+    feedback_ = ManualFeedback{};
+    eventLog.push("shoulder_angle", "M4_FEEDBACK_GAP", EventSeverity::WARN, "output history lost");
+    feedbackCursor_ = end;
+    return;
+  }
+  for (size_t i = log.count() - pending; i < log.count(); ++i) {
+    const auto& entry = *log.at(i);
+    if (entry.motor == MotorControl::MOTOR_4)
+      recordManualWrite(entry.actionOrdinal ? 0 : entry.pwm, entry.atMs);
+  }
+  feedbackCursor_ = end;
+  auto& f = feedback_;
+  const uint32_t at = sensor_->getI2cLastUpdateMs();
+  // 같은 ms의 표본은 PWM 쓰기 이전에 시작했을 수 있다.
+  if (!f.peak || at == f.start || (f.samples && at == f.last) || at - f.start > millis() - f.start ||
+      !sensorAllowsMotion() || !isfinite(sensor_->getI2cDegrees())) return;
+  f.lastDeg = sensor_->getI2cDegrees();
+  if (!f.samples) f.firstDeg = f.lastDeg;
+  ++f.samples;
+  f.last = at;
+}
+#endif
+
 void ShoulderAngleController::enforceManualDriveLimits() {
   if (!isReady()) {
     return;
   }
 
   const int16_t speed = motorControl_->getSpeed(MotorControl::MOTOR_4);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  observeManualDrive();
+#endif
   if (speed == 0) {
     manualGuardBlocked_ = false;
     return;

@@ -10,7 +10,11 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     }
     uint32_t now() const override { return millis(); }
     uint64_t controlEpoch(uint8_t motor) const override { return motorControl.controlEpoch(motor); }
-    void expired(uint8_t motor) override { motorControl.hardStop(motor); }
+    std::vector<uint8_t> expiredAxes;
+    void expired(uint8_t motor) override {
+      expiredAxes.push_back(motor);
+      motorControl.hardStop(motor);
+    }
     bool dispatch() override {
       if (axis) {
         return beforeLegacyCommand(CommandType::MOTOR_RUN, true) &&
@@ -68,12 +72,29 @@ static int manualV2(const bounded::Request& action, bool conflict) {
           assert(leases.execute(hold, port, sent, reason));
         }
         step(50);
+        if (motor != 4) shoulderAngleController.update();
+        if (motor == 4) {
+          shoulderAngleSensor.sampleAt = nowMs;
+          shoulderAngleSensor.angle = positive && i > 12 ? 221.f : 220.f;
+          shoulderAngleController.update();
+          shoulderAngleController.update(); // 같은 측정값을 두 번 세지 않는다.
+        }
       }
       assert(duty[motor-1] == 255 && motorControl.getSpeed(motor) == (positive ? 255 : -255));
+      const auto regs = motorControl.outputRegisters(motor);
+      assert(regs.pwmRouted && regs.dutyRaw == 256 && regs.directionBits == (positive ? 1 : 2));
       leases.invalidate(motor, port);
       assert(motorControl.stop(motor));
       step(1);
       assert(!duty[motor-1] && !motorControl.hasPendingOutput());
+      if (motor == 4) {
+        shoulderAngleController.update();
+        assert(eventLog.entries.back().code == "M4_MANUAL_FEEDBACK");
+        assert(eventLog.entries.back().detail == (positive ?
+               "peak=255 n=26 first=220.00 last=221.00" : "peak=-255 n=26 first=220.00 last=220.00"));
+      }
+      const auto stopped = motorControl.outputRegisters(motor);
+      assert(stopped.pwmRouted && !stopped.dutyRaw && !stopped.directionBits);
     }
   }
   port.axis = 0;
@@ -101,11 +122,37 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   step(0);
   assert(!duty[4] && !motorControl.hasPendingOutput());
   leases.tick(port);
+  assert(port.expiredAxes == std::vector<uint8_t>{5});
   ++renew.sequence;
   assert(!leases.execute(renew, port, sent, reason));
   port.shoulder = true;
   gesture.motor = 4;
   gesture.forward = RobotArm::SHOULDER_UP_IS_FORWARD;
+  // 첫 샘플 이전 STOP, 독립 타이머 OFF 이후의 새 표본 모두 구동 표본에서 제외.
+  for (bool timedOut : {false, true}) {
+    shoulderAngleSensor.angle = 220.f;
+    shoulderAngleSensor.sampleAt = nowMs;
+    assert(press());
+    step(50);
+    assert(duty[3]);
+    if (timedOut) {
+      nowMs += 700;
+      timer.callback(nullptr);
+      assert(!duty[3] && motorControl.getSpeed(4));
+    } else {
+      leases.invalidate(4, port);
+      assert(motorControl.hardStop(4));
+    }
+    shoulderAngleSensor.sampleAt = ++nowMs;
+    const auto priorEvents = eventLog.entries.size();
+    shoulderAngleController.update();
+    assert(eventLog.entries.size() == priorEvents + 1);
+    assert(eventLog.entries.back().code == "M4_MANUAL_FEEDBACK");
+    assert(eventLog.entries.back().detail.find(" n=0") != std::string::npos);
+    step(0);
+    assert(!motorControl.hasPendingOutput());
+  }
+  assert((port.expiredAxes == std::vector<uint8_t>{5, 4}));
   for (bool ready : {false, true}) {
     shoulderAngleSensor.ready = true;
     shoulderAngleSensor.angle = 220.f;
@@ -202,6 +249,12 @@ static int sequenceV2(const char* mode) {
   if (is("base-gap")) baseWriteDelayMs = 24;
   if (is("grasp-ramp-delay")) gripWriteDelayMs = 24;
   nowMs = UINT32_MAX - 300;
+  if (is("route-failure")) {
+    GPIO.func_out_sel_cfg[18].inv_sel = true;
+    assert(!motorControl.init() && writes.size() == 5);
+    for (const auto& w : writes) assert(!w.pwm);
+    return 0;
+  }
   assert(motorControl.init());
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
