@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock
 
 from learning.action_execution import BoundedActionExecutor
-from learning.postclose_cycle import Catalog, LABELS, STAGES
+from learning.postclose_cycle import Catalog, LABELS, STAGES, _jaw_binding
 from learning.postclose_simulation import CycleSimulationPort, cycle_blockers, simulate_postclose
 from learning.gazebo_action_port import standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
@@ -16,7 +16,7 @@ from learning.dual_view_policy import ACTIONS, VisualControl, run_actions
 from tests.test_dual_view_policy import command, pair
 from tests.test_gazebo_action_port import SteppedWorld
 from tests.test_action_execution import FakeClock, FakePort
-from tests.test_postclose_cycle import PROFILES, episode, off, slipped_object
+from tests.test_postclose_cycle import PROFILES, episode, off, set_jaws, slipped_object
 
 
 class CycleFixture(CycleSimulationPort):
@@ -195,6 +195,7 @@ class SimulatedCycleTest(unittest.TestCase):
                 y = 643 - (830 - obj['bottom'])
                 obj.update(bbox=[762, y, 57, 184], center=[790.5, y+92], bottom=y+184)
                 row.update(referenceHeight=184, eligibleActions=catalog.eligible_at(angle))
+                row['jawBinding'] = _jaw_binding(row)
         result = self.cycle(profiles)
         self.assertTrue(result['complete'], result['reason'])
         self.assertFalse(result['controlEligible'])
@@ -232,6 +233,12 @@ class SimulatedCycleTest(unittest.TestCase):
             row['external'] = deepcopy(self.port.steps[1]['pairs'][0]['external'])
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual(self.port.submit_count, 3)
+
+    def test_one_sided_close_does_not_submit_lift(self):
+        set_jaws(self.port.steps[0]['pairs'][1], 60, (8, 5))
+        result = self.cycle()
+        self.assertEqual((result['reason'], self.port.submit_count), ('one_sided_close', 1))
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
 
     def test_no_release_if_object_slips_during_lowering(self):
         moved = slipped_object()

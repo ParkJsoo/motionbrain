@@ -12,6 +12,7 @@ from PIL import Image
 
 from learning import postclose_cycle as cycle
 from learning.action_execution import BoundedActionExecutor
+from learning.stationary_pick_policy import _near_evidence
 from tests.test_action_execution import FakeClock, FakePort
 from tests.test_action_port import status
 from tests.test_dual_view_policy import command
@@ -41,15 +42,29 @@ def slipped_object():
     return cycle.NearGripperTipObserver(policy_version=3).observe(raw.tobytes())
 
 
+def set_jaws(row, gap, half_widths=(8, 8)):
+    """근접 영상은 합성 픽셀을 판독한다. 외부 표식 턱의 3열 투영은 별도 합성값이다."""
+    image = np.full((240, 320, 3), 180, np.uint8)
+    for x, w in zip((160-gap//2, 160+gap//2), half_widths):
+        cv2.rectangle(image, (x-w, 20), (x+w, 95), (30, 30, 30), -1)
+    cv2.rectangle(image, (140, 80), (179, 120), (100, 20, 240), -1)
+    raw = cv2.imencode('.png', image)[1].tobytes()
+    n = cycle.NearGripperTipObserver(policy_version=3).observe(raw)
+    evidence = _near_evidence(dict(sideJawComponentVerified=True, sideOverlapDepthPx=[63, 64, 64]), raw, n)
+    row.update(near=n, nearSha256=n['imageSha256'], jawEvidence=evidence)
+    row['jawBinding'] = cycle._jaw_binding(row)
+
+
 def sample(t, gap, rise, label, parent):
     stamp = dict(sourceEarliest=t, sourceLatest=t+.02, availableAt=t+.05)
     obj = dict(center=[690, 740-rise], bottom=830-rise, upright=True, bbox=[660, 650-rise, 60, 180])
-    n = near(gap, version=3)
-    return dict(schema=cycle.SCHEMA, viewId=cycle.LEGACY_SIDE_VIEW, referenceHeight=180,
-                external=dict(imageSha256='a'*64, object=obj), near=n, nearSha256=n['imageSha256'],
+    row = dict(schema=cycle.SCHEMA, viewId=cycle.LEGACY_SIDE_VIEW, referenceHeight=180,
+                external=dict(imageSha256='a'*64, object=obj),
                 extClock=stamp, nearClock=stamp.copy(), decidedAt=t+.06, frameId=f'side:{round(t*100)}',
                 nearFrameId=f'cam:{round(t*100)}', policyAction=label, action=label, modelAction=label,
                 previousCommandId=parent, tipY=610, trackingMode='paired_markers')
+    set_jaws(row, gap)
+    return row
 
 
 def episode():
@@ -116,6 +131,49 @@ class PostcloseTests(unittest.TestCase):
 
     def run_history(self, count=5):
         return cycle.replay_postclose(PROFILES, self.start, self.steps[:count])
+
+    def test_gap_and_visibility_alone_do_not_establish_bilateral_proximity(self):
+        step = self.steps[0]
+        row = step['pairs'][1]
+        set_jaws(row, 60, (8, 5))
+        self.assertTrue(cycle.assess_window('close', self.start['pairs'][-1], step['pairs'],
+                                           after=step['off']['at'])['accepted'])
+        report = self.run_history(1)
+        self.assertEqual((report['action'], report['reason']), ('hold', 'one_sided_close'))
+        self.assertEqual(report['checks'][-1]['failedPair']['frames'], [row['frameId'], row['nearFrameId']])
+
+    def test_each_transition_requires_bound_and_consistent_jaw_evidence(self):
+        for i, field, value, reason in (
+            (0, 'nearContourDistancesPx', None, 'jaw_contours_unverified'),
+            (1, 'sideOverlapDepthPx', [40, 50, 40], 'postclose_side_overlap_unverified'),
+            (2, 'sideJawComponentVerified', False, 'postclose_side_overlap_unverified'),
+            (3, 'nearContourDistancesPx', [4, 20], 'released_contours_not_clear'),
+        ):
+            with self.subTest(stage=i):
+                row = self.steps[i]['pairs'][0]
+                original = copy.deepcopy(row)
+                row['jawEvidence'][field] = value
+                self.assertEqual(self.run_history(i+1)['reason'], 'jaw_evidence_unbound')
+                row['jawBinding'] = cycle._jaw_binding(row)
+                self.assertEqual(self.run_history(i+1)['reason'], reason)
+                self.steps[i]['pairs'][0] = original
+        self.steps[0]['pairs'][0]['external']['imageSha256'] = 'd'*64
+        self.assertEqual(self.run_history(1)['reason'], 'jaw_evidence_unbound')
+
+    def test_lower_transition_needs_two_ordered_bilateral_hold_references(self):
+        closed, raised = (s['pairs'][-1] for s in self.steps[:2])
+        step = self.steps[2]
+
+        def test_refs(refs):
+            return cycle.assess_transition('lower', self.start['pairs'][-1], step['pairs'],
+                                           after=step['off']['at'], hold_references=refs)
+
+        self.assertTrue(test_refs((closed, raised))['accepted'])
+        for refs in ((), (closed,), (closed, closed), (raised, closed),
+                     tuple(self.steps[0]['pairs']), tuple(self.steps[1]['pairs'][-2:])):
+            self.assertFalse(test_refs(refs)['accepted'])
+        set_jaws(closed, 60, (8, 5))
+        self.assertEqual(test_refs((closed, raised))['reason'], 'one_sided_close')
 
     def test_planned_lower_stop_cannot_authorize_release_even_at_table(self):
         result = self.steps[2]['result']

@@ -13,6 +13,7 @@ import re
 import numpy as np
 
 from learning.action_execution import canonical_request, check_v2_shoulder, checked_record, finite, selected_outputs
+from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
@@ -21,7 +22,9 @@ from learning.limited_scene_cycle_assessment import POLICY, _table, final_table_
 from learning.near_gripper_tip_observer import FRAGMENT_SCHEMA, NearGripperTipObserver, validate_observation
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
 from learning.pink_prism_height import pink_prism_box
+from learning.stationary_pick_policy import UNRESOLVED_PX, stationary_pick_evidence
 from learning.supervised_transport import SequencePort
+from learning.table_grip import overlap
 from learning.whole_arm_release import SCHEMA, released_for_cycle, validate_geometry
 
 STAGES = ('close', 'lift', 'lower', 'release', 'retreat')
@@ -104,7 +107,15 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
         row.update(tipY=tip[1], trackingMode=mode)
     else:
         row['near'] = NearGripperTipObserver(policy_version=3).observe(near_jpeg)
+        row['jawEvidence'] = stationary_pick_evidence(rgb, near_jpeg, list(box), row['near'], view_id=view_id)
+        row['jawBinding'] = _jaw_binding(row)
     return row
+
+
+def _jaw_binding(row):
+    """같은 판독의 원본 해시·기하·윤곽을 묶는다. 원본 검증은 재생 호출자의 책임이다."""
+    return digest({key: row[key] for key in ('frameId', 'nearFrameId', 'external', 'nearSha256',
+                                             'near', 'jawEvidence')})
 
 
 def _check_pair(row, base, boundary, *, retreat=False):
@@ -243,6 +254,65 @@ def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_refer
         return dict(accepted=False, stage=stage, reason=str(exc), failedPair=exc.pair)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return dict(accepted=False, stage=stage, reason=str(exc))
+
+
+def _jaw_transition(row, *, released):
+    evidence = row.get('jawEvidence')
+    if not isinstance(evidence, dict) or row.get('jawBinding') != _jaw_binding(row):
+        raise _HoldRejected('jaw_evidence_unbound', row)
+    distances = evidence.get('nearContourDistancesPx')
+    if (evidence.get('nearGapPx') != row['near']['state'][2]
+            or not isinstance(distances, list) or len(distances) != 2
+            or not all(finite(v) and v >= 0 for v in distances)):
+        raise _HoldRejected('jaw_contours_unverified', row)
+    if released:
+        if min(distances) <= UNRESOLVED_PX:
+            raise _HoldRejected('released_contours_not_clear', row, distancesPx=distances)
+        return
+    if max(distances) > UNRESOLVED_PX:
+        reason = 'one_sided_close' if min(distances) <= UNRESOLVED_PX else 'both_jaws_distant'
+        raise _HoldRejected(reason, row, distancesPx=distances)
+    depths = evidence.get('sideOverlapDepthPx')
+    if (evidence.get('sideJawComponentVerified') is not True or not isinstance(depths, list)
+            or not all(finite(d) for d in depths) or not overlap(depths, row['external']['object']['bbox'][3])):
+        raise _HoldRejected('postclose_side_overlap_unverified', row)
+
+
+def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_references=()):
+    """단독 구간의 통과와 다음 단계에 필요한 양쪽 윤곽을 구분한다."""
+    verdict = assess_window(stage, baseline, pairs, after=after, before_open=before_open,
+                            hold_references=hold_references)
+    if not verdict['accepted'] or stage == 'retreat':
+        return verdict
+    try:
+        if stage == 'lift':
+            _jaw_transition(baseline, released=False)
+        if stage == 'lower':
+            _require(isinstance(hold_references, (tuple, list)) and len(hold_references) == 2,
+                     'two_hold_references_required')
+            closed, raised = hold_references
+            prev = baseline
+            for ref in hold_references:
+                _sequence(prev, ref)
+                _check_pair(ref, baseline, prev['decidedAt'])
+                _held(ref)
+                _jaw_transition(ref, released=False)
+                prev = ref
+            _sequence(prev, pairs[0])
+            _require(prev['decidedAt'] < after, 'invalid_lower_boundary')
+            _table(baseline['external']['object'], closed['external']['object'])
+            _require(closed['external']['object']['bottom'] - raised['external']['object']['bottom']
+                     >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
+            _retained(closed, raised)
+        if stage == 'release':
+            _jaw_transition(before_open, released=False)
+        for row in pairs:
+            _jaw_transition(row, released=stage == 'release')
+    except _HoldRejected as exc:
+        return dict(verdict, accepted=False, reason=str(exc), failedPair=exc.pair)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
+        return dict(verdict, accepted=False, reason='invalid_jaw_evidence')
+    return verdict
 
 
 def route_blockers(profiles, state):
@@ -462,8 +532,8 @@ def replay_postclose(profiles, start, history):
                 _check_table_pose(profiles, start, first_angle, angle)
             ready_at = step['endOff']['at']
             _require(usable(rows[-1], boundary, ready_at, AGE, AGE), 'expired_at_final_off')
-            check = assess_window(stage, held if stage == 'lift' else table, rows,
-                                  after=boundary, before_open=before_open, hold_references=(held, lifted))
+            check = assess_transition(stage, held if stage == 'lift' else table, rows,
+                                      after=boundary, before_open=before_open, hold_references=(held, lifted))
             out['checks'].append(check)
             _require(check['accepted'], check.get('reason'))
             if stage == 'close':
