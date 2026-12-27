@@ -1,67 +1,91 @@
-# MotionBrain | Connecting visual action selection to a physical robot arm
+# MotionBrain | Five-axis robot control and visual action prediction
 
-[한국어](PORTFOLIO.md) · [Project overview and setup](README.en.md) · [Design and experiment index (Korean)](docs/README.md)
+[한국어](PORTFOLIO.md) · [Project and setup](README.en.md) · [35.5 s hardware video](docs/assets/whole-arm-cycle.mp4) · [Technical notes (Korean)](docs/README.md)
 
-**A personal physical AI project exploring how a robot can anticipate the effects of its next action, observe the actual movement and approach a goal.** Starting with teleoperation of a five-axis DC robot arm, I connected images, commands and outputs into training data, then extended action selection to physical grasping, lifting and release. I implemented the STM32 input device, ESP32 controller, Raspberry Pi ROS2 interface and software for two-camera collection, learning and evaluation.
+**Independent project** · C/C++ · Python · STM32 · ESP32 · Raspberry Pi · ROS 2 · OpenCV
 
-[![The starting pose, the object lifted and the arm withdrawn after release](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
+Only the shoulder on my five-axis OWI-535 DC arm has an angle sensor. I built the controller and observation software to answer three questions. When should the motor cut out? Where did the arm settle? Did the gripper release the object?
 
-In this 35.5-second video, a person prepared the object and starting pose. On the fifth development trial a policy used both cameras and the shoulder angle to drive the shoulder and gripper in sequence through **approach → grasp → lift → lower → release → empty-arm retreat** without joint-button input. The retreat decision fell 1.67° short of the preset angle criterion. Object stability over the next three seconds was unobserved. [Physical trial video](docs/assets/whole-arm-cycle.mp4) · [Evaluation of all five trials (Korean)](docs/whole-arm-cycle.md)
+## 1. Stopping a shoulder that keeps moving after cutoff
 
-## When should the gripper keep approaching?
+I commanded 234° and the controller returned `TARGET_REACHED`. The sensor read **235.37°** once the arm settled. After cutoff the shoulder traveled another 0.88–0.96° on the way up and 1.50–1.59° on the way down.
 
-I used the external camera to measure the jaw tip against the side of the object, and the gripper camera to measure the image-plane gap to each jaw in pixels. In two supervised policy trials, the arm approached and then held. In the first, the side view no longer showed enough of the upper outline to verify its width after one wrist movement. In the second, two wrist movements left no supported candidate with a predicted gain. Neither trial completed a pick.
+I introduced direction-specific early cutoff and a 600ms settling interval before reading the AS5600 again. The controller limits correction attempts and returns `TARGET_MISSED` if the error persists. With a 23.10g load, a short upward correction fell short, so I extended the pulse from 250ms to 500ms.
 
-In a separate test, the fixed policy held. A supervised comparison of the two wrist directions selected one upward move. The side-view horizontal gap fell from **15 to 11px** and the gripper-view vertical gap from **17 to 14px**. Contact remained unverified. For an elbow-up test on a new placement, the state-and-command model and the command-only baseline drew on the same single prior action and returned the same prediction. This case could not establish the contribution of starting pose. Overlap changed by 0px in each view measured separately. Background registration was insufficient to compute the combined score. [Trial conditions, predictions and measurements (Korean)](docs/evidence/2026-12-02-stationary-approach.md)
+| Final trial series | Targets reached | Mean absolute error | Maximum absolute error |
+| --- | ---: | ---: | ---: |
+| No added load | **11/11** | 0.132° | 0.36° |
+| 23.10g load | **11/11** | 0.155° | 0.31° |
 
-## Turning teleoperation footage into imitation learning data
+I compared each target to the settled reading on one fixed shoulder mount in the 230–245° range. I retained the ±0.50° acceptance tolerance and tightened the controller's internal threshold to ±0.40°. The log records failures during tuning separately.
 
-A button press and the onset of motor output can occur at different times. I logged button presses, releases and command transmission with the control UI recorder, then aligned those events with separately recorded footage from both cameras and the controller output journal. The first nonzero output and subsequent stop defined the action interval. For action-outcome prediction, I used pre-action images and the planned command as inputs, and actual output and post-action images to assess the outcome. [Control UI input recorder](tools/record_controller_ui.py) · [Recording and reconstructing action intervals (Korean)](docs/manual-data-collection.md)
+[Failures and fixes](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) · [Controller](src/control/shoulder_angle_controller.cpp) · [Simulated load tests](tests/test_shoulder_dynamics_native.py)
 
-I recorded nine whole-arm teleoperation demonstrations. In the first, I grouped 98 keep-alive requests under the seven actions that produced them.
+## 2. Preventing a single operation from executing twice
 
-For **imitation learning through offline behavior cloning**, I used both views at the button press to predict the demonstrator’s joint and direction. A leave-one-demonstration-out development evaluation covered 22 actions. On the 19 with usable inputs, the candidate matched 10 actions and the most-frequent-action baseline matched eight. When the demonstrator chose a different action, the candidate proposed closing three times and the baseline never did. Performance on independent demonstrations remains unmeasured. The physical whole-arm trial used the demonstration-pose comparison policy. [Imitation learning evaluation scope (Korean)](docs/visual-action-learning.md)
+**Teleoperation** generates repeated renewals while a button is held. I checked gesture IDs and sequence numbers so a late renewal could not restart a motor after release. I connected the control code to a simulated clock and logged motor writes to test expired gestures and duplicate requests. [Request handling](src/network/manual_control_lease.cpp) · [C++ regression tests](tests/native/test_manual_control_lease.cpp)
 
-### Which parts of the arm did the camera pipeline locate?
+**ROS 2** uses a `ros2_control` hardware plugin to propose a target. A separate executor takes operator confirmation, checks sensor freshness and controller state just before dispatch, and consumes the proposal once.
 
-![A recorded pair in Rerun. The side view shows arm parts and the object, and the gripper view shows both jaws around the object.](docs/assets/rerun-wide-arm-pair.jpg)
-
-With a wider field of view, the old overlay missed the upper arm and forearm even when both were clearly visible. I located the upper arm using the elbow housing and both rail edges, and the forearm using surface markers and the material connecting them to the wrist. On seven frames from a manual grasp, I checked 28 premarked points per part. Correctly colored points rose from zero on each link to 18 on the upper arm and 24 on the forearm. Some boundaries still disappear at high poses. The overlay lets an observer inspect detections. The action model used the two original camera images. [Part-level results and pose limitations (Korean)](docs/live-observation.md#광각-부품-표시-검증) · [Front and rear policy trials and manual demonstrations (Korean)](docs/relative-action-selection.md#2026-11-21-앞뒤-배치와-광각-수동-시연)
-
-In a separate deep learning experiment, I trained a Faster R-CNN MobileNetV3 detector on the object and gripper. On six images from a new session, the original model recovered the pair, relative position and direction in 0/4 applicable images for each measure. After adding the session to training, all three measures reached 8/8 on the combined training images (12 total). The updated detector still needs an independent session for evaluation. [Training and session-level results (Korean)](docs/evidence/2026-10-30-cv-development.md)
-
-## Translating a research idea into action selection and a physical policy
-
-The design principle I drew from Ebert et al.'s *Visual Foresight* was to compare candidate outcomes, execute one action and decide again from a new image. On this arm, I predicted changes in observable states such as object position, arm markers and jaw spacing. Comparing image-and-command models with per-command means and no-change baselines helped assess the information that each state representation added to action selection. [Research and design decisions (Korean)](docs/research/visual-action-learning.md) · [Model and baseline comparison (Korean)](docs/evidence/2026-11-04-m4-action-prediction.md)
-
-In one physical wrist (M2) trial with a fixed view, a single command selected by a frozen model reduced image-space target-direction error from **5.479° to 0.967°**. For object manipulation, I connected joint-specific models that predict the next change from current observations and candidate commands, then compare movement with stopping against each stage's goal. [Physical M2 selection (Korean)](docs/evidence/2026-10-31-first-model-goal-approach.md) · [Model-selected grasp, lift and release (Korean)](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md)
-
-The whole-arm execution policy combines **comparison of current observations with demonstrated poses, a prescribed stage order and visual stopping conditions**. The host selects shoulder and gripper actions; the ESP32 enforces output, time and angle limits and stops the motors. I connected the sequence through visually stopping gripper opening, checking release on both camera images captured after cutoff, and withdrawing the empty arm. [Whole-arm execution (Korean)](docs/whole-arm-cycle.md) · [Release assessment code](learning/whole_arm_release.py) · [Device stage and output handling](src/control/whole_arm_service.cpp)
-
-In **Rerun**, I replayed both camera views alongside measurements to compare predictions with physical responses. In **W&B**, I recorded model and baseline comparisons and stage-level outcomes in reports. The screens below show predicted and observed object rise after a shoulder command, and changing jaw spacing over three closes. [Replay and experiment comparison tools (Korean)](docs/robot-visualization.md)
-
-| Rerun — video, predictions and measurements | W&B — model and stage comparisons |
+| Hardware test from the Raspberry Pi | Observation |
 | --- | --- |
-| [![Rerun replay of predicted and observed rise after a shoulder command](docs/assets/arm-rerun.png)](docs/assets/arm-rerun.png) | [![W&B report comparing three closes with the jaw-gap target](docs/assets/arm-wandb.png)](docs/assets/arm-wandb.png) |
+| Single 250.00° shoulder target | Started at 248.20° and stopped at **249.96°**. Commands to all four other axes stayed at zero |
+| Confirm the same proposal again | The executor rejected the consumed proposal |
+| Request while idle | The executor blocked dispatch because the controller was disarmed |
 
-## Closing the loop from sensor feedback to physical stopping
+This single point was a separate test from the repeated trials above. The plugin exposes five position commands in virtual mode. I verified physical target execution on the shoulder only.
 
-The shoulder (M4) is the only one of the OWI-535's five DC axes with direct joint-angle feedback. I measured coasting after output cutoff and implemented direction-dependent early cutoff, followed by an AS5600 reading and correction after settling. Across 230–245°, the controller reached its targets in 11/11 trials unloaded and 11/11 with a 23.10 g load. Mean absolute errors between the targets and settled sensor readings were **0.132° and 0.155°**, respectively. Through the Raspberry Pi's physical `ros2_control` path, an operator-confirmed 250.00° target also brought the shoulder to rest at 249.96°. [Controller measurements](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) · [Physical ROS2 interface](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md)
+[Plugin](ros2_ws/src/motionbrain_hardware_interface/src/motionbrain_hardware_interface.cpp) · [Coordinates and operating modes](ros2_ws/src/motionbrain_hardware_interface/README.en.md) · [Hardware test](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md)
 
-For teleoperation, I added lifecycle management that treats start, keep-alive and stop requests as one gesture. The controller rejects renewals for closed gestures so a late request after button release cannot restart the motor. I verified that request sequence in a native regression test. This control path became the basis for connecting demonstrator input to actual motor activity. [Regression test](tests/native/test_manual_control_lease.cpp) · [Controller behavior](OPERATIONS.en.md)
+## 3. Do images help predict the outcome of the same command?
 
-## Comparing the physical arm and simulators through shared geometry
+![A manual demonstration in Rerun. The left view shows the arm and object. The right shows both jaws and the object.](docs/assets/rerun-wide-arm-pair.jpg)
 
-I assembled a common geometry file from physical measurements, assembly drawings and photographs, then compared forward and inverse kinematics (FK and IK) with URDF coordinates. For two demonstrations, I used apparent link lengths in each first frame as references, then estimated joint positions in later frames from shoulder sensor changes and the visible forearm direction. This comparison distinguished the fixed tool frame from the actual jaw tip, whose position changes as the gripper opens. [Dimensions and image comparison (Korean)](docs/arm-calibration.md) · [Shared geometry file](ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/arm_geometry.json)
+I recorded nine whole-arm demonstration sessions. In the first, I grouped 98 renewals into seven button gestures and matched them to motor output. Prediction used **both pre-action images and the intended command**. Actual output timing verified execution, and post-stop images provided the displacement labels. [Demonstration data (Korean)](docs/manual-data-collection.md) · [Part detection and occlusion (Korean)](docs/live-observation.md)
 
-I inspected the same arm model in three tools. **RViz** showed links, joint axes and coordinate frames. **Gazebo** provided a scene for checking the geometry of the imported SDF model. In **MuJoCo**, I rendered the model and numerically compared its end-effector frame (`tool0`) with the URDF and kinematics calculations. The screens below display the arm built from this shared geometry. [Tool setup and validation (Korean)](docs/robot-visualization.md)
+I recorded three shoulder descents in one setup and seven in another under the same command. I trained on one setup and evaluated on the other, then swapped them. The table shows the mean distance between predicted and observed displacement vectors.
 
-| RViz — links and frames | Gazebo — virtual scene | MuJoCo — model and end-effector comparison |
+| Input or baseline | External camera | Gripper camera |
+| --- | ---: | ---: |
+| Mean for the command | 4.74px | **1.55px** |
+| Planned command and both images | 4.68px | 1.63px |
+| Add part visibility, relative position, shoulder angle and planar rotation | **3.23px** | 1.63px |
+
+Adding pose information reduced error in the external view. The command mean performed better in the gripper view. Ten sequential actions from two setups leave grasp performance in new environments untested. [Evaluation and exclusions (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md)
+
+**Imitation learning** predicted the joint and direction at button press. I held out one demonstration at a time in a development evaluation. Of 22 actions, 19 had usable inputs. Behavior cloning matched 10 and the most frequent action matched eight. The model proposed closing three times when the operator chose something else. The baseline did so zero times. The physical whole-arm trial used a demonstration-pose policy. [Evaluation scope (Korean)](docs/visual-action-learning.md)
+
+<details>
+<summary>Detection across camera setups and interpretation of recorded footage</summary>
+
+- The wide view initially lost both upper arm and forearm. I used rail edges and markers to recover the boundaries. Across seven demonstration frames, the overlay covered 0→18 of 28 reference points on the upper arm and 0→24 of 28 on the forearm. Gaps remain at raised poses. [Part checks (Korean)](docs/live-observation.md#광각-부품-표시-검증)
+- Faster R-CNN MobileNetV3 scored 0/4 each on paired object and gripper detection, relative position and direction in the four target images of a new six-image session. After retraining, all three scored 8/8 on the relevant examples among 12 training images. Independent evaluation of the update remains open. [Detection study (Korean)](docs/evidence/2026-10-30-cv-development.md)
+- I split 55 image pairs from one recorded demonstration into eight segments for vision-language model (VLM) assessment. I compared the final reading of an upright object after release with the on-site observation. [Assessment scope (Korean)](docs/visual-action-learning.md)
+
+</details>
+
+## 4. What actually drove the arm?
+
+| Trial | How actions were chosen | Observed result |
 | --- | --- | --- |
-| [![OWI-535 link model in RViz](docs/assets/arm-rviz.png)](docs/assets/arm-rviz.png) | [![OWI-535 arm in a Gazebo scene](docs/assets/arm-gazebo.png)](docs/assets/arm-gazebo.png) | [![OWI-535 model in MuJoCo](docs/assets/arm-mujoco.png)](docs/assets/arm-mujoco.png) |
+| [Single wrist target (Korean)](docs/evidence/2026-10-31-first-model-goal-approach.md) | A frozen linear model predicted image-plane orientation for each candidate | One move in a fixed view reduced image-plane goal error from **5.479° to 0.967°** |
+| [Joint models for grasping (Korean)](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md) | Each model compared motion with stopping. A supervising agent switched stages | Three closes, one lift, one lowering and one opening. Images at two points showed the object held aloft |
+| [Whole-arm development trials (Korean)](docs/whole-arm-cycle.md) | The host compared both views and the shoulder angle with demonstrations in a preset stage order | In trial five, the shoulder and gripper moved sequentially from approach through release and retreat |
 
-## From task-state interpretation to language-conditioned actions and sim-to-real
+[![Prepared pose, lift and empty-arm retreat after release](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
 
-I applied a **vision-language model (VLM)** to interpreting task states in a recorded demonstration. For offline assessment, I grouped 55 camera pairs from one demonstration into eight clips and compared the final “released and standing” reading with the on-site observation. This is the starting point for a **vision-language-action (VLA)** direction connecting observations, language instructions and actions. The planned evaluation asks whether changing only the instruction in the same scene changes action selection accordingly. [Visual state assessment and action learning design (Korean)](docs/visual-action-learning.md)
+**Checking release in trial five** · A person prepared the object and starting pose. No joint-button input followed. The host used visual criteria to stop opening, then checked fresh images from both cameras after output ended. Jaw spacing grew by 32.81px and both jaws cleared the object outline. The empty arm retreated, and all five outputs were off at the end. [Release checks](learning/whole_arm_release.py) · [Firmware stages](src/control/whole_arm_service.cpp)
 
-The next use of simulation is to compare physical and virtual trajectories under the same motor commands and calibrate load, delay and contact responses. Building on this, I plan a sim-to-real evaluation comparing a policy learned through **reinforcement learning (RL)** with the current physical policy on the same task. The existing connection between control, data, models and physical observations provides the foundation for this extension. [Research and evaluation plan (Korean)](docs/research/visual-action-learning.md) · [Public source checks and builds](OPERATIONS.en.md)
+**Completion criterion** · The policy chose to end retreat at 214.98°, which was 1.67° short of the required 216.65°. The trial failed its preset criterion. Object stability over the next three seconds went unobserved. Two of the five trials stopped before motor start and three ran motors. Policy and firmware changes between trials leave the fixed-policy success rate unknown.
+
+In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-approach.md), the policy held after moving the wrist because the object outline was unavailable or no further progress was predicted. For the next evaluation I plan to fix the starting conditions and policy, then track each attempt from approach through release, clearance and three seconds of upright stability after stopping.
+
+## 5. Checking coordinates and reviewing experiments
+
+| Joint axes in RViz | Geometry in Gazebo | Tool coordinates in MuJoCo |
+| --- | --- | --- |
+| ![RViz arm](docs/assets/arm-rviz.png) | ![Gazebo scene](docs/assets/arm-gazebo.png) | ![MuJoCo model](docs/assets/arm-mujoco.png) |
+
+I built a [shared geometry model](ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/arm_geometry.json) from measurements and assembly drawings and checked forward and inverse kinematics against URDF coordinates. I distinguished the moving jaw tips from the fixed `tool0` frame. I used Rerun to replay images and observations and W&B to compare predictions with baselines.
+
+[Kinematics and video (Korean)](docs/arm-calibration.md) · [Visualization and comparisons (Korean)](docs/robot-visualization.md) · [Research background (Korean)](docs/research/visual-action-learning.md) · [Checks without hardware](README.en.md#checks-without-hardware)
