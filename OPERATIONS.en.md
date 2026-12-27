@@ -233,6 +233,8 @@ After [revising marker and overlap detection (Korean)](docs/relative-action-sele
 
 [Two new manual trials (Korean)](docs/relative-action-selection.md#새-파지에서-높이-들기와-탁상-직전-및-안착-비교) yielded one dropped object and one observation of all three states. Both trials had two separate closing intervals, so the frozen replay stopped at input validation. In the second trial the external view showed bottom-edge rises of +134px when raised, +16px just above the table and −1px when set down. Relative position ranges in the gripper view overlapped, and a one-count M4 difference also occurred at rest. Load transfer remains unverified.
 
+Replaying the same trials with [split closing and pre-lift checks in v3 (Korean)](docs/relative-action-selection.md#분할-닫기와-들기-전-판단) resulted in a hold for the dropped object (0/56 pairs passed the jaw checks) and a lift candidate for the retained object (30/30). Both trials informed development. A candidate cannot drive the motors.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.

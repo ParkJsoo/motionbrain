@@ -76,19 +76,25 @@ def _outputs(before, log, *, snapshots=()):
     for i, e in enumerate(entries):
         seq, motor, pwm = (e[k] for k in ('sequence', 'motor', 'pwm'))
         previous = _manual_write(e, previous)
+        prior = stops[-1]['stage']
+        if motor == 1 and not pwm and prior != 'table' and (active is None or active[0] == 3):
+            # M3 도중의 전체 정지는 완료된 M3 정지 창을 만들지 않는다.
+            group = entries[i:i+5]
+            require(len(group) == 5, 'incomplete_manual_stop')
+            if active is None:
+                stops[-1]['nextMs'] = previous
+            for axis, write in enumerate(group, 1):
+                previous = _manual_write(write, previous)
+                require(write['motor'] == axis and not write['pwm'], 'invalid_manual_stop')
+            if active is not None or prior != 'lower':
+                stops[-1]['interrupted'] = True
+            active = None
+            break
         if active is None:
-            prior = stops[-1]['stage']
             stops[-1]['nextMs'] = previous
-            if prior == 'lower' and motor == 1 and pwm >= 0:
-                # 개방 또는 STOP·DISARM의 첫 출력만 관측 종료 경계로 쓴다.
-                if not pwm:
-                    group = entries[i:i+5]
-                    require(len(group) == 5, 'incomplete_manual_stop')
-                    for axis, write in enumerate(group, 1):
-                        previous = _manual_write(write, previous)
-                        require(write['motor'] == axis and not write['pwm'], 'invalid_manual_stop')
+            if prior == 'lower' and motor == 1 and pwm > 0:
                 break
-            if prior == 'table':
+            if prior == 'table' or (prior == 'close' and motor == 1 and pwm < 0):
                 stage, active = 'close', cycle.ACTIONS['gripper/close']
             elif prior == 'close' or (prior == 'lower' and pwm < 0):
                 stage, active = 'lift', cycle.ACTIONS['elbow/up']
@@ -100,7 +106,8 @@ def _outputs(before, log, *, snapshots=()):
         if not pwm:
             stops.append(dict(stage=stage, cursor=seq, offMs=previous, samples=[]))
             active = None
-    require(stops[-1]['stage'] == 'lower' and active is None, 'incomplete_m3_return')
+    require(active is None and (stops[-1]['stage'] in ('close', 'lower')
+                                or stops[-1].get('interrupted')), 'incomplete_m3_return')
     return stops, writes
 
 
@@ -190,6 +197,7 @@ def _rows(folder, plan, stops, height):
         bindings[key] = path.parent, b
     reference, held = [], []
     initial = stops[0]['samples']
+    final_close = next(s for s in reversed(stops) if s['stage'] == 'close')
     require(len(initial) >= 2, 'no_table_stop')
     previous = None
     for line in (folder/'decisions.jsonl').read_bytes().splitlines():
@@ -208,14 +216,25 @@ def _rows(folder, plan, stops, height):
         if (start > initial[0]['end'] and v['decidedAt'] <= stops[0]['until']
                 and max(v[k]['sourceLatest'] for k in cycle.CLOCKS) < initial[-1]['start']):
             reference.append(v)
-        elif start > stops[1]['after'] + cycle.M4_SETTLE_SECONDS:
+        elif start > final_close['after'] + cycle.M4_SETTLE_SECONDS:
             held.append(v)
     rows = []
     for v in reference[-3:]+held:
         side, _, hashes = capture.images(folder, plan, bindings, v)
         raw = verified(bindings[v['nearFrameId']][0]/'esp32-frame.jpg', hashes['near'])
-        rows.append(cycle.prism_pair(np.asarray(side.convert('RGB')), raw, height,
-                                     plan['external']['viewConfigurationId'], v))
+        # 원본·시계 검증 실패는 전파한다. 턱이나 물체가 가려진 프레임도 순서에서 빼지 않는다.
+        rgb = np.asarray(side.convert('RGB'))
+        try:
+            row = cycle.prism_pair(rgb, raw, height, plan['external']['viewConfigurationId'], v)
+        except ValueError as exc:
+            reason = str(exc)
+            if not (reason.startswith('near_') or reason == 'missing_or_ambiguous_prism'):
+                raise
+            row = {key: v[key] for key in (*cycle.CLOCKS, 'decidedAt', 'frameId', 'nearFrameId',
+                                            'activeCommandId', 'activeAcknowledgedAt',
+                                            'unsafeMotionCommandId', 'closeCommandId')}
+            row['perceptionIssue'] = reason
+        rows.append(row)
     return rows
 
 

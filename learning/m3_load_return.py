@@ -3,6 +3,7 @@
 시간과 원본을 대조한 두 영상 및 M4 표본만 입력받는다. 위치, 각도 변화,
 연속 파지 관측을 따로 남긴다. 지지력·모터 구동 권한은 부여하지 않는다.
 """
+from collections import Counter
 from itertools import combinations
 from math import dist
 from statistics import median
@@ -104,22 +105,25 @@ def _trajectory(rows, closed, table, stops):
     moving = []
     base = table['external']['object']
     for row in rows:
-        obj = cycle._check_pair(row, table, 0)
         frames = [row['frameId'], row['nearFrameId']]
-        issue = None
-        try:
-            cycle._held(row)
-            cycle._jaw_transition(row, released=False)
-            cycle._retained(closed, row)
-        except ValueError as exc:
-            issue = str(exc)
+        issue = row.get('perceptionIssue')
+        obj = None
+        if not issue:
+            obj = cycle._check_pair(row, table, 0)
+            try:
+                cycle._held(row)
+                cycle._jaw_transition(row, released=False)
+                cycle._retained(closed, row)
+            except ValueError as exc:
+                issue = str(exc)
+        if issue:
             missing.append(dict(frames=frames, reason=issue))
         for stop in stops[2:]:
             if stop['driveAfter'] < _start(row) and _end(row) < stop['driveUntil']:
                 moving.append(dict(stage=stop['stage'], offCursor=stop['cursor'], frames=frames,
-                                   risePx=base['bottom']-obj['bottom'],
-                                   shiftXPx=obj['center'][0]-base['center'][0],
-                                   nearPx=row['near']['state'], jawIssue=issue))
+                                   risePx=base['bottom']-obj['bottom'] if obj else None,
+                                   shiftXPx=obj['center'][0]-base['center'][0] if obj else None,
+                                   nearPx=row['near']['state'] if obj else None, jawIssue=issue))
                 break
     return dict(count=len(rows), unverified=missing, allPairsPassJawChecks=not missing, duringM3=moving)
 
@@ -200,17 +204,83 @@ def _fusion(closing, lift, lower, trajectory, views):
 
 def _stages(stops):
     stages = [s['stage'] for s in stops]
-    require(stages[:3] == ['table', 'close', 'lift'] and stages[-1] == 'lower'
+    require(stages[:2] == ['table', 'close'], 'not_m3_return_sequence')
+    last = 1
+    while last+1 < len(stages) and stages[last+1] == 'close':
+        last += 1
+    motion = stages[last+1:]
+    require(not motion or (motion[0] == 'lift'
+            and (motion[-1] == 'lower' or (motion[-1] == 'lift' and stops[-1].get('interrupted') is True))
             and all(b == 'lower' or (a == 'lower' and b == 'lift')
-                    for a, b in zip(stages[2:], stages[3:])), 'not_m3_return_sequence')
+                    for a, b in zip(motion, motion[1:]))), 'not_m3_return_sequence')
+    return last
+
+
+def _close_segment(stop):
+    return dict(cursor=stop['cursor'], driveAfter=stop['driveAfter'], driveUntil=stop['driveUntil'],
+                after=stop['after'], until=stop['until'], offSamples=len(stop['samples']))
+
+
+def _pre_lift(table_stop, close, rows):
+    """마지막 닫기까지의 정보로만 영상상 들기 후보를 판정한다. 실제 구동 권한은 없다."""
+    out = dict(state='hold', closeCursor=close['cursor'], controlEligible=False,
+               count=0, passedPairs=0, pairIssues={}, blockers=[])
+    try:
+        references, _, _, _ = _window(table_stop, rows)
+        require(len(references) >= 2, 'two_table_references_required')
+        table = references[-1]
+        for row in references:
+            require(not row.get('perceptionIssue'), 'table_image_unavailable')
+            cycle._check_pair(row, table, table_stop['after'])
+            cycle._jaw_transition(row, released=True)
+        base = table['external']['object']
+        require(cycle.final_table_stability(base, [r['external']['object'] for r in references])['accepted'],
+                'table_unstable')
+        out['openVisibilityVerified'] = all(r['near']['nearClosingVisibilityGate']['passed'] is True
+                                            for r in references)
+        views, _, at, _ = _window(close, rows)
+        # 마지막 정지 조회보다 늦은 관측은 후보를 취소할 수만 있다.
+        observed = [r for r in rows if _start(r) > close['after'] + cycle.M4_SETTLE_SECONDS
+                    and r['decidedAt'] <= close['until']]
+        at = max(at, observed[-1]['decidedAt'])
+        out.update(count=len(observed), bracketedPairs=len(views), evidenceAvailableAt=at,
+                   frames=[[r['frameId'], r['nearFrameId']] for r in observed])
+        issues = Counter()
+        objects = []
+        for r in observed:
+            try:
+                require(not r.get('perceptionIssue'), r.get('perceptionIssue'))
+                obj = cycle._check_pair(r, table, close['after'])
+                cycle._held(r)
+                cycle._jaw_transition(r, released=False)
+                require(r['near']['state'][2] < table['near']['state'][2], 'gap_did_not_decrease')
+                objects.append(obj)
+            except ValueError as exc:
+                issues[str(exc)] += 1
+        out.update(passedPairs=len(objects), pairIssues=dict(issues))
+        require(not issues, 'grip_not_continuous')
+        require(len(views) >= 2, 'two_new_pairs_required')
+        require(cycle._maximum_gap(observed) <= cycle.AGE
+                and at-close['samples'][-1]['earliest'] <= cycle.AGE, 'observation_gap')
+        for a, b in combinations(observed, 2):
+            cycle._retained(a, b)
+        require(cycle.final_table_stability(objects[0], objects)['accepted'], 'unstable_grasp')
+        # 탁상 높이를 유지하며 이동 전후의 중심이 상대 물체 폭 안에 있는지 검사한다.
+        require(all(abs(o['bottom']-base['bottom']) <= cycle.POLICY['maximumTableBottomDifferencePx']
+                    and 2*abs(o['center'][0]-base['center'][0]) < min(o['bbox'][2], base['bbox'][2])
+                    for o in objects), 'close_object_displaced')
+        out['state'] = 'lift_candidate'
+    except ValueError as exc:
+        out['blockers'].append(str(exc))
+    return out
 
 
 def assess_m3_return(stops, rows):
     """하강마다 그 정지 구간의 끝까지 관측한 근거를 고정한다. 출력 검증은 재생기가 맡는다."""
     out = dict(hold('load_transfer_unverified'), windows=[], position='unknown',
-               assessment='unknown', schema='motionbrain.manual_m3_return.v2')
+               assessment='unknown', schema='motionbrain.manual_m3_return.v3')
     try:
-        _stages(stops)
+        last = _stages(stops)
         require(rows and all(type(s['cursor']) is int and s['cursor'] > 0 and finite(s['after'])
                              and finite(s['until']) and 0 < s['after'] < s['until'] for s in stops)
                 and all(a['until'] <= b['driveAfter'] < b['driveUntil'] <= b['after'] and a['cursor'] < b['cursor']
@@ -222,10 +292,21 @@ def assess_m3_return(stops, rows):
                     'invalid_manual_observation')
         for a, b in zip(rows, rows[1:]):
             cycle._sequence(a, b)
+        out['closeSegments'] = [_close_segment(s) for s in stops[1:last+1]]
+        out['preLift'] = _pre_lift(stops[0], stops[last], rows)
+        stops = [stops[0], *stops[last:]]
+        if len(stops) < 4:
+            out['reason'] = 'interrupted_before_return' if stops[-1].get('interrupted') else 'before_lift'
+            return out
+        interrupted = stops[-1].get('interrupted') is True
+        if stops[-1]['stage'] == 'lift':
+            stops = stops[:-1]
         for index, stop in enumerate(stops):
             stage = stop['stage']
             views, samples, at, early = _window(stop, rows)
             late = [r for r in rows if views[-1]['decidedAt'] < r['decidedAt'] <= at]
+            for r in views + late:
+                require(not r.get('perceptionIssue'), r.get('perceptionIssue'))
             angles = _angles(samples)
             if stage == 'table':
                 require(len(views) >= 2, 'two_table_references_required')
@@ -277,10 +358,16 @@ def assess_m3_return(stops, rows):
                 out['trajectory'] = trajectory
                 item['blockers'] = blockers
                 item['fusion'] = _fusion(closing, lift, item, trajectory, views)
+                if out['preLift']['state'] != 'lift_candidate':
+                    item['fusion']['candidateBlockers'].append('pre_lift_grip_unverified')
+                    if item['fusion']['state'] == 'load_transfer_candidate':
+                        item['fusion']['state'] = 'table_height_only'
                 out['assessment'] = item['fusion']['state']
                 out['position'] = 'unsettled' if early else position
                 out['reason'] = blockers[0] if trajectory['allPairsPassJawChecks'] else 'continuous_grip_unverified'
             out['windows'].append(item)
+        if interrupted:
+            out.update(position='unknown', assessment='unknown', reason='interrupted_before_return')
     except (KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError) as exc:
         out.update(position='unknown', assessment='unknown',
                    reason=str(exc) if isinstance(exc, ValueError) else 'invalid_m3_replay')
