@@ -25,7 +25,7 @@ In [development trial five (Korean)](docs/whole-arm-cycle.md), a person set up t
 
 ## Checks without hardware
 
-Follow the [setup guide](OPERATIONS.en.md) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. Run these checks from the repository root.
+Follow the [build guide](OPERATIONS.en.md#builds) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. If you created the virtual environment in that guide, run `. .local/venv/bin/activate` from the repository root. Run the checks below in the same terminal from that directory.
 
 ```sh
 # Exercise the shoulder controller and motor driver under simulated loads
@@ -37,7 +37,7 @@ python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
 # Check jaw opening, object position and post-output timestamps on synthetic observations
 python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
 
-# Hold out the evaluation episode and compare baselines on the same examples
+# Hold out the evaluation episode and compare baselines on synthetic wrist descents
 python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
 ```
 

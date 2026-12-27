@@ -25,7 +25,7 @@
 
 ## 장치 없이 검증하기
 
-[설치 안내](OPERATIONS.md)에 따라 Python 3.12, NumPy, Pillow, OpenCV와 C++ 컴파일러를 준비합니다. 저장소 루트에서 아래 검사를 실행할 수 있습니다.
+[빌드 안내](OPERATIONS.md#빌드)에 따라 Python 3.12, NumPy, Pillow, OpenCV와 C++ 컴파일러를 준비합니다. 안내대로 가상환경을 만들었다면 저장소 루트에서 `. .local/venv/bin/activate`로 활성화한 뒤 같은 터미널에서 아래 검사를 실행합니다.
 
 ```sh
 # 가상 부하에서 어깨 제어기와 모터 드라이버 검사
@@ -37,7 +37,7 @@ python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
 # 합성 관측으로 집게 열림, 물체 위치, 출력 종료 후 영상 시각 검사
 python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
 
-# 평가할 에피소드를 학습에서 제외하고 같은 사례에서 기준선과 비교
+# 합성 손목 하강 예제에서 평가할 에피소드를 학습에서 제외하고 기준선과 비교
 python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
 ```
 

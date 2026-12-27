@@ -10,7 +10,9 @@ Only the shoulder on my five-axis OWI-535 DC arm has an angle sensor. I built th
 
 I commanded 234° and the controller returned `TARGET_REACHED`. The sensor read **235.37°** once the arm settled. After cutoff the shoulder traveled another 0.88–0.96° on the way up and 1.50–1.59° on the way down.
 
-I introduced direction-specific early cutoff and a 600ms settling interval before reading the AS5600 again. The controller limits correction attempts and returns `TARGET_MISSED` if the error persists. With a 23.10g load, a short upward correction fell short, so I extended the pulse from 250ms to 500ms.
+I introduced direction-specific early cutoff and a 600ms settling interval before reading the AS5600 again. The controller used in that trial limited correction attempts and returned `TARGET_MISSED` if the error persisted. An upward correction fell short under a 23.10g load, so I increased the maximum correction pulse duration from 250ms to 500ms.
+
+The current dual-view sequence V2 controller returns `TARGET_MISSED` without restarting the motor if the settled reading falls outside tolerance.
 
 | Final trial series | Targets reached | Mean absolute error | Maximum absolute error |
 | --- | ---: | ---: | ---: |
@@ -53,13 +55,13 @@ I recorded three shoulder descents in one setup and seven in another under the s
 
 Adding pose information reduced error in the external view. The command mean performed better in the gripper view. Ten sequential actions from two setups leave grasp performance in new environments untested. [Evaluation and exclusions (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md)
 
-**Imitation learning** predicted the joint and direction at button press. I held out one demonstration at a time in a development evaluation. Of 22 actions, 19 had usable inputs. Behavior cloning matched 10 and the most frequent action matched eight. The model proposed closing three times when the operator chose something else. The baseline did so zero times. The physical whole-arm trial used a demonstration-pose policy. [Evaluation scope (Korean)](docs/visual-action-learning.md)
+**Imitation learning** predicted the joint and direction at button press. I held out one demonstration at a time in a development evaluation. Of 22 actions, 19 had usable inputs. Behavior cloning matched 10 and the most frequent action matched eight. The model proposed closing three times when the operator chose something else. The baseline did so zero times. I have yet to test the behavior cloning model on independent demonstrations. The physical whole-arm trial used a demonstration-pose policy. [Evaluation scope (Korean)](docs/visual-action-learning.md)
 
 <details>
 <summary>Detection across camera setups and interpretation of recorded footage</summary>
 
 - The wide view initially lost both upper arm and forearm. I used rail edges and markers to recover the boundaries. Across seven demonstration frames, the overlay covered 0→18 of 28 reference points on the upper arm and 0→24 of 28 on the forearm. Gaps remain at raised poses. [Part checks (Korean)](docs/live-observation.md#광각-부품-표시-검증)
-- Faster R-CNN MobileNetV3 scored 0/4 each on paired object and gripper detection, relative position and direction in the four target images of a new six-image session. After retraining, all three scored 8/8 on the relevant examples among 12 training images. Independent evaluation of the update remains open. [Detection study (Korean)](docs/evidence/2026-10-30-cv-development.md)
+- Faster R-CNN MobileNetV3 scored 0/4 each on paired object and gripper detection, relative position and direction in the four target images of a new six-image session. After retraining, all three scored 8/8 on the eight target images among 12 training images. One false positive object detection remained. Independent evaluation of the update remains open. [Detection study (Korean)](docs/evidence/2026-10-30-cv-development.md)
 - I split 55 image pairs from one recorded demonstration into eight segments for vision-language model (VLM) assessment. I compared the final reading of an upright object after release with the on-site observation. [Assessment scope (Korean)](docs/visual-action-learning.md)
 
 </details>
@@ -78,7 +80,7 @@ Adding pose information reduced error in the external view. The command mean per
 
 **Completion criterion** · The policy chose to end retreat at 214.98°, which was 1.67° short of the required 216.65°. The trial failed its preset criterion. Object stability over the next three seconds went unobserved. Two of the five trials stopped before motor start and three ran motors. Policy and firmware changes between trials leave the fixed-policy success rate unknown.
 
-In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-approach.md), the policy held after moving the wrist because the object outline was unavailable or no further progress was predicted. For the next evaluation I plan to fix the starting conditions and policy, then track each attempt from approach through release, clearance and three seconds of upright stability after stopping.
+In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-approach.md), the policy stopped after moving the wrist. In the first trial, it could not measure the width of the object outline in the side view. In the second, no candidate predicted further progress. For the next evaluation I plan to fix the starting conditions and policy, then track each attempt from approach through release, clearance and three seconds of upright stability after stopping.
 
 ## 5. Checking coordinates and reviewing experiments
 
