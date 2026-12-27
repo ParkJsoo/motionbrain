@@ -112,6 +112,60 @@ class ClosedGripperTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 cycle._jaw_transition(row, released=False)
 
+    def test_marker_chroma_is_checked_without_extending_the_contact_face(self):
+        raw = jpeg(near_image())
+        for groove in (None, 85):
+            rgb = side_image(groove=groove)
+            rgb[728:736, 868:1136] = 180
+            expected = decode(2., rgb, raw)['jawEvidence']
+            self.assertEqual(expected['sideOverlapDepthPx'], [78]*3)
+            # RGB 최댓값은 높고 휘도는 낮은 표식 가장자리. 밝은 틈과 구별한다.
+            rgb[725:728, 890:892] = (130, 18, 32)
+            self.assertEqual(decode(2., rgb, raw)['jawEvidence'], expected)
+            rgb[725:728, 890:892] = 125
+            self.assertFalse(decode(2., rgb, raw)['jawEvidence']['sideJawComponentVerified'])
+            rgb[725:728, 883:894] = (130, 18, 32)
+            self.assertFalse(decode(2., rgb, raw)['jawEvidence']['sideJawComponentVerified'])
+
+    def test_edge_fragment_must_rejoin_and_cannot_supply_the_mark(self):
+        raw = jpeg(near_image())
+        for groove in (93, 125):
+            rgb = side_image(groove=None)
+            rgb[700:723, 868:876] = groove
+            rgb[709:722, 864:872] = 30
+            evidence = decode(2., rgb, raw)['jawEvidence']
+            self.assertEqual(evidence['sideJawComponentVerified'], groove == 93)
+            if groove == 93:
+                self.assertEqual(evidence['sideOverlapDepthPx'], [86]*3)
+            rgb[710:726, 880:896] = 30
+            self.assertFalse(decode(2., rgb, raw)['jawEvidence']['sideJawComponentVerified'])
+
+    def test_tip_fragment_is_never_projected_into_the_object(self):
+        rgb = side_image(groove=None, mark=False)
+        rgb[700:703, 868:875] = 180
+        rgb[726:736, 868:1136] = 180
+        rgb[715:726, 868:914] = 93
+        rgb[715:719, 880:914] = 30
+        rgb[716:730, 864:874] = 30
+        rgb[720:730, 864:912] = 30
+        cv2.circle(rgb, (888, 709), 7, (205, 166, 40), -1)
+        result = decode(2., rgb, jpeg(near_image()))['jawEvidence']
+        self.assertEqual(result['sideOverlapDepthPx'], [76]*3)
+
+    def test_colored_object_edge_cannot_supply_overlap_depth(self):
+        rgb = side_image(groove=None)
+        rgb[731:736, 900:954] = (91, 42, 63)
+        result = decode(2., rgb, jpeg(near_image()))['jawEvidence']
+        self.assertEqual(result['sideOverlapDepthPx'], [81]*3)
+        # 색을 뺀 뒤 가는 선만 남거나 끊어진 인쇄를 같은 턱의 연장으로 세면 안 된다.
+        for width in (0, 1, 5):
+            split = rgb.copy()
+            split[700:736, 896:900] = (52, 20, 30)
+            split[714:714+width, 896:900] = 30
+            row = decode(2., split, jpeg(near_image()))
+            with self.assertRaisesRegex(ValueError, 'postclose_side_overlap_unverified'):
+                cycle._jaw_transition(row, released=False)
+
     def test_wire_to_dark_print_cannot_extend_jaw_into_object(self):
         raw = jpeg(near_image())
         for width in (0, 1, 2, 3, 5, 6):

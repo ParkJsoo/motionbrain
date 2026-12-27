@@ -227,6 +227,8 @@ The [time-ordered replay (Korean)](docs/relative-action-selection.md#m3-수동-�
 
 In a separate [three-cycle measurement under one grasp (Korean)](docs/relative-action-selection.md#같은-파지에서-세-번-비교한-공중과-탁상-안착), the median reported M4 angle changed by +0.35°, +0.09° and +0.17° from the raised to the resting position. The third raised interval was too short, and 78 of 91 pairs after the third descent lacked verified jaw overlap in the external view. These three comparisons under one grasp did not establish load transfer or an automatic release criterion.
 
+After [revising marker and overlap detection (Korean)](docs/relative-action-selection.md#닫힌-턱의-표식과-투영-깊이-재검증), replay verified jaw overlap in all 91 pairs from the same final return. The third raised interval remains too short.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.

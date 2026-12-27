@@ -129,15 +129,11 @@ class _SingleJawMissing(ValueError):
     """단일 전완 표식 경로에서 유효한 후보가 하나도 없는 경우."""
 
 
-def _distal_mark_pixels(hsv, component, left, tip_y, *, width):
+def _distal_mark_pixels(hsv, component, left, tip_y, *, width, dark_fringe=None):
     # 노란 표식이 동일한 검은 턱 내부에 있어야 한다. 가까운 배경색은 제외한다.
     lo, hi = max(0, tip_y-28), min(component.shape[0], tip_y+29)
     roi = np.s_[lo:hi, left:left+width]
     yellow = cv2.inRange(hsv[roi], (15, 55, 60), (40, 255, 255))
-    contours, _ = cv2.findContours(component[roi].astype(np.uint8), cv2.RETR_EXTERNAL,
-                                   cv2.CHAIN_APPROX_SIMPLE)
-    inside = np.zeros(yellow.shape, np.uint8)
-    cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(yellow)
     marks = [(i, x, y, w, h) for i, (x, y, w, h, area) in enumerate(stats[1:], 1) if 8 <= w <= 30 and
              8 <= h <= 29 and area >= .45*w*h]
@@ -145,9 +141,28 @@ def _distal_mark_pixels(hsv, component, left, tip_y, *, width):
         return None
     label, x, y, w, h = marks[0]
     patch = np.s_[y:y+h, x:x+w]
-    if not (0 < x and x+w < yellow.shape[1] and 0 < y and y+h < yellow.shape[0]
-            and np.all(inside[patch][yellow[patch] != 0])):
+    if not (0 < x and x+w < yellow.shape[1] and 0 < y and y+h < yellow.shape[0]):
         return None
+
+    def enclosed(mask):
+        contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        inside = np.zeros(yellow.shape, np.uint8)
+        cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
+        return np.all(inside[patch][yellow[patch] != 0])
+
+    body = component[roi]
+    if not enclosed(body):
+        # 닫힌 턱의 표식 경계에서 한 색 채널만 밝은 픽셀은 휘도로 교차 확인한다.
+        # 원래 성분이 표식의 네 방향에 모두 있어야 하며 투영 면에는 추가하지 않는다.
+        mid_x, mid_y = x+w//2, y+h//2
+        if dark_fringe is None or not (body[mid_y, :x].any() and body[mid_y, x+w:].any()
+                                      and body[:y, mid_x].any() and body[y+h:, mid_x].any()):
+            return None
+        # 가장 작은 유효 표식 폭(8px)의 절반 미만만 살핀다.
+        around = cv2.dilate(np.uint8(labels == label), np.ones((7, 7), np.uint8))
+        fringe = dark_fringe[roi] & (around != 0) & (yellow == 0)
+        if not enclosed(body | fringe):
+            return None
     ys, xs = np.where(labels == label)
     return ys+lo, xs+left
 
