@@ -51,7 +51,7 @@ def _angles(samples):
                 spreadDeg=round(max(values)-min(values), 5))
 
 
-def _window(stop, rows):
+def _interval(stop, rows):
     after, until = stop['after'], stop['until']
     readings = stop['samples']
     require(len(readings) >= 2, 'two_off_angles_required')
@@ -87,16 +87,109 @@ def _window(stop, rows):
     else:
         require(samples[0]['end']-(after if early else boundary) <= cycle.AGE
                 and _start(settled[0])-(after if early else boundary) <= cycle.AGE, 'late_stop_observation')
-    require(all(b['end']-a['end'] <= cycle.AGE for a, b in zip(samples, samples[1:])),
-            'off_sensor_gap')
+    max_gap = max(b['end']-a['end'] for a, b in zip(samples, samples[1:]))
     if len(settled) > 1:
         require(cycle._source_span(settled) > 0 and cycle._maximum_gap(settled) <= cycle.AGE,
                 'invalid_pair_spacing')
     at = max(readings[-1]['end'], settled[-1]['decidedAt'])
     require(until-at <= cycle.AGE and at-samples[-1]['earliest'] <= cycle.AGE
-            and cycle.usable(settled[-1], after, at, cycle.AGE, cycle.AGE), 'expired_stop_observation')
-    require(_angles(samples)['spreadDeg'] <= cycle.MAX_STOP_DRIFT_DEG, 'post_stop_drift')
-    return settled, samples, at, early
+            and cycle.usable(settled[-1], after, at, cycle.AGE, cycle.AGE),
+            'off_sensor_gap' if max_gap > cycle.AGE else 'expired_stop_observation')
+    sensor = dict(**_angles(samples), maxGapSeconds=max_gap, blockers=[])
+    if max_gap > cycle.AGE:
+        sensor['blockers'].append('off_sensor_gap')
+    if sensor['spreadDeg'] > cycle.MAX_STOP_DRIFT_DEG:
+        sensor['blockers'].append('post_stop_drift')
+    return settled, samples, at, early, sensor
+
+
+def _window(stop, rows):
+    views, samples, at, early, sensor = _interval(stop, rows)
+    if sensor['blockers']:
+        raise ValueError(sensor['blockers'][0])
+    return views, samples, at, early
+
+
+def _position_window(table, grasp_x, stop, rows):
+    """외부 위치와 나머지 관측 품질을 따로 보고한다. 하중 후보에는 항상 _window 검사를 쓴다."""
+    views, _, at, early, sensor = _interval(stop, rows)
+    late = [r for r in rows if views[-1]['decidedAt'] < r['decidedAt'] <= at]
+    objects, ys, late_y = [], [], []
+    measured_issues, late_issues = Counter(), Counter()
+    for i, r in enumerate(views + late):
+        issues = measured_issues if i < len(views) else late_issues
+        require('external' in r, 'external_object_unavailable')
+        objects.append(cycle._check_external(r, table, stop['after']))
+        if r.get('perceptionIssue'):
+            issues[r['perceptionIssue']] += 1
+            continue
+        cycle._check_pair(r, table, stop['after'])
+        (ys if i < len(views) else late_y).append(r['near']['state'][1])
+        try:
+            cycle._held(r)
+            cycle._jaw_transition(r, released=False)
+        except ValueError as exc:
+            issues[str(exc)] += 1
+    base = table['external']['object']
+    origin = cycle._table_origin(base, grasp_x)
+    measured = objects[:len(views)]
+    x = median(obj['center'][0] for obj in measured)
+    rises = [base['bottom']-obj['bottom'] for obj in objects]
+    span = cycle._source_span(views) if len(views) >= 2 else 0.
+    if early or span < cycle.POLICY['minimumSourceSeparationSeconds']:
+        state = 'insufficient_observation'
+    elif any(dist(a['center'], b['center']) > cycle.POLICY['maximumStableCenterDistancePx']
+             for a, b in combinations(objects, 2)):
+        state = 'unstable'
+    elif min(rises) > cycle.POLICY['maximumTableBottomDifferencePx']:
+        state = 'above_table'
+    elif cycle.final_table_stability(origin, objects)['accepted']:
+        state = 'at_table_height'
+    else:
+        state = 'position_unverified'
+    return dict(count=len(views), spanSeconds=span, evidenceAvailableAt=at,
+                external=dict(state=state, risePx=median(rises[:len(views)]),
+                              shiftFromOpenPx=x-base['center'][0], shiftFromClosePx=x-grasp_x),
+                near=dict(validY=len(ys), yRangePx=[min(ys), max(ys)] if ys else None,
+                          medianYPx=median(ys) if ys else None),
+                vetoOnlyCount=len(late), vetoOnlyIssues=dict(late_issues), vetoOnlyY=late_y,
+                jawIssues=dict(measured_issues), m4=sensor)
+
+
+def _position_evidence(stops, rows, grasp_x):
+    """검증한 파지 중심을 고정하고, 일부 구간의 관측 누락을 다음 구간으로 메우지 않는다."""
+    if grasp_x is None:
+        return []
+    table = _window(stops[0], rows)[0][-1]
+    evidence = []
+    lift = None
+    for stop in stops[2:]:
+        item = dict(stage=stop['stage'], cursor=stop['cursor'])
+        try:
+            item.update(_position_window(table, grasp_x, stop, rows))
+        except ValueError as exc:
+            item['unavailable'] = str(exc)
+        if stop['stage'] == 'lift':
+            lift = item
+        elif 'external' in item and 'external' in lift:
+            gap = item['m4']['rawRange'][0] - lift['m4']['rawRange'][1]
+            item.update(liftCursor=lift['cursor'], m4SeparationCounts=gap, oneCountMargin=gap == 1)
+            short = any(w['external']['state'] == 'insufficient_observation' for w in (item, lift))
+            if short or lift['m4']['blockers'] or item['m4']['blockers']:
+                item['m4Comparison'] = 'unverified'
+            else:
+                item['m4Comparison'] = 'not_separated' if gap <= 0 else 'one_count' if gap == 1 else 'separated'
+            item['nearComparison'] = 'unverified'
+            if item['near']['yRangePx'] and lift['near']['yRangePx']:
+                item['nearYSeparationPx'] = item['near']['yRangePx'][0] - lift['near']['yRangePx'][1]
+                if item['nearYSeparationPx'] <= 0:
+                    item['nearComparison'] = 'not_separated'
+                elif (not short and not any(w['jawIssues'] or w['vetoOnlyIssues'] for w in (item, lift))
+                      and min(item['near']['yRangePx'] + item['vetoOnlyY'])
+                      > max(lift['near']['yRangePx'] + lift['vetoOnlyY'])):
+                    item['nearComparison'] = 'separated'
+        evidence.append(item)
+    return evidence
 
 
 def _trajectory(rows, closed, table, stops):
@@ -128,9 +221,10 @@ def _trajectory(rows, closed, table, stops):
     return dict(count=len(rows), unverified=missing, allPairsPassJawChecks=not missing, duringM3=moving)
 
 
-def _lower(table, closed, raised, views, stop, samples, at, table_angle, early, late):
+def _lower(table, closed, raised, views, stop, samples, at, table_angle, early, late, grasp_x):
     result = cycle.assess_load_return(table, views, after=stop['after'], decision_at=at,
-                                      table_deg=table_angle, stopped_degrees=[s['deg'] for s in samples])
+                                      table_deg=table_angle, stopped_degrees=[s['deg'] for s in samples],
+                                      grasp_x=grasp_x)
     require(len(result['pairs']) == len(views), result['reason'])
     for r in views + late:
         cycle._retained(closed, r)
@@ -138,12 +232,13 @@ def _lower(table, closed, raised, views, stop, samples, at, table_angle, early, 
     at_table = result['position'] == 'table_height_between_jaws'
     if at_table and late:
         objects = [r['external']['object'] for r in views + late]
-        if not cycle.final_table_stability(table['external']['object'], objects)['accepted']:
+        origin = cycle._table_origin(table['external']['object'], grasp_x)
+        if not cycle.final_table_stability(origin, objects)['accepted']:
             return 'unknown', ['late_external_conflict', *result['blockers']]
     short = any(b in result['blockers'] for b in ('observation_span_too_short', 'two_new_pairs_required'))
     if at_table and not early and not short:
         check = cycle.assess_transition('lower', table, views, after=stop['after'],
-                                        hold_references=(closed, raised))
+                                        hold_references=(closed, raised), grasp_x=grasp_x)
         require(check['accepted'], check.get('reason'))
         require(result['blockers'] == ['load_transfer_unverified'], result['reason'])
     centers = [r['external']['object']['center'] for r in views]
@@ -269,7 +364,8 @@ def _pre_lift(table_stop, close, rows):
         require(all(abs(o['bottom']-base['bottom']) <= cycle.POLICY['maximumTableBottomDifferencePx']
                     and 2*abs(o['center'][0]-base['center'][0]) < min(o['bbox'][2], base['bbox'][2])
                     for o in objects), 'close_object_displaced')
-        out['state'] = 'lift_candidate'
+        x = median(r['external']['object']['center'][0] for r in views)
+        out.update(state='lift_candidate', graspXPx=x, shiftFromOpenPx=x-base['center'][0])
     except ValueError as exc:
         out['blockers'].append(str(exc))
     return out
@@ -294,6 +390,7 @@ def assess_m3_return(stops, rows):
             cycle._sequence(a, b)
         out['closeSegments'] = [_close_segment(s) for s in stops[1:last+1]]
         out['preLift'] = _pre_lift(stops[0], stops[last], rows)
+        grasp_x = out['preLift'].get('graspXPx')
         stops = [stops[0], *stops[last:]]
         if len(stops) < 4:
             out['reason'] = 'interrupted_before_return' if stops[-1].get('interrupted') else 'before_lift'
@@ -301,6 +398,7 @@ def assess_m3_return(stops, rows):
         interrupted = stops[-1].get('interrupted') is True
         if stops[-1]['stage'] == 'lift':
             stops = stops[:-1]
+        out['positionEvidence'] = _position_evidence(stops, rows, grasp_x)
         for index, stop in enumerate(stops):
             stage = stop['stage']
             views, samples, at, early = _window(stop, rows)
@@ -320,12 +418,13 @@ def assess_m3_return(stops, rows):
                 position = 'table_reference'
             elif stage in ('close', 'lift'):
                 ref = table if stage == 'close' else closed
-                result = cycle.assess_transition(stage, ref, views, after=stop['after'])
+                anchor = grasp_x if stage == 'close' else None
+                result = cycle.assess_transition(stage, ref, views, after=stop['after'], grasp_x=anchor)
                 # 3초 미달의 들기도 다음 하강과 수치는 비교하되 후보 자격을 주지 않는다.
                 short = stage == 'lift' and result.get('reason') == 'observation_span_too_short'
                 require(result['accepted'] or short, result.get('reason'))
                 if late and result['accepted']:
-                    veto = cycle.assess_transition(stage, ref, views + late, after=stop['after'])
+                    veto = cycle.assess_transition(stage, ref, views + late, after=stop['after'], grasp_x=anchor)
                     require(veto['accepted'], veto.get('reason'))
                 if stage == 'close':
                     closed = views[-1]
@@ -337,7 +436,8 @@ def assess_m3_return(stops, rows):
                     raised = views[-1]
                     position = 'raised_observation_short' if short else 'raised_between_jaws'
             else:
-                position, blockers = _lower(table, closed, raised, views, stop, samples, at, table_angle, early, late)
+                position, blockers = _lower(table, closed, raised, views, stop, samples, at, table_angle,
+                                            early, late, grasp_x)
             item = dict(stage=stage, cursor=stop['cursor'], after=stop['after'], evidenceAvailableAt=at,
                         vetoOnlyPairs=[dict(frames=[r['frameId'], r['nearFrameId']], nearY=r['near']['state'][1])
                                        for r in late],

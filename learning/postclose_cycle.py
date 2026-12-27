@@ -84,14 +84,19 @@ class PostcloseProposer:
                     proposal=proposal, action=label, modelAction=label, policyAction=label)
 
 
-def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=False):
-    """side_image로 복원한 RGB와 검증한 집게 원본을 같은 시각의 판독에 결합한다."""
+def prism_external(rgb, reference_height, view_id):
     _require(view_id == LEGACY_SIDE_VIEW and finite(reference_height) and reference_height > 0
              and rgb.shape == (1080, 1920, 3) and rgb.dtype == np.uint8, 'unregistered_prism_view')
     box = pink_prism_box(rgb, reference_height)
     _require(box is not None, 'missing_or_ambiguous_prism')
     x, y, w, h = box
     obj = dict(bbox=list(box), center=[x+w/2, y+h/2], bottom=y+h, upright=h >= 2*w)
+    return dict(imageSha256=hashlib.sha256(rgb.tobytes()).hexdigest(), object=obj)
+
+
+def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=False):
+    """side_image로 복원한 RGB와 검증한 집게 원본을 같은 시각의 판독에 결합한다."""
+    external = prism_external(rgb, reference_height, view_id)
     row = {k: sample[k] for k in (*CLOCKS, 'frameId', 'nearFrameId', 'decidedAt')}
     for key in ('stage', 'bankSha256', 'proposal', 'nearestMse',
                 'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId', 'unsafeMotionCommandId',
@@ -104,8 +109,7 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
         row['nearestBankRows'] = list(sample['nearestBankRows'])
     _require(isinstance(near_jpeg, bytes) and near_jpeg.startswith(b'\xff\xd8')
              and near_jpeg.endswith(b'\xff\xd9'), 'near_source_missing')
-    row.update(schema=SCHEMA, viewId=view_id, referenceHeight=reference_height,
-               external=dict(imageSha256=hashlib.sha256(rgb.tobytes()).hexdigest(), object=obj),
+    row.update(schema=SCHEMA, viewId=view_id, referenceHeight=reference_height, external=external,
                nearSha256=hashlib.sha256(near_jpeg).hexdigest())
     if retreat:
         # 이격하면서 집게 카메라에서 기둥이 사라질 수 있다. 측면에서 별도로 확인한다.
@@ -114,7 +118,7 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
     else:
         row['near'] = NearGripperTipObserver(policy_version=5).observe(near_jpeg)
         row['jawEvidence'] = stationary_pick_evidence(
-            rgb, near_jpeg, list(box), row['near'], view_id=view_id,
+            rgb, near_jpeg, external['object']['bbox'].copy(), row['near'], view_id=view_id,
             extended_tips=needs_extended_tip_window(row['near']))
         row['jawBinding'] = _jaw_binding(row)
     return row
@@ -127,7 +131,7 @@ def _jaw_binding(row):
                                              'near', 'jawEvidence')})
 
 
-def _check_pair(row, base, boundary, *, retreat=False):
+def _check_external(row, base, boundary):
     _require(not row.get('fault') and not row.get('activeCommandId')
              and re.fullmatch('[0-9a-f]{64}', row['nearSha256']), 'stationary_pair_required')
     _require(all(row.get(key) == base.get(key) for key in ('nearObservationMode', 'sideObservationMode')),
@@ -139,6 +143,11 @@ def _check_pair(row, base, boundary, *, retreat=False):
     validate_geometry(row['external'])
     obj = row['external']['object']
     _require(obj['upright'] and .94*height <= obj['bbox'][3] <= 1.08*height, 'upright_scale_required')
+    return obj
+
+
+def _check_pair(row, base, boundary, *, retreat=False):
+    obj = _check_external(row, base, boundary)
     if retreat:
         _require(row['trackingMode'] == 'paired_markers' and finite(row['tipX']) and 0 <= row['tipX'] < 1920
                  and finite(row['tipY'])
@@ -208,7 +217,16 @@ def _maximum_gap(pairs):
     return max(b[k]['sourceLatest']-a[k]['sourceEarliest'] for a, b in zip(pairs, pairs[1:]) for k in CLOCKS)
 
 
-def _window(stage, baseline, pairs, after, before_open):
+def _table_origin(obj, grasp_x):
+    """탁상 밑면은 열린 상태에 고정한다. 수동 재생에서 검증한 가로 기준만 선택한다."""
+    if grasp_x is None:
+        return obj
+    _require(finite(grasp_x) and 2*abs(grasp_x-obj['center'][0]) < obj['bbox'][2],
+             'invalid_grasp_reference')
+    return dict(center=[grasp_x, obj['center'][1]], bottom=obj['bottom'], upright=obj['upright'])
+
+
+def _window(stage, baseline, pairs, after, before_open, grasp_x=None):
     _require(stage in STAGES and isinstance(pairs, list) and len(pairs) >= 2, 'two_new_pairs_required')
     base = _check_pair(baseline, baseline, 0)
     _require(finite(after) and after > baseline['decidedAt'], 'invalid_stop_boundary')
@@ -244,7 +262,8 @@ def _window(stage, baseline, pairs, after, before_open):
         for row in pairs:
             _retained(baseline, row)
     else:
-        stable = final_table_stability(base, objects)
+        _require(grasp_x is None or stage in ('close', 'lower'), 'invalid_grasp_stage')
+        stable = final_table_stability(_table_origin(base, grasp_x), objects)
         _require(stable['accepted'], stable['evidence'].get('reason', 'unstable_table'))
         if stage == 'close':
             _require(all(r['near']['state'][2] < baseline['near']['state'][2] for r in pairs),
@@ -264,10 +283,10 @@ def _window(stage, baseline, pairs, after, before_open):
     return metrics
 
 
-def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_references=()):
+def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_references=(), grasp_x=None):
     """정지 후 한 단계의 영상만 판정한다. 명령이나 이전 단계의 성공을 추론하지 않는다."""
     try:
-        metrics = _window(stage, baseline, pairs, after, before_open)
+        metrics = _window(stage, baseline, pairs, after, before_open, grasp_x)
         if stage == 'lower':
             # 탁상 복귀는 닫기 전 외부 영상, 파지 유지는 닫기·들기 뒤의 근접 영상 기준.
             for origin in hold_references:
@@ -336,10 +355,10 @@ def _open_scene(rows, table, boundary, *, closing):
     return samples
 
 
-def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_references=()):
+def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_references=(), grasp_x=None):
     """단독 구간의 통과와 다음 단계에 필요한 양쪽 윤곽을 구분한다."""
     verdict = assess_window(stage, baseline, pairs, after=after, before_open=before_open,
-                            hold_references=hold_references)
+                            hold_references=hold_references, grasp_x=grasp_x)
     if not verdict['accepted'] or stage == 'retreat':
         return verdict
     try:
@@ -358,7 +377,7 @@ def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_r
                 prev = ref
             _sequence(prev, pairs[0])
             _require(prev['decidedAt'] < after, 'invalid_lower_boundary')
-            _table(baseline['external']['object'], closed['external']['object'])
+            _table(_table_origin(baseline['external']['object'], grasp_x), closed['external']['object'])
             _require(closed['external']['object']['bottom'] - raised['external']['object']['bottom']
                      >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
             _retained(closed, raised)
@@ -373,7 +392,7 @@ def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_r
     return verdict
 
 
-def assess_load_return(table, pairs, *, after, decision_at, table_deg, stopped_degrees):
+def assess_load_return(table, pairs, *, after, decision_at, table_deg, stopped_degrees, grasp_x=None):
     """열기 전까지의 관측만으로 탁상 복귀와 지지 불명을 구분한다.
 
     table은 같은 회차의 닫기 전 외부 기준이다. 현재의 양안·M4만 정지 뒤 창에 넣는다.
@@ -386,7 +405,7 @@ def assess_load_return(table, pairs, *, after, decision_at, table_deg, stopped_d
     try:
         _require(finite(after) and finite(decision_at) and 0 < after < decision_at, 'invalid_return_clock')
         _require(isinstance(pairs, list) and pairs, 'no_return_pairs')
-        base = _check_pair(table, table, 0)
+        base = _table_origin(_check_pair(table, table, 0), grasp_x)
         _require(table['decidedAt'] < after and table.get('unsafeMotionCommandId') is None
                  and table.get('activeAcknowledgedAt') is None
                  and table['near']['nearClosingVisibilityGate']['passed'] is True, 'invalid_table_reference')

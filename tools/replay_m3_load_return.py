@@ -234,6 +234,13 @@ def _rows(folder, plan, stops, height):
                                             'activeCommandId', 'activeAcknowledgedAt',
                                             'unsafeMotionCommandId', 'closeCommandId')}
             row['perceptionIssue'] = reason
+            if reason.startswith('near_'):
+                view_id = plan['external']['viewConfigurationId']
+                row.update(schema=cycle.SCHEMA, viewId=view_id, referenceHeight=height,
+                           external=cycle.prism_external(rgb, height, view_id), nearSha256=hashes['near'])
+                for key in ('sideObservationMode', 'nearObservationMode', 'fault'):
+                    if key in v:
+                        row[key] = v[key]
         rows.append(row)
     return rows
 
