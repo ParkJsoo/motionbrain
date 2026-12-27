@@ -236,6 +236,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result['sessions']['first']['counts']['within_unknown'], 1)
             records = [json.loads(line) for line in (root/'out'/'pairs.jsonl').read_text().splitlines()]
             self.assertEqual(['within' in r for r in records], [False, False, True])
+            self.assertNotIn('comparisonGroups', result)
+            decisions = run(c, None, root/'stage2', compare_actions=True)
+            self.assertEqual(decisions['comparisonGroups']['first']['pre'], 3)
+            self.assertEqual(decisions['comparisonGroups']['first']['choice_hold'], 3)
+            for line in (root/'stage2'/'pairs.jsonl').read_text().splitlines():
+                item = json.loads(line)
+                self.assertFalse(item['comparison']['controlEligible'])
+                self.assertNotIn('postObservation', item)
             with self.assertRaises(FileExistsError):
                 run(c, None, root/'out')
             c.write_text(json.dumps([entry, dict(entry, name='later', reference='first')]))

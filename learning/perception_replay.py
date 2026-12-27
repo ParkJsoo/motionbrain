@@ -5,6 +5,7 @@ import hashlib
 import cv2
 import numpy as np
 
+from learning import table_decision_replay as decisions
 from learning.action_execution import finite, output_snapshot_cursor
 from learning.action_journal import validate_row
 from learning.action_port import BoundedActionHTTP
@@ -248,7 +249,8 @@ def analyze(policy, side, near, v, eligible):
     return g, mask, view, f, error, verdict
 
 
-def replay(folder, journal, labels, seen, emit, before, after, reference=None, anchor_indices=(0, 1)):
+def replay(folder, journal, labels, seen, emit, before, after, reference=None, anchor_indices=(0, 1),
+           *, compare_actions=False):
     """한 명령 이하의 탁상 구간. 처음 두 쌍은 같은 촬영 내 비교 점수에서 뺀다."""
     plan = read(folder/'plan.json')
     policy = load_policy(plan)
@@ -289,6 +291,11 @@ def replay(folder, journal, labels, seen, emit, before, after, reference=None, a
         action = actions[0]
         evidence = bind_action(action, journal, votes, plan['controllerBootId'])
     boundary = endpoints(before, after, plan['controllerBootId'], votes, action)
+    if compare_actions:
+        decisions.check_history(policy, journal, min(votes[0][k]['sourceEarliest'] for k in ('extClock', 'nearClock')))
+        comparisons, outcomes, admission = [], [], []
+        previous = None
+        previous_view = None
     counts = Counter()
     first = []
     anchors = []
@@ -304,9 +311,9 @@ def replay(folder, journal, labels, seen, emit, before, after, reference=None, a
         side, near, hashes = images(folder, plan, bindings, v)
         fresh = usable(v, v.get('candidateVerifiedOffAt'), v['decidedAt'], plan['maxAge'], plan['maxSkew'])
         stage = interval(v, evidence)
-        eligible = bool(fresh and stage in ('before', 'no_dispatch', 'no_action_record')
-                        and not v.get('activeCommandId') and not v.get('closeCommandId')
-                        and not v.get('unsafeMotionCommandId') and v.get('eligibleActions'))
+        pre = stage in ('before', 'no_dispatch', 'no_action_record')
+        clear = not any(v.get(k) for k in ('activeCommandId', 'closeCommandId', 'unsafeMotionCommandId', 'fault'))
+        eligible = bool(fresh and pre and clear and v.get('eligibleActions'))
         g, mask, view, f, error, verdict = analyze(policy, side, near, v, eligible)
         record = dict(index=i, frameId=v['frameId'], nearFrameId=v['nearFrameId'], sha256=hashes,
                       extClock=v['extClock'], nearClock=v['nearClock'], decidedAt=v['decidedAt'],
@@ -327,6 +334,25 @@ def replay(folder, journal, labels, seen, emit, before, after, reference=None, a
             anchors.append(dict(view, nearSha256=hashes['near']))
         if reference is not None:
             record['cross'] = comparison(reference['anchors'], view, getattr(policy, 'onset_anchors', None))
+        if compare_actions and pre:
+            state = record['cross']['geometry']['state'] if reference else None
+            inputs = {k: verdict[k] for k in ('close', 'approach', 'beforeRegistration', 'registeredFingers',
+                                               'unmeasured') if k in verdict}
+            result = decisions.compare(policy, f, inputs, v.get('eligibleActions'), fresh=fresh,
+                                       context_clear=clear, registration_state=state,
+                                       within_state=record['within']['geometry']['state'] if i >= 2 else None)
+            current = (v, f, result)
+            adjacent = compare_views(previous_view, view)['state'] if previous_view is not None else None
+            result['pair'] = decisions.consensus(previous, current, plan, adjacent_state=adjacent)
+            previous, previous_view = current, view
+            record['comparison'] = result
+            comparisons.append(result)
+            if evidence and key(v) in evidence['admissionPairs']:
+                admission.append(dict(index=i, pair=result['pair'], depthPx=f['distalDepth'] if f else None,
+                                      gapPx=f['gap'] if f else None))
+        elif compare_actions and stage == 'after_off':
+            record['postObservation'] = decisions.after_output(policy, f, v, evidence, plan)
+            outcomes.append(record['postObservation'])
         for k in ('within', 'cross'):
             if k in record:
                 counts[k+'_fixed_pass'] += int(record[k]['fixed']['passed'])
@@ -345,4 +371,8 @@ def replay(folder, journal, labels, seen, emit, before, after, reference=None, a
                    anchorIndices=anchor_indices, registeredReference=hasattr(policy, 'onset_anchors'),
                    annotatedEndpoints=endpoint_comparison(labels, votes, record['within']),
                    decisionsSha256=hashlib.sha256(raw).hexdigest())
+    if compare_actions:
+        sent = evidence['label'] if evidence and evidence['dispatched'] else None
+        require(not sent or len(admission) == 2, 'admission_outside_pre_observations')
+        summary['comparison'] = decisions.summarize(comparisons, outcomes, admission, sent)
     return dict(anchors=anchors, lastDecision=votes[-1]['decidedAt']), summary
