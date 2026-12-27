@@ -1,4 +1,5 @@
 """재연결 후 정지한 열린 턱 두 쪽에서 독립적으로 구한 고정 배율과 새 외부 기준."""
+import hashlib
 import re
 
 import cv2
@@ -60,6 +61,30 @@ def finger_scales(reference, current):
             raise ValueError('finger_match_unverified')
         result.append(scale)
     return result
+
+
+def verify_registered_fingers(reference, samples, sources, current):
+    """원 배율을 증명한 두 사진 모두와 새 열린 턱의 고정 좌표·배율을 대조한다."""
+    if (len(samples) != 2 or len(sources) != 2 or samples[0]['source'] == samples[1]['source']
+            or current.shape != (240, 320) or current.dtype != np.uint8):
+        raise ValueError('invalid_finger_sources')
+    scores = []
+    for sample, data in zip(samples, sources):
+        if hashlib.sha256(data).hexdigest() != sample['source']:
+            raise ValueError('finger_source_changed')
+        anchor = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if anchor is None or finger_scales(reference, anchor) != sample['scales']:
+            raise ValueError('finger_scale_changed')
+        if finger_scales(anchor, current) != [1., 1.]:
+            raise ValueError('registered_finger_resized')
+        for x, w in ((32, 75), (205, 80)):
+            # 같은 구도의 검증에서는 평행 이동이나 재배율 없이 양쪽 전체를 비교한다.
+            score = cv2.matchTemplate(current[:120, x:x+w], anchor[:120, x:x+w],
+                                      cv2.TM_CCOEFF_NORMED)[0, 0]
+            if not score >= .999:
+                raise ValueError('registered_finger_moved')
+            scores.append(float(score))
+    return min(scores)
 
 
 def register(policy, calibration):

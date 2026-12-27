@@ -620,6 +620,37 @@ class RegripTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
             finger_scales(reference,moved)
 
+    def test_registered_fingers_are_fixed_to_both_verified_raw_sources(self):
+        import hashlib
+        import cv2
+        import numpy as np
+        from learning.table_calibration import verify_registered_fingers
+        ref = np.random.default_rng(37).integers(0,256,(240,320),dtype=np.uint8)
+        def source(img):
+            data = cv2.imencode('.png',img)[1].tobytes()
+            return dict(source=hashlib.sha256(data).hexdigest(),scales=[1.,1.]), data
+
+        second = ref.copy()
+        second[150:] = 0
+        a, b = source(ref), source(second)
+        def check(x,y,frame):
+            return verify_registered_fingers(ref,[x[0],y[0]],[x[1],y[1]],frame)
+
+        self.assertGreaterEqual(check(a,b,second),.999)
+        with self.assertRaisesRegex(ValueError,'invalid_finger_sources'):
+            check(a,a,ref)
+        with self.assertRaisesRegex(ValueError,'finger_source_changed'):
+            check(a,(b[0],a[1]),ref)
+        with self.assertRaisesRegex(ValueError,'finger_scale_changed'):
+            check(a,(dict(b[0],scales=[1.,1.02]),b[1]),ref)
+        for x in (32,205):
+            shifted = second.copy()
+            shifted[:120,x:x+75] ^= 8
+            with self.assertRaisesRegex(ValueError,'registered_finger_moved'):
+                check(a,source(shifted),ref)
+            with self.assertRaises(ValueError):
+                check(a,b,shifted)
+
     def test_finger_scale_is_independent_of_object(self):
         import numpy as np
         from learning.table_calibration import finger_scales
