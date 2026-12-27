@@ -352,7 +352,7 @@ class VisualControl:
             self.require_dispatch_reserve(current, now)
         return first,current
 
-    def _quiet_shoulder_pair(self, start, sample, acknowledged, now, available_by):
+    def _quiet_shoulder_pair(self, start, sample, acknowledged, now, available_by, *, table=False):
         """같은 M4 명령의 독립된 두 쌍이 시작 장면과 모두 일치할 때만 추가 관찰한다."""
         from learning.sequence_approach import alignment_stable
         first = sample.get('previousPair')
@@ -370,8 +370,14 @@ class VisualControl:
                 or any(first[k]['sourceEarliest'] >= sample[k]['sourceEarliest']
                        for k in ('extClock', 'nearClock'))):
             return False
-        return all(alignment_stable(a.get('features'), b.get('features'))
-                   for a, b in ((start, first), (start, sample), (first, sample)))
+        pairs = ((start, first), (start, sample), (first, sample))
+        if table:
+            from learning.table_onset import still
+            return (all((p.get('features') or {}).get('rawNear') and not p.get('unsafeMotionCommandId')
+                        for p in (start, first, sample))
+                    and all(still(a.get('features'), b.get('features'))
+                            for a, b in pairs))
+        return all(alignment_stable(a.get('features'), b.get('features')) for a, b in pairs)
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
                  near_review_ms=None, shoulder_timing=None):
@@ -419,7 +425,8 @@ class VisualControl:
                              if extend_until is not None else None)
                     if (limit is not None and now < limit
                             and self._quiet_shoulder_pair(last, sample, acknowledged, now,
-                                                          now if extended else review_at)):
+                                                          now if extended else review_at,
+                                                          table=shoulder_timing.get('tableOnset', False))):
                         extended = True
                         reason = 'shoulder_onset_review'
                         wake = limit
@@ -706,6 +713,22 @@ class _VisualStep:
             self.sleep(max(0., after-self.control.clock()))
         self.starting_angle, boundary = self.off_pose()
         if not self._shoulder_after(self.starting_angle):
+            if (getattr(self.catalog, 'timings', {}).get('shoulder/down', {}).get('tableOnset')
+                    and finite(boundary) and boundary >= after):
+                # 진전 미확인은 항상 종단이다. 후보를 비우고 정지 근거만 더 수집한다.
+                self.on_off_pose([], boundary)
+                from learning.table_onset import still
+                deadline = self.control.clock() + 3
+                while self.control.clock() < deadline:
+                    sample = self.control.latest()
+                    if sample and sample.get('fault'):
+                        break
+                    pairs = self.control.admission(sample, boundary, candidate_boundary=boundary)
+                    if (pairs and all(p.get('action') == 'hold' and not p.get('closeCommandId')
+                                      and p.get('candidateVerifiedOffAt') == boundary for p in pairs)
+                            and still(*(p.get('features') for p in pairs))):
+                        break
+                    self.sleep(.02)
             return 'shoulder_progress_unverified'
         if previous and (not finite(boundary) or boundary < after):
             return 'stale_off_confirmation'

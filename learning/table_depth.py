@@ -23,7 +23,7 @@ def depth_profile():
 
 def check_route(c, boot):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart', 'calibration'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart', 'calibration', 'settledOnset'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
@@ -44,6 +44,9 @@ def check_route(c, boot):
                        for x in path)
                 or [x['label'] for x in path] != [UP]*(len(path)-1)+[DOWN]):
             raise ValueError('invalid_side_recovery')
+    if 'settledOnset' in r:
+        from learning.table_onset import check_contract
+        check_contract(r)
     if 'calibration' in r and 'recoveryRestart' not in r:
         raise ValueError('calibration_requires_restart')
     if 'recoveryRestart' in r:
@@ -208,6 +211,8 @@ def depth_menu(catalog, prior, angle):
             and catalog._command_at(SHOULDER, angle)['targetDegrees'] >= prior['lastTarget']):
         menu.remove(SHOULDER)
     if 'calibration' in catalog.depth:
+        if 'settledOnset' in catalog.depth:
+            return [CLOSE] if labels == [SHOULDER] and CLOSE in menu else []
         if not labels or any(k != SHOULDER for k in labels):
             return []
         return [k for k in menu if k in (SHOULDER, CLOSE)]
@@ -294,7 +299,15 @@ def choose(policy, f, eligible, active, history):
     recovery = 'sideRecovery' in policy.contract['depthRoute']
     if registered:
         eligible = [k for k in eligible if k == SHOULDER or moves and k == CLOSE]
-        if not moves and not all(stable(a, f, 'realign_with_wrist') for a in policy.start_pair):
+        if 'settledOnset' in policy.contract['depthRoute']:
+            from learning.table_onset import room as onset_room, still
+            if moves:
+                eligible = [k for k in eligible if k == CLOSE]
+            elif not all(still(a, f) for a in policy.start_pair):
+                return policy.result('hold', 'depth_start_changed', f)
+            elif not onset_room(policy, f):
+                return policy.result('hold', 'depth_clearance_exhausted', f)
+        elif not moves and not all(stable(a, f, 'realign_with_wrist') for a in policy.start_pair):
             return policy.result('hold', 'depth_start_changed', f)
     elif recovery and not moves:
         if eligible == [UP] and _withdrawal_start(policy, f):

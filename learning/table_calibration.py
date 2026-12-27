@@ -63,18 +63,30 @@ def finger_scales(reference, current):
     return result
 
 
-def verify_registered_fingers(reference, samples, sources, current):
+def registered_anchors(reference, samples, sources):
     """원 배율을 증명한 두 사진 모두와 새 열린 턱의 고정 좌표·배율을 대조한다."""
-    if (len(samples) != 2 or len(sources) != 2 or samples[0]['source'] == samples[1]['source']
-            or current.shape != (240, 320) or current.dtype != np.uint8):
+    if len(samples) != 2 or len(sources) != 2 or samples[0]['source'] == samples[1]['source']:
         raise ValueError('invalid_finger_sources')
-    scores = []
+    anchors = []
     for sample, data in zip(samples, sources):
         if hashlib.sha256(data).hexdigest() != sample['source']:
             raise ValueError('finger_source_changed')
         anchor = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
         if anchor is None or finger_scales(reference, anchor) != sample['scales']:
             raise ValueError('finger_scale_changed')
+        anchors.append(anchor)
+    return anchors
+
+
+def verify_registered_fingers(reference, samples, sources, current):
+    return verify_fixed_fingers(registered_anchors(reference, samples, sources), current)
+
+
+def verify_fixed_fingers(anchors, current):
+    if len(anchors) != 2 or current.shape != (240, 320) or current.dtype != np.uint8:
+        raise ValueError('invalid_finger_sources')
+    scores = []
+    for anchor in anchors:
         if finger_scales(anchor, current) != [1., 1.]:
             raise ValueError('registered_finger_resized')
         for x, w in ((32, 75), (205, 80)):

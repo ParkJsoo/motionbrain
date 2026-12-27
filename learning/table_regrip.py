@@ -35,6 +35,8 @@ def regrip_contract(plan):
         from learning.table_depth import depth_profile, check_route
         check_route(c, plan['controllerBootId'])
         budget = 7 if 'sideRecovery' in c['depthRoute'] else 9
+        if 'settledOnset' in c['depthRoute']:
+            budget = 2
         profiles['shoulder/down'] = depth_profile()
     if released:
         event = c['completedRelease']
@@ -87,6 +89,9 @@ class RegripCatalog(TableGripCatalog):
             if self.resuming:
                 # 근접 재진입은 영상에 움직임이 늦게 나타나도 검토 기한을 연장하지 않는다.
                 self.timings[SHOULDER].update(nearReviewMs=350, quietReviewMs=350)
+                if 'settledOnset' in self.depth:
+                    # 첫 검토는 유지하고 전송 지연과 정지 응답 여유를 먼저 뺀다.
+                    self.timings[SHOULDER].update(quietReviewMs=430, stopReserveMs=120, tableOnset=True)
         self.released = self.contract.get('completedRelease')
         self.budget = plan['maxActions']
         self.path = self.contract.get('alignmentPath')
@@ -119,6 +124,9 @@ class RegripCatalog(TableGripCatalog):
                 'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
                 (-1 if self.resuming else count+1+int(bool(self.depth)),)
             ).fetchall()
+            if recovery and 'settledOnset' in self.depth:
+                from learning.table_onset import verified_parent
+                rows, cursor = verified_parent(self, rows, boot, cursor)
             if recovery and 'recoveryRestart' in self.depth:
                 from learning.table_depth import recovery_restart
                 boot, cursor, records = recovery_restart(
@@ -300,6 +308,20 @@ def adjustment_scene(contract, f, label):
 
 
 class RegripPolicy(TableGripPolicy):
+    def predict(self, side, near, **kwargs):
+        vote = super().predict(side, near, **kwargs)
+        if ('settledOnset' in self.contract.get('depthRoute', {}) and not kwargs.get('active_action')
+                and vote['action'] != 'hold'):
+            # 전송 전 열린 턱만 고정 좌표와 대조한다. 구동 중에는 매번 새 윤곽으로 제동한다.
+            import numpy as np
+            import cv2
+            from learning.table_calibration import verify_fixed_fingers
+            try:
+                vote['fingerMatch'] = verify_fixed_fingers(self.onset_anchors, np.asarray(near.convert('L')))
+            except (ValueError, cv2.error) as exc:
+                return self.result('hold', 'onset_finger_mismatch', vote['features'], detail=str(exc))
+        return vote
+
     def observe(self, side, near):
         raw = super().observe(side, near)
         if 'calibration' not in self.contract.get('depthRoute', {}):
@@ -359,6 +381,9 @@ class RegripPolicy(TableGripPolicy):
             if 'calibration' in c.get('depthRoute', {}):
                 from learning.table_calibration import register
                 register(self, c['depthRoute']['calibration'])
+                if 'settledOnset' in c['depthRoute']:
+                    from learning.table_onset import configure as configure_onset
+                    configure_onset(self, c['depthRoute']['settledOnset'])
 
     @staticmethod
     def _wrist_needed(f):
