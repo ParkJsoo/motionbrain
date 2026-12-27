@@ -516,7 +516,9 @@ class RegripTest(unittest.TestCase):
         return c
 
     def test_recovery_withdraws_then_descends_without_another_elbow(self):
-        a = self.side_recovery()
+        ref = self.side_recovery()
+        ref['pinkBottom'] = 168
+        a = dict(ref,nx=-4.45)
         self.assertEqual(self.menu.menu(None,212.95), [UP])
         b = dict(a,sx=23,sy=24,ny=15,nx=-3.1,distalDepth=[48]*3)
         c = dict(b,sx=24,sy=36,ny=19,nx=-3.4,distalDepth=[60]*3)
@@ -524,6 +526,42 @@ class RegripTest(unittest.TestCase):
         self.angles = [212.95,212.95,212.12,211.35,211.35]
         self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
+
+    def test_first_withdrawal_uses_both_settled_edges_without_relaxing_close(self):
+        ref = self.side_recovery()
+        ref.update(pinkBottom=168, contourDistances=[35,43])
+        first = dict(ref, nx=-4.22)
+        last = dict(ref, nx=-4.45)
+        votes = [self.policy.decide(f, eligible=[UP]) for f in (first,last)]
+        self.assertEqual([v['action'] for v in votes], [UP,UP])
+        self.assertIsNone(self.menu.transition(None, votes))
+        self.assertEqual(votes[-1]['features']['nx'], -4.45)
+        for change in (dict(nx=-5.5), dict(pinkBottom=171), dict(leftMargin=11),
+                       dict(bothVisible=False), dict(contourDistances=[33,44]),
+                       dict(distalDepth=[64]*3), dict(nearBox=[127,99,48,70])):
+            with self.subTest(change=change):
+                self.assertEqual(self.policy.decide(dict(last,**change),eligible=[UP])['action'],'hold')
+        settled = self.menu.depth['sideRecovery'][-1]['after']
+        settled[0] = dict(ref, nx=-2.4)
+        self.assertEqual(self.policy.decide(last,eligible=[UP])['action'],'hold')
+        settled[0] = ref
+        with patch.object(self.policy, 'center_band', 4.4):
+            self.assertEqual(self.policy.decide(last,eligible=[UP])['action'],'hold')
+        history = self.menu.history+[(UP,last)]
+        for f in (dict(last,sx=20,sy=24,ny=15,distalDepth=[48]*3),
+                  dict(opened(),sx=25,nx=-4.45,gap=142,pinkBottom=168)):
+            vote = self.policy.decide(f,eligible=['shoulder/down',CLOSE],alignment_history=history)
+            self.assertEqual(vote['action'],'hold')
+        del ref['pinkBottom']
+        self.assertEqual(self.policy.decide(dict(ref,nx=-4.45),eligible=[UP])['action'],'hold')
+
+    def test_recovery_rechecks_progress_after_off_center_withdrawal(self):
+        ref = self.side_recovery()
+        ref['pinkBottom'] = 168
+        a = dict(ref,nx=-4.45)
+        self.angles = [212.95]*2
+        self.assertEqual(self.run_path([a,a]),'adjustment_progress_unverified')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP])
 
     def test_observation_matches_first_regrip_menu_and_alignment_samples(self):
         from tools.run_dual_view_policy import publish_observation_pose

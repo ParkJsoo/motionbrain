@@ -9,7 +9,7 @@ from learning.postclose_cycle import M4_MIN_DELTA
 from learning.artifacts import _decode_json
 from learning.regrip_path import UP, DOWN, SIDE_EXCURSION, adjustment_progress, route_scene
 from learning.sequence_approach import JITTER, _jaw, _same_scene, observed_progress
-from learning.table_grip import CLOSE, after_grip, centered, stable, stationary_object
+from learning.table_grip import CLOSE, after_grip, balanced_contours, centered, stable, stationary_object
 from learning.visual_servo import _near, fit_limits, reserves, updated_limits
 
 SHOULDER = 'shoulder/down'
@@ -224,6 +224,19 @@ def _during(policy, a, f, limits):
     return policy.result(SHOULDER, 'visual_continue', f, motionDecision='continue')
 
 
+def _withdrawal_start(policy, f):
+    if (not stable(policy.recovery_reference, f, 'realign_with_wrist')
+            or f['sx'] < f['width']/2-JITTER or f['nx'] >= 0 or f['ny'] <= 8):
+        return False
+    if centered(f):
+        return True
+    # 첫 이격에만 모델의 정렬 범위를 쓴다. 분홍 하단과 두 턱이 마지막 정지
+    # 두 쌍 모두와 일치해야 한다. 접근·닫기에는 보정하지 않은 중심을 다시 쓴다.
+    settled = policy.contract['depthRoute']['sideRecovery'][-1]['after']
+    return ('pinkBottom' in f and abs(f['nx']) <= policy.center_band and balanced_contours(f)
+            and stable(settled[0], f, 'realign_with_wrist'))
+
+
 def choose(policy, f, eligible, active, history):
     from learning.table_regrip import clear
     ref = policy.contract['completedRelease']['settled']
@@ -239,8 +252,7 @@ def choose(policy, f, eligible, active, history):
     moves = (history if history is not None else policy.history)[policy.depth_steps:]
     recovery = 'sideRecovery' in policy.contract['depthRoute']
     if recovery and not moves:
-        if (eligible == [UP] and stable(policy.recovery_reference, f, 'realign_with_wrist')
-                and centered(f) and f['sx'] >= f['width']/2-JITTER and f['nx'] < 0 and f['ny'] > 8):
+        if eligible == [UP] and _withdrawal_start(policy, f):
             return policy.result(UP, 'realign_with_wrist', f, alignmentEdge=True)
         return policy.result('hold', 'recovery_start_changed', f)
     if CLOSE in eligible and centered(f) and policy._ready(f):

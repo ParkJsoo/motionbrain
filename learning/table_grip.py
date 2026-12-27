@@ -294,10 +294,14 @@ class TableGripPolicy(SequenceApproachPolicy):
         return self.result(label, 'visual_continue', f, motionDecision='continue')
 
 
+def balanced_contours(f):
+    left, right = f['contourDistances']
+    return abs(left-right) <= 10
+
+
 def centered(f):
     # 성공 시연의 최대 중심 편차 4.25px와 양쪽 실제 윤곽 거리의 차이를 함께 본다.
-    left, right = f['contourDistances']
-    return abs(f['nx']) <= 4.25 and abs(left-right) <= 10
+    return abs(f['nx']) <= 4.25 and balanced_contours(f)
 
 
 def after_grip(prior, pairs, catalog):
