@@ -1,0 +1,220 @@
+"""V2 수동 M3 시연의 저장 원본을 재생한다. 제어기 접속이나 명령 전송은 없다."""
+import argparse
+import json
+from itertools import takewhile
+from pathlib import Path
+
+import numpy as np
+
+from learning import perception_replay as capture
+from learning import postclose_cycle as cycle
+from learning.action_execution import SEQUENCE_V2, finite, output_snapshot_cursor
+from learning.action_port import BoundedActionHTTP
+from learning.artifacts import _decode_json
+from learning.device_adapter import DeviceReadError
+from learning.dual_view_capture import verified
+from learning.m3_load_return import assess_m3_return, hold, require
+from learning.m4_round_trip import STEP, sensor_degrees
+from learning.supervised_transport import SequencePort
+
+
+def _initial_off(entries, uptime):
+    """보존된 마지막 축별 출력이 시작 IDLE 조회와 모순되면 중단한다."""
+    require(type(uptime) is int and 0 <= uptime < 2**32, 'invalid_initial_clock')
+    latest = {}
+    previous = 0
+    for e in entries:
+        require(all(type(e[k]) is int for k in ('atMs', 'motor', 'pwm'))
+                and previous <= e['atMs'] <= uptime and 1 <= e['motor'] <= 5
+                and abs(e['pwm']) <= 255, 'invalid_initial_write')
+        latest[e['motor']] = e['pwm']
+        previous = e['atMs']
+    require(not any(latest.values()), 'initial_output_not_off')
+
+
+def _outputs(before, log):
+    boot, cursor = before['boot'], before['cursor']
+    base = before['ring']
+    for ring in (base, log):
+        require(ring['evidence'] == 'driver_write' and ring['bootId'] == boot
+                and ring['clockDomain'] == 'controller_boot_millis', 'wrong_output_source')
+    require(type(cursor) is int and cursor == output_snapshot_cursor(base) < output_snapshot_cursor(log)
+            and log['dropped'] < cursor, 'output_gap')
+    BoundedActionHTTP.verify_off_cursor(before['state'], boot, cursor, state='IDLE')
+    shared = cursor-log['dropped']
+    require(shared <= len(base['entries']) and base['entries'][-shared:] == log['entries'][:shared],
+            'output_history_changed')
+    stops = [dict(stage='table', cursor=cursor, samples=[])]
+    writes = {}
+    previous = before['state']['uptimeMs']
+    require(finite(before['at']), 'invalid_initial_clock')
+    _initial_off(base['entries'], previous)
+    active = None
+    for e in log['entries'][shared:]:
+        seq, ms, motor, pwm = (e[k] for k in ('sequence', 'atMs', 'motor', 'pwm'))
+        require(all(type(e[k]) is int for k in ('motor', 'atMs', 'pwm', 'actionOrdinal'))
+                and e['actionOrdinal'] == 0 and previous <= ms < 2**32 and abs(pwm) <= 255
+                and e['reason'] == ('driver_write' if pwm else 'forced_off'), 'invalid_manual_write')
+        previous = ms
+        if active is None:
+            stops[-1]['nextMs'] = ms
+            if motor == 1 and pwm > 0 and len(stops) >= 4:
+                break  # 개방 시작 시각만 경계로 쓴다.
+            stage, label = [('close', 'gripper/close'), ('lift', 'elbow/up'),
+                            ('lower', 'elbow/down')][min(len(stops)-1, 2)]
+            active = cycle.ACTIONS[label]
+            require(pwm != 0, 'unexpected_stop')
+        require(motor == active[0] and pwm*active[1] >= 0, 'not_manual_m3_sequence')
+        writes[seq] = e
+        if not pwm:
+            stops.append(dict(stage=stage, cursor=seq, offMs=ms, samples=[]))
+            active = None
+    require(len(stops) >= 4 and active is None, 'incomplete_m3_return')
+    return stops, writes
+
+
+def _readback(row, boot, cursor, writes):
+    s = row['state']
+    proof, ms = s['outputProof'], s['uptimeMs']
+    k = proof['sequenceAfter']
+    require(s['schemaVersion'] == 'collection.v1' and proof['schemaVersion'] == 'driver_cursor.v1'
+            and type(proof['sequenceBefore']) is int
+            and type(ms) is int and 0 <= ms < 2**32 and type(k) is int and k >= cursor
+            and proof['bootId'] == boot and proof['stable'] is True
+            and proof['sequenceBefore'] == k and (k == cursor or k in writes)
+            and (k == cursor or writes[k]['atMs'] <= ms)
+            and (k+1 not in writes or ms <= writes[k+1]['atMs']), 'status_cursor_mismatch')
+    if k != cursor and writes[k]['pwm']:
+        e = writes[k]
+        require(s['motorEnabled'] is True and s['state'] == 'ARMED'
+                and set(s['motors']) == {f'M{i}' for i in range(1, 6)}
+                and all(type(s['motors'][f'M{i}']['speed']) is int
+                        and s['motors'][f'M{i}']['enabled'] is (i == e['motor'])
+                        and s['motors'][f'M{i}']['speed'] == (e['pwm'] if i == e['motor'] else 0)
+                        for i in range(1, 6)), 'manual_drive_mismatch')
+        return None
+    require(s['state'] in ('ARMED', 'IDLE'), 'invalid_stop_state')
+    BoundedActionHTTP.verify_off_cursor(s, boot, k, state=s['state'])
+    a = s['shoulderAngle']
+    angle = SequencePort._shoulder_angle(s)
+    require(a['active'] is False and type(a['ageMs']) is int
+            and abs(sensor_degrees(a['raw'])-angle) <= .00501
+            and finite(a['rawDeg']) and abs(a['rawDeg']-a['raw']*STEP) <= .00501, 'invalid_m4_raw')
+    return dict(start=row['start'], end=row['end'], deg=angle, raw=a['raw'])
+
+
+def align(before, log, readings):
+    """제어기 시계 오프셋은 닫기 전에 고정한다. 이후 조회는 구간 일치 여부만 검사한다."""
+    stops, writes = _outputs(before, log)
+    boot, cursor = before['boot'], before['cursor']
+    initial = list(takewhile(lambda r: r['state']['outputProof']['sequenceAfter'] == cursor, readings))
+    require(len(initial) >= 2, 'initial_clock_missing')
+    lo = max(r['start']-(r['state']['uptimeMs']+1)/1000 for r in initial)
+    hi = min(r['end']-r['state']['uptimeMs']/1000 for r in initial)
+    require(finite(lo) and finite(hi) and lo <= hi and initial[-1]['end'] < lo+stops[0]['nextMs']/1000
+            and lo+before['state']['uptimeMs']/1000 <= before['at'],
+            'initial_clock_unverified')
+    by_cursor = {}
+    for i, stop in enumerate(stops):
+        if i:
+            # 두 영상의 원시각 범위가 모두 이 안에 있어야 구동 중 관측으로 분류한다.
+            stop['driveAfter'] = hi+(stops[i-1]['nextMs']+1)/1000
+            stop['driveUntil'] = lo+stop['offMs']/1000
+        stop['after'] = hi+(stop['offMs']+1)/1000 if 'offMs' in stop else before['at']
+        stop['until'] = lo+stop['nextMs']/1000 if 'nextMs' in stop else readings[-1]['end']
+        by_cursor[stop['cursor']] = stop
+    previous = before['at']
+    consistent_lo, consistent_hi = lo, hi
+    last_ms, last_k = before['state']['uptimeMs'], cursor
+    for r in readings:
+        start, end = r['start'], r['end']
+        require(finite(start) and finite(end) and previous < start <= end, 'status_time_mismatch')
+        if end > stops[-1]['until']:
+            break
+        state = r['state']
+        ms, k = state['uptimeMs'], state['outputProof']['sequenceAfter']
+        consistent_lo = max(consistent_lo, start-(ms+1)/1000)
+        consistent_hi = min(consistent_hi, end-ms/1000)
+        require(last_ms < ms and last_k <= k and consistent_lo <= consistent_hi, 'status_time_mismatch')
+        previous, last_ms, last_k = end, ms, k
+        sample = _readback(r, boot, cursor, writes)
+        if sample is None:
+            continue
+        stop = by_cursor[k]
+        # 펌웨어가 uptimeMs를 기록한 뒤 별도의 millis()로 ageMs를 계산한다.
+        # 두 호출 간 간격을 알 수 없으므로 수신 완료 시각에서 상한을 구한다.
+        age = state['shoulderAngle']['ageMs']
+        sample.update(earliest=lo+(ms-age-1)/1000, latest=end-max(0, age-1)/1000)
+        if start > stop['after'] and end <= stop['until'] and sample['earliest'] > stop['after']:
+            stop['samples'].append(sample)
+    return stops
+
+
+def _rows(folder, plan, stops, height):
+    bindings = {}
+    for path in folder.glob('gripper*/capture-*/source-binding.json'):
+        b = capture.read(path)
+        key = b['record']['frame']['frameId']
+        require(key not in bindings, 'duplicate_binding')
+        bindings[key] = path.parent, b
+    reference, held = [], []
+    initial = stops[0]['samples']
+    require(len(initial) >= 2, 'no_table_stop')
+    previous = None
+    for line in (folder/'decisions.jsonl').read_bytes().splitlines():
+        v = _decode_json(line)
+        if v['decidedAt'] > stops[-1]['until']:
+            break
+        prior = v['previousPair']
+        if previous is not None:
+            require(all(previous[k] == prior[k] for k in ('frameId', 'nearFrameId', *cycle.CLOCKS)),
+                    'pair_discontinuity')
+            cycle._sequence(previous, v)
+        else:
+            require(prior is None, 'missing_first_pair')
+        previous = v
+        start = min(v[k]['sourceEarliest'] for k in cycle.CLOCKS)
+        if (start > initial[0]['end'] and v['decidedAt'] <= stops[0]['until']
+                and max(v[k]['sourceLatest'] for k in cycle.CLOCKS) < initial[-1]['start']):
+            reference.append(v)
+        elif start > stops[1]['after'] + cycle.M4_SETTLE_SECONDS:
+            held.append(v)
+    rows = []
+    for v in reference[-3:]+held:
+        side, _, hashes = capture.images(folder, plan, bindings, v)
+        raw = verified(bindings[v['nearFrameId']][0]/'esp32-frame.jpg', hashes['near'])
+        rows.append(cycle.prism_pair(np.asarray(side.convert('RGB')), raw, height,
+                                     plan['external']['viewConfigurationId'], v))
+    return rows
+
+
+def replay(folder, before, log, readings, height):
+    plan = capture.read(folder/'plan.json')
+    require(plan['controllerBootId'] == before['boot'] and plan['controllerProfile'] == SEQUENCE_V2
+            and not (folder/'actions.jsonl').exists(), 'manual_v2_capture_required')
+    stops = align(before, log, readings)
+    rows = _rows(folder, plan, stops, height)
+    return assess_m3_return(stops, rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('capture', type=Path)
+    parser.add_argument('--before', required=True, type=Path)
+    parser.add_argument('--output-snapshot', required=True, type=Path)
+    parser.add_argument('--readback', required=True, type=Path)
+    parser.add_argument('--reference-height', required=True, type=int)
+    args = parser.parse_args()
+    try:
+        snapshot = capture.read(args.output_snapshot)
+        report = replay(args.capture, capture.read(args.before), snapshot.get('ring', snapshot),
+                        [_decode_json(line) for line in args.readback.read_bytes().splitlines()],
+                        args.reference_height)
+    except (KeyError, ValueError, TypeError, IndexError, OSError, DeviceReadError,
+            AttributeError, OverflowError) as exc:
+        report = hold(str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'invalid_replay')
+    print(json.dumps(report, ensure_ascii=False, allow_nan=False))
+
+
+if __name__ == '__main__':
+    main()

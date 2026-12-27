@@ -223,6 +223,8 @@ M4 uses a scale of 255. Lowering cuts output within 650 ms. Reaching target requ
 
 In a separate manual M3 demonstration, [closed-jaw detection (Korean)](docs/relative-action-selection.md#닫힌-집게의-양쪽-턱을-확인한-방법) confirmed proximity to both jaws and overlap in the external view in 2 frame pairs before lifting, 28 while raised and 20 after returning to table height. Replay rejects mixed v3 and v5 observations within an episode. Automatic release remains on hold.
 
+The [time-ordered replay (Korean)](docs/relative-action-selection.md#m3-수동-하강의-시간순-판정) used 26 raised pairs whose stop confirmations arrived before the next output. The first descent was followed by a pause of 1.038 s. After the second descent the object was back at its table position and the M4 angle had changed by 0.26°. One pair during lifting lacked verified jaw overlap in the external view. The time of load transfer remains unknown.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.
