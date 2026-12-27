@@ -594,6 +594,32 @@ class RegripTest(unittest.TestCase):
         self.assertEqual(self.run_path([calibrated(self.policy,x) for x in (raw,goal,end)]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',CLOSE])
 
+    def test_finger_registration_refines_translation_at_fixed_scale(self):
+        import cv2
+        import numpy as np
+        from learning.table_calibration import _peak_offset, _registered_score, finger_scales
+        self.assertEqual(_peak_offset([1.,1.,0.],1),0.)
+        self.assertEqual(_peak_offset([2.,1.,0.],0),0.)
+        self.assertAlmostEqual(_peak_offset([0.,3.,2.],1),.25)
+        rng = np.random.default_rng(37)
+        reference = cv2.GaussianBlur(rng.integers(0,256,(240,320),dtype=np.uint8),(7,7),1.2)
+        def translate(dx,dy):
+            matrix = np.array([[1.,0.,dx],[0.,1.,dy]])
+            return cv2.warpAffine(reference,matrix,(320,240),borderMode=cv2.BORDER_REPLICATE)
+
+        moved = translate(.33,1.25)
+        area, patch = moved[:140,12:127], reference[:120,32:107]
+        score = cv2.minMaxLoc(cv2.matchTemplate(area,patch,cv2.TM_CCOEFF_NORMED))[1]
+        self.assertLess(score,.98)
+        self.assertGreaterEqual(_registered_score(area,patch,1.,20,1),.98)
+        self.assertTrue(all(abs(s-1) <= .01 for s in finger_scales(reference,moved)))
+        for other in (translate(12.,1.),translate(0.,7.),translate(10.4,1.),translate(0.,5.4)):
+            with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+                finger_scales(reference,other)
+        moved[25:60,210:270] = 0
+        with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+            finger_scales(reference,moved)
+
     def test_finger_scale_is_independent_of_object(self):
         import numpy as np
         from learning.table_calibration import finger_scales

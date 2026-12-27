@@ -11,6 +11,33 @@ from learning.table_grip import centered, stable
 from learning.visual_servo import _near
 
 
+def _peak_offset(line, i):
+    """정수 최대점 양옆 세 점에서 구한 포물선의 꼭짓점. 이동은 반 픽셀 이내다."""
+    if i == 0 or i == len(line)-1:
+        return 0.
+    a, b, c = map(float, line[i-1:i+2])
+    return (a-c)/(2*(a-2*b+c)) if b > max(a, c) else 0.
+
+
+def _registered_score(area, patch, scale, u, v):
+    # 배율과 비교 영역은 정수 탐색에서 확정한다. 원본 측정 영상은 보간하지 않는다.
+    template = cv2.resize(patch, None, fx=scale, fy=scale)
+    h, w = template.shape
+    scores = cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED)
+    dx = _peak_offset(scores[v], u)
+    dy = _peak_offset(scores[:, u], v)
+    if abs(u+dx-20) > 10 or v+dy > 5:
+        raise ValueError('finger_match_unverified')
+    # resize와 같은 픽셀 중심을 사용해 기준 패치를 한 번만 변환한다.
+    shift = (scale-1)/2
+    matrix = np.array([[scale, 0., dx+shift], [0., scale, dy+shift]])
+    aligned = cv2.warpAffine(patch, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    actual = area[v:v+h, u:u+w]
+    if aligned.std() < 10 or actual.std() < 10:
+        raise ValueError('finger_match_unverified')
+    return float(cv2.matchTemplate(actual, aligned, cv2.TM_CCOEFF_NORMED)[0, 0])
+
+
 def finger_scales(reference, current):
     """등록한 320×240 회색조 영상. 물체와 턱 사이 간격은 배율 추정에 쓰지 않는다."""
     if any(im.shape != (240, 320) or im.dtype != np.uint8 for im in (reference, current)):
@@ -27,9 +54,9 @@ def finger_scales(reference, current):
             _, score, _, (u, v) = cv2.minMaxLoc(cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED))
             return score, s, u, v
 
-        score, scale, u, v = max((match(i/1000) for i in range(970, 1081, 2)),
+        _, scale, u, v = max((match(i/1000) for i in range(970, 1081, 2)),
                                  key=lambda m: (m[0], -abs(m[1]-1)))
-        if score < .98 or abs(u-20) > 10 or v > 5:
+        if abs(u-20) > 10 or v > 5 or not _registered_score(area, patch, scale, u, v) >= .98:
             raise ValueError('finger_match_unverified')
         result.append(scale)
     return result
