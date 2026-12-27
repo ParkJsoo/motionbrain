@@ -221,6 +221,8 @@ M4 uses a scale of 255. Lowering cuts output within 650 ms. Reaching target requ
 
 [Pre-release assessment (Korean)](docs/relative-action-selection.md#하강-후-열기-전에-알-수-있는-것) found that the object appeared at table height in three of seven recorded manual M4 lowering windows and above it in one. Three lacked a valid reference. Load transfer remained unverified in all seven. Replay through lowering returns `action=hold` even when the model proposes opening. The assumption of table support applies only to simulation. The separate V2 tabletop opening still requires the original closure history and execution checks.
 
+In a separate manual M3 demonstration, [closed-jaw detection (Korean)](docs/relative-action-selection.md#닫힌-집게의-양쪽-턱을-확인한-방법) confirmed proximity to both jaws and overlap in the external view in 2 frame pairs before lifting, 28 while raised and 20 after returning to table height. Replay rejects mixed v3 and v5 observations within an episode. Automatic release remains on hold.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.

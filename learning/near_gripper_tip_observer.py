@@ -1,6 +1,6 @@
 """집게 카메라의 보이는 검은 손가락 끝·분홍 물체 관측. 접촉·힘·깊이는 판정하지 않는다.
 
-v3만 알려진 단일 분홍 물체의 관측된 두 조각 결합을 허용한다. 각 조각의
+v3부터 알려진 단일 분홍 물체의 관측된 두 조각 결합을 허용한다. 각 조각의
 밀도는 검사하지만, 가림 사이 빈 행을 포함한 외곽 밀도는 측정값으로만 남긴다.
 가려진 픽셀을 복원하거나 두 조각이 같은 물체임을 독립 증명하지 않는다.
 """
@@ -17,6 +17,7 @@ SCHEMA = 'motionbrain.near_gripper_visible_tips.v1'
 PROFILE_SCHEMA = 'motionbrain.near_gripper_visible_tips.v2'
 FRAGMENT_SCHEMA = 'motionbrain.near_gripper_visible_tips.v3'
 BOUNDARY_SCHEMA = 'motionbrain.near_gripper_visible_tips.v4'
+POSTCLOSE_SCHEMA = 'motionbrain.near_gripper_visible_tips.v5'
 PREFIX = 'near-gripper-visible-tips-v1:'
 STATE_FIELDS = ['objectMinusVisibleJawMidXpx', 'objectMinusVisibleJawMidYpx', 'visibleTipHorizontalGapPx']
 
@@ -30,7 +31,7 @@ def _require(ok, reason):
 
 
 def observer_policy(*, version=1):
-    _require(type(version) is int and version in (1, 2, 3, 4), 'near_observer_policy_version')
+    _require(type(version) is int and version in (1, 2, 3, 4, 5), 'near_observer_policy_version')
     policy = dict(schemaVersion=SCHEMA, imageShape=[240, 320],
         leftRoi=[20, 35, 160, 170], rightRoi=[160, 35, 300, 170], blackMaximumValue=85,
         componentArea=[80, 6000], componentWidth=[8, 80], componentHeight=[25, 130],
@@ -42,13 +43,13 @@ def observer_policy(*, version=1):
         depthBandBeforeObjectTopPx=40., depthBandAfterObjectBottomPx=15.,
         tipMeaning='bottom_eight_visible_component_rows_not_fingertip_depth_contact_force_or_clearance',
         gateMeaning='image_visibility_only_external_alignment_and_contact_verification_required')
-    if version in (2, 3, 4):
+    if version >= 2:
         policy['schemaVersion'] = PROFILE_SCHEMA
         del policy['depthBandBeforeObjectTopPx']; del policy['depthBandAfterObjectBottomPx']
         policy.update(verticalGate='object_overlaps_both_full_visible_finger_component_profiles',
             minimumVerticalProfileOverlapPx=3.,
             gateMeaning='both_finger_profile_image_overlap_not_depth_contact_force_or_clearance')
-    if version in (3, 4):
+    if version >= 3:
         policy.update(schemaVersion=FRAGMENT_SCHEMA,
             objectFragmentPolicy=dict(maximumQualifiedComponents=2, maximumSecondaryMainAreaRatio=.35,
                 maximumCenterXDifferencePx=5., minimumHorizontalOverlapFraction=.5,
@@ -59,6 +60,10 @@ def observer_policy(*, version=1):
     if version == 4:
         policy.update(schemaVersion=BOUNDARY_SCHEMA,
             orphanBoundaryPolicy='ignore_small_side_clipped_orphan_below_and_disjoint_from_unique_finger')
+    if version == 5:
+        # 후반 재생 전 구간에서 같은 v3 계열 판독기를 쓴다. v4의 경계 예외는 적용하지 않는다.
+        policy.update(schemaVersion=POSTCLOSE_SCHEMA, leftRoi=[20, 35, 160, 204],
+                      rightRoi=[160, 35, 300, 204], componentHeight=[25, 165])
     return policy
 
 
@@ -79,6 +84,22 @@ def _gate(policy, left, right, obj):
         verticalProfileOverlapPx=overlaps, passed=bool(horizontal and vertical), meaning=policy['gateMeaning'])
 
 
+def _tip_geometry(box, roi, policy):
+    x, y, xx, yy = roi
+    bx, by, width, height = box
+    return (policy['componentWidth'][0] <= width <= policy['componentWidth'][1]
+            and policy['componentHeight'][0] <= height <= policy['componentHeight'][1]
+            and 0 <= by-y <= policy['maximumRootOffsetPx']
+            and bx-x >= policy['minimumSideMarginPx'] and bx+width < xx and by+height < yy)
+
+
+def needs_extended_tip_window(observation):
+    """방금 검출한 두 턱 중 하나라도 v3 창 또는 높이 범위를 벗어났는지 확인한다."""
+    old = observer_policy(version=3)
+    return any(not _tip_geometry(observation['components'][key]['bbox'], old[key+'Roi'], old)
+               for key in ('left', 'right'))
+
+
 def _tip(hsv, roi, policy):
     x, y, xx, yy = roi; patch = hsv[y:yy, x:xx]
     mask = np.uint8(patch[:, :, 2] < policy['blackMaximumValue'])*255
@@ -90,18 +111,15 @@ def _tip(hsv, roi, policy):
                 and policy['componentWidth'][0] <= width <= policy['componentWidth'][1]
                 and by > policy['maximumRootOffsetPx']):
             orphan_components.append(dict(bbox=[bx+x, by+y, width, height], area=area))
+        box = [bx+x, by+y, width, height]
         if not (policy['componentArea'][0] <= area <= policy['componentArea'][1]
-                and policy['componentWidth'][0] <= width <= policy['componentWidth'][1]
-                and policy['componentHeight'][0] <= height <= policy['componentHeight'][1]
                 and area/(width*height) >= policy['minimumFill']
-                and by <= policy['maximumRootOffsetPx']
-                and bx >= policy['minimumSideMarginPx'] and bx+width < xx-x
-                and by+height < yy-y): continue
+                and _tip_geometry(box, roi, policy)): continue
         ys, xs = np.where(labels == index); bottom_y = int(ys.max())
         bottom = ys >= bottom_y-policy['bottomBandHeightPx']+1
         if int(bottom.sum()) < policy['minimumBottomPixels']: continue
         candidates.append(dict(point=[float(xs[bottom].mean()+x), float(bottom_y+y)],
-            bbox=[bx+x, by+y, width, height], area=area, bottomPixels=int(bottom.sum())))
+            bbox=box, area=area, bottomPixels=int(bottom.sum())))
     _require(len(candidates) == 1, 'near_tip_missing_or_ambiguous')
     ignored = []
     if policy.get('orphanBoundaryPolicy') is not None:
@@ -176,7 +194,7 @@ def _object(hsv, policy):
                 and area/(width*height) >= policy['minimumObjectFill']):
             candidates.append(dict(center=(centers[index]+[x, y]).tolist(),
                 bbox=[bx+x, by+y, width, height], area=area))
-    if policy['schemaVersion'] in (FRAGMENT_SCHEMA, BOUNDARY_SCHEMA):
+    if 'objectFragmentPolicy' in policy:
         obj = _fragment_object(candidates, policy)
         return obj, dict(
             mode='single_visible_component' if len(candidates) == 1 else 'observed_fragment_union',
@@ -248,7 +266,7 @@ class NearGripperTipObserver:
         _require(gap >= self.policy['minimumGapPx'] and abs(l[1]-r[1]) <= self.policy['maximumTipYDifferencePx'],
                  'near_visible_tips_not_separated')
         detected = _object(hsv, self.policy)
-        obj, fragments = detected if self.policy['schemaVersion'] in (FRAGMENT_SCHEMA, BOUNDARY_SCHEMA) else (detected, None)
+        obj, fragments = detected if 'objectFragmentPolicy' in self.policy else (detected, None)
         x, y, width, height = obj['bbox']
         observation = dict(schemaVersion=self.policy['schemaVersion'], policySha256=self.binding, observationContractSha256=self.binding,
             landmarkContract=self.landmark_contract, imageSha256=hashlib.sha256(raw).hexdigest(),
@@ -266,7 +284,7 @@ class NearGripperTipObserver:
 
 def validate_observation(observation):
     """모델 입력의 정책·점·간격·물체·가시성 표기가 서로 같은 관측인지 검사한다."""
-    versions = {SCHEMA: 1, PROFILE_SCHEMA: 2, FRAGMENT_SCHEMA: 3, BOUNDARY_SCHEMA: 4}
+    versions = {SCHEMA: 1, PROFILE_SCHEMA: 2, FRAGMENT_SCHEMA: 3, BOUNDARY_SCHEMA: 4, POSTCLOSE_SCHEMA: 5}
     _require(isinstance(observation, dict) and observation.get('schemaVersion') in versions, 'near_observation_contract')
     version = versions[observation['schemaVersion']]
     policy = observer_policy(version=version); binding = digest(policy)
@@ -277,7 +295,7 @@ def validate_observation(observation):
              and isinstance(observation.get('imageSha256'), str)
              and re.fullmatch('[0-9a-f]{64}', observation['imageSha256']) is not None,
              'near_observation_contract')
-    if version in (3, 4):
+    if version >= 3:
         fragments = observation.get('objectFragments')
         _require(isinstance(fragments, dict) and set(fragments) == {
             'mode', 'components', 'occludedPixelsEstimated', 'centroidMeaning', 'unionEnvelopeFill'}
@@ -314,8 +332,12 @@ def validate_observation(observation):
         _require(isinstance(components, dict) and set(components) == {'left', 'right'}, 'near_profile_components_required')
         for name, tip in [('left', l), ('right', r)]:
             component = components[name]
-            _require(component.get('point') == tip.tolist() and isinstance(component.get('bbox'), list)
+            _require(isinstance(component, dict) and component.get('point') == tip.tolist()
+                     and isinstance(component.get('bbox'), list)
                      and len(component['bbox']) == 4 and all(type(v) is int for v in component['bbox']), 'near_profile_component_changed')
+            x, y, w, h = component['bbox']
+            _require(_tip_geometry(component['bbox'], policy[name+'Roi'], policy)
+                     and x <= tip[0] <= x+w-1 and tip[1] == y+h-1, 'near_profile_component_changed')
         expected_gate = _gate(policy, components['left'], components['right'], observation['object'])
     _require(isinstance(gate, dict) and gate == expected_gate, 'near_visibility_gate_changed')
     return state

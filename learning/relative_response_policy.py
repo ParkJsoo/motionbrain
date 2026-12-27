@@ -16,12 +16,12 @@ APPROACH = ('wrist/up', 'wrist/down', 'elbow/up', 'elbow/down', 'shoulder/down')
 OPEN_START_ACTIONS = (*APPROACH, 'base/left', 'base/right')
 
 
-def distal_depth(rgb, box):
+def distal_depth(rgb, box, *, left_margin=25):
     """Measure the distal dark region relative to the object's upper boundary."""
     x, y, _, _ = box
-    if y < 60 or x < 25 or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]:
+    if y < 60 or x < left_margin or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]:
         return None
-    patch = rgb[y-60:y+135, x-25:x+130].max(axis=2)
+    patch = rgb[y-60:y+135, x-left_margin:x+130].max(axis=2)
     depths = []
     for threshold in (65, 80, 95):
         _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))

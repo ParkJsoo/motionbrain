@@ -129,7 +129,7 @@ class _SingleJawMissing(ValueError):
     """단일 전완 표식 경로에서 유효한 후보가 하나도 없는 경우."""
 
 
-def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
+def _distal_mark_pixels(hsv, component, left, tip_y, *, width):
     # 노란 표식이 동일한 검은 턱 내부에 있어야 한다. 가까운 배경색은 제외한다.
     lo, hi = max(0, tip_y-28), min(component.shape[0], tip_y+29)
     roi = np.s_[lo:hi, left:left+width]
@@ -138,15 +138,22 @@ def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
                                    cv2.CHAIN_APPROX_SIMPLE)
     inside = np.zeros(yellow.shape, np.uint8)
     cv2.drawContours(inside, contours, -1, 255, cv2.FILLED)
-    stats = cv2.connectedComponentsWithStats(yellow)[2][1:]
-    marks = [(x, y, w, h) for x, y, w, h, area in stats if 8 <= w <= 30 and
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(yellow)
+    marks = [(i, x, y, w, h) for i, (x, y, w, h, area) in enumerate(stats[1:], 1) if 8 <= w <= 30 and
              8 <= h <= 29 and area >= .45*w*h]
     if len(marks) != 1:
-        return False
-    x, y, w, h = marks[0]
+        return None
+    label, x, y, w, h = marks[0]
     patch = np.s_[y:y+h, x:x+w]
-    return (0 < x and x+w < yellow.shape[1] and 0 < y and y+h < yellow.shape[0]
-            and np.all(inside[patch][yellow[patch] != 0]))
+    if not (0 < x and x+w < yellow.shape[1] and 0 < y and y+h < yellow.shape[0]
+            and np.all(inside[patch][yellow[patch] != 0])):
+        return None
+    ys, xs = np.where(labels == label)
+    return ys+lo, xs+left
+
+
+def _has_distal_mark(hsv, component, left, tip_y, *, width=40):
+    return _distal_mark_pixels(hsv, component, left, tip_y, width=width) is not None
 
 
 def _sloping_jaw(component, left, tip_y, *, steeper=False):
