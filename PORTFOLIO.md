@@ -1,10 +1,16 @@
 # MotionBrain | 5축 로봇팔 제어와 영상 기반 행동 예측
 
-[English](PORTFOLIO.en.md) · [프로젝트와 실행 방법](README.md) · [실물 영상 35.5초](docs/assets/whole-arm-cycle.mp4) · [기술 문서](docs/README.md)
+[English](PORTFOLIO.en.md) · [프로젝트와 실행 방법](README.md) · [기술 문서](docs/README.md)
 
 **개인 프로젝트** · C/C++ · Python · STM32 · ESP32 · Raspberry Pi · ROS 2 · OpenCV
 
 5축 DC 로봇팔 OWI-535에서 각도 센서가 달린 관절은 어깨 하나입니다. 모터를 언제 끌지, 팔이 실제로 어디에 멈췄는지, 집게가 물체를 놓았는지를 각각 어떻게 확인할지 정하고 제어기와 관측 소프트웨어를 구현했습니다.
+
+[![왼쪽은 로봇팔이 분홍 기둥을 들어 올리고 내려놓는 모습, 오른쪽은 집게가 물체를 잡고 놓는 모습](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-ko.mp4?raw=true)
+
+MP4 다운로드 · **[90초 프로젝트 소개 · 한국어 자막](docs/assets/motionbrain-90s-ko.mp4?raw=true)** · [35.5초 외부 카메라 영상 · 실제 속도](docs/assets/whole-arm-cycle.mp4?raw=true)
+
+*위 GIF는 개발 시험 5회차의 외부 영상과 집게 위 영상을 4배속으로 보여줍니다. 여섯 단계를 실행했지만 후퇴 종료를 결정한 각도가 기준에 1.67° 못 미쳐 실패했습니다.*
 
 ## 1. 모터를 끈 뒤에도 움직이는 어깨를 목표각에 멈추기
 
@@ -24,6 +30,10 @@
 [실패와 수정 기록](docs/evidence/2026-06-28-m4-shoulder-closed-loop.md) · [제어기 코드](src/control/shoulder_angle_controller.cpp) · [가상 부하 회귀 검사](tests/test_shoulder_dynamics_native.py)
 
 ## 2. 한 번의 조작이 한 번만 실행되도록 만들기
+
+![초기 원격조작 시험에서 로봇팔이 올라가는 모습](docs/assets/teleoperation.gif)
+
+*초기 원격조작 시험에서 팔이 올라가는 장면입니다. 실제 속도로 재생합니다.*
 
 **원격조작**에서는 버튼을 누르는 동안 유지 요청이 여러 번 발생합니다. 버튼을 놓은 뒤 늦게 도착한 요청이 모터를 다시 켜지 않도록 조작별 ID와 순번을 검사했습니다. 실제 제어 코드에 가상 시계와 모터 출력 기록기를 연결해 종료된 조작과 중복 요청을 재현했습니다. [요청 처리](src/network/manual_control_lease.cpp) · [C++ 회귀 검사](tests/native/test_manual_control_lease.cpp)
 
@@ -74,7 +84,9 @@
 | [관절별 모델로 집기](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md) | 각 모델이 동작과 정지를 비교하고 실험 진행 에이전트가 단계 전환 | 닫기 3회, 들기·내리기·열기 각 1회. 두 시점의 영상에서 물체가 들린 상태 확인 |
 | [전체 팔 개발 시험](docs/whole-arm-cycle.md) | 호스트가 시연 자세, 두 영상과 어깨각을 비교하고 정해진 단계 순서로 진행 | 5회차에 어깨와 집게를 순차 구동해 접근부터 해제·후퇴까지 실행 |
 
-[![준비된 시작 자세, 물체를 들어 올린 순간, 해제 후 빈 팔의 후퇴](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
+![기둥이 탁상 높이로 돌아오고 양쪽 턱이 물체에서 떨어지는 확대 장면](docs/assets/gripper-release.gif)
+
+*5회차 해제 구간을 확대한 영상입니다. 실제 속도로 재생합니다. 왼쪽에서 물체가 탁상 높이로 돌아오고, 오른쪽에서 양쪽 턱과 물체 사이에 틈이 생깁니다.*
 
 **5회차에서 해제를 확인한 방법** · 사람이 물체와 시작 자세를 준비한 뒤 관절 버튼 입력 없이 진행했습니다. 집게를 열다가 영상 조건에 따라 출력을 끄고 두 카메라에서 새로 촬영한 영상을 다시 검사했습니다. 턱 간격이 32.81px 늘었고 양쪽 턱이 물체 윤곽을 벗어났습니다. 이후 빈 팔이 물러났고 마지막에 5축 출력이 모두 꺼졌습니다. [해제 판정](learning/whole_arm_release.py) · [펌웨어 단계 처리](src/control/whole_arm_service.cpp)
 

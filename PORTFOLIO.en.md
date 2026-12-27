@@ -1,10 +1,16 @@
 # MotionBrain | Five-axis robot control and visual action prediction
 
-[한국어](PORTFOLIO.md) · [Project and setup](README.en.md) · [35.5 s hardware video](docs/assets/whole-arm-cycle.mp4) · [Technical notes (Korean)](docs/README.md)
+[한국어](PORTFOLIO.md) · [Project and setup](README.en.md) · [Technical notes (Korean)](docs/README.md)
 
 **Independent project** · C/C++ · Python · STM32 · ESP32 · Raspberry Pi · ROS 2 · OpenCV
 
 Only the shoulder on my five-axis OWI-535 DC arm has an angle sensor. I built the controller and observation software to answer three questions. When should the motor cut out? Where did the arm settle? Did the gripper release the object?
+
+[![Two views of the arm lifting a pink block, setting it down, opening the jaws and retreating](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-en.mp4?raw=true)
+
+MP4 downloads · **[90-second project demo · English captions](docs/assets/motionbrain-90s-en.mp4?raw=true)** · [35.5-second external view · real time](docs/assets/whole-arm-cycle.mp4?raw=true)
+
+*The GIF shows trial 5 at 4× speed from the external and gripper cameras. All six stages ran. The policy chose to end the retreat 1.67° short of the threshold, so the trial failed.*
 
 ## 1. Stopping a shoulder that keeps moving after cutoff
 
@@ -24,6 +30,10 @@ I compared each target to the settled reading on one fixed shoulder mount in the
 [Failures and fixes](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) · [Controller](src/control/shoulder_angle_controller.cpp) · [Simulated load tests](tests/test_shoulder_dynamics_native.py)
 
 ## 2. Preventing a single operation from executing twice
+
+![The robot arm rises during an early teleoperation test](docs/assets/teleoperation.gif)
+
+*The arm rises during an early teleoperation test, shown at actual speed.*
 
 **Teleoperation** generates repeated renewals while a button is held. I checked gesture IDs and sequence numbers so a late renewal could not restart a motor after release. I connected the control code to a simulated clock and logged motor writes to test expired gestures and duplicate requests. [Request handling](src/network/manual_control_lease.cpp) · [C++ regression tests](tests/native/test_manual_control_lease.cpp)
 
@@ -74,7 +84,9 @@ Adding pose information reduced error in the external view. The command mean per
 | [Joint models for grasping (Korean)](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md) | Each model compared motion with stopping. A supervising agent switched stages | Three closes, one lift, one lowering and one opening. Images at two points showed the object held aloft |
 | [Whole-arm development trials (Korean)](docs/whole-arm-cycle.md) | The host compared both views and the shoulder angle with demonstrations in a preset stage order | In trial five, the shoulder and gripper moved sequentially from approach through release and retreat |
 
-[![Prepared pose, lift and empty-arm retreat after release](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
+![The block returns to table height and both jaws move clear of it](docs/assets/gripper-release.gif)
+
+*Release in trial 5 at actual speed. The external view shows the block returning to table height. The gripper view shows the gap opening on both sides.*
 
 **Checking release in trial five** · A person prepared the object and starting pose. No joint-button input followed. The host used visual criteria to stop opening, then checked fresh images from both cameras after output ended. Jaw spacing grew by 32.81px and both jaws cleared the object outline. The empty arm retreated, and all five outputs were off at the end. [Release checks](learning/whole_arm_release.py) · [Firmware stages](src/control/whole_arm_service.cpp)
 

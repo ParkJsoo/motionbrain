@@ -1,18 +1,26 @@
 # MotionBrain
 
-[한국어](README.md) · [Engineering portfolio](PORTFOLIO.en.md) · [35.5 s hardware video](docs/assets/whole-arm-cycle.mp4) · [Build and operations](OPERATIONS.en.md) · [Technical notes (Korean)](docs/README.md)
+[한국어](README.md) · [Engineering portfolio](PORTFOLIO.en.md) · [Build and operations](OPERATIONS.en.md) · [Technical notes (Korean)](docs/README.md)
 
-**I built the motor controller, teleoperation device, ROS 2 interface and two-camera action prediction software for a five-axis DC robot arm.** Only the shoulder on this OWI-535 has direct joint-angle feedback. I used its sensor to check where the arm settled and two camera views to track the gripper and object.
+**I built the motor controller, teleoperation device, ROS 2 interface and two-camera action prediction software for a five-axis DC robot arm.**
+
+[![Two views of the arm lifting a pink block, setting it down, opening the jaws and retreating](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-en.mp4?raw=true)
+
+MP4 downloads · **[90-second project demo · English captions](docs/assets/motionbrain-90s-en.mp4?raw=true)** · [35.5-second external view · real time](docs/assets/whole-arm-cycle.mp4?raw=true)
+
+*The GIF shows trial 5 at 4× speed. External camera on the left, gripper camera on the right.*
+
+A person positioned the object and arm for [trial 5 (Korean)](docs/whole-arm-cycle.md). The policy compared both views and the shoulder angle with demonstration poses, then drove the shoulder and gripper in sequence. The arm lifted the object, lowered it, opened the jaws and retreated without joint-button input. **It chose to end the retreat 1.67° short of the threshold, so the trial failed.** Stability over the next three seconds and repeatability under a fixed policy remain unverified.
+
+## Measured results
+
+Only the shoulder on the OWI-535 has direct angle feedback. I used that sensor to measure where the arm settled and the two cameras to track the gripper and object.
 
 | Experiment | Result | Conditions |
 | --- | --- | --- |
 | [Shoulder position control](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) | Reached target **11/11 unloaded** and **11/11 with 23.10g** | Fixed mount, 230–245° range. Mean absolute error from settled sensor readings was 0.132° and 0.155°, respectively |
 | [ROS 2 on hardware](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md) | Target **250.00°**, stopped at **249.96°** | One operator-confirmed shoulder target. Duplicate confirmation and an idle-state request were both blocked |
 | [Visual motion prediction (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md) | Mean side-view displacement vector error **4.74 → 3.23px** | Offline comparison of 10 shoulder descents in two setups. The command mean performed better in the gripper view |
-
-[![The arm before grasping the pink column, during the lift and after releasing it and retreating](docs/assets/whole-arm-cycle.jpg)](docs/assets/whole-arm-cycle.mp4)
-
-In [development trial five (Korean)](docs/whole-arm-cycle.md), a person set up the object and starting pose. The policy compared both views and the shoulder angle with demonstration poses. It drove the shoulder and gripper in sequence to pick up the object, lower it, open the jaws and retreat without joint-button input. **The trial failed its preset criterion because the policy chose to end the retreat 1.67° short of the threshold.** Stability over the next three seconds went unobserved. Repeatability under a fixed policy remains unmeasured.
 
 ## System design
 
