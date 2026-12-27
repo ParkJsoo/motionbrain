@@ -75,6 +75,35 @@ class ClosedGripperTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'near_profile_component_changed'):
                 validate_observation(moved)
 
+    def test_center_mount_is_not_a_jaw_or_an_inferred_tip(self):
+        image = near_image()
+        image[8:33, 130:190] = (10, 165, 210)
+        image[47:60, 150:163] = 30
+        raw = jpeg(image)
+        with self.assertRaisesRegex(ValueError, 'near_tip_missing_or_ambiguous'):
+            NearGripperTipObserver(policy_version=5).observe(raw)
+        obs = decode(2., side_image(), raw)['near']
+        self.assertEqual(obs['excludedMountBox'], [150, 47, 13, 13])
+        self.assertEqual(validate_observation(obs)[2], 58)
+        self.assertFalse(obs['contactVerified'] or obs['graspVerified'])
+        for box in ([150, 47, 13, 19], [145, 47, 17, 13], [150, 47, 9, 13], [159, 47, 2, 2]):
+            with self.assertRaisesRegex(ValueError, 'near_mount_geometry_changed'):
+                validate_observation(dict(obs, excludedMountBox=box))
+        observer = NearGripperTipObserver(policy_version=6)
+        for y, yy, x, xx, value in (
+            (8, 33, 130, 190, 180), (45, 60, 144, 163, 30), (47, 60, 145, 163, 30),
+            (47, 60, 160, 163, 180), (70, 90, 50, 64, 30), (35, 190, 180, 200, 180),
+            (55, 70, 150, 163, 30), (35, 190, 40, 55, 30),
+        ):
+            changed = image.copy()
+            changed[y:yy, x:xx] = value
+            with self.subTest(region=(y, yy, x, xx)), self.assertRaises(ValueError):
+                observer.observe(cv2.imencode('.png', changed)[1].tobytes())
+        image[100:, :140] = 180
+        image[100:, 180:] = 180
+        shallow = observer.observe(cv2.imencode('.png', image)[1].tobytes())
+        self.assertFalse(shallow['nearClosingVisibilityGate']['passed'])
+
     def test_rejects_clipped_long_asymmetric_or_ambiguous_fingers(self):
         asymmetric = near_image()
         asymmetric[140:, :140] = 180

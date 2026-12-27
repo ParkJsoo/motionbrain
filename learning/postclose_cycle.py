@@ -20,7 +20,7 @@ from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
 from learning.dual_view_policy import ACTIONS, Catalog, VisualControl, thumbnail, transition_output, usable
 from learning.limited_scene_cycle_assessment import POLICY, _table, final_table_stability
-from learning.near_gripper_tip_observer import (FRAGMENT_SCHEMA, POSTCLOSE_SCHEMA, NearGripperTipObserver,
+from learning.near_gripper_tip_observer import (FRAGMENT_SCHEMA, POSTCLOSE_SCHEMA, MOUNT_SCHEMA, NearGripperTipObserver,
                                                 needs_extended_tip_window, validate_observation)
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
 from learning.pink_prism_height import pink_prism_box
@@ -116,7 +116,7 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
         tip, mode = observe_side_tip(rgb, view_id=view_id)
         row.update(tipX=tip[0], tipY=tip[1], trackingMode=mode)
     else:
-        row['near'] = NearGripperTipObserver(policy_version=5).observe(near_jpeg)
+        row['near'] = NearGripperTipObserver(policy_version=6).observe(near_jpeg)
         row['jawEvidence'] = stationary_pick_evidence(
             rgb, near_jpeg, external['object']['bbox'].copy(), row['near'], view_id=view_id,
             extended_tips=needs_extended_tip_window(row['near']))
@@ -155,7 +155,7 @@ def _check_pair(row, base, boundary, *, retreat=False):
     else:
         near = row['near']
         validate_observation(near)
-        _require(near['schemaVersion'] in (FRAGMENT_SCHEMA, POSTCLOSE_SCHEMA)
+        _require(near['schemaVersion'] in (FRAGMENT_SCHEMA, POSTCLOSE_SCHEMA, MOUNT_SCHEMA)
                  and near['observationContractSha256'] == base['near']['observationContractSha256']
                  and near['imageSha256'] == row['nearSha256'],
                  'near_observation_contract_changed')

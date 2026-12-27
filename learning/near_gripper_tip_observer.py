@@ -18,6 +18,7 @@ PROFILE_SCHEMA = 'motionbrain.near_gripper_visible_tips.v2'
 FRAGMENT_SCHEMA = 'motionbrain.near_gripper_visible_tips.v3'
 BOUNDARY_SCHEMA = 'motionbrain.near_gripper_visible_tips.v4'
 POSTCLOSE_SCHEMA = 'motionbrain.near_gripper_visible_tips.v5'
+MOUNT_SCHEMA = 'motionbrain.near_gripper_visible_tips.v6'
 PREFIX = 'near-gripper-visible-tips-v1:'
 STATE_FIELDS = ['objectMinusVisibleJawMidXpx', 'objectMinusVisibleJawMidYpx', 'visibleTipHorizontalGapPx']
 
@@ -31,7 +32,7 @@ def _require(ok, reason):
 
 
 def observer_policy(*, version=1):
-    _require(type(version) is int and version in (1, 2, 3, 4, 5), 'near_observer_policy_version')
+    _require(type(version) is int and version in (1, 2, 3, 4, 5, 6), 'near_observer_policy_version')
     policy = dict(schemaVersion=SCHEMA, imageShape=[240, 320],
         leftRoi=[20, 35, 160, 170], rightRoi=[160, 35, 300, 170], blackMaximumValue=85,
         componentArea=[80, 6000], componentWidth=[8, 80], componentHeight=[25, 130],
@@ -60,10 +61,15 @@ def observer_policy(*, version=1):
     if version == 4:
         policy.update(schemaVersion=BOUNDARY_SCHEMA,
             orphanBoundaryPolicy='ignore_small_side_clipped_orphan_below_and_disjoint_from_unique_finger')
-    if version == 5:
+    if version >= 5:
         # 후반 재생 전 구간에서 같은 v3 계열 판독기를 쓴다. v4의 경계 예외는 적용하지 않는다.
         policy.update(schemaVersion=POSTCLOSE_SCHEMA, leftRoi=[20, 35, 160, 204],
                       rightRoi=[160, 35, 300, 204], componentHeight=[25, 165])
+    if version == 6:
+        policy.update(schemaVersion=MOUNT_SCHEMA, centerMount=dict(
+            yellowRoi=[135, 10, 185, 32], hsvLow=[14, 90, 80], hsvHigh=[40, 255, 255],
+            minYellowFraction=.9, pinRoi=[140, 40, 180, 64], maxPinSize=18,
+            minJawSeparation=8, crossColumn=160))
     return policy
 
 
@@ -134,6 +140,39 @@ def _tip(hsv, roi, policy):
     if policy.get('orphanBoundaryPolicy') is not None:
         candidates[0]['ignoredBoundaryBackground'] = ignored
     return candidates[0]
+
+
+def _mount_geometry(box, policy, left, right, obj):
+    p = policy['centerMount']
+    x, y, w, h = box
+    a, b, c, d = p['pinRoi']
+    lx, _, lw, _ = left['bbox']
+    return (a <= x < p['crossColumn'] < x+w <= c and b <= y < y+h <= d
+            and policy['componentWidth'][0] <= w <= p['maxPinSize']
+            and policy['minimumOrphanHeightPx'] <= h <= p['maxPinSize']
+            and w*h >= policy['componentArea'][0]
+            and y+h < obj['bbox'][1]
+            and min(x-lx-lw, right['bbox'][0]-x-w) >= p['minJawSeparation'])
+
+
+def _mount_tips(hsv, policy):
+    """중앙 경계를 가로지르는 지지대 조각 한 개만 제외하고 원래 턱 검사를 다시 한다."""
+    reason = 'near_tip_missing_or_ambiguous'
+    p = policy['centerMount']
+    x, y, xx, yy = p['yellowRoi']
+    yellow = cv2.inRange(hsv[y:yy, x:xx], tuple(p['hsvLow']), tuple(p['hsvHigh']))
+    _require(np.count_nonzero(yellow) >= yellow.size*p['minYellowFraction'], reason)
+    # ROI 경계에서 잘린 조각을 독립 물체로 오인하지 않도록 전체 마스크에서 검사한다.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+        np.uint8(hsv[:, :, 2] < policy['blackMaximumValue']))
+    pins = [(i, [int(x), int(y), int(w), int(h)]) for i, (x, y, w, h, area) in enumerate(stats[1:], 1)
+            if x < p['crossColumn'] < x+w and y < p['pinRoi'][3] and y+h > p['pinRoi'][1]
+            and area >= policy['componentArea'][0]]
+    _require(len(pins) == 1, reason)
+    index, box = pins[0]
+    clean = hsv.copy()
+    clean[labels == index, 2] = 255
+    return _tip(clean, policy['leftRoi'], policy), _tip(clean, policy['rightRoi'], policy), box
 
 
 def _fragment_object(components, policy):
@@ -261,7 +300,14 @@ class NearGripperTipObserver:
         image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
         _require(image is not None and image.shape == (240, 320, 3), 'near_qvga_image_required')
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        left = _tip(hsv, self.policy['leftRoi'], self.policy); right = _tip(hsv, self.policy['rightRoi'], self.policy)
+        mount = None
+        try:
+            left = _tip(hsv, self.policy['leftRoi'], self.policy)
+            right = _tip(hsv, self.policy['rightRoi'], self.policy)
+        except ValueError:
+            if 'centerMount' not in self.policy:
+                raise
+            left, right, mount = _mount_tips(hsv, self.policy)
         l, r = np.array(left['point']), np.array(right['point']); gap = float(r[0]-l[0]); middle = (l+r)/2
         _require(gap >= self.policy['minimumGapPx'] and abs(l[1]-r[1]) <= self.policy['maximumTipYDifferencePx'],
                  'near_visible_tips_not_separated')
@@ -279,12 +325,17 @@ class NearGripperTipObserver:
             depthVerified=False, graspVerified=False, clearanceVerified=False)
         if fragments is not None:
             observation['objectFragments'] = fragments
+        if 'centerMount' in self.policy:
+            if mount is not None:
+                _require(_mount_geometry(mount, self.policy, left, right, obj), 'near_tip_missing_or_ambiguous')
+            observation['excludedMountBox'] = mount
         return observation
 
 
 def validate_observation(observation):
     """모델 입력의 정책·점·간격·물체·가시성 표기가 서로 같은 관측인지 검사한다."""
-    versions = {SCHEMA: 1, PROFILE_SCHEMA: 2, FRAGMENT_SCHEMA: 3, BOUNDARY_SCHEMA: 4, POSTCLOSE_SCHEMA: 5}
+    versions = {SCHEMA: 1, PROFILE_SCHEMA: 2, FRAGMENT_SCHEMA: 3, BOUNDARY_SCHEMA: 4,
+                POSTCLOSE_SCHEMA: 5, MOUNT_SCHEMA: 6}
     _require(isinstance(observation, dict) and observation.get('schemaVersion') in versions, 'near_observation_contract')
     version = versions[observation['schemaVersion']]
     policy = observer_policy(version=version); binding = digest(policy)
@@ -339,5 +390,11 @@ def validate_observation(observation):
             _require(_tip_geometry(component['bbox'], policy[name+'Roi'], policy)
                      and x <= tip[0] <= x+w-1 and tip[1] == y+h-1, 'near_profile_component_changed')
         expected_gate = _gate(policy, components['left'], components['right'], observation['object'])
+        if version == 6:
+            mount = observation.get('excludedMountBox')
+            _require('excludedMountBox' in observation and (mount is None or
+                     (isinstance(mount, list) and len(mount) == 4 and all(type(x) is int for x in mount)
+                      and _mount_geometry(mount, policy, components['left'], components['right'],
+                                          observation['object']))), 'near_mount_geometry_changed')
     _require(isinstance(gate, dict) and gate == expected_gate, 'near_visibility_gate_changed')
     return state
