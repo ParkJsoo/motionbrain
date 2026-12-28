@@ -16,6 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
+from learning.robot_box_geometry import GripperGeometry, pillar_outline
 from learning.robot_gripper_verifier import GripperVerifier
 from learning import robot_scale_check as scale_check
 from learning.robot_yolo_tracking import CUTOFF, RECOVERY_CUTOFF, YOLO_PRIORITY, PillarTracker
@@ -69,7 +70,28 @@ def latency(ms):
     return dict(p50Ms=float(np.median(ms)), p95Ms=float(np.percentile(ms, 95)))
 
 
-def replay(root, model, output, engine, verifier_training=None):
+def location_comparison(truth, before, after):
+    """Missing or ambiguous boxes get zero IoU. Pair center errors on common frames."""
+    result = {}
+    for label in data.CLASSES:
+        overlap, errors = [], []
+        for labels, old, new in zip(truth, before, after, strict=True):
+            target = next(b for b in labels if b.label == label)
+            pair = [[b for b in boxes if b.label == label] for boxes in (old, new)]
+            overlap.append([data.iou(target, group[0]) if len(group) == 1 else 0. for group in pair])
+            if all(len(group) == 1 for group in pair):
+                errors.append([math.hypot(b.x-target.x+(b.w-target.w)/2, b.y-target.y+(b.h-target.h)/2)
+                               for b, in pair])
+        result[label] = dict(frames=len(overlap), paired=len(errors))
+        for i, name in enumerate(('scaleCheck', 'geometry')):
+            result[label][name] = dict(
+                meanIoU=float(np.mean([o[i] for o in overlap])),
+                at75=sum(o[i] >= .75 for o in overlap),
+                pairedMeanCenterPx=float(np.mean([e[i] for e in errors])) if errors else None)
+    return result
+
+
+def replay(root, model, output, engine, verifier_training=None, gripper_templates=None):
     raw = data.read(root / 'manifest.json')
     manifest = json.loads(raw)
     receipt = json.loads(data.read(model / 'trained.json'))
@@ -82,6 +104,15 @@ def replay(root, model, output, engine, verifier_training=None):
         for key, watches in [('cameraOnly', False), ('verified', True)]:
             verifiers[key] = GripperVerifier(verifier_training, receipt['plan']['source'],
                                              watches=watches)
+    geometry = None
+    if gripper_templates:
+        if verifier_training is None:
+            raise ValueError('gripper templates require verifier training data')
+        groups, source = data.dataset(verifier_training)
+        if source != receipt['plan']['source']:
+            raise ValueError('gripper templates must match the YOLO training dataset')
+        geometry = GripperGeometry(groups['train'], gripper_templates)
+        del groups
     output.mkdir(parents=True, exist_ok=False)
     net = runtime(weights, engine, output / 'inference')
     net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
@@ -94,6 +125,9 @@ def replay(root, model, output, engine, verifier_training=None):
     variants = {key: [] for key in ['raw', 'topOne', 'lowerCutoff', *trackers]}
     if verifiers:
         variants['scaleCheck'] = []
+    geometry_ms = []
+    if geometry:
+        variants['geometry'] = []
     retry_ms = []
     counts = {key: Counter() for key in trackers}
     path = output / 'predictions.jsonl'
@@ -135,6 +169,12 @@ def replay(root, model, output, engine, verifier_training=None):
                     retry_ms.append((perf_counter_ns() - start_check) / 1e6)
                     audit = dict(scaleCheckMs=retry_ms[-1], proposals=[asdict(b) for b in proposals],
                                  scaled=[asdict(b) for b in data.filter_boxes(extra, RECOVERY_CUTOFF)])
+                if geometry:
+                    start_geo = perf_counter_ns()
+                    refined = pillar_outline(image, predictions['scaleCheck'], proposals)
+                    predictions['geometry'] = geometry.refine(image, refined)
+                    geometry_ms.append((perf_counter_ns() - start_geo) / 1e6)
+                    audit['geometryMs'] = geometry_ms[-1]
             truth.append(labels)
             for key, boxes in predictions.items():
                 variants[key].append(boxes)
@@ -156,6 +196,9 @@ def replay(root, model, output, engine, verifier_training=None):
                    combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
                    results={key: summarize(truth, pred) for key, pred in variants.items()})
+    if geometry:
+        summary.update(gripperTemplates=list(gripper_templates), geometryExtra=latency(geometry_ms),
+                       location=location_comparison(truth, variants['scaleCheck'], variants['geometry']))
     data.write(output / 'evaluation.json', summary)
     return summary
 
@@ -167,11 +210,14 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--verifier-training', type=Path,
                         help='YOLO training dataset with camera boxes for gripper and scale checks')
+    parser.add_argument('--gripper-templates', nargs='+',
+                        help='training sample names for optional geometry comparison')
     parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
     args = parser.parse_args()
     cv2.setNumThreads(0)
     cv2.ocl.setUseOpenCL(False)
-    result = replay(args.dataset, args.model, args.output, args.engine, args.verifier_training)
+    result = replay(args.dataset, args.model, args.output, args.engine, args.verifier_training,
+                    args.gripper_templates)
     print(json.dumps({k: v['bothWithoutExtras'] for k, v in result['results'].items()}))
 
 
