@@ -85,6 +85,8 @@ def compare_views(first, current):
         a, b = _check(first), _check(current)
     except (ValueError, KeyError, TypeError):
         return dict(state='unknown', reasons=['missing_or_invalid_view'], metrics={})
+    if first.get('nearMethod') != current.get('nearMethod'):
+        return dict(state='unknown', reasons=['near_method_changed'], metrics={})
     shift = _background(first['sideGray'], current['sideGray'])
     if shift is None:
         return dict(state='unknown', reasons=['background_unverified'], metrics={})

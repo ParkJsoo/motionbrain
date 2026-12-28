@@ -13,12 +13,18 @@
 - [판단 재생](../learning/perception_replay.py)은 당시 관측과 결정, 현재 코드의 재측정, 닫기 형상과 후보 목록을 따로 보관한다. `beforeRegistration`은 사전 관측과 당시 후보 목록이 유효할 때 현재 규칙으로 다시 계산한 제안이다. 이 값으로 실제 보류를 뒤집지 않는다. `depthRemainingPx`는 깊이 70px까지 남은 값이고 `progressSamplesPx`는 과거 참조에서 관측한 변화 범위다. 다음 명령의 보장 이동량은 알 수 없다.
 - 양쪽 영상의 원시각이 모두 출력 종료 시각의 상한을 넘어야 `after_off`로 센다. 판정 시각과 출력 구간이 겹치는 장면은 별도 보관한다. 양 끝 제어기 기록으로 M4 각도와 5축 출력 이력을 확인한다. 명령이 전송되지 않은 경우와 동작 기록이 없는 관측도 나눠 남긴다.
 
+### 연결 막대와 턱이 붙어 보이는 근접 구도
+
+버전 3이 양쪽 턱을 구분하지 못하면 저장 영상에서만 아래쪽 턱을 다시 찾는다. 노란 받침과 회전축 두 곳을 확인하고, 각 축의 고리에서 영상 100행까지 검은 몸체가 이어지는지 검사한다. 100~203행에서 밝기 기준 75·85·95로 찾은 턱끝의 좌표별 차이가 3px를 넘거나, 끝단의 폭과 기울기 또는 분홍 기둥의 형태가 현재 구도와 맞지 않으면 보류한다.
+
+보완 측정은 `nearMethod=linked_jaws_v1`과 원래 실패 사유를 남긴다. `gap`은 턱끝 두 점의 가로 간격이고 `innerGap`은 내측 경계 사이의 간격이다. `objectOffsetFromBottomPx`는 보이는 분홍 영역의 중심에서 두 턱끝의 중점을 뺀 값이다. Y는 각 턱의 맨 아래 행을 쓰며 아래쪽이 양수다. 두 시점의 판독 방식이 다르면 변화 여부는 `unknown`이다. 보완 측정값을 실시간 정책이나 닫기 판단에 전달하지 않는다.
+
 ## 로컬 재현
 
 원본을 보관한 환경에서 저장소 루트를 기준으로 실행한다. Python, NumPy, OpenCV와 Pillow가 필요하다. `--rrd`를 쓸 때는 Rerun SDK도 필요하다. 공개 검증에는 합성 영상과 모의 기록을 쓴다.
 
 ```sh
-python3 -m unittest tests.test_perception_motion tests.test_perception_replay tests.test_table_decision_replay
+python3 -m unittest tests.test_linked_jaw_geometry tests.test_perception_motion tests.test_perception_replay tests.test_table_decision_replay
 python3 tools/replay_table_perception.py \
   --cohort .local/review/cohort.json --journal .local/dual-view-actions.sqlite \
   --side-labels .local/review/side.json --near-labels .local/review/near.json \
@@ -50,6 +56,10 @@ python3 tools/replay_table_perception.py \
 `replay.rrd`의 `pair` 시간축에는 측정 표시, 턱 간격, 물체 픽셀 수와 사진 점수가 기록된다. 하늘색은 턱끝과 축, 초록색은 물체 영역, 노란색은 물체 상자의 세로 중심선이다. 주황색은 집게 위 영상에서 턱 내측 경계, 외부 영상에서 세 밝기 기준의 겹침 깊이를 나타낸다. 저장 영상과 출력물은 로컬에 보관한다.
 
 ## 개발 영상에서 확인한 범위
+
+2026년 12월 28일 같은 구도의 집게 위 사진 10장(수동 소폭 개폐 9장, 무구동 관측 1장)에서 양쪽 턱을 판독한 수가 0장에서 10장으로 늘었다. 수동 두 구간의 닫기 후와 다시 연 후 턱끝 간격은 각각 130.9→150.9px, 124.7→151.0px였다. 이 사진들은 판독 조건을 정하는 데 사용했다. 독립적인 위치 정확도나 파지 성공률은 검증하지 않았다.
+
+같은 날 별도 자세에서 수집한 359장은 회전축 조건을 통과하지 못했다. 거의 닫힌 턱과 더 크게 열린 턱은 이 보완 방식의 적용 범위 밖이다. 아래 17건의 기존 탁상 기록 331쌍에서는 집게 위 턱끝·내측 경계·축·간격·물체 상자와 픽셀 수가 이전 측정과 모두 같았다.
 
 기존 탁상 촬영 17건 331쌍에서 촬영별 기준 2쌍씩을 제외한 297쌍 중 안정 233, 변화 35, 판독 불가 29쌍이었다. 닫기와 하강 각 한 건에서 출력 종료 후 20쌍과 7쌍은 모두 기준 대비 변화로 판독했다. 독립 시도로 환산할 수 없는 연속 관측이다.
 

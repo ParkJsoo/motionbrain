@@ -50,6 +50,7 @@ class MotionTests(unittest.TestCase):
         corner[145:190, 160:200] = 0
         self.assertIn('nearBox_edges_unverified', self.check('unknown', nearGray=corner))
         self.assertIn('fragmented_object', self.check('unknown', fragments=2))
+        self.assertIn('near_method_changed', self.check('unknown', nearMethod='linked_jaws_v1'))
         self.assertIn('missing_mask', self.check('unknown', nearMask=None))
         self.assertIn('table_reference_unverified', self.check('unknown', tableFailure='table_prism_moved'))
         side = self.ref['sideGray'].copy()

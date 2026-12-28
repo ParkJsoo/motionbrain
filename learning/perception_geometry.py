@@ -4,7 +4,7 @@ import math
 import cv2
 import numpy as np
 
-from learning.near_gripper_tip_observer import NearGripperTipObserver
+from learning.near_gripper_tip_observer import NearGripperTipObserver, _object, _tip, observer_policy
 from learning.open_side_approach import observe_open_side, observe_table_side
 
 
@@ -19,16 +19,120 @@ def _component(mask, roi, target):
     return np.nonzero(labels == 1+match[0]) + np.array([[y], [x]])
 
 
-def _finger(mask, roi, target, left):
-    ys, xs = _component(mask, roi, target)
+def _finger(ys, xs, left):
     bottom = ys > ys.max()-8
     tip = [float(xs[bottom].mean()), float(ys[bottom].mean())]
     inside = int((max if left else min)(xs[bottom]))
     # 행마다 같은 가중치. 영상 아래쪽이 +Y, 오른쪽으로 기울면 양수.
-    rows = np.unique(ys)
-    centers = [xs[ys == row].mean() for row in rows]
+    counts = np.bincount(ys)
+    rows = np.flatnonzero(counts)
+    centers = np.bincount(ys, weights=xs)[rows] / counts[rows]
     angle = math.degrees(math.atan(np.polyfit(rows, centers, 1)[0]))
     return tip, inside, angle
+
+
+def _pivots(hsv):
+    """현재 근접 구도의 노란 받침과 어두운 연결부 안쪽의 밝은 회전축 두 개."""
+    mount = observer_policy(version=6)['centerMount']
+    x, y, xx, yy = mount['yellowRoi']
+    yellow = cv2.inRange(hsv[y:yy, x:xx], tuple(mount['hsvLow']), tuple(mount['hsvHigh']))
+    if np.count_nonzero(yellow) < yellow.size * mount['minYellowFraction']:
+        raise ValueError('near_linkage_mount_missing')
+    # 창 경계에 잘린 배경을 축으로 세지 않도록 원본 전체에서 성분을 나눈다.
+    candidates = []
+    for threshold in (95, 100):
+        _, _, stats, centers = cv2.connectedComponentsWithStats(np.uint8(hsv[:, :, 2] >= threshold))
+        candidates.append([(cx, cy) for (_, _, w, h, area), (cx, cy) in zip(stats[1:], centers[1:])
+                           if 45 <= cy <= 87 and 10 <= w <= 21 and 10 <= h <= 22 and 50 <= area <= 300])
+    pivots = []
+    for lo, hi in ((35, 80), (230, 275)):
+        matches = []
+        for group in candidates:
+            points = [point for point in group if lo <= point[0] <= hi]
+            if len(points) > 1:
+                raise ValueError('near_linkage_pivot_ambiguous')
+            matches.extend(points)
+        if not matches or np.ptp(matches, axis=0).max() > 4:
+            raise ValueError('near_linkage_pivot_ambiguous')
+        pivots.append(matches[0])
+    if abs(pivots[0][1] - pivots[1][1]) > 6:
+        raise ValueError('near_linkage_pivot_mismatch')
+    return np.asarray(pivots)
+
+
+def _shaft(ys, xs, target, pivot, direction, start):
+    """회전축 아래의 한쪽 턱이 끊김 없이 안쪽으로 기울고 끝에서 좁아지는지 확인한다."""
+    px, py = pivot
+    tx, ty = target['point']
+    if not (102 <= ty-py <= 115 and 22 <= direction*(tx-px) <= 36):
+        raise ValueError('near_linkage_length')
+    # 양쪽이 함께 가려져도 잘린 단면을 턱끝으로 채택하지 않는다.
+    widths = np.bincount(ys-start)
+    if (ys.min() != start or widths[:-8].min() < 15 or widths.max() > 40
+            or np.abs(np.diff(widths[-9:])).max() > 8
+            or widths[-1] > 13 or widths[-1] >= .7 * widths[-9]):
+        raise ValueError('near_linkage_tip_obscured')
+    # 한두 행에 붙은 가는 선은 안쪽 경계의 근거가 될 수 없다.
+    inner = [np.max(direction*xs[ys == y]) for y in range(int(ty)-7, int(ty)+1)]
+    if max(inner) - np.median(inner) > 3:
+        raise ValueError('near_linkage_edge_unsupported')
+    _, _, angle = _finger(ys, xs, direction == 1)
+    if not 3 <= direction*angle <= 14:
+        raise ValueError('near_linkage_axis')
+
+
+def _connected(value, pivot, mid, start):
+    """축 양옆의 어두운 고리와 턱 몸체가 해당 축 근처에서 직접 이어져야 한다."""
+    px, py = map(round, pivot)
+    x0 = px-24
+    _, labels = cv2.connectedComponents(np.uint8(value[py:start+1, x0:px+25] < 100))
+    shaft = labels[-1, round(mid)-x0] if x0 <= round(mid) < px+25 else 0
+    if not shaft or shaft not in labels[0, :24] or shaft not in labels[0, 25:]:
+        raise ValueError('near_linkage_disconnected')
+    line = np.arange(py+11, start)
+    # 축 무게중심은 소수 좌표를 유지하고 영상에 대입할 때 한 번만 반올림한다.
+    path = np.rint(np.interp(line, [pivot[1]+11, start], [pivot[0], mid])).astype(int)
+    if not (value[line[:, None], path[:, None]+np.arange(-2, 3)] < 85).all():
+        raise ValueError('near_linkage_disconnected')
+
+
+def _linked_jaws(hsv):
+    """열림·부분 닫힘의 재생 전용 측정. 연결 막대가 턱에 붙는 구도만 별도로 처리한다."""
+    pivots = _pivots(hsv)
+    policy = observer_policy(version=3)
+    policy.update(leftRoi=[20, 100, 160, 204], rightRoi=[160, 100, 300, 204])
+    obj, fragments = _object(hsv, policy)
+    x, y, w, h = obj['bbox']
+    x0, y0, x1, y1 = policy['objectRoi']
+    # 이 구도에서 보이는 기둥의 일부 띠만 남으면 상대 위치를 보고하지 않는다.
+    if (len(fragments['components']) != 1 or not (x0 < x < x+w < x1 and y0 < y < y+h < y1)
+            or not (45 <= w <= 80 and 1.35*w <= h <= 2*w and obj['area'] >= .7*w*h)):
+        raise ValueError('near_linkage_object_incomplete')
+    tips = []
+    primary = policy['blackMaximumValue']
+    for threshold in (primary-10, primary, primary+10):
+        check = dict(policy, blackMaximumValue=threshold)
+        mask = np.uint8(hsv[:, :, 2] < threshold)
+        pair = {}
+        for name, pivot, sign in zip(('left', 'right'), pivots, (1, -1)):
+            roi = check[name+'Roi']
+            finger = _tip(hsv, roi, check)
+            ys, xs = _component(mask, roi, finger)
+            _shaft(ys, xs, finger, pivot, sign, roi[1])
+            if threshold == primary:
+                _connected(hsv[:, :, 2], pivot, xs[ys == roi[1]].mean(), roi[1])
+            pair[name] = finger
+        l, r = pair['left'], pair['right']
+        if (abs(l['point'][1]-r['point'][1]) > 4 or l['bbox'][0]+l['bbox'][2] >= x
+                or r['bbox'][0] <= x+w):
+            raise ValueError('near_linkage_separation')
+        tips.append([l['point'], r['point']])
+        if threshold == primary:
+            components = pair
+    if np.max(np.ptp(tips, axis=0)) > 3:
+        raise ValueError('near_linkage_tip_unstable')
+    return policy, dict(components=components, object=obj, objectFragments=fragments,
+                        pivots=pivots.tolist())
 
 
 def near_geometry(near):
@@ -37,21 +141,34 @@ def near_geometry(near):
     if not ok:
         raise ValueError('near_encode_failed')
     observer = NearGripperTipObserver(policy_version=3)
-    data = observer.observe(raw.tobytes())
-    policy = observer.policy
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    try:
+        data = observer.observe(raw.tobytes())
+        policy = observer.policy
+    except ValueError as exc:
+        if str(exc) != 'near_tip_missing_or_ambiguous':
+            raise
+        policy, data = _linked_jaws(hsv)
     dark = np.uint8(hsv[:, :, 2] < policy['blackMaximumValue'])
-    left, li, la = _finger(dark, policy['leftRoi'], data['components']['left'], True)
-    right, ri, ra = _finger(dark, policy['rightRoi'], data['components']['right'], False)
+    left, li, la = _finger(*_component(dark, policy['leftRoi'], data['components']['left']), True)
+    right, ri, ra = _finger(*_component(dark, policy['rightRoi'], data['components']['right']), False)
     pink = cv2.inRange(hsv, np.uint8(policy['objectHsvLow']), np.uint8(policy['objectHsvHigh']))
     mask = np.zeros_like(pink)
     fragments = data['objectFragments']['components']
     for target in fragments:
         ys, xs = _component(pink, policy['objectRoi'], target)
         mask[ys, xs] = 1
-    return dict(nearBox=data['object']['bbox'], left=left, right=right, inner=[li, ri],
-                axisDeg=[la, ra], gap=data['state'][2], innerGap=ri-li,
-                fragments=len(fragments), objectPixels=int(mask.sum())), mask
+    # 좌표 표기용 left/right는 아래 8행의 무게중심이다. 정책의 상대 y는 맨 끝 행 기준이다.
+    (lx, ly), (rx, ry) = (data['components'][k]['point'] for k in ('left', 'right'))
+    cx, cy = data['object']['center']
+    result = dict(nearBox=data['object']['bbox'], left=left, right=right, inner=[li, ri],
+                  axisDeg=[la, ra], gap=rx-lx, innerGap=ri-li,
+                  fragments=len(fragments), objectPixels=int(mask.sum()), tipBottomY=[ly, ry],
+                  objectOffsetFromBottomPx=[cx-(lx+rx)/2, cy-(ly+ry)/2])
+    if 'pivots' in data:
+        result.update(nearMethod='linked_jaws_v1', pivots=data['pivots'],
+                      primaryNearFailure='near_tip_missing_or_ambiguous')
+    return result, mask
 
 
 def measure(policy, side, near):
