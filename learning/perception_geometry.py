@@ -43,11 +43,24 @@ def _pivots(hsv):
     for threshold in (95, 100):
         _, _, stats, centers = cv2.connectedComponentsWithStats(np.uint8(hsv[:, :, 2] >= threshold))
         candidates.append([(cx, cy) for (_, _, w, h, area), (cx, cy) in zip(stats[1:], centers[1:])
-                           if 45 <= cy <= 87 and 10 <= w <= 21 and 10 <= h <= 22 and 50 <= area <= 300])
+                           if 10 <= w <= 21 and 10 <= h <= 22 and 50 <= area <= 300])
+    # 양쪽 축이 모두 안으로 내려온 구도와 열린 구도를 섞지 않는다.
+    opened = ((35, 80), (230, 275))
+    narrow = ((87, 118), (188, 220))
+
+    def window(xs, ymin, ymax):
+        return [[(x, y) for x, y in group if ymin <= y <= ymax and
+                 any(lo <= x <= hi for lo, hi in xs)] for group in candidates]
+
+    wide = window(opened, 45, 87)
+    close = window(narrow, 90, 112)
+    if any(wide) and any(close):
+        raise ValueError('near_linkage_pivot_ambiguous')
+    contracted = any(close)
     pivots = []
-    for lo, hi in ((35, 80), (230, 275)):
+    for lo, hi in (narrow if contracted else opened):
         matches = []
-        for group in candidates:
+        for group in (close if contracted else wide):
             points = [point for point in group if lo <= point[0] <= hi]
             if len(points) > 1:
                 raise ValueError('near_linkage_pivot_ambiguous')
@@ -57,18 +70,23 @@ def _pivots(hsv):
         pivots.append(matches[0])
     if abs(pivots[0][1] - pivots[1][1]) > 6:
         raise ValueError('near_linkage_pivot_mismatch')
-    return np.asarray(pivots)
+    return np.asarray(pivots), contracted
 
 
-def _shaft(ys, xs, target, pivot, direction, start):
+def _shaft(ys, xs, target, pivot, direction, start, contracted):
     """회전축 아래의 한쪽 턱이 끊김 없이 안쪽으로 기울고 끝에서 좁아지는지 확인한다."""
     px, py = pivot
     tx, ty = target['point']
-    if not (102 <= ty-py <= 115 and 22 <= direction*(tx-px) <= 36):
+    dy, dx = ty-py, direction*(tx-px)
+    if contracted:
+        valid = 87 <= dy <= 106 and 14 <= dx <= 30
+    else:
+        valid = 102 <= dy <= 115 and 22 <= dx <= 36
+    if not valid:
         raise ValueError('near_linkage_length')
     # 양쪽이 함께 가려져도 잘린 단면을 턱끝으로 채택하지 않는다.
     widths = np.bincount(ys-start)
-    if (ys.min() != start or widths[:-8].min() < 15 or widths.max() > 40
+    if (ys.min() != start or widths[:-8].min() < (12 if contracted else 15) or widths.max() > 40
             or np.abs(np.diff(widths[-9:])).max() > 8
             or widths[-1] > 13 or widths[-1] >= .7 * widths[-9]):
         raise ValueError('near_linkage_tip_obscured')
@@ -96,11 +114,56 @@ def _connected(value, pivot, mid, start):
         raise ValueError('near_linkage_disconnected')
 
 
+def _visible_edges(hsv, policy, obj, start):
+    """분홍 성분에서 직접 보이는 행만 쓴다. 턱 뒤의 물체 윤곽을 복원하지 않는다."""
+    pink = cv2.inRange(hsv, np.uint8(policy['objectHsvLow']), np.uint8(policy['objectHsvHigh']))
+    ys, xs = _component(pink, policy['objectRoi'], obj)
+    _, y, w, h = obj['bbox']
+    if not (y < start and h >= 75 and obj['area'] >= .78*w*h):
+        raise ValueError('near_linkage_object_incomplete')
+    # JPEG 경계에 남은 짧은 색 띠를 기둥의 외곽으로 오인하지 않는다.
+    # 행별로 9픽셀 이상 이어진 부분만 검사하며 원본 마스크나 중심은 바꾸지 않는다.
+    visible = np.zeros_like(pink)
+    visible[ys, xs] = 1
+    body = visible[start:y+h-10]
+    core = cv2.morphologyEx(body, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
+    left = core.argmax(axis=1)
+    right = core.shape[1]-1-core[:, ::-1].argmax(axis=1)
+    widths = core.sum(axis=1)
+    if (len(widths) < 45 or widths.min() < .45*w or np.any(right-left+1 != widths)
+            or (body-core).sum() > .01 * body.sum()):
+        raise ValueError('near_linkage_object_occluded')
+    return visible, (left, right)
+
+
+def _edge_gap(ys, xs, edges, sign, bottom):
+    """각 행에서 보이는 턱과 물체 경계 사이의 빈 픽셀 수를 대조한다."""
+    visible, sides = edges
+    edge = sides[0 if sign == 1 else 1]
+    if visible[ys, xs].any() or bottom < ys.max()-8 or ys.max() < ys.min()+len(edge)-1:
+        raise ValueError('near_linkage_contour_unverified')
+    inside = np.full(len(visible), -visible.shape[1])
+    np.maximum.at(inside, ys, sign*xs)
+    contour = inside[ys.min():ys.max()+1]
+    # 분홍색이 턱을 덮거나 그림자가 붙어도 두 마스크는 서로 겹치지 않을 수 있다.
+    # 몸체 대비 돌출량과 끝 8행에서 내측 바로 옆에 보이는 분리선을 함께 확인한다.
+    extent = contour[-8:].max() - np.median(contour[20:30])
+    adjacent = sign * (contour[-8:]+1)
+    if (not 5 <= extent <= 10 or np.abs(np.diff(contour)).max() > 4
+            or visible[np.arange(ys.max()-7, ys.max()+1), adjacent].any()):
+        raise ValueError('near_linkage_edge_unsupported')
+    gaps = sign*edge - contour[:len(edge)] - 1
+    if gaps.min() < 0 or np.median(gaps) > 6 or np.percentile(gaps, 90) > 12:
+        raise ValueError('near_linkage_contour_unverified')
+    return dict(rows=len(gaps), medianPx=float(np.median(gaps)), minimumPx=int(gaps.min()))
+
+
 def _linked_jaws(hsv):
-    """열림·부분 닫힘의 재생 전용 측정. 연결 막대가 턱에 붙는 구도만 별도로 처리한다."""
-    pivots = _pivots(hsv)
+    """연결 막대가 턱에 붙는 구도의 재생 전용 측정."""
+    pivots, contracted = _pivots(hsv)
     policy = observer_policy(version=3)
-    policy.update(leftRoi=[20, 100, 160, 204], rightRoi=[160, 100, 300, 204])
+    start, end = (122, 212) if contracted else (100, 204)
+    policy.update(leftRoi=[20, start, 160, end], rightRoi=[160, start, 300, end])
     obj, fragments = _object(hsv, policy)
     x, y, w, h = obj['bbox']
     x0, y0, x1, y1 = policy['objectRoi']
@@ -108,7 +171,9 @@ def _linked_jaws(hsv):
     if (len(fragments['components']) != 1 or not (x0 < x < x+w < x1 and y0 < y < y+h < y1)
             or not (45 <= w <= 80 and 1.35*w <= h <= 2*w and obj['area'] >= .7*w*h)):
         raise ValueError('near_linkage_object_incomplete')
+    edges = _visible_edges(hsv, policy, obj, start) if contracted else None
     tips = []
+    gaps = {}
     primary = policy['blackMaximumValue']
     for threshold in (primary-10, primary, primary+10):
         check = dict(policy, blackMaximumValue=threshold)
@@ -118,13 +183,16 @@ def _linked_jaws(hsv):
             roi = check[name+'Roi']
             finger = _tip(hsv, roi, check)
             ys, xs = _component(mask, roi, finger)
-            _shaft(ys, xs, finger, pivot, sign, roi[1])
+            _shaft(ys, xs, finger, pivot, sign, start, contracted)
             if threshold == primary:
                 _connected(hsv[:, :, 2], pivot, xs[ys == roi[1]].mean(), roi[1])
+                # 보조 밝기 기준은 턱끝의 위치와 모양만 교차 확인한다.
+                if contracted:
+                    gaps[name] = _edge_gap(ys, xs, edges, sign, y+h)
             pair[name] = finger
         l, r = pair['left'], pair['right']
-        if (abs(l['point'][1]-r['point'][1]) > 4 or l['bbox'][0]+l['bbox'][2] >= x
-                or r['bbox'][0] <= x+w):
+        if (abs(l['point'][1]-r['point'][1]) > 4
+                or not contracted and (l['bbox'][0]+l['bbox'][2] >= x or r['bbox'][0] <= x+w)):
             raise ValueError('near_linkage_separation')
         tips.append([l['point'], r['point']])
         if threshold == primary:
@@ -132,7 +200,7 @@ def _linked_jaws(hsv):
     if np.max(np.ptp(tips, axis=0)) > 3:
         raise ValueError('near_linkage_tip_unstable')
     return policy, dict(components=components, object=obj, objectFragments=fragments,
-                        pivots=pivots.tolist())
+                        pivots=pivots.tolist(), visibleEdgeGaps=gaps)
 
 
 def near_geometry(near):
@@ -168,6 +236,8 @@ def near_geometry(near):
     if 'pivots' in data:
         result.update(nearMethod='linked_jaws_v1', pivots=data['pivots'],
                       primaryNearFailure='near_tip_missing_or_ambiguous')
+        if data['visibleEdgeGaps']:
+            result.update(nearMethod='narrow_jaws_v1', visibleEdgeGaps=data['visibleEdgeGaps'])
     return result, mask
 
 
