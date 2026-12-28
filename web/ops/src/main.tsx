@@ -11,9 +11,11 @@ import {
   stageAt, stages, timestamp, trials,
 } from './record'
 import './styles.css'
+import { Monitor } from './Monitor'
 
 const pages = [
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
+  { id: 'monitor', title: '모니터링', Icon: Activity },
   { id: 'control', title: '조작 콘솔', Icon: Joystick },
   { id: 'missions', title: '작업 관리', Icon: ListChecks },
   { id: 'vision', title: '영상 분석', Icon: ScanEye },
@@ -63,7 +65,7 @@ function App() {
         <span className="lock"><LockKeyhole size={14}/>읽기 전용</span>
       </header>
       <main>
-        {page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
+        {page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
             <div>
               <div className="eyebrow">전체 팔 개발 시험 <ChevronRight size={14}/> 5회차
@@ -82,6 +84,7 @@ function App() {
         <button className="icon" aria-label="닫기" onClick={() => help.current?.close()}><X size={19}/></button>
       </div>
       <div className="copy">
+        <p>모니터링에서는 공개된 두 시점의 편집 영상 또는 직접 선택한 관측 기록을 조회합니다. 알림 확인은 이 화면을 떠나면 초기화됩니다.</p>
         <p>공개된 전체 팔 개발 시험 5건 중 5회차의 외부 카메라 영상을 재생합니다. 사람이 물체와 팔의 시작 자세를 준비했습니다.</p>
         <p>단계는 편집 영상의 자막을 기준으로 표시합니다. 현재 장치 상태를 조회하거나 로봇에 명령을 보내지 않습니다.</p>
         <p>당시 결과를 그대로 유지했습니다. 고정 정책의 반복 성능과 정지 후 3초간 안정성은 확인하지 않았습니다.</p>

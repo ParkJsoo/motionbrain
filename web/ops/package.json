@@ -2,9 +2,11 @@
   "name": "motionbrain-ops",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
-    "media": "node --input-type=module -e \"import {mkdirSync,copyFileSync} from 'node:fs'; mkdirSync('public',{recursive:true}); copyFileSync('../../docs/assets/whole-arm-cycle.mp4','public/whole-arm-cycle.mp4')\"",
+    "media": "node --input-type=module -e \"import {mkdirSync,copyFileSync} from 'node:fs'; mkdirSync('public',{recursive:true}); for (const name of ['whole-arm-cycle.mp4','motionbrain-preview.gif']) copyFileSync('../../docs/assets/'+name,'public/'+name)\"",
     "dev": "npm run media && vite --host 127.0.0.1",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "build": "npm run media && tsc --noEmit && vite build",
@@ -18,6 +20,7 @@
   "devDependencies": {
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "jsdom": "27.4.0",
     "typescript": "5.9.3",
     "vite": "7.3.8"
   }
