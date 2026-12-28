@@ -64,11 +64,18 @@ class GripperGeometry:
         points = np.float32([k.pt for k in kp])
         return [hit for template in self.templates if (hit := _project(template, points, desc))]
 
-    def refine(self, image, boxes):
+    def refine_frame(self, image, boxes, proposals):
+        """Share HSV only within this call. Never carry pixels between frames."""
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        refined = pillar_outline(image, boxes, proposals, hsv=hsv)
+        return self.refine(image, refined, hsv=hsv)
+
+    def refine(self, image, boxes, *, hsv=None):
         original = [b for b in boxes if b.label == CLASSES[1]]
         if len(original) > 1 or (original and (original[0].score or 0) >= .80):
             return list(boxes)
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        if hsv is None:
+            hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
         marks = _marks(hsv)
         visible = [b for point in marks if (b := _visible_jaw(image, hsv, point)) is not None]
         # A mark on the true gripper must not validate a weak box on the camera.
@@ -100,13 +107,15 @@ class GripperGeometry:
         return [b for b in boxes if b.label != CLASSES[1]] + [best]
 
 
-def pillar_outline(image, boxes, proposals):
+def pillar_outline(image, boxes, proposals, *, hsv=None):
     """Use saturated pink patches only with a unique overlapping observation."""
     previous = [b for b in boxes if b.label == CLASSES[0]]
     hints = previous or [b for b in proposals if b.label == CLASSES[0]]
     if len(hints) != 1:
         return list(boxes)
-    mask = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), (150, 145, 100), (179, 255, 255))
+    if hsv is None:
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (150, 145, 100), (179, 255, 255))
     contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
     parts = [c for c in contours if cv2.contourArea(c) >= 250]
     if not 1 <= len(parts) <= 2:
@@ -132,7 +141,13 @@ def pillar_outline(image, boxes, proposals):
 
 def _marks(hsv):
     mask = cv2.inRange(hsv, (130, 45, 50), (174, 255, 165))
-    return [(x+w/2, y+h/2) for x, y, w, h, a in cv2.connectedComponentsWithStats(mask)[2][1:]
+    # Crop only empty borders. Every foreground pixel still participates.
+    left, top, width, height = cv2.boundingRect(mask)
+    if width < 8 or height < 6:
+        return []
+    region = mask[top:top+height, left:left+width]
+    stats = cv2.connectedComponentsWithStats(region)[2][1:]
+    return [(left+x+w/2, top+y+h/2) for x, y, w, h, a in stats
             if 8 <= w <= 25 and 6 <= h <= 23 and 55 <= a <= 200 and a >= .45*w*h]
 
 

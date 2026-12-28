@@ -354,3 +354,55 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(result['results']['verified']['bothWithoutExtras'], 0)
             self.assertEqual(result['results']['scaleCheck']['bothWithoutExtras'], 1)
             self.assertEqual(result['results']['scaleCheck']['classes']['pink_pillar']['hits'], 1)
+
+    def test_geometry_only_times_secondary_forward_and_preserves_boxes(self):
+        data.write(self.root / 'manifest.json', self.doc)
+        (self.root / 'model.onnx').write_bytes(b'net')
+        data.write(self.root / 'trained.json',
+                   dict(sha256=data.sha(b'net'), plan=dict(classes=data.CLASSES, source={},
+                                                           nms=data.NMS, score=data.SCORE)))
+        out = self.root / 'geometry'
+        for flags in (dict(geometry_only=True), dict(fast_prediction=True)):
+            with self.assertRaises(ValueError):
+                replay.replay(self.root, self.root, out, 'ort-cpu', **flags)
+            self.assertFalse(out.exists())
+        raw = np.zeros((1, 25200, 7), np.float32)
+        raw[0, 0] = [480, 320, 128, 160, 1, 0, .52]
+        scaled = np.zeros_like(raw)
+        scaled[0, 0] = [464, 320, 115.2, 144, 1, 0, .8]
+        with patch.object(replay, 'runtime') as create, patch.object(replay, 'GripperVerifier') as fit, \
+                patch.object(data, 'dataset', return_value=({'train': []}, {})), \
+                patch.object(replay, 'GripperGeometry') as geometry, \
+                patch.object(replay, 'perf_counter_ns', side_effect=range(0, 100_000_000, 1_000_000)):
+            net = create.return_value
+            net.info = dict(provider='CPUExecutionProvider')
+            net.session.run.side_effect = [[raw], [raw], [scaled], [np.zeros_like(raw)]]
+            fit.return_value.training_hashes = set()
+            fit.return_value.info = {}
+            fit.return_value.filter.side_effect = lambda im, boxes: boxes
+            geometry.return_value.refine_frame.side_effect = lambda im, boxes, props: boxes
+            result = replay.replay(self.root, self.root, out, 'ort-cpu', self.root, ['jaw'],
+                                   geometry_only=True)
+        fit.assert_called_once()
+        self.assertEqual(set(result['results']), {'verified', 'scaleCheck', 'geometry'})
+        self.assertNotIn('combined', result)
+        self.assertEqual(result['results']['scaleCheck'], result['results']['geometry'])
+        self.assertEqual(result['scaleCheckCalls'], 1)
+        self.assertEqual(net.session.run.call_count, 4)
+        rows = [json.loads(line) for line in data.read(out / 'predictions.jsonl').splitlines()]
+        times = [row['pipelineMs'] for row in rows]
+        self.assertEqual([t['forward'] for t in times], [2., 1.])
+        for t in times:
+            self.assertEqual(t['total'], t['input'] + t['forward'] + t['postprocess'])
+        self.assertEqual(result['processingFps'], 2000 / sum(t['total'] for t in times))
+
+    def test_cli_keeps_serial_default_and_parallel_opt_in(self):
+        base = ['replay', '--dataset', 'data', '--model', 'model', '--output', 'out',
+                '--engine', 'coreml']
+        for args, expected in [([], 0), (['--opencv-parallel', '--fast-prediction'], 2)]:
+            with patch('sys.argv', base + args), patch('cv2.setNumThreads') as threads, \
+                    patch('cv2.ocl.setUseOpenCL'), patch('builtins.print'), \
+                    patch.object(replay, 'replay', return_value={'results': {}}) as run:
+                replay.main()
+                threads.assert_called_once_with(expected)
+                self.assertEqual(run.call_args.kwargs['fast_prediction'], bool(args))

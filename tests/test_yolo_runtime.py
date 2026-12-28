@@ -102,6 +102,23 @@ class RuntimeTest(unittest.TestCase):
             fake.SessionOptions.return_value.add_session_config_entry.assert_called_with(
                 'session.disable_cpu_ep_fallback', '1')
 
+    def test_fast_prediction_is_explicit_and_still_requires_coreml(self):
+        fake = Mock(__version__='test')
+        fake.get_available_providers.return_value = [COREML]
+        fake.InferenceSession.return_value.get_providers.return_value = [COREML]
+        with patch.dict('sys.modules', onnx=Mock(__version__='test'), onnxruntime=fake), \
+                patch('learning.yolo_runtime.float_model', return_value=b'graph'):
+            with self.assertRaisesRegex(ValueError, 'Core ML'):
+                OrtNet(b'x', 'ort-cpu', Path('.'), fast_prediction=True)
+            for fast in (False, True):
+                net = OrtNet(b'x', 'coreml', Path('.'), fast_prediction=fast)
+                settings = fake.InferenceSession.call_args.kwargs['providers'][0][1]
+                expected = 'FastPrediction' if fast else None
+                self.assertEqual(settings.get('SpecializationStrategy'), expected)
+                self.assertEqual(net.info['settings'], settings)
+                self.assertEqual(settings['MLComputeUnits'], 'ALL')
+                fake.InferenceSession.return_value.disable_fallback.assert_called()
+
     def test_incomplete_profile_leaves_no_final_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:
             m, out = Path(tmp) / 'm.onnx', Path(tmp) / 'out'

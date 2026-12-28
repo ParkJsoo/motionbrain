@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
-from learning.robot_box_geometry import GripperGeometry, pillar_outline
+from learning.robot_box_geometry import GripperGeometry
 from learning.robot_gripper_verifier import GripperVerifier
 from learning import robot_scale_check as scale_check
 from learning.robot_yolo_tracking import CUTOFF, RECOVERY_CUTOFF, YOLO_PRIORITY, PillarTracker
@@ -91,7 +91,12 @@ def location_comparison(truth, before, after):
     return result
 
 
-def replay(root, model, output, engine, verifier_training=None, gripper_templates=None):
+def replay(root, model, output, engine, verifier_training=None, gripper_templates=None, *,
+           fast_prediction=False, geometry_only=False):
+    if geometry_only and not gripper_templates:
+        raise ValueError('geometry-only replay requires gripper templates')
+    if fast_prediction and engine != 'coreml':
+        raise ValueError('fast prediction requires Core ML')
     raw = data.read(root / 'manifest.json')
     manifest = json.loads(raw)
     receipt = json.loads(data.read(model / 'trained.json'))
@@ -102,6 +107,8 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
     verifiers = {}
     if verifier_training is not None:
         for key, watches in [('cameraOnly', False), ('verified', True)]:
+            if geometry_only and key != 'verified':
+                continue
             verifiers[key] = GripperVerifier(verifier_training, receipt['plan']['source'],
                                              watches=watches)
     geometry = None
@@ -114,15 +121,18 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
         geometry = GripperGeometry(groups['train'], gripper_templates)
         del groups
     output.mkdir(parents=True, exist_ok=False)
-    net = runtime(weights, engine, output / 'inference')
+    net = runtime(weights, engine, output / 'inference', fast_prediction=fast_prediction)
     net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
-    trackers = dict(combined=PillarTracker(), colorFirst=PillarTracker(prefer_yolo=False),
-                    colorOnly=PillarTracker(0, use_flow=False, prefer_yolo=False),
-                    local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
-                    longLocal=PillarTracker(2, use_flow=False), recovered=PillarTracker(recover=True))
+    trackers = {}
+    if not geometry_only:
+        trackers.update(combined=PillarTracker(), colorFirst=PillarTracker(prefer_yolo=False),
+                        colorOnly=PillarTracker(0, use_flow=False, prefer_yolo=False),
+                        local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
+                        longLocal=PillarTracker(2, use_flow=False), recovered=PillarTracker(recover=True))
     trackers.update({key: PillarTracker(recover=True) for key in verifiers})
     truth, detect_ms, extra_ms = [], [], []
-    variants = {key: [] for key in ['raw', 'topOne', 'lowerCutoff', *trackers]}
+    baselines = [] if geometry_only else ['raw', 'topOne', 'lowerCutoff']
+    variants = {key: [] for key in [*baselines, *trackers]}
     if verifiers:
         variants['scaleCheck'] = []
     geometry_ms = []
@@ -132,8 +142,17 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
     counts = {key: Counter() for key in trackers}
     path = output / 'predictions.jsonl'
 
+    timings = {name: [] for name in ('input', 'forward', 'postprocess', 'total')}
+
     def detect(image):
-        return data.decode(net.session.run(None, {'images': data.blob(image)})[0])
+        nonlocal input_ns, forward_ns
+        started = perf_counter_ns()
+        tensor = data.blob(image)
+        ready = perf_counter_ns()
+        output_tensor = net.session.run(None, {'images': tensor})[0]
+        forward_ns += perf_counter_ns() - ready
+        input_ns += ready - started
+        return data.decode(output_tensor)
 
     with path.open('x') as stream:
         for i, seconds, image, labels in frames(root, manifest):
@@ -142,11 +161,12 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
                 identities = {row['sourceSha256'], row['sha256'], data.sha(image.tobytes())}
                 if identities & verifiers['verified'].training_hashes:
                     raise ValueError('replay image overlaps gripper training data')
+            input_ns = forward_ns = 0
             start = perf_counter_ns()
             decoded = detect(image)
-            detections = data.filter_boxes(decoded, CUTOFF)
+            detections = [] if geometry_only else data.filter_boxes(decoded, CUTOFF)
             detected = perf_counter_ns()
-            predictions = {'raw': detections}
+            predictions = {} if geometry_only else {'raw': detections}
             sources = {}
             for key, tracker in trackers.items():
                 inputs = decoded if tracker.recover else detections
@@ -157,8 +177,9 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
                     extra_ms.append((perf_counter_ns() - detected) / 1e6)
                 counts[key][sources[key]] += 1
             detect_ms.append((detected - start) / 1e6)
-            predictions['topOne'] = top_one(detections)
-            predictions['lowerCutoff'] = data.filter_boxes(decoded, RECOVERY_CUTOFF)
+            if not geometry_only:
+                predictions['topOne'] = top_one(detections)
+                predictions['lowerCutoff'] = data.filter_boxes(decoded, RECOVERY_CUTOFF)
             audit = {}
             if verifiers:
                 start_check = perf_counter_ns()
@@ -167,19 +188,31 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
                     image, proposals, predictions['verified'], verifiers['verified'], detect)
                 if extra is not None:
                     retry_ms.append((perf_counter_ns() - start_check) / 1e6)
-                    audit = dict(scaleCheckMs=retry_ms[-1], proposals=[asdict(b) for b in proposals],
-                                 scaled=[asdict(b) for b in data.filter_boxes(extra, RECOVERY_CUTOFF)])
+                    audit['scaleCheckMs'] = retry_ms[-1]
                 if geometry:
                     start_geo = perf_counter_ns()
-                    refined = pillar_outline(image, predictions['scaleCheck'], proposals)
-                    predictions['geometry'] = geometry.refine(image, refined)
-                    geometry_ms.append((perf_counter_ns() - start_geo) / 1e6)
+                    predictions['geometry'] = geometry.refine_frame(
+                        image, predictions['scaleCheck'], proposals)
+                    end = perf_counter_ns()
+                    geometry_ms.append((end - start_geo) / 1e6)
                     audit['geometryMs'] = geometry_ms[-1]
+                    if geometry_only:
+                        # Both forwards count. Exclude input I/O, other trackers and log encoding.
+                        total = end - start
+                        stages = dict(input=input_ns, forward=forward_ns, total=total,
+                                      postprocess=total-input_ns-forward_ns)
+                        audit['pipelineMs'] = {k: v / 1e6 for k, v in stages.items()}
+                        for key, value in audit['pipelineMs'].items():
+                            timings[key].append(value)
+                if extra is not None:
+                    audit.update(proposals=[asdict(b) for b in proposals],
+                                 scaled=[asdict(b) for b in data.filter_boxes(extra, RECOVERY_CUTOFF)])
             truth.append(labels)
             for key, boxes in predictions.items():
                 variants[key].append(boxes)
+            if not geometry_only:
+                audit['combinedExtraMs'] = extra_ms[-1]
             row = dict(index=i, elapsed=seconds, sources=sources, detectMs=detect_ms[-1], **audit,
-                       combinedExtraMs=extra_ms[-1],
                        boxes={k: [asdict(b) for b in v] for k, v in predictions.items()})
             print(json.dumps(row, allow_nan=False), file=stream)
     retries = len(retry_ms)
@@ -187,15 +220,19 @@ def replay(root, model, output, engine, verifier_training=None, gripper_template
     summary = dict(manifestSha256=data.sha(raw), modelSha256=receipt['sha256'],
                    predictionsSha256=data.sha(data.read(path)), runtime=net.info,
                    threshold=CUTOFF, recoveryCutoff=RECOVERY_CUTOFF, yoloPriority=YOLO_PRIORITY,
-                   profile=profile, controlEligible=False,
+                   profile=profile, controlEligible=False, opencvReportedThreads=cv2.getNumThreads(),
                    gripperVerifiers={k: v.info for k, v in verifiers.items()},
                    scaleCheckCalls=retries, scaleFactor=scale_check.SCALE,
                    scaleCheckExtra=latency(retry_ms) if retry_ms else None,
                    scaleProposalMin=scale_check.PROPOSAL_MIN,
-                   detection=latency(detect_ms), trackingExtra=latency(extra_ms),
-                   combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
+                   detection=latency(detect_ms), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
                    results={key: summarize(truth, pred) for key, pred in variants.items()})
+    if geometry_only:
+        summary['pipeline'] = {k: latency(v) for k, v in timings.items()}
+        summary['processingFps'] = 1000 / float(np.mean(timings['total']))
+    else:
+        summary.update(trackingExtra=latency(extra_ms), combined=latency(np.add(detect_ms, extra_ms)))
     if geometry:
         summary.update(gripperTemplates=list(gripper_templates), geometryExtra=latency(geometry_ms),
                        location=location_comparison(truth, variants['scaleCheck'], variants['geometry']))
@@ -213,11 +250,19 @@ def main():
     parser.add_argument('--gripper-templates', nargs='+',
                         help='training sample names for optional geometry comparison')
     parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
+    parser.add_argument('--geometry-only', action='store_true',
+                        help='time the verified tracker, scale check and geometry without other variants')
+    parser.add_argument('--fast-prediction', action='store_true',
+                        help='request Core ML compilation specialized for prediction speed')
+    parser.add_argument('--opencv-parallel', action='store_true',
+                        help='opt in to OpenCV parallel regions (macOS GCD manages concurrency)')
     args = parser.parse_args()
-    cv2.setNumThreads(0)
+    # GCD ignores numeric worker limits. Keep the original serial default.
+    cv2.setNumThreads(2 if args.opencv_parallel else 0)
     cv2.ocl.setUseOpenCL(False)
     result = replay(args.dataset, args.model, args.output, args.engine, args.verifier_training,
-                    args.gripper_templates)
+                    args.gripper_templates, fast_prediction=args.fast_prediction,
+                    geometry_only=args.geometry_only)
     print(json.dumps({k: v['bothWithoutExtras'] for k, v in result['results'].items()}))
 
 

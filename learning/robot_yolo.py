@@ -142,9 +142,11 @@ def decode(output):
     if output.shape != (1, 25200, 7) or output.dtype != np.float32 or not np.isfinite(output).all():
         raise ValueError('invalid two-class output')
     rows = output[0]
-    if np.any((rows[:, 4:] < 0) | (rows[:, 4:] > 1)):
+    # Scan three contiguous channels. Validate even rows discarded by objectness.
+    probabilities = np.ascontiguousarray(rows[:, 4:].T)
+    if probabilities.min() < 0 or probabilities.max() > 1:
         raise ValueError('invalid probability')
-    rows = rows[rows[:, 4] >= SCORE]
+    rows = rows[probabilities[0] >= SCORE]
     labels = rows[:, 5:].argmax(1)
     scores = rows[:, 4] * rows[:, 5:].max(1)
     detections = []

@@ -15,9 +15,9 @@ from learning import robot_yolo as data
 from learning.yolo_runtime import OrtNet, verify_profile
 
 
-def runtime(raw, engine, folder):
+def runtime(raw, engine, folder, *, fast_prediction=False):
     folder.mkdir(exist_ok=False)
-    return OrtNet(raw, engine, folder)
+    return OrtNet(raw, engine, folder, fast_prediction=fast_prediction)
 
 
 def finish(net, calls):

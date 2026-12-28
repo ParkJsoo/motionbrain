@@ -109,3 +109,25 @@ class GeometryTest(TestCase):
         scene = np.full_like(self.frame, 200)
         scene[256:264, 512:528] = (110, 55, 122)
         self.assertEqual(model.refine(scene, [self.g]), [])
+
+    def test_shared_hsv_matches_separate_passes_between_frame_changes(self):
+        model = GripperGeometry(self.train, ['jaw'])
+        for image in (self.frame, np.full_like(self.frame, 190), self.frame):
+            expected = model.refine(image, pillar_outline(image, [self.p, self.g], []))
+            with patch('cv2.cvtColor', wraps=cv2.cvtColor) as convert:
+                result = model.refine_frame(image, [self.p, self.g], [])
+                self.assertEqual(expected, result)
+                self.assertEqual(sum(c.args[1] == cv2.COLOR_BGR2HSV
+                                     for c in convert.call_args_list), 1)
+
+    def test_cropped_mark_measurements_keep_absolute_coordinates_and_edge_components(self):
+        from learning.robot_box_geometry import _marks
+        hsv = np.zeros_like(self.frame)
+        self.assertEqual(_marks(hsv), [])
+        hsv[402:407, 120:140] = (145, 112, 130)
+        self.assertEqual(_marks(hsv), [])
+        hsv[402:410, 120:140] = (145, 112, 130)
+        self.assertEqual(_marks(hsv), [(130, 406)])
+        hsv[:8, :10] = (145, 112, 130)
+        hsv[-10:, -12:] = (145, 112, 130)
+        self.assertCountEqual(_marks(hsv), [(5, 4), (130, 406), (634, 635)])

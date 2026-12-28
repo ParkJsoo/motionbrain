@@ -82,10 +82,12 @@ def verify_profile(events, calls):
 class OrtNet:
     """Small net interface used by OpenCvDnnObjectDetector; no runtime fallback."""
 
-    def __init__(self, raw, engine, output):
+    def __init__(self, raw, engine, output, *, fast_prediction=False):
         import onnx
         import onnxruntime as ort
 
+        if fast_prediction and engine != 'coreml':
+            raise ValueError('fast prediction requires Core ML')
         if engine not in ('ort-cpu', 'coreml'):
             raise ValueError('unknown ONNX runtime')
         provider = COREML if engine == 'coreml' else 'CPUExecutionProvider'
@@ -96,6 +98,8 @@ class OrtNet:
         settings = {}
         if engine == 'coreml':
             settings = dict(ModelFormat='MLProgram', MLComputeUnits='ALL', RequireStaticInputShapes='1')
+            if fast_prediction:
+                settings['SpecializationStrategy'] = 'FastPrediction'
             options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
             options.add_session_config_entry('session.disable_cpu_ep_fallback', '1')
             options.enable_profiling = True

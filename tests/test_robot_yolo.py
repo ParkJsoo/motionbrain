@@ -201,6 +201,16 @@ class DetectionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 data.decode(bad)
 
+    def test_probabilities_on_discarded_rows_still_validated(self):
+        raw = np.zeros((1, 25200, 7), np.float32)
+        raw[0, 0] = [40, 50, 30, 20, .25, 1, 0]
+        self.assertEqual(data.decode(raw)[0].score, .25)
+        for column, value in ((4, -.01), (5, 1.00001), (6, -.01), (6, np.nan)):
+            invalid = raw.copy()
+            invalid[0, -1, column] = value
+            with self.assertRaises(ValueError):
+                data.decode(invalid)
+
     def test_duplicate_miss_and_threshold_tie(self):
         truth = data.parse_boxes(LABELS)
         boxes = [data.Box(b.label, b.x, b.y, b.w, b.h, .7) for b in truth]
