@@ -47,9 +47,12 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         cls.sequence = Path(cls.temp.name) / "sequence"
         cls.trace = Path(cls.temp.name) / "trace"
         cls.v2 = Path(cls.temp.name) / "sequence-v2"
-        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2):
+        cls.manual = Path(cls.temp.name) / "manual"
+        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2, cls.manual):
             variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
-            if binary == cls.v2:
+            if binary == cls.manual:
+                variant += ["-DMOTIONBRAIN_MANUAL_ONLY=1"]
+            if binary in (cls.v2, cls.manual):
                 variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1", str(ROOT / "src/network/manual_control_lease.cpp")]
             if binary == cls.trace:
                 variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
@@ -58,10 +61,24 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             if result.returncode:
                 raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
 
-    def v2_case(self, mode):
-        out = subprocess.run([str(self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
+    def v2_case(self, mode, binary=None):
+        out = subprocess.run([str(binary or self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
         self.assertEqual(out.returncode, 0, out.stderr)
         return [json.loads(line) for line in out.stdout.splitlines()]
+
+    def test_manual_only_uses_v2_interlocks_without_action_executor(self):
+        status, outputs = self.v2_case('identity', self.manual)
+        self.assertEqual(status['profile'], 'manual_only_v1')
+        self.assertFalse(status['enabled'])
+        self.assertTrue(status['manualReady'])
+        self.assertEqual(status['bootId'], outputs['bootId'])
+        self.assertEqual(status['clockDomain'], outputs['clockDomain'])
+        self.assertEqual(status['clockDomain'], 'controller_boot_millis')
+        self.assertEqual([row['pwm'] for row in outputs['entries']], [0] * 5)
+        self.assertNotIn('graspClose', status)
+        for mode in ('manual', 'manual-grip', 'manual-grip-stop', 'route-failure'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode, self.manual), self.v2_case(mode))
 
     def test_full_scale_pwm_and_ordinary_angle(self):
         from learning.action_execution import selected_output_window

@@ -4,8 +4,10 @@
 #include "motion/robot_arm.h"
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
+#if !MOTIONBRAIN_MANUAL_ONLY
 #include <soc/gpio_periph.h>
 #include <soc/ledc_struct.h>
+#endif
 #endif
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
@@ -41,6 +43,7 @@ MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) con
   return {ledcRead(channel), routed, bits};
 }
 
+#if !MOTIONBRAIN_MANUAL_ONLY
 MotorControl::GripperPins MotorControl::gripperPins() const {
   static_assert(PIN_AIN1_1 == 16 && PIN_AIN2_1 == 17 && PIN_PWMA_1 == 18 &&
                 PWM_CHANNEL_M1 == 0, "M1 diagnostic mapping changed");
@@ -61,6 +64,7 @@ MotorControl::GripperPins MotorControl::gripperPins() const {
   pins.timer = LEDC.timer_group[0].timer[pins.channel & 3].conf.val & 0x3ffffff;
   return pins;
 }
+#endif
 #endif
 
 /**

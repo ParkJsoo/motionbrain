@@ -150,7 +150,9 @@ static void captureBoundaries() {
 #include "shoulder_roundtrip_cases.h"
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#if !MOTIONBRAIN_MANUAL_ONLY
 #include "network/gripper_pin_status.h"
+#endif
 #include "dual_view_v2_cases.h"
 #endif
 

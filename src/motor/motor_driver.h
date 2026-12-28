@@ -178,12 +178,14 @@ public:
     uint8_t directionBits;
   };
   OutputRegisters outputRegisters(uint8_t motorId) const;
+#if !MOTIONBRAIN_MANUAL_ONLY
   // 하위 3비트 순서는 M1의 AIN1, AIN2, PWMA. 출력 제어에는 사용하지 않는다.
   struct GripperPins {
     unsigned gpioEnable, inputEnable, inputHigh, openDrain;
     unsigned mux[3], route[3], channel, timer;
   };
   GripperPins gripperPins() const;
+#endif
 #endif
 
   /**

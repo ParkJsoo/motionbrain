@@ -198,7 +198,11 @@ static int manualV2(const bounded::Request& action, const char* mode) {
   assert(!manualOutputAllowed(4, false) && !manualOutputAllowed(5, true));
   step(50);
   assert(duty[4] == 10 && !pins[4] && pins[13]);
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(submit(action).code == bounded::SubmitCode::SafetyBlocked && !executor());
+#else
   assert(submit(action).code == bounded::SubmitCode::Busy && !executor()->registry().count());
+#endif
   auto renew = gesture;
   renew.start = false;
   renew.sequence = 1;
@@ -280,6 +284,9 @@ static int manualV2(const bounded::Request& action, const char* mode) {
   assert(beforeLegacyCommand(CommandType::ARM));
   systemState.state = SystemState::ARMED;
   auto result = submit(action);
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(result.code == bounded::SubmitCode::SafetyBlocked && !result.record);
+#else
   assert(result.code == bounded::SubmitCode::Accepted && result.record->ordinal == 1);
   step(60);
   assert(stopTarget(*result.record) && !press() && !duty[4]);
@@ -287,6 +294,7 @@ static int manualV2(const bounded::Request& action, const char* mode) {
   systemState.state = SystemState::IDLE;
   assert(beforeLegacyCommand(CommandType::ARM));
   systemState.state = SystemState::ARMED;
+#endif
   assert(press());
   step(60);
   assert(duty[4]);
@@ -349,6 +357,7 @@ static int sequenceV2(const char* mode) {
     return 0;
   }
   assert(motorControl.init());
+#if !MOTIONBRAIN_MANUAL_ONLY
   if (is("gripper-pins")) {
     GPIO.enable = 0xffffffff;
     GPIO.in = 0xfffdffff;
@@ -381,6 +390,7 @@ static int sequenceV2(const char* mode) {
     assert(writes.size() == 5 && GPIO.enable == 0xfffdffff && GPIO.out == 0);
     return 0;
   }
+#endif
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
   const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);
@@ -408,11 +418,27 @@ static int sequenceV2(const char* mode) {
   assert(motorControl.getDefaultSpeed() == 255);
   const auto* executor = BoundedActions::executor();
   Request r;
-  std::strcpy(r.bootId, executor->bootId());
+  std::strcpy(r.bootId, BoundedActions::outputBootId());
   std::strcpy(r.commandId, "seq-v2-00000000000000000000000000000001");
   r.motor = 3;
   r.pwm = -178;
   r.durationMs = 1200;
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(!executor && !BoundedActions::enabled() && !BoundedActions::active());
+  assert(std::strlen(r.bootId) == 32);
+  assert(BoundedActions::submit(r).code == SubmitCode::SafetyBlocked);
+  assert(!BoundedActions::beforeLegacyCommand(CommandType::SEQUENCE_RUN));
+  assert(writes.size() == 5);
+  if (is("identity")) {
+    String status, outputs;
+    BoundedActions::appendStatusJson(status);
+    BoundedActions::appendOutputJson(outputs);
+    puts(status.c_str());
+    puts(outputs.c_str());
+    return 0;
+  }
+  return manualV2(r, mode);
+#endif
   for (int i = 0; i < 8; ++i) {
     auto bad = r;
     if (i == 0) bad.motor = 1; // 닫기
