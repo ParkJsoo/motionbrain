@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Compare robot YOLO and causal OpenCV variants on identical, annotated saved frames."""
+import argparse
+from collections import Counter
+from dataclasses import asdict
+from itertools import groupby
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from time import perf_counter_ns
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from learning import robot_yolo as data
+from learning.robot_yolo_tracking import PillarTracker
+from tools.train_robot_yolo import finish, runtime
+
+CUTOFF = .65
+
+
+def frames(root, manifest):
+    rows = manifest['rows']
+    if (not rows or len(rows) != manifest['frames'] or manifest['size'] != data.SIZE
+            or tuple(manifest['classes']) != data.CLASSES or tuple(manifest['crop']) != data.CROP):
+        raise ValueError('unexpected sequence contract')
+    last, seen = -1, set()
+    for i, row in enumerate(rows):
+        seconds, digest = row['elapsed'], row['sourceSha256']
+        if (type(row['index']) is not int or row['index'] != i
+                or type(seconds) not in (float, int) or not math.isfinite(seconds)
+                or seconds < 0 or seconds <= last or (i == 0 and seconds != 0)
+                or not re.fullmatch('[0-9a-f]{64}', digest) or digest in seen):
+            raise ValueError('invalid frame identity or time')
+        seen.add(digest)
+        last = seconds
+        truth = [data.Box(**b) for b in row['truth']]
+        if (tuple(b.label for b in truth) != data.CLASSES or
+                any(b.score is not None or min(b.x, b.y) < 0 or
+                    max(b.x+b.w, b.y+b.h) > data.SIZE for b in truth)):
+            raise ValueError('expected one annotation per class')
+        raw = data.read(root / 'crops' / f'{i:04}.png', row['sha256'])
+        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if image is None or image.shape != (data.SIZE, data.SIZE, 3):
+            raise ValueError('invalid frame')
+        yield i, seconds, image, truth
+
+
+def top_one(detections):
+    pillars = [b for b in detections if b.label == data.CLASSES[0]]
+    others = [b for b in detections if b.label != data.CLASSES[0]]
+    return ([max(pillars, key=lambda b: b.score)] if pillars else []) + others
+
+
+def summarize(truth, predictions):
+    result = data.score(truth, predictions)
+    for label, stats in result['classes'].items():
+        counts = [sum(b.label == label for b in boxes) for boxes in predictions]
+        gaps = [len(list(g)) for n, g in groupby(counts) if n == 0]
+        stats.update(emptyFrames=sum(gaps), gapRuns=len(gaps), longestGap=max(gaps, default=0),
+                     multipleFrames=sum(n > 1 for n in counts))
+    return result
+
+
+def latency(ms):
+    return dict(p50Ms=float(np.median(ms)), p95Ms=float(np.percentile(ms, 95)))
+
+
+def replay(root, model, output, engine):
+    raw = data.read(root / 'manifest.json')
+    manifest = json.loads(raw)
+    receipt = json.loads(data.read(model / 'trained.json'))
+    if (tuple(receipt['plan']['classes']) != data.CLASSES or receipt['plan']['score'] != data.SCORE
+            or receipt['plan']['nms'] != data.NMS):
+        raise ValueError('model and decoder disagree')
+    weights = data.read(model / 'model.onnx', receipt['sha256'])
+    output.mkdir(parents=True, exist_ok=False)
+    net = runtime(weights, engine, output / 'inference')
+    net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
+    trackers = dict(combined=PillarTracker(), colorOnly=PillarTracker(0, use_flow=False),
+                    local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
+                    longLocal=PillarTracker(2, use_flow=False))
+    truth, detect_ms, extra_ms = [], [], []
+    variants = {key: [] for key in ['raw', 'topOne', *trackers]}
+    counts = {key: Counter() for key in trackers}
+    path = output / 'predictions.jsonl'
+    with path.open('x') as stream:
+        for i, seconds, image, labels in frames(root, manifest):
+            start = perf_counter_ns()
+            tensor = net.session.run(None, {'images': data.blob(image)})[0]
+            detections = data.filter_boxes(data.decode(tensor), CUTOFF)
+            detected = perf_counter_ns()
+            predictions = {'raw': detections}
+            sources = {}
+            for key, tracker in trackers.items():
+                predictions[key], sources[key] = tracker.step(i, seconds, image, detections)
+                if key == 'combined':
+                    extra_ms.append((perf_counter_ns() - detected) / 1e6)
+                counts[key][sources[key]] += 1
+            detect_ms.append((detected - start) / 1e6)
+            predictions['topOne'] = top_one(detections)
+            truth.append(labels)
+            for key, boxes in predictions.items():
+                variants[key].append(boxes)
+            row = dict(index=i, elapsed=seconds, sources=sources, detectMs=detect_ms[-1],
+                       combinedExtraMs=extra_ms[-1],
+                       boxes={k: [asdict(b) for b in v] for k, v in predictions.items()})
+            print(json.dumps(row, allow_nan=False), file=stream)
+    profile = finish(net, len(truth) + 1)
+    summary = dict(manifestSha256=data.sha(raw), modelSha256=receipt['sha256'],
+                   predictionsSha256=data.sha(data.read(path)), runtime=net.info,
+                   threshold=CUTOFF, profile=profile, controlEligible=False,
+                   detection=latency(detect_ms), trackingExtra=latency(extra_ms),
+                   combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
+                   gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
+                   results={key: summarize(truth, pred) for key, pred in variants.items()})
+    data.write(output / 'evaluation.json', summary)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataset', type=Path, required=True)
+    parser.add_argument('--model', type=Path, required=True, help='completed robot YOLO training directory')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
+    args = parser.parse_args()
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
+    result = replay(args.dataset, args.model, args.output, args.engine)
+    print(json.dumps({k: v['bothWithoutExtras'] for k, v in result['results'].items()}))
+
+
+if __name__ == '__main__':
+    main()
