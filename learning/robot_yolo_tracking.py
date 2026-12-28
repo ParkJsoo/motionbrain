@@ -11,6 +11,9 @@ from learning.yolo_tracking import Box, iou, propagate
 
 NS = 1_000_000_000
 YOLO_PRIORITY = .90
+CUTOFF = .65
+RECOVERY_CUTOFF = .55
+GRIPPER_CONFIRM_NS = 500_000_000
 
 
 def supported(bgr, box):
@@ -74,12 +77,15 @@ def select_pillar(bgr, detections, prefer_yolo):
 class PillarTracker:
     """One instance per stream. The gripper always comes directly from YOLO."""
 
-    def __init__(self, max_gap_seconds=.5, *, use_flow=True, prefer_yolo=True):
+    def __init__(self, max_gap_seconds=.5, *, use_flow=True, prefer_yolo=True, recover=False):
         if not math.isfinite(max_gap_seconds) or max_gap_seconds < 0:
             raise ValueError('invalid gap limit')
         self.max_gap_seconds = max_gap_seconds
         self.use_flow = use_flow
         self.prefer_yolo = prefer_yolo
+        self.recover = recover
+        self.gripper_anchor = self.gripper_ns = self.last_gripper = None
+        self.gripper_since = None
         self.last_index = self.last_ns = self.last_detection_ns = None
         self.previous = self.active = None
 
@@ -100,13 +106,49 @@ class PillarTracker:
                 raise ValueError('invalid YOLO detection')
             (pillars if d.label == CLASSES[0] else others).append(d)
 
+        adjacent = (self.last_index is not None and index == self.last_index + 1
+                    and now_ns - self.last_ns <= 350_000_000)
+        if self.recover:
+            # Only inspect the lower score band for a class missing at the normal cutoff.
+            pillars = ([b for b in pillars if b.score >= CUTOFF] or
+                       [b for b in pillars if b.score >= RECOVERY_CUTOFF])
+            strong = [b for b in others if b.score >= CUTOFF]
+            if strong:
+                # A single false detection (e.g. a wristwatch) must not seed recovery.
+                if not (adjacent and len(strong) == 1 and self.gripper_anchor is not None
+                        and self.gripper_ns == self.last_ns
+                        and iou(strong[0], self.gripper_anchor) >= .5):
+                    self.gripper_since = now_ns
+                self.gripper_anchor = strong[0] if len(strong) == 1 else None
+                self.gripper_ns = now_ns
+                others = strong
+            else:
+                # No color test for the jaw. Do not chain weak detections as new anchors.
+                matches = []
+                if (adjacent and self.gripper_anchor is not None
+                        and self.gripper_ns - self.gripper_since >= GRIPPER_CONFIRM_NS
+                        and now_ns - self.gripper_ns <= round(self.max_gap_seconds * NS)):
+                    matches = [b for b in others if b.score >= RECOVERY_CUTOFF
+                               and iou(b, self.gripper_anchor) >= .5
+                               and iou(b, self.last_gripper) >= .5]
+                others = matches if len(matches) == 1 else []
+                if not others:
+                    self.gripper_anchor = None
+            self.last_gripper = others[0] if len(others) == 1 else None
+
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if self.use_flow else None
         box, source = select_pillar(bgr, pillars, self.prefer_yolo)
-        if box is not None:
+        if self.recover and box is not None and box.score < CUTOFF:
+            # A new color measurement can bridge a run of weak detections,
+            # but cannot start a track or renew the optical-flow timeout.
+            if adjacent and self.active is not None and iou(box, self.active) >= .5:
+                source = 'weak_color'
+            else:
+                box, source = None, 'ambiguous_or_rejected'
+        elif box is not None:
             self.last_detection_ns = now_ns
         else:
-            if (not pillars and self.active is not None and index == self.last_index + 1
-                    and now_ns - self.last_ns <= 350_000_000
+            if (not pillars and self.active is not None and adjacent
                     and now_ns - self.last_detection_ns <= round(self.max_gap_seconds * NS)):
                 moved = propagate(self.previous, gray, self.active) if self.use_flow else self.active
                 if moved is not None:

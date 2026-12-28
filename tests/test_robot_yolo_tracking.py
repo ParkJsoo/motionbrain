@@ -76,6 +76,70 @@ class PillarTrackingTest(unittest.TestCase):
         self.assertEqual(replay.top_one(grippers), grippers)
         self.assertEqual(PillarTracker().step(0, 0., self.image, raw)[0], [self.pillar, *grippers])
 
+    def test_weak_color_requires_a_continuous_track_and_never_extends_flow(self):
+        tracker = PillarTracker(recover=True)
+        weak = replace(self.pillar, score=.55)
+        self.assertFalse(tracker.step(0, 0., self.image, [weak])[0])
+        tracker.step(1, .1, self.image, [self.pillar])
+        with patch('learning.robot_yolo_tracking.propagate') as flow:
+            for i, t in enumerate([.3, .5, .7], 2):
+                self.assertEqual(tracker.step(i, t, self.image, [weak]), ([weak], 'weak_color'))
+            self.assertEqual(tracker.step(5, .8, self.image, []), ([], 'missing'))
+            flow.assert_not_called()
+        tracker.step(6, .9, self.image, [self.pillar])
+        self.assertFalse(tracker.step(8, 1., self.image, [weak])[0])
+        tracker.step(9, 1.1, self.image, [self.pillar])
+        self.assertFalse(tracker.step(10, 1.46, self.image, [weak])[0])
+
+    def test_weak_candidates_cannot_override_strong_rejections_or_change_object(self):
+        tracker = PillarTracker(recover=True)
+        weak = replace(self.pillar, score=.60)
+        tracker.step(0, 0., self.image, [self.pillar])
+        self.assertFalse(tracker.step(1, .1, self.image, [self.false, weak])[0])
+        tracker.step(2, .2, self.image, [self.pillar])
+        self.image[:, 450:490] = self.image[:, 240:280]
+        self.assertFalse(tracker.step(3, .3, self.image, [replace(self.false, score=.61)])[0])
+        tracker.step(4, .4, self.image, [self.pillar])
+        self.assertFalse(tracker.step(5, .5, self.image * 0, [weak])[0])
+
+    def test_gripper_recovery_checks_overlap_and_expires_at_the_original_anchor(self):
+        tracker = PillarTracker(recover=True)
+        near = replace(self.other, score=.55, x=300)
+        watch = replace(near, x=100, score=.64)
+        self.assertFalse(tracker.step(0, 0., self.image, [near])[0])
+        tracker.step(1, .1, self.image, [self.other])
+        self.assertFalse(tracker.step(2, .2, self.image, [near])[0])
+        for i, t in enumerate([.3, .6, .8], 3):
+            tracker.step(i, t, self.image, [self.other])
+        for i, t in enumerate([1., 1.3], 6):
+            self.assertEqual(tracker.step(i, t, self.image, [watch, near])[0], [near])
+        self.assertFalse(tracker.step(8, 1.31, self.image, [near])[0])
+        for bad in ([near, replace(near, x=280)], [replace(near, score=.549)], [watch], []):
+            tracker = PillarTracker(recover=True)
+            for i in range(3):
+                tracker.step(i, i/4, self.image, [self.other])
+            self.assertFalse(tracker.step(3, .6, self.image, bad)[0])
+            self.assertFalse(tracker.step(4, .7, self.image, [near])[0])
+
+    def test_opposite_halves_of_one_anchor_cannot_form_a_weak_gripper_track(self):
+        tracker = PillarTracker(recover=True)
+        left = replace(self.other, w=70, score=.60)
+        right = replace(left, x=left.x+left.w)
+        for i in range(3):
+            tracker.step(i, i/4, self.image, [self.other])
+        self.assertEqual(tracker.step(3, .6, self.image, [left])[0], [left])
+        self.assertFalse(tracker.step(4, .7, self.image, [right])[0])
+        self.assertFalse(tracker.step(5, .8, self.image, [left])[0])
+
+    def test_new_gripper_location_must_earn_its_own_confirmation_time(self):
+        tracker = PillarTracker(recover=True)
+        for i in range(3):
+            tracker.step(i, i/4, self.image, [self.other])
+        watch = replace(self.other, y=12)
+        for i, t in enumerate([.6, .8, 1.], 3):
+            tracker.step(i, t, self.image, [watch])
+        self.assertFalse(tracker.step(6, 1.1, self.image, [replace(watch, score=.60)])[0])
+
     def test_decimal_limits_are_inclusive_without_extending_the_window(self):
         for at, expected in [(1.1, 'local_color'), (1.100000001, 'missing')]:
             tracker = PillarTracker(use_flow=False)
@@ -175,7 +239,9 @@ class ReplayTest(unittest.TestCase):
         with patch.object(replay, 'runtime') as create:
             net = create.return_value
             net.info = dict(provider='CPUExecutionProvider')
-            net.session.run.side_effect = [[raw], [raw], [np.zeros_like(raw)]]
+            weak = raw.copy()
+            weak[0, :2, 4] = .71
+            net.session.run.side_effect = [[raw], [raw], [weak]]
             result = replay.replay(self.root, self.root, out, 'ort-cpu')
             self.assertEqual(net.session.run.call_count, 3)
             self.assertEqual(result['results']['raw']['bothWithoutExtras'], 1)
@@ -186,6 +252,10 @@ class ReplayTest(unittest.TestCase):
             records = [json.loads(s) for s in data.read(out / 'predictions.jsonl',
                                                        result['predictionsSha256']).splitlines()]
             self.assertFalse(records[1]['boxes']['raw'])
+            self.assertEqual(result['results']['recovered']['bothWithoutExtras'], 1)
+            self.assertEqual(len(records[1]['boxes']['recovered']), 1)
+            self.assertEqual(records[1]['sources']['recovered'], 'weak_color')
+            self.assertEqual(len(records[1]['boxes']['lowerCutoff']), 2)
             self.assertEqual(records[1]['sources']['local'], 'local_color')
             self.assertIsNone(records[1]['boxes']['local'][0]['score'])
             with self.assertRaises(FileExistsError):

@@ -16,10 +16,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
-from learning.robot_yolo_tracking import PillarTracker, YOLO_PRIORITY
+from learning.robot_yolo_tracking import CUTOFF, RECOVERY_CUTOFF, YOLO_PRIORITY, PillarTracker
 from tools.train_robot_yolo import finish, runtime
-
-CUTOFF = .65
 
 
 def frames(root, manifest):
@@ -83,26 +81,29 @@ def replay(root, model, output, engine):
     trackers = dict(combined=PillarTracker(), colorFirst=PillarTracker(prefer_yolo=False),
                     colorOnly=PillarTracker(0, use_flow=False, prefer_yolo=False),
                     local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
-                    longLocal=PillarTracker(2, use_flow=False))
+                    longLocal=PillarTracker(2, use_flow=False), recovered=PillarTracker(recover=True))
     truth, detect_ms, extra_ms = [], [], []
-    variants = {key: [] for key in ['raw', 'topOne', *trackers]}
+    variants = {key: [] for key in ['raw', 'topOne', 'lowerCutoff', *trackers]}
     counts = {key: Counter() for key in trackers}
     path = output / 'predictions.jsonl'
     with path.open('x') as stream:
         for i, seconds, image, labels in frames(root, manifest):
             start = perf_counter_ns()
             tensor = net.session.run(None, {'images': data.blob(image)})[0]
-            detections = data.filter_boxes(data.decode(tensor), CUTOFF)
+            decoded = data.decode(tensor)
+            detections = data.filter_boxes(decoded, CUTOFF)
             detected = perf_counter_ns()
             predictions = {'raw': detections}
             sources = {}
             for key, tracker in trackers.items():
-                predictions[key], sources[key] = tracker.step(i, seconds, image, detections)
+                inputs = decoded if tracker.recover else detections
+                predictions[key], sources[key] = tracker.step(i, seconds, image, inputs)
                 if key == 'combined':
                     extra_ms.append((perf_counter_ns() - detected) / 1e6)
                 counts[key][sources[key]] += 1
             detect_ms.append((detected - start) / 1e6)
             predictions['topOne'] = top_one(detections)
+            predictions['lowerCutoff'] = data.filter_boxes(decoded, RECOVERY_CUTOFF)
             truth.append(labels)
             for key, boxes in predictions.items():
                 variants[key].append(boxes)
@@ -113,7 +114,8 @@ def replay(root, model, output, engine):
     profile = finish(net, len(truth) + 1)
     summary = dict(manifestSha256=data.sha(raw), modelSha256=receipt['sha256'],
                    predictionsSha256=data.sha(data.read(path)), runtime=net.info,
-                   threshold=CUTOFF, yoloPriority=YOLO_PRIORITY, profile=profile, controlEligible=False,
+                   threshold=CUTOFF, recoveryCutoff=RECOVERY_CUTOFF, yoloPriority=YOLO_PRIORITY,
+                   profile=profile, controlEligible=False,
                    detection=latency(detect_ms), trackingExtra=latency(extra_ms),
                    combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
