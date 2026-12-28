@@ -14,7 +14,7 @@ from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified
-from learning.m3_load_return import assess_m3_return, hold, require
+from learning.m3_load_return import assess_m3_return, assess_manual_opening, hold, require
 from learning.m4_round_trip import STEP, sensor_degrees
 from learning.supervised_transport import SequencePort
 
@@ -63,7 +63,7 @@ def _manual_write(entry, previous):
     return entry['atMs']
 
 
-def _outputs(before, log, *, snapshots=()):
+def _outputs(before, log, *, snapshots=(), through_opening=False):
     boot, cursor = before['boot'], before['cursor']
     entries = _new_entries(before, snapshots, log)
     BoundedActionHTTP.verify_off_cursor(before['state'], boot, cursor, state='IDLE')
@@ -77,6 +77,10 @@ def _outputs(before, log, *, snapshots=()):
         seq, motor, pwm = (e[k] for k in ('sequence', 'motor', 'pwm'))
         previous = _manual_write(e, previous)
         prior = stops[-1]['stage']
+        if prior == 'opening':
+            # 다음 쓰기가 STOP이든 새 동작이든 첫 개방의 관측을 여기서 끝낸다.
+            stops[-1]['nextMs'] = previous
+            break
         if motor == 1 and not pwm and prior != 'table' and (active is None or active[0] == 3):
             # M3 도중의 전체 정지는 완료된 M3 정지 창을 만들지 않는다.
             group = entries[i:i+5]
@@ -93,8 +97,10 @@ def _outputs(before, log, *, snapshots=()):
         if active is None:
             stops[-1]['nextMs'] = previous
             if prior == 'lower' and motor == 1 and pwm > 0:
-                break
-            if prior == 'table' or (prior == 'close' and motor == 1 and pwm < 0):
+                if not through_opening:
+                    break
+                stage, active = 'opening', cycle.ACTIONS['gripper/open']
+            elif prior == 'table' or (prior == 'close' and motor == 1 and pwm < 0):
                 stage, active = 'close', cycle.ACTIONS['gripper/close']
             elif prior == 'close' or (prior == 'lower' and pwm < 0):
                 stage, active = 'lift', cycle.ACTIONS['elbow/up']
@@ -106,6 +112,11 @@ def _outputs(before, log, *, snapshots=()):
         if not pwm:
             stops.append(dict(stage=stage, cursor=seq, offMs=previous, samples=[]))
             active = None
+    if through_opening:
+        require(active is None and stops[-1]['stage'] == 'opening', 'complete_manual_opening_required')
+        start = stops[-2]['cursor'] + 1
+        stops[-1]['driver'] = [writes[k] for k in range(start, stops[-1]['cursor']+1)]
+        return stops, writes
     require(active is None and (stops[-1]['stage'] in ('close', 'lower')
                                 or stops[-1].get('interrupted')), 'incomplete_m3_return')
     return stops, writes
@@ -141,9 +152,9 @@ def _readback(row, boot, cursor, writes):
     return dict(start=row['start'], end=row['end'], deg=angle, raw=a['raw'])
 
 
-def align(before, log, readings, *, snapshots=()):
+def align(before, log, readings, *, snapshots=(), through_opening=False):
     """제어기 시계 오프셋은 닫기 전에 고정한다. 이후 조회는 구간 일치 여부만 검사한다."""
-    stops, writes = _outputs(before, log, snapshots=snapshots)
+    stops, writes = _outputs(before, log, snapshots=snapshots, through_opening=through_opening)
     boot, cursor = before['boot'], before['cursor']
     initial = list(takewhile(lambda r: r['state']['outputProof']['sequenceAfter'] == cursor, readings))
     require(len(initial) >= 2, 'initial_clock_missing')
@@ -188,7 +199,7 @@ def align(before, log, readings, *, snapshots=()):
     return stops
 
 
-def _rows(folder, plan, stops, height):
+def _rows(folder, plan, stops, height, *, since=None):
     bindings = {}
     for path in folder.glob('gripper*/capture-*/source-binding.json'):
         b = capture.read(path)
@@ -212,6 +223,8 @@ def _rows(folder, plan, stops, height):
         else:
             require(prior is None, 'missing_first_pair')
         previous = v
+        if since is not None and v['decidedAt'] <= since:
+            continue
         start = min(v[k]['sourceEarliest'] for k in cycle.CLOCKS)
         if (start > initial[0]['end'] and v['decidedAt'] <= stops[0]['until']
                 and max(v[k]['sourceLatest'] for k in cycle.CLOCKS) < initial[-1]['start']):
@@ -253,8 +266,22 @@ def load_observations(folder, before, log, readings, height, *, snapshots=()):
     return stops, _rows(folder, plan, stops, height)
 
 
-def replay(folder, before, log, readings, height, *, snapshots=()):
-    return assess_m3_return(*load_observations(folder, before, log, readings, height, snapshots=snapshots))
+def replay(folder, before, log, readings, height, *, snapshots=(), manual_opening=False):
+    snapshots = tuple(snapshots)
+    stops, rows = load_observations(folder, before, log, readings, height, snapshots=snapshots)
+    report = assess_m3_return(stops, rows)
+    if manual_opening:
+        # 개방 뒤 원본이나 조회가 손상돼도 개방 직전까지의 판정은 보존한다.
+        try:
+            extended = align(before, log, readings, snapshots=snapshots, through_opening=True)
+            require(extended[:-1] == stops, 'changed_return_history')
+            tail = _rows(folder, capture.read(folder/'plan.json'), extended, height, since=stops[-1]['until'])
+            report['manualOpening'] = assess_manual_opening(report, extended, rows, tail)
+        except (KeyError, ValueError, TypeError, IndexError, OSError, DeviceReadError,
+                AttributeError, OverflowError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'invalid_opening'
+            report['manualOpening'] = dict(imageTransitionAccepted=False, reason=reason)
+    return report
 
 
 def _ring(path):
@@ -271,11 +298,13 @@ def main():
                         help='시작과 최종 출력 기록 사이의 원장. 저장 순서대로 반복 지정한다.')
     parser.add_argument('--readback', required=True, type=Path)
     parser.add_argument('--reference-height', required=True, type=int)
+    parser.add_argument('--manual-opening', action='store_true', help='하강 직후 수동 M1 개방 한 구간을 따로 대조한다.')
     args = parser.parse_args()
     try:
         report = replay(args.capture, capture.read(args.before), _ring(args.output_snapshot),
                         [_decode_json(line) for line in args.readback.read_bytes().splitlines()],
-                        args.reference_height, snapshots=[_ring(p) for p in args.intermediate_snapshot])
+                        args.reference_height, snapshots=[_ring(p) for p in args.intermediate_snapshot],
+                        manual_opening=args.manual_opening)
     except (KeyError, ValueError, TypeError, IndexError, OSError, DeviceReadError,
             AttributeError, OverflowError) as exc:
         report = hold(str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'invalid_replay')

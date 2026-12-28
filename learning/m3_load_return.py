@@ -388,6 +388,72 @@ def _pre_lift(table_stop, close, rows):
     return out
 
 
+def assess_manual_opening(report, stops, rows, tail):
+    """저장된 수동 개방 한 구간의 영상 전이만 판독한다. 앞선 하중 판단은 바꾸지 않는다."""
+    lower, opening = stops[-2:]
+    require(opening['stage'] == 'opening' and lower['stage'] == 'lower'
+            and report['position'] == 'table_height_between_jaws'
+            and report['windows'][-1]['cursor'] == lower['cursor']
+            and report['windows'][-1]['blockers'] == ['load_transfer_unverified'],
+            'settled_table_return_required')
+    require(lower['until'] <= opening['driveAfter'] < opening['driveUntil']
+            <= opening['after'] < opening['until'], 'invalid_opening_clock')
+    table = _window(stops[0], rows)[0][-1]
+    before = _window(lower, rows)[0][-1]
+    require(cycle.usable(before, lower['after'], opening['driveAfter'], cycle.AGE, cycle.AGE),
+            'stale_preopen_pair')
+    views, samples, at, _ = _window(opening, tail)
+    require(len(views) >= 2, 'two_new_pairs_required')
+    # 늦은 모순 검사까지 마친 시각에도 정지 근거 자체가 유효해야 한다.
+    at = max(at, tail[-1]['decidedAt'])
+    require(at-samples[-1]['earliest'] <= cycle.AGE
+            and cycle.usable(views[-1], opening['after'], at, cycle.AGE, cycle.AGE),
+            'expired_opening_observation')
+    output = opening['driver']
+    previous = before
+    moving = []
+    objects = [before['external']['object']]
+    for r in [r for r in rows if r['decidedAt'] > before['decidedAt']] + tail:
+        cycle._sequence(previous, r)
+        require(cycle._maximum_gap([previous, r]) <= cycle.AGE, 'observation_gap')
+        require(not r.get('perceptionIssue'), r.get('perceptionIssue'))
+        require(r['decidedAt'] <= opening['until'] and all(r.get(k) is None for k in (
+            'activeCommandId', 'activeAcknowledgedAt', 'unsafeMotionCommandId', 'closeCommandId')),
+            'invalid_manual_observation')
+        objects.append(cycle._check_pair(r, table, lower['after']))
+        if _end(r) < lower['until']:
+            cycle._held(r)
+            cycle._jaw_transition(r, released=False)
+            cycle._retained(before, r)
+        if opening['driveAfter'] < _start(r) and _end(r) < opening['driveUntil']:
+            elapsed = [1000*(_start(r)-opening['driveAfter']), 1000*(_end(r)-lower['until'])]
+            # 원시각 오차 구간에 걸친 모든 출력 단계를 보존한다.
+            levels = [a['pwm'] for a, b in zip(output, output[1:])
+                      if a['atMs']-output[0]['atMs'] <= elapsed[1]
+                      and b['atMs']-output[0]['atMs'] >= elapsed[0]]
+            moving.append(dict(frames=[r['frameId'], r['nearFrameId']], gapPx=r['near']['state'][2],
+                               elapsedMs=elapsed, driverPwmRange=[min(levels), max(levels)]))
+        previous = r
+    require(cycle.final_table_stability(table['external']['object'], objects)['accepted'],
+            'unstable_during_opening')
+    out = dict(imageTransitionAccepted=False, offCursor=opening['cursor'],
+               driverDurationMs=opening['offMs']-output[0]['atMs'],
+               peakPwm=max(e['pwm'] for e in output), duringOpening=moving,
+               beforeGapPx=before['near']['state'][2], m4=_angles(samples),
+               evidenceAvailableAt=at, **_stats(views, table))
+    verdict = cycle.assess_transition('release', table, views, after=opening['after'], before_open=before)
+    extra = [r for r in tail if r['decidedAt'] > views[-1]['decidedAt']]
+    if verdict['accepted'] and extra:
+        # 조회 외의 영상은 전이를 취소할 수만 있다.
+        verdict = cycle.assess_transition('release', table, views + extra,
+                                          after=opening['after'], before_open=before)
+    if not verdict['accepted']:
+        return dict(out, reason=verdict['reason'])
+    metrics = [cycle.released_for_cycle(before, r, table, decision_at=r['decidedAt'])['evidence'] for r in views]
+    return dict(out, imageTransitionAccepted=True, minimumGapIncreasePx=min(m['gapIncreasePx'] for m in metrics),
+                minimumJawMarginPx=min(min(m['leftJawMarginPx'], m['rightJawMarginPx']) for m in metrics))
+
+
 def assess_m3_return(stops, rows):
     """하강마다 그 정지 구간의 끝까지 관측한 근거를 고정한다. 출력 검증은 재생기가 맡는다."""
     out = dict(hold('load_transfer_unverified'), windows=[], position='unknown',

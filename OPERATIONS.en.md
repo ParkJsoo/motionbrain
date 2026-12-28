@@ -243,6 +243,8 @@ Replaying the same trials with [split closing and pre-lift checks in v3 (Korean)
 
 [Replay v4 accounts for M4 variation before lifting (Korean)](docs/relative-action-selection.md#들기-전-m4-변동을-반영한-하중-이전-후보). Only the first of three returns under the same grasp remained a candidate. The second changed by one count, also observed at rest. The third raised interval was too short. Physical support and automatic release remain unverified.
 
+The M3 replay tool's [manual opening check (Korean)](docs/relative-action-selection.md#탁상-복귀-뒤-수동-m1-열기-대조) uses `--manual-opening` to assess images after the first M1 opening separately. In one demonstration recorded before the opening ramp change, eight stationary pairs passed the visual release checks. The pre-opening load assessment stays unchanged and automatic release remains blocked.
+
 ### Sequential approach with the earlier dual-view model
 
 Build with `pio run -e esp32dev_dual_view_sequence`. In the [dual-view runner](tools/run_dual_view_policy.py) plan, set `controllerProfile` to `dual_view_sequence_v1`, specify `responsePolicy`, and set both `poseAwareCandidates` and `asyncActionLookup` to `true`. This version supports only PWM +95 for 550 ms on elbow descent. This conflicts with ordinary autonomous limits, so the runner blocks plans registering that direction and never switches profiles automatically. In the historical test the controller schedules cutoff at 540 ms. Completion requires ten rising outputs and recorded stops on all five axes within 550 ms.

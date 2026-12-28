@@ -243,6 +243,8 @@ M4 기본 속도는 255다. M4 하강은 650ms 안에 출력을 차단하며, �
 
 [들기 전 M4 변동을 반영한 v4](docs/relative-action-selection.md#들기-전-m4-변동을-반영한-하중-이전-후보)에서 같은 파지의 세 안착 중 첫 번째만 후보로 남았다. 두 번째의 한 칸 차이는 정지 중에도 관측됐다. 세 번째는 공중 관측 시간이 부족했다. 실제 지지와 자동 해제는 미검증이다.
 
+M3 재생기의 [수동 열기 대조](docs/relative-action-selection.md#탁상-복귀-뒤-수동-m1-열기-대조) 옵션 `--manual-opening`은 첫 M1 개방 뒤 영상을 별도로 판독한다. 열기 가속 수정 전 시연 한 건에서 정지 후 8쌍이 영상 해제 기준을 통과했다. 열기 전 하중 판정과 자동 해제 보류는 그대로 유지한다.
+
 ### 기존 양안 모델의 연속 접근 시험
 
 `pio run -e esp32dev_dual_view_sequence`로 빌드한다. [양안 실행기](tools/run_dual_view_policy.py) 계획에서 `controllerProfile`을 `dual_view_sequence_v1`로 선택하고 `responsePolicy`를 지정한다. `poseAwareCandidates`와 `asyncActionLookup`은 모두 `true`로 둔다. 이 버전의 팔꿈치 하강은 PWM +95, 550ms 전용이어서 일반 자율 접근 기준과 양립하지 않는다. 해당 방향이 등록된 계획은 차단하며 다른 프로필로 자동 전환하지 않는다. 기존 시험은 540ms에 출력을 차단하도록 예약하며 정상 완료에는 상승 출력 10건과 550ms 이내의 5축 정지 기록이 필요하다.
