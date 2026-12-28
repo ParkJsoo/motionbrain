@@ -11,6 +11,9 @@
 #include "web_server.h"
 #include "wifi_latency.h"
 #include "output_page.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "gripper_pin_status.h"
+#endif
 
 #include <string.h>
 
@@ -1296,6 +1299,7 @@ void MotionBrainWebServer::handleStatus() {
       json += ",\"directionBits\":";
       json += String(output.directionBits);
       json += ",";
+      if (i == MotorControl::MOTOR_1) appendGripperPins(json, *motorControl_);
 #endif
       json += "\"speed\":";
       json += String(speed);

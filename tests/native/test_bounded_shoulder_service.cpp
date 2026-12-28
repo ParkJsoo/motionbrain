@@ -18,6 +18,8 @@
 #include <esp_timer.h>
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
+#include <soc/gpio_periph.h>
+#include <soc/ledc_struct.h>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -51,6 +53,8 @@ static std::vector<Write> writes;
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t, uint8_t) {}
 FakeGPIO GPIO{};
+uint32_t GPIO_PIN_MUX_REG[40]{};
+FakeLEDC LEDC{};
 void digitalWrite(uint8_t p, uint8_t v) {
   assert(p < 40);
   pins[p] = v;
@@ -146,6 +150,7 @@ static void captureBoundaries() {
 #include "shoulder_roundtrip_cases.h"
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "network/gripper_pin_status.h"
 #include "dual_view_v2_cases.h"
 #endif
 

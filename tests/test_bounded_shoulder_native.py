@@ -93,6 +93,12 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         self.assertFalse(race['cancelApplied'])
         self.assertEqual(race['reason'], 'duration_elapsed')
 
+    def test_v2_gripper_pin_snapshot_is_read_only(self):
+        snapshot, = self.v2_case('gripper-pins')
+        self.assertEqual(snapshot, dict(speed=0, pins=dict(
+            gpioEnable=5, inputEnable=3, inputHigh=1, openDrain=1,
+            mux=[2, 2, 1], route=[256, 0xc22, 71], channel=2, timer=0x800008)))
+
     def test_v2_ui_lease_and_sequence_ownership(self):
         for mode in ('manual', 'manual-conflict', 'route-failure'):
             with self.subTest(mode=mode):

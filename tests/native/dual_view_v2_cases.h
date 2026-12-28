@@ -349,6 +349,38 @@ static int sequenceV2(const char* mode) {
     return 0;
   }
   assert(motorControl.init());
+  if (is("gripper-pins")) {
+    GPIO.enable = 0xffffffff;
+    GPIO.in = 0xfffdffff;
+    GPIO.func_out_sel_cfg[16].val = GPIO.func_out_sel_cfg[17].val = 256;
+    for (int i = 16; i <= 18; ++i) GPIO_PIN_MUX_REG[i] = (2 << MCU_SEL_S) | FUN_IE;
+    LEDC.channel_group[0].channel[0].conf0.val = 4;
+    LEDC.timer_group[0].timer[0].conf.val = 8 | (80000u << 5);
+    const auto first = motorControl.gripperPins();
+    assert(first.gpioEnable == 7 && first.inputEnable == 7 && first.inputHigh == 5);
+    assert(!first.openDrain && first.channel == 4 && first.timer == (8 | (80000u << 5)));
+    assert(first.route[0] == 256 && first.route[1] == 256 && first.route[2] == 71);
+    for (auto m : first.mux) assert(m == 2);
+    // 방향 래치와 PWM 경로가 바뀌지 않아도 다른 GPIO 설정 이상은 드러나야 한다.
+    GPIO.enable &= ~(1u << 17);
+    GPIO.func_out_sel_cfg[17].val = 0xf0000c22;
+    GPIO.pin[16].pad_driver = true;
+    GPIO_PIN_MUX_REG[18] = 1 << MCU_SEL_S;
+    LEDC.channel_group[0].channel[0].conf0.val = 0x80000002;
+    LEDC.timer_group[0].timer[2].conf.val = 0x80800008;
+    const auto old = motorControl.outputRegisters(1);
+    assert(old.pwmRouted && !old.directionBits && !old.dutyRaw);
+    const auto changed = motorControl.gripperPins();
+    assert(changed.gpioEnable == 5 && changed.inputEnable == 3 && changed.inputHigh == 1);
+    assert(changed.openDrain == 1 && changed.mux[2] == 1 && changed.route[1] == 0xc22);
+    assert(changed.channel == 2 && changed.timer == 0x800008);
+    String json("{");
+    appendGripperPins(json, motorControl);
+    json += "\"speed\":0}";
+    puts(json.c_str());
+    assert(writes.size() == 5 && GPIO.enable == 0xfffdffff && GPIO.out == 0);
+    return 0;
+  }
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
   const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);

@@ -4,6 +4,8 @@
 #include "motion/robot_arm.h"
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
+#include <soc/gpio_periph.h>
+#include <soc/ledc_struct.h>
 #endif
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
@@ -37,6 +39,27 @@ MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) con
   const uint64_t levels = GPIO.out | (static_cast<uint64_t>(GPIO.out1.val) << 32);
   const auto bits = static_cast<uint8_t>(((levels >> dir1[i]) & 1) | (((levels >> dir2[i]) & 1) << 1));
   return {ledcRead(channel), routed, bits};
+}
+
+MotorControl::GripperPins MotorControl::gripperPins() const {
+  static_assert(PIN_AIN1_1 == 16 && PIN_AIN2_1 == 17 && PIN_PWMA_1 == 18 &&
+                PWM_CHANNEL_M1 == 0, "M1 diagnostic mapping changed");
+  GripperPins pins{};
+  const uint32_t muxes[] = {REG_READ(IO_MUX_GPIO16_REG), REG_READ(IO_MUX_GPIO17_REG),
+                            REG_READ(IO_MUX_GPIO18_REG)};
+  pins.gpioEnable = (GPIO.enable >> PIN_AIN1_1) & 7;
+  for (unsigned i = 0; i < 3; ++i) {
+    const unsigned pin = PIN_AIN1_1 + i;
+    const uint32_t mux = muxes[i];
+    pins.mux[i] = (mux >> MCU_SEL_S) & MCU_SEL_V;
+    if (mux & FUN_IE) pins.inputEnable |= 1u << i;
+    if (GPIO.pin[pin].pad_driver) pins.openDrain |= 1u << i;
+    pins.route[i] = GPIO.func_out_sel_cfg[pin].val & 0xfff;
+  }
+  pins.inputHigh = (GPIO.in >> PIN_AIN1_1) & pins.inputEnable;
+  pins.channel = LEDC.channel_group[0].channel[PWM_CHANNEL_M1].conf0.val & 0xf;
+  pins.timer = LEDC.timer_group[0].timer[pins.channel & 3].conf.val & 0x3ffffff;
+  return pins;
 }
 #endif
 
