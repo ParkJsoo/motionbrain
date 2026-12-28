@@ -27,7 +27,7 @@ def finish(net, calls):
     return verify_profile(events, calls)
 
 
-def train(root, base, output, engine, pillar_occlusion=False):
+def train(root, base, output, engine, pillar_occlusion=False, fingertip_occlusion=False):
     import onnx
     import torch
     from learning import robot_yolo_head as head
@@ -42,17 +42,19 @@ def train(root, base, output, engine, pillar_occlusion=False):
                 score=data.SCORE, nms=data.NMS, epochs=head.EPOCHS, seed=head.SEED,
                 batch=head.BATCH, engine=engine, torch=torch.__version__, onnx=onnx.__version__,
                 numpy=np.__version__, opencv=cv2.__version__, cameraRegions=len(backgrounds),
-                pillarOcclusion=pillar_occlusion, controlEligible=False)
+                pillarOcclusion=pillar_occlusion, fingertipOcclusion=fingertip_occlusion,
+                controlEligible=False)
     data.write(output / 'plan.json', plan)
     net = runtime(features, engine, output / 'features')
     rng = np.random.default_rng(head.SEED)
     # Preserve the random draws for geometry and background cells across runs.
     occlusion_rng = np.random.default_rng(head.SEED + 1) if pillar_occlusion else None
+    fingertip_rng = np.random.default_rng(head.SEED + 2) if fingertip_occlusion else None
     cache = []
     for name, image, boxes in groups['train']:
         # Apply the same crop transform to the optional background region.
         regions = boxes + ([backgrounds[name]] if name in backgrounds else [])
-        for frame, transformed in head.augmented(image, regions, rng, occlusion_rng):
+        for frame, transformed in head.augmented(image, regions, rng, occlusion_rng, fingertip_rng):
             truth = transformed[:len(boxes)]
             camera = transformed[-1] if name in backgrounds else None
             tensors = net.session.run(None, {'images': data.blob(frame)})
@@ -161,6 +163,8 @@ def main():
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--pillar-occlusion', action='store_true',
                         help='mask part of the pillar in one training variant per original')
+    parser.add_argument('--fingertip-occlusion', action='store_true',
+                        help='add synthetic fingers in the first transformed training variant')
     parser.add_argument('--validation', type=Path, help='completed validation directory for test only')
     parser.add_argument('--test-dataset', type=Path,
                         help='score a previous model on disjoint test splits of another dataset')
@@ -168,8 +172,8 @@ def main():
                         help='also score at a shared cutoff at or above the validated threshold')
     parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
     args = parser.parse_args()
-    if args.pillar_occlusion and args.mode != 'train':
-        parser.error('--pillar-occlusion is for train only')
+    if (args.pillar_occlusion or args.fingertip_occlusion) and args.mode != 'train':
+        parser.error('occlusion options are for train only')
     if args.mode != 'test' and (args.test_dataset is not None or args.reference_threshold is not None):
         parser.error('--test-dataset and --reference-threshold are for test only')
     if (args.mode == 'test') != (args.validation is not None):
@@ -177,7 +181,8 @@ def main():
     cv2.setNumThreads(0)
     cv2.ocl.setUseOpenCL(False)
     if args.mode == 'train':
-        train(args.dataset, args.model, args.output, args.engine, args.pillar_occlusion)
+        train(args.dataset, args.model, args.output, args.engine,
+              args.pillar_occlusion, args.fingertip_occlusion)
     else:
         evaluate(args.dataset, args.model, args.output, args.engine, args.validation,
                  args.test_dataset, args.reference_threshold)

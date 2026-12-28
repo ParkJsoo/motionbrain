@@ -106,7 +106,51 @@ def occlude_pillar(frame, pillar, rng):
              (gray, gray, gray), max(1, round(pillar.h * rng.uniform(.10, .20))), cv2.LINE_AA)
 
 
-def augmented(image, boxes, rng, occlusion_rng=None):
+def fingertip_overlap(frame, regions, rng):
+    """Add synthetic rounded fingertips at one upper edge of a training pillar."""
+    import cv2
+    pillar = regions[0]
+    if pillar.label != CLASSES[0]:
+        raise ValueError('expected pillar annotation')
+    # Approach from a side, leaving the lower part and opposite edge visible.
+    width = pillar.w
+    side = rng.choice([-1, 1])
+    center = pillar.x + .5 * width
+    for box in regions[1:]:
+        if (box.x < center + 4*width and box.x + box.w > center - 4*width
+                and box.y < pillar.y + .3*pillar.h and box.y + box.h > pillar.y - 4*width):
+            side = -1 if box.x + box.w / 2 > center else 1
+            break
+    edge = pillar.x if side < 0 else pillar.x + width
+    tip = pillar.y + rng.uniform(.05, .26) * pillar.h
+    radius = rng.uniform(.30, .54) * width
+    angle = rng.uniform(.10, .60)
+    skin = np.array([(75, 74, 125), (86, 74, 146), (102, 122, 177),
+                     (133, 151, 205), (55, 62, 103)], np.float32)
+    color = skin[rng.integers(len(skin))] * rng.uniform(.85, 1.12)
+    overlay = frame.copy()
+    palm = (round(edge + side*width*2.3), round(tip - width*3.95))
+    cv2.ellipse(overlay, palm, (round(1.86*width), round(1.7*width)), 0, 0, 360,
+                tuple(map(float, color)), -1, cv2.LINE_AA)
+    for i in range(3):
+        r = max(1, round(radius * (1 - .07*i)))
+        x = edge + side * (radius*.5 + i*width*.95)
+        y = tip - r - i*.18*width
+        # Each finger extends upward and bends toward the palm.
+        points = np.int32([[round(x + side*width*dx), round(y - width*dy)]
+                           for dx, dy in [(0, 0), (angle, 1.45), (.85, 3.25)]])
+        for shade, thickness in [(.78, 2*r), (.91, round(1.75*r)), (1., round(1.3*r))]:
+            cv2.polylines(overlay, [points], False, tuple(map(float, color*shade)),
+                          thickness, cv2.LINE_AA)
+    # Never obscure another labelled target or the marked background camera.
+    for box in regions[1:]:
+        x, y = max(0, int(box.x)), max(0, int(box.y))
+        end_x, end_y = int(np.ceil(box.x + box.w)), int(np.ceil(box.y + box.h))
+        overlay[y:end_y, x:end_x] = frame[y:end_y, x:end_x]
+    return overlay
+
+
+def augmented(image, boxes, rng, occlusion_rng=None, fingertip_rng=None):
     """Keep originals and add two scale/translation variants, training only."""
     import cv2
     yield image, boxes
@@ -122,6 +166,8 @@ def augmented(image, boxes, rng, occlusion_rng=None):
                                (SIZE, SIZE), borderValue=(114, 114, 114))
         transformed = [Box(b.label, scale*b.x + dx, scale*b.y + dy, scale*b.w, scale*b.h)
                        for b in boxes]
+        if variant == 0 and fingertip_rng is not None:
+            frame = fingertip_overlap(frame, transformed, fingertip_rng)
         if variant == 1 and occlusion_rng is not None:
             occlude_pillar(frame, transformed[0], occlusion_rng)
         yield frame, transformed

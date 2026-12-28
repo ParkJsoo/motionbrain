@@ -190,6 +190,43 @@ class DetectionTest(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec('torch') and importlib.util.find_spec('onnx'),
                      'optional training dependencies')
 class HeadTest(unittest.TestCase):
+    def test_fingers_are_training_only_and_preserve_other_labels_and_draws(self):
+        from learning import robot_yolo_head as head
+        regions = data.parse_boxes(LABELS) + [data.Box('camera_background', 40, 40, 80, 80)]
+        original = np.full((640, 640, 3), 170, np.uint8)
+        def variants(enabled):
+            geom, band, fingers = (np.random.default_rng(i) for i in (42, 43, 44))
+            samples = list(head.augmented(original, regions, geom, band, fingers if enabled else None))
+            return samples, (geom.random(), band.random())
+
+        before, draws = variants(False)
+        after, new_draws = variants(True)
+        self.assertEqual(draws, new_draws)
+        self.assertEqual(len(after), 3)
+        self.assertTrue((original == 170).all())
+        for i, ((a, first), (b, second)) in enumerate(zip(before, after)):
+            self.assertEqual(first, second)
+            if i != 1:
+                np.testing.assert_array_equal(a, b)
+                continue
+            changed = (a != b).any(axis=2)
+            self.assertTrue(changed.any())
+            self.assertFalse(changed[int(first[0].y + .5*first[0].h):].any())
+            for box in first[1:]:
+                self.assertFalse(changed[int(box.y):int(np.ceil(box.y+box.h)),
+                                         int(box.x):int(np.ceil(box.x+box.w))].any())
+            np.testing.assert_array_equal(b, variants(True)[0][1][0])
+
+    def test_synthetic_fingers_never_paint_over_a_protected_region(self):
+        from learning import robot_yolo_head as head
+        frame = np.full((640, 640, 3), 200, np.uint8)
+        pillar, gripper = data.parse_boxes(LABELS)
+        block = data.Box('gripper', 0, 0, 640, 640)
+        result = head.fingertip_overlap(frame, [pillar, block], np.random.default_rng(1))
+        np.testing.assert_array_equal(frame, result)
+        with self.assertRaises(ValueError):
+            head.fingertip_overlap(frame, [gripper], np.random.default_rng(1))
+
     def test_occlusion_changes_only_second_variant_without_perturbing_random_sequence(self):
         from learning import robot_yolo_head as head
         boxes = data.parse_boxes(LABELS)
