@@ -3,12 +3,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
 from learning import robot_yolo as data
+from learning.robot_scale_check import recheck, scaled_view, unpad
 from learning.robot_yolo_tracking import PillarTracker, localize
 from learning.yolo_tracking import Box
 from tools import replay_robot_yolo_tracking as replay
@@ -199,6 +200,49 @@ class PillarTrackingTest(unittest.TestCase):
                          [3, 2, 2, 1, 2, 4, 2])
 
 
+class ScaleCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.image = np.full((640, 640, 3), 190, np.uint8)
+        self.image[180:300, 240:280] = (107, 30, 200)
+        self.p = Box('pink_pillar', 240, 180, 40, 120, .51)
+        self.g = Box('gripper', 300, 200, 140, 100, .52)
+        self.p2 = Box('pink_pillar', 248, 194, 36, 108, .88)
+        self.g2 = Box('gripper', 302, 212, 126, 90, .61)
+        self.verifier = Mock()
+        self.verifier.filter.side_effect = lambda im, boxes: boxes
+
+    def test_single_extra_call_both_classes_and_no_reuse_as_history(self):
+        detect = Mock(return_value=[self.p2, self.g2])
+        initial = []
+        output, extra = recheck(self.image, [self.p, self.g], initial, self.verifier, detect)
+        self.assertEqual(initial, [])
+        self.assertEqual(output, [replace(self.p, score=.88), replace(self.g, score=.61)])
+        self.assertEqual(extra, detect.return_value)
+        detect.assert_called_once()
+        np.testing.assert_array_equal(detect.call_args.args[0], scaled_view(self.image))
+        self.assertEqual(unpad(self.g2), output[1])
+
+    def test_do_not_run_on_existing_box_missing_evidence_or_rejected_shape(self):
+        detect = Mock()
+        for raw, existing in [([self.p, self.g], [self.g, self.p]), ([], []),
+                              ([replace(self.g, score=.49)], []), ([replace(self.p, x=20)], [])]:
+            self.assertEqual(recheck(self.image, raw, existing, self.verifier, detect),
+                             (existing, None))
+        self.verifier.filter.return_value = []
+        self.verifier.filter.side_effect = None
+        self.assertEqual(recheck(self.image, [self.g], [], self.verifier, detect), ([], None))
+        detect.assert_not_called()
+
+    def test_reject_padding_ambiguity_weak_overlap_and_class_change(self):
+        for extra in ([], [self.p2], [self.g2, self.g2], [replace(self.g2, score=.54)],
+                      [replace(self.g2, x=323)], [replace(self.g2, y=12)]):
+            output, _ = recheck(self.image, [self.g], [self.p], self.verifier, lambda im: extra)
+            self.assertEqual(output, [self.p])
+        self.verifier.filter.side_effect = [[self.g], []]
+        output, _ = recheck(self.image, [self.g], [], self.verifier, lambda im: [self.g2])
+        self.assertEqual(output, [])
+
+
 class ReplayTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -275,13 +319,38 @@ class ReplayTest(unittest.TestCase):
             net.session.run.return_value = [raw]
             fit.return_value.training_hashes = set()
             fit.return_value.info = {}
-            fit.return_value.filter.side_effect = lambda im, boxes: boxes[:1]
+            fit.return_value.filter.side_effect = lambda im, boxes: [b for b in boxes if b.label == 'pink_pillar']
             result = replay.replay(self.root, self.root, self.root / 'run', 'ort-cpu', self.root)
             self.assertEqual(net.session.run.call_count, 3)
             self.assertEqual(result['results']['recovered']['bothWithoutExtras'], 2)
-            for name in ('verified', 'cameraOnly'):
+            self.assertEqual(result['scaleCheckCalls'], 0)
+            for name in ('verified', 'cameraOnly', 'scaleCheck'):
                 self.assertEqual(result['results'][name]['bothWithoutExtras'], 0)
                 self.assertEqual(result['results'][name]['classes']['pink_pillar']['hits'], 2)
             fit.return_value.training_hashes.add(self.rows[0]['sourceSha256'])
             with self.assertRaisesRegex(ValueError, 'overlaps'):
                 replay.replay(self.root, self.root, self.root / 'bad', 'ort-cpu', self.root)
+
+    def test_secondary_forward_does_not_seed_the_next_frame(self):
+        data.write(self.root / 'manifest.json', self.doc)
+        (self.root / 'model.onnx').write_bytes(b'net')
+        data.write(self.root / 'trained.json',
+                   dict(sha256=data.sha(b'net'), plan=dict(classes=data.CLASSES, source={},
+                                                           nms=data.NMS, score=data.SCORE)))
+        raw = np.zeros((1, 25200, 7), np.float32)
+        raw[0, :2] = [[160, 320, 64, 160, 1, .52, 0], [480, 320, 128, 160, 1, 0, .52]]
+        scaled = np.zeros_like(raw)
+        scaled[0, :2] = [[176, 320, 57.6, 144, 1, .8, 0], [464, 320, 115.2, 144, 1, 0, .8]]
+        with patch.object(replay, 'runtime') as create, patch.object(replay, 'GripperVerifier') as fit:
+            net = create.return_value
+            net.info = dict(provider='CPUExecutionProvider')
+            net.session.run.side_effect = [[raw], [raw], [scaled], [np.zeros_like(raw)]]
+            fit.return_value.training_hashes = set()
+            fit.return_value.info = {}
+            fit.return_value.filter.side_effect = lambda im, boxes: boxes
+            result = replay.replay(self.root, self.root, self.root / 'retry', 'ort-cpu', self.root)
+            self.assertEqual(net.session.run.call_count, 4)
+            self.assertEqual(result['scaleCheckCalls'], 1)
+            self.assertEqual(result['results']['verified']['bothWithoutExtras'], 0)
+            self.assertEqual(result['results']['scaleCheck']['bothWithoutExtras'], 1)
+            self.assertEqual(result['results']['scaleCheck']['classes']['pink_pillar']['hits'], 1)

@@ -17,6 +17,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
 from learning.robot_gripper_verifier import GripperVerifier
+from learning import robot_scale_check as scale_check
 from learning.robot_yolo_tracking import CUTOFF, RECOVERY_CUTOFF, YOLO_PRIORITY, PillarTracker
 from tools.train_robot_yolo import finish, runtime
 
@@ -91,8 +92,15 @@ def replay(root, model, output, engine, verifier_training=None):
     trackers.update({key: PillarTracker(recover=True) for key in verifiers})
     truth, detect_ms, extra_ms = [], [], []
     variants = {key: [] for key in ['raw', 'topOne', 'lowerCutoff', *trackers]}
+    if verifiers:
+        variants['scaleCheck'] = []
+    retry_ms = []
     counts = {key: Counter() for key in trackers}
     path = output / 'predictions.jsonl'
+
+    def detect(image):
+        return data.decode(net.session.run(None, {'images': data.blob(image)})[0])
+
     with path.open('x') as stream:
         for i, seconds, image, labels in frames(root, manifest):
             if verifiers:
@@ -101,8 +109,7 @@ def replay(root, model, output, engine, verifier_training=None):
                 if identities & verifiers['verified'].training_hashes:
                     raise ValueError('replay image overlaps gripper training data')
             start = perf_counter_ns()
-            tensor = net.session.run(None, {'images': data.blob(image)})[0]
-            decoded = data.decode(tensor)
+            decoded = detect(image)
             detections = data.filter_boxes(decoded, CUTOFF)
             detected = perf_counter_ns()
             predictions = {'raw': detections}
@@ -118,19 +125,33 @@ def replay(root, model, output, engine, verifier_training=None):
             detect_ms.append((detected - start) / 1e6)
             predictions['topOne'] = top_one(detections)
             predictions['lowerCutoff'] = data.filter_boxes(decoded, RECOVERY_CUTOFF)
+            audit = {}
+            if verifiers:
+                start_check = perf_counter_ns()
+                proposals = data.filter_boxes(decoded, scale_check.PROPOSAL_MIN)
+                predictions['scaleCheck'], extra = scale_check.recheck(
+                    image, proposals, predictions['verified'], verifiers['verified'], detect)
+                if extra is not None:
+                    retry_ms.append((perf_counter_ns() - start_check) / 1e6)
+                    audit = dict(scaleCheckMs=retry_ms[-1], proposals=[asdict(b) for b in proposals],
+                                 scaled=[asdict(b) for b in data.filter_boxes(extra, RECOVERY_CUTOFF)])
             truth.append(labels)
             for key, boxes in predictions.items():
                 variants[key].append(boxes)
-            row = dict(index=i, elapsed=seconds, sources=sources, detectMs=detect_ms[-1],
+            row = dict(index=i, elapsed=seconds, sources=sources, detectMs=detect_ms[-1], **audit,
                        combinedExtraMs=extra_ms[-1],
                        boxes={k: [asdict(b) for b in v] for k, v in predictions.items()})
             print(json.dumps(row, allow_nan=False), file=stream)
-    profile = finish(net, len(truth) + 1)
+    retries = len(retry_ms)
+    profile = finish(net, len(truth) + 1 + retries)
     summary = dict(manifestSha256=data.sha(raw), modelSha256=receipt['sha256'],
                    predictionsSha256=data.sha(data.read(path)), runtime=net.info,
                    threshold=CUTOFF, recoveryCutoff=RECOVERY_CUTOFF, yoloPriority=YOLO_PRIORITY,
                    profile=profile, controlEligible=False,
                    gripperVerifiers={k: v.info for k, v in verifiers.items()},
+                   scaleCheckCalls=retries, scaleFactor=scale_check.SCALE,
+                   scaleCheckExtra=latency(retry_ms) if retry_ms else None,
+                   scaleProposalMin=scale_check.PROPOSAL_MIN,
                    detection=latency(detect_ms), trackingExtra=latency(extra_ms),
                    combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
@@ -145,7 +166,7 @@ def main():
     parser.add_argument('--model', type=Path, required=True, help='completed robot YOLO training directory')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--verifier-training', type=Path,
-                        help='original YOLO dataset with training camera boxes for gripper checks')
+                        help='YOLO training dataset with camera boxes for gripper and scale checks')
     parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
     args = parser.parse_args()
     cv2.setNumThreads(0)
