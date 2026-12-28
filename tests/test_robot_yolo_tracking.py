@@ -42,6 +42,33 @@ class PillarTrackingTest(unittest.TestCase):
         self.image[:, :40] = self.image[:, 240:280]
         self.assertIsNone(localize(self.image, replace(self.pillar, x=0)))
 
+    def test_confident_box_survives_adjacent_pink_finger_without_expansion(self):
+        self.image[172:222, 208:246] = (107, 30, 200)
+        sure = replace(self.pillar, score=.90)
+        before = PillarTracker(prefer_yolo=False)
+        self.assertEqual(before.step(0, 0., self.image, [sure])[0], [])
+        tracker = PillarTracker()
+        self.assertEqual(tracker.step(0, 0., self.image, [sure, self.other]),
+                         ([sure, self.other], 'yolo'))
+        with patch('learning.robot_yolo_tracking.propagate') as flow:
+            weak = replace(sure, score=float(np.nextafter(np.float32(.90), np.float32(0))))
+            self.assertEqual(tracker.step(1, .1, self.image, [weak])[0], [])
+            self.assertEqual(tracker.step(2, .2, self.image, [])[0], [])
+            flow.assert_not_called()
+
+    def test_high_score_needs_current_color_and_does_not_override_ambiguity(self):
+        tracker = PillarTracker()
+        sure = replace(self.pillar, score=.96)
+        self.assertEqual(tracker.step(0, 0., self.image, [self.false])[0], [])
+        self.image[:, 450:490] = self.image[:, 240:280]
+        self.assertEqual(tracker.step(1, .1, self.image, [sure, self.false])[0], [])
+        self.assertEqual(tracker.step(2, .2, self.image, [sure, self.pillar]),
+                         ([sure], 'yolo'))
+        with patch('learning.robot_yolo_tracking.propagate', return_value=sure) as flow:
+            boxes, source = tracker.step(3, .3, self.image, [self.other])
+            flow.assert_called_once()
+            self.assertEqual((boxes, source), ([replace(sure, score=None), self.other], 'flow_color'))
+
     def test_top_one_and_tracking_keep_all_gripper_candidates(self):
         grippers = [self.other, replace(self.other, x=30, score=.7)]
         raw = [self.pillar, self.false, *grippers]
@@ -143,7 +170,7 @@ class ReplayTest(unittest.TestCase):
                    dict(sha256=data.sha(b'net'), plan=dict(classes=data.CLASSES,
                                                            nms=data.NMS, score=data.SCORE)))
         raw = np.zeros((1, 25200, 7), np.float32)
-        raw[0, :2] = [[160, 320, 64, 160, 1, .9, 0], [480, 320, 128, 160, 1, 0, .8]]
+        raw[0, :2] = [[160, 320, 64, 160, 1, .90, 0], [480, 320, 128, 160, 1, 0, .8]]
         out = self.root / 'run'
         with patch.object(replay, 'runtime') as create:
             net = create.return_value
@@ -152,6 +179,9 @@ class ReplayTest(unittest.TestCase):
             result = replay.replay(self.root, self.root, out, 'ort-cpu')
             self.assertEqual(net.session.run.call_count, 3)
             self.assertEqual(result['results']['raw']['bothWithoutExtras'], 1)
+            self.assertEqual(result['yoloPriority'], .9)
+            self.assertEqual(result['sources']['combined']['yolo'], 1)
+            self.assertEqual(result['sources']['colorFirst']['yolo_color'], 1)
             self.assertFalse(result['controlEligible'])
             records = [json.loads(s) for s in data.read(out / 'predictions.jsonl',
                                                        result['predictionsSha256']).splitlines()]

@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
-from learning.robot_yolo_tracking import PillarTracker
+from learning.robot_yolo_tracking import PillarTracker, YOLO_PRIORITY
 from tools.train_robot_yolo import finish, runtime
 
 CUTOFF = .65
@@ -80,7 +80,8 @@ def replay(root, model, output, engine):
     output.mkdir(parents=True, exist_ok=False)
     net = runtime(weights, engine, output / 'inference')
     net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
-    trackers = dict(combined=PillarTracker(), colorOnly=PillarTracker(0, use_flow=False),
+    trackers = dict(combined=PillarTracker(), colorFirst=PillarTracker(prefer_yolo=False),
+                    colorOnly=PillarTracker(0, use_flow=False, prefer_yolo=False),
                     local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
                     longLocal=PillarTracker(2, use_flow=False))
     truth, detect_ms, extra_ms = [], [], []
@@ -112,7 +113,7 @@ def replay(root, model, output, engine):
     profile = finish(net, len(truth) + 1)
     summary = dict(manifestSha256=data.sha(raw), modelSha256=receipt['sha256'],
                    predictionsSha256=data.sha(data.read(path)), runtime=net.info,
-                   threshold=CUTOFF, profile=profile, controlEligible=False,
+                   threshold=CUTOFF, yoloPriority=YOLO_PRIORITY, profile=profile, controlEligible=False,
                    detection=latency(detect_ms), trackingExtra=latency(extra_ms),
                    combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},

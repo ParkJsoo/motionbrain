@@ -10,6 +10,19 @@ from learning.robot_yolo import CLASSES, SIZE
 from learning.yolo_tracking import Box, iou, propagate
 
 NS = 1_000_000_000
+YOLO_PRIORITY = .90
+
+
+def supported(bgr, box):
+    """Check color inside a confident box without merging nearby fingers into it."""
+    # The decoder returns float32 scores as Python floats.
+    if (box.score < float(np.float32(YOLO_PRIORITY)) or not .18 <= box.w / box.h <= .50
+            or min(box.x, box.y) <= 0 or max(box.x + box.w, box.y + box.h) >= SIZE):
+        return False
+    left, right = int(box.x), math.ceil(box.x + box.w)
+    top, bottom = int(box.y), math.ceil(box.y + box.h)
+    mask = _pink_mask(cv2.cvtColor(bgr[top:bottom, left:right], cv2.COLOR_BGR2RGB))
+    return cv2.countNonZero(mask) >= .45 * mask.size
 
 
 def localize(bgr, proposal):
@@ -43,23 +56,30 @@ def localize(bgr, proposal):
     return box
 
 
-def unique_pillar(bgr, detections):
+def select_pillar(bgr, detections, prefer_yolo):
     """Do not choose between distinct, plausible pink objects by score alone."""
-    measured = [box for d in detections if (box := localize(bgr, d)) is not None]
-    if not measured:
-        return None
-    best = max(measured, key=lambda b: b.score)
-    return best if all(iou(best, b) >= .7 for b in measured) else None
+    candidates = []
+    for d in detections:
+        if prefer_yolo and supported(bgr, d):
+            candidates.append((d, 'yolo'))
+        elif (box := localize(bgr, d)) is not None:
+            candidates.append((box, 'yolo_color'))
+    if candidates:
+        best, source = max(candidates, key=lambda pair: (pair[1] == 'yolo', pair[0].score))
+        if all(iou(best, box) >= .7 for box, _ in candidates):
+            return best, source
+    return None, 'ambiguous_or_rejected' if detections else 'missing'
 
 
 class PillarTracker:
     """One instance per stream. The gripper always comes directly from YOLO."""
 
-    def __init__(self, max_gap_seconds=.5, *, use_flow=True):
+    def __init__(self, max_gap_seconds=.5, *, use_flow=True, prefer_yolo=True):
         if not math.isfinite(max_gap_seconds) or max_gap_seconds < 0:
             raise ValueError('invalid gap limit')
         self.max_gap_seconds = max_gap_seconds
         self.use_flow = use_flow
+        self.prefer_yolo = prefer_yolo
         self.last_index = self.last_ns = self.last_detection_ns = None
         self.previous = self.active = None
 
@@ -81,12 +101,10 @@ class PillarTracker:
             (pillars if d.label == CLASSES[0] else others).append(d)
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if self.use_flow else None
-        box = unique_pillar(bgr, pillars)
+        box, source = select_pillar(bgr, pillars, self.prefer_yolo)
         if box is not None:
-            source = 'yolo_color'
             self.last_detection_ns = now_ns
         else:
-            source = 'ambiguous_or_rejected' if pillars else 'missing'
             if (not pillars and self.active is not None and index == self.last_index + 1
                     and now_ns - self.last_ns <= 350_000_000
                     and now_ns - self.last_detection_ns <= round(self.max_gap_seconds * NS)):
