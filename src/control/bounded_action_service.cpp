@@ -47,6 +47,9 @@ public:
   bool deadlineReady = false;
 #endif
   bool allowed() const {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (motorControl.driverBlocked()) return false;
+#endif
     Command command;
     command.type = CommandType::MOTOR_RUN;
     CommandResult result;
@@ -265,6 +268,9 @@ public:
     return at;
   }
   bool outputIsOff(const bounded::Request&) const override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (!motorControl.confirmDriverOff()) return false;
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     if (!fiveOff(owner->activeOrdinal())) return false;
 #endif
@@ -287,6 +293,7 @@ void clearFinishedContext() {
 namespace BoundedActions {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 static bool manualReady() {
+  if (motorControl.driverBlocked()) return false;
 #if MOTIONBRAIN_MANUAL_ONLY
   return manualBootId[0] && port.deadlineReady;
 #else
@@ -403,6 +410,11 @@ bool enabled() {
 bool active() { return core && core->active(); }
 const bounded::Executor* executor() { return core; }
 void cancel(bounded::Reason reason) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 영구 출력 오류로 종료된 원장의 시각과 미확인 상태를 보존한다.
+  if (motorControl.driverBlocked() && active() &&
+      core->registry().at(core->activeOrdinal()-1)->state == bounded::State::OutcomeUnknown) return;
+#endif
   if (core) core->cancel(millis(), reason);
   clearFinishedContext();
 }
@@ -457,7 +469,19 @@ void finishWristIfDue() {
 void tick() {
   if (!core && !*outputBootId()) return;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (!motorControl.driverBlocked()) {
+    motorControl.checkDriverOutputs();
+    if (motorControl.driverBlocked()) {
+      // 먼저 잠금을 풀고 기존 정지 경로를 사용한다. ARM이나 갱신으로 해제할 수 없다.
+      motorControl.hardStopAll();
+      systemState.transitionTo(SystemState::FAULT);
+    }
+  }
   if (systemState.getState() != SystemState::ARMED) releaseOwner();
+  if (motorControl.driverBlocked()) {
+    if (active()) cancel(bounded::Reason::OutputUnconfirmed);
+    return;
+  }
   // 주 루프에서 드라이버가 만료 축을 정리해 세대를 바꾸기 전에 만료를 기록한다.
   if (controlOwner == ControlOwner::Manual) webServer.expireManualLeases();
   if (controlOwner == ControlOwner::Manual &&
@@ -468,16 +492,16 @@ void tick() {
 #endif
   if (!core) return;
   WRIST_STAGE(Check);
-  if (active() && teleopAdapter.isDeadmanHeld()) core->cancel(millis(), bounded::Reason::OperatorOverride);
+  if (active() && teleopAdapter.isDeadmanHeld()) cancel(bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   if (active() && !motorControl.serviceBoundedDeadline())
-    core->cancel(millis(), bounded::Reason::StateChanged);
+    cancel(bounded::Reason::StateChanged);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   if (active() && shoulderAngleController.isActive()) {
     float angle;
     const auto& running = *core->registry().at(core->activeOrdinal() - 1);
     if (!shoulderAngleController.boundedAngle(angle))
-      core->cancel(millis(), bounded::Reason::StateChanged);
+      cancel(bounded::Reason::StateChanged);
     else if (port.direction < 0 && millis() - running.startedAtMs >= bounded::SHOULDER_DOWN_CUTOFF_MS)
       shoulderAngleController.settleAtCutoff();
   }
@@ -485,10 +509,10 @@ void tick() {
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (active() && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
-    core->cancel(millis(), bounded::Reason::OperatorOverride);
+    cancel(bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   else if (active() && !port.allowed())
-    core->cancel(millis(), bounded::Reason::StateChanged);
+    cancel(bounded::Reason::StateChanged);
 #endif
   else
     core->tick(millis());
@@ -602,7 +626,7 @@ void appendStatusJson(String& json) {
   json += ",\"graspRamp\":\"c105e002\"";
   json += ",\"fullScalePwm\":255,\"graspPwm\":\"c105e0ff\"";
   json += ",\"sequenceLocked\":";
-  json += !core || core->sequenceLocked() ? "true" : "false";
+  json += !core || core->sequenceLocked() || motorControl.driverBlocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += ",\"m3CutoffMs\":";
   json += bounded::M3_CUTOFF_MS;

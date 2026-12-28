@@ -4,8 +4,8 @@
 #include "motion/robot_arm.h"
 #include <soc/gpio_struct.h>
 #include <soc/gpio_sig_map.h>
-#if !MOTIONBRAIN_MANUAL_ONLY
 #include <soc/gpio_periph.h>
+#if !MOTIONBRAIN_MANUAL_ONLY
 #include <soc/ledc_struct.h>
 #endif
 #endif
@@ -31,7 +31,7 @@ const uint8_t MotorControl::PWM_PINS[MotorControl::NUM_MOTORS] = {
 
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) const {
-  if (!motorId || motorId > NUM_MOTORS) return {0, false, 0};
+  if (!motorId || motorId > NUM_MOTORS) return {};
   const uint8_t dir1[] = {PIN_AIN1_1, PIN_BIN1_1, PIN_AIN1_2, PIN_BIN1_2, PIN_AIN1_3};
   const uint8_t dir2[] = {PIN_AIN2_1, PIN_BIN2_1, PIN_AIN2_2, PIN_BIN2_2, PIN_AIN2_3};
   const uint8_t i = motorId - 1;
@@ -40,7 +40,42 @@ MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) con
   const bool routed = channel < 8 && route.func_sel == LEDC_HS_SIG_OUT0_IDX + channel && !route.inv_sel;
   const uint64_t levels = GPIO.out | (static_cast<uint64_t>(GPIO.out1.val) << 32);
   const auto bits = static_cast<uint8_t>(((levels >> dir1[i]) & 1) | (((levels >> dir2[i]) & 1) << 1));
-  return {ledcRead(channel), routed, bits};
+  uint8_t mask = 0, high = 0;
+  if (motorId == MOTOR_1) {
+    // 입력이 켜진 방향 핀만 읽고 핀 모드나 PWM 신호는 건드리지 않는다.
+    if (REG_READ(IO_MUX_GPIO16_REG) & FUN_IE) mask |= 1;
+    if (REG_READ(IO_MUX_GPIO17_REG) & FUN_IE) mask |= 2;
+    high = (GPIO.in >> PIN_AIN1_1) & mask;
+  }
+  return {ledcRead(channel), routed, bits, mask, high};
+}
+
+void MotorControl::latchDriverError(uint8_t motor, int16_t expected,
+                                    OutputRegisters observed, const char* reason) {
+  const uint8_t driver = getDriverId(motor);
+  driverError_[driver] = true;
+  if (!driverBlocked())
+    firstFault_ = {millis(), uint8_t(driver + 1), motor, expected, observed, reason};
+}
+
+// 5축 정지 쓰기와 타이머 해제 후 호출한다. LEDC가 직전 주기를 가리킬
+// 때만 한 주기 뒤 다시 읽는다. 기다리는 동안 타이머 잠금을 잡지 않는다.
+bool MotorControl::confirmDriverOff() {
+  bool waited = false;
+  for (uint8_t motor = 1; motor <= NUM_MOTORS; ++motor) {
+    auto sample = outputRegisters(motor);
+    if (!waited && sample.dutyRaw && sample.pwmRouted && !sample.directionBits && !sample.inputHigh) {
+      delayMicroseconds(1100);
+      waited = true;
+      sample = outputRegisters(motor);
+    }
+    if (const auto reason = output_readback::mismatch(0, sample)) {
+      latchDriverError(motor, 0, sample, reason);
+      systemState.transitionTo(SystemState::FAULT);
+      return false;
+    }
+  }
+  return true;
 }
 
 #if !MOTIONBRAIN_MANUAL_ONLY
@@ -92,6 +127,9 @@ MotorControl::MotorControl() {
  * 모터 제어 모듈 초기화
  */
 bool MotorControl::init() {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (driverBlocked()) return false;
+#endif
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
   if (finiteLease_ != 0) {
     sealFiniteProfileAndStop();
@@ -137,6 +175,11 @@ bool MotorControl::init() {
 
   for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
     if (!ledcSetup(PWM_CHANNELS[i], PWM_FREQUENCY, PWM_RESOLUTION)) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+      latchDriverError(i + 1, 0, {}, "pwm_setup");
+#else
+      driverError_[getDriverId(i + 1)] = true;
+#endif
       DebugLog::error("M%u LEDC setup failed", i+1);
       return false;
     }
@@ -149,7 +192,8 @@ bool MotorControl::init() {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   for (uint8_t i = 1; i <= NUM_MOTORS; ++i) {
     const auto output = outputRegisters(i);
-    if (!output.pwmRouted || output.dutyRaw || output.directionBits) {
+    if (const char* reason = output_readback::mismatch(0, output)) {
+      latchDriverError(i, 0, output, reason);
       DebugLog::error("M%u LEDC or direction initialization failed", i);
       return false;
     }
@@ -832,6 +876,9 @@ void MotorControl::update() {
  * @return 안전 여부 (ARMED 상태면 true, 그 외 false)
  */
 bool MotorControl::checkSafety(const char* action) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (driverBlocked()) return false;
+#endif
   // 현재 시스템 상태 확인
   SystemState currentState = systemState.getState();
   
@@ -910,7 +957,7 @@ bool MotorControl::setMotorSpeedInternal(uint8_t motorId, int16_t speed) {
   uint8_t motorIndex = getMotorIndexInDriver(motorId);
   
   // 드라이버 오류 상태 확인
-  if (driverError_[driverId]) {
+  if (speed && driverError_[driverId]) {
     DebugLog::warn("Motor M%d: driver #%d has error - motor control disabled", motorId, driverId);
     return false;
   }
@@ -959,7 +1006,14 @@ bool MotorControl::setMotorSpeedInternal(uint8_t motorId, int16_t speed) {
 
   // PWM 출력 — PWM_CHANNELS[] 배열 사용 (산술 의존 없음, emergencyStop/update와 동일 패턴)
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
-  if (!writeBoundedPwm(motorId, speed, bounded::OutputReason::DriverWrite)) return false;
+  if (!writeBoundedPwm(motorId, speed, bounded::OutputReason::DriverWrite)) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    // 첫 PWM 승인 전에 만료된 축에는 방향을 남기지 않는다. 이미 구동된
+    // 자율 축은 독립 타이머의 차단 기록을 보존하고 종료 경로에서 정리한다.
+    if (!actionOrdinal_ || !currentSpeed_[index]) forceMotorOutputOff(motorId);
+#endif
+    return false;
+  }
 #else
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY
   if (!WholeArmService::writePwm(motorId,PWM_CHANNELS[index],speed)) return false;

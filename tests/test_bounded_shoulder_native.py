@@ -116,6 +116,31 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             gpioEnable=5, inputEnable=3, inputHigh=1, openDrain=1,
             mux=[2, 2, 1], route=[256, 0xc22, 71], channel=2, timer=0x800008)))
 
+    def test_driver_readback_stops_all_without_claiming_chip_feedback(self):
+        for binary in (self.manual, self.v2):
+            for mode, reason in (('pin', 'direction_pin'), ('latch', 'direction_latch'),
+                                 ('route', 'pwm_route'), ('duty', 'pwm_duty'), ('idle', 'pwm_duty')):
+                with self.subTest(build=binary.name, case=mode):
+                    before, tripped, after = self.v2_case('driver-' + mode, binary)
+                    diag = tripped['driverDiagnostics']
+                    self.assertEqual(before['driverDiagnostics'], dict(
+                        chipFault=None, terminalVoltage=None, checkedDriveMask=0, firstFault=None))
+                    self.assertEqual(tripped, after)
+                    self.assertIsNone(diag['chipFault'])
+                    self.assertIsNone(diag['terminalVoltage'])
+                    self.assertEqual(diag['checkedDriveMask'], 0 if mode == 'idle' else 1)
+                    fault = diag['firstFault']
+                    self.assertEqual(fault['reason'], reason)
+                    self.assertEqual((fault['driver'], fault['motor'], fault['expectedPwm']),
+                                     (3, 5, 0) if mode == 'idle' else (1, 1, 10))
+            self.assertIsNone(self.v2_case('driver-expiry', binary)[0]['driverDiagnostics']['firstFault'])
+
+    def test_v2_stop_register_mismatch_keeps_first_terminal_record(self):
+        for mode in ('sequence-readback', 'off-route', 'off-stuck', 'off-settling', 'running-route',
+                     'sequence-first-expiry', 'sequence-last-expiry', 'sequence-stop-race'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode), [])
+
     def test_v2_ui_lease_and_sequence_ownership(self):
         for mode in ('manual', 'manual-conflict', 'route-failure'):
             with self.subTest(mode=mode):

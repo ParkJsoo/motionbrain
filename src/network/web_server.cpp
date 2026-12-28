@@ -11,6 +11,9 @@
 #include "web_server.h"
 #include "wifi_latency.h"
 #include "output_page.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "driver_diagnostics.h"
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
 #include "gripper_pin_status.h"
 #endif
@@ -362,6 +365,14 @@ void MotionBrainWebServer::appendRecoveryJson(String& json) const {
   bool requiresFaultClear = false;
   bool requiresMotionClear = false;
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (motorControl_ && motorControl_->driverBlocked()) {
+    action = "inspect_driver_outputs";
+    detail = "Check driverDiagnostics. STOP remains available. Motion is blocked for this boot.";
+    requiresFaultClear = true;
+    requiresMotionClear = true;
+  } else
+#endif
   if (stateFault || faultLatched) {
     action = "stop";
     detail = "After the hazard is resolved, POST /command cmd=stop transitions FAULT toward IDLE.";
@@ -1278,6 +1289,10 @@ void MotionBrainWebServer::handleStatus() {
   
   // 모터 상태 추가
   if (motorControl_ != nullptr) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    json += ",";
+    appendDriverDiagnostics(json, *motorControl_);
+#endif
     json += ",\"motors\":{";
     const char* motorNames[] = {"Gripper", "Wrist", "Elbow", "Shoulder", "Base"};
     for (uint8_t i = 1; i <= MotorControl::NUM_MOTORS; i++) {

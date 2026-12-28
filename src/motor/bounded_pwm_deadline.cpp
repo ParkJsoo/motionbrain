@@ -34,6 +34,8 @@ struct Deadline {
   // 각 축은 제어 스레드가 기록을 비우기 전까지 재시작할 수 없다.
   struct Off { uint32_t at; uint8_t motor; } off[MotorControl::NUM_MOTORS]{};
   uint8_t count = 0;
+  uint32_t writtenAt[MotorControl::NUM_MOTORS]{};
+  uint8_t timerOffMask = 0;
 #endif
 } guard;
 
@@ -50,6 +52,7 @@ void expireLocked() {
     if (!m.armed || now - m.acceptedAt < manual_control::TTL_MS) continue;
     if (m.driving) {
       ledcWrite(m.channel, 0);
+      guard.timerOffMask |= 1u << i;
       guard.off[guard.count++] = {millis(), uint8_t(i + 1)};
     }
     m.armed = m.driving = false;
@@ -66,6 +69,9 @@ void expireLocked() {
   const uint64_t writing = wrist_trace::now();
 #endif
   ledcWrite(guard.channel, 0);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  guard.timerOffMask |= 1u << (guard.motor - 1);
+#endif
   guard.zeroAt = millis();
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   guard.cut = {source, entered, acquired, writing, wrist_trace::now(), guard.zeroAt, guard.stalled};
@@ -101,6 +107,25 @@ bool MotorControl::initBoundedDeadline() {
 }
 
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+// 제어 루프 전용. 타이머가 먼저 PWM을 끈 축은 주 루프에서 방향 핀과
+// 속도를 정리할 때까지 비교하지 않는다. 쓰기 직후에는 1kHz 갱신을 기다린다.
+void MotorControl::checkDriverOutputs() {
+  if (!guard.mutex || driverBlocked()) return;
+  xSemaphoreTake(guard.mutex, portMAX_DELAY);
+  const uint32_t now = millis();
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    const uint8_t bit = 1u << i;
+    if (((guard.timerOffMask & bit) && currentSpeed_[i]) || now - guard.writtenAt[i] < 2) continue;
+    const auto observed = outputRegisters(i + 1);
+    if (const char* reason = output_readback::mismatch(currentSpeed_[i], observed)) {
+      latchDriverError(i + 1, currentSpeed_[i], observed, reason);
+      break;
+    }
+    if (currentSpeed_[i]) checkedDriveMask_ |= bit;
+  }
+  xSemaphoreGive(guard.mutex);
+}
+
 bool MotorControl::armManualDeadline(uint8_t motor, uint32_t at, bool start) {
   if (!guard.timer || !isValidMotorId(motor)) return false;
   xSemaphoreTake(guard.mutex, portMAX_DELAY);
@@ -214,6 +239,10 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
     if (!speed) lease.armed = false;
 #endif
     ledcWrite(PWM_CHANNELS[motor-1], static_cast<uint8_t>(speed < 0 ? -speed : speed));
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    guard.writtenAt[motor-1] = millis();
+    guard.timerOffMask &= ~(1u << (motor-1));
+#endif
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
     at = recordActualWrite(motor, speed, reason, actionOrdinal_);
     sample = wrist_trace::now();

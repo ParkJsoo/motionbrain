@@ -2,6 +2,7 @@
 #include "../stubs/Arduino.h"
 #include <cstdio>
 #include <string>
+void delayMicroseconds(uint32_t us);
 
 // Arduino formatting only; the shoulder, bounded service and driver are real.
 class String {

@@ -8,6 +8,9 @@ public:
   SystemState state = SystemState::IDLE;
   unsigned resets = 0;
   SystemState getState() const { return state; }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool transitionTo(SystemState next) { state = next; return true; }
+#endif
   const char* getStateString() const { return "fake-state"; }
   void resetTimeout() { ++resets; }
 };

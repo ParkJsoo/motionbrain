@@ -7,6 +7,9 @@
 #include "system/system_init.h"
 #include "applied_output_log.h"
 #include "pwm_scale.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "output_readback.h"
+#endif
 
 #ifndef MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
 #define MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER 0
@@ -172,12 +175,13 @@ public:
   bool hardStop(uint8_t motorId);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   // 주 루프의 진단용 순차 읽기. 핀 전압이나 축의 회전 여부는 알 수 없다.
-  struct OutputRegisters {
-    uint32_t dutyRaw;
-    bool pwmRouted;
-    uint8_t directionBits;
-  };
+  using OutputRegisters = output_readback::Sample;
   OutputRegisters outputRegisters(uint8_t motorId) const;
+  void checkDriverOutputs();
+  bool confirmDriverOff();
+  bool driverBlocked() const { return firstFault_.reason != nullptr; }
+  const output_readback::Fault& firstDriverFault() const { return firstFault_; }
+  uint8_t checkedDriveMask() const { return checkedDriveMask_; }
 #if !MOTIONBRAIN_MANUAL_ONLY
   // 하위 3비트 순서는 M1의 AIN1, AIN2, PWMA. 출력 제어에는 사용하지 않는다.
   struct GripperPins {
@@ -357,7 +361,12 @@ private:
   uint8_t defaultSpeed_;               // 기본 속도 (0 ~ 255)
   
   // 드라이버별 오류 상태 추적
-  bool driverError_[NUM_DRIVERS];      // 각 드라이버 오류 상태
+  bool driverError_[NUM_DRIVERS];  // 해당 드라이버의 제어기 출력 경로 오류
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  output_readback::Fault firstFault_{};
+  uint8_t checkedDriveMask_ = 0;
+  void latchDriverError(uint8_t motor, int16_t expected, OutputRegisters observed, const char* reason);
+#endif
   
   /**
    * 안전 검사 (private)

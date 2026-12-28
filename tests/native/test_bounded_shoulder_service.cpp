@@ -45,18 +45,26 @@ static uint8_t pins[40]{};
 static uint32_t duty[5]{};
 static unsigned baseWriteDelayMs = 0;
 static unsigned gripWriteDelayMs = 0;
+static unsigned directionDelayMs = 0;
+static bool stuckDuty = false, staleDuty = false;
 static bool locked = false;
 static FakeTimer timer{};
 struct Write { uint32_t at; uint8_t motor; int pwm; };
 static std::vector<Write> writes;
 
 uint32_t millis() { return nowMs; }
+void delayMicroseconds(uint32_t us) {
+  assert(!locked && us == 1100);
+  ++nowMs;
+  if (staleDuty) duty[2] = 0;
+}
 void pinMode(uint8_t, uint8_t) {}
 FakeGPIO GPIO{};
 uint32_t GPIO_PIN_MUX_REG[40]{};
 FakeLEDC LEDC{};
 void digitalWrite(uint8_t p, uint8_t v) {
   assert(p < 40);
+  if (p == 16 && v) nowMs += directionDelayMs;
   pins[p] = v;
   auto& out = p < 32 ? GPIO.out : GPIO.out1.val;
   if (v) out |= 1u << (p % 32);
@@ -71,7 +79,7 @@ void ledcWrite(uint8_t channel, uint32_t value) {
   assert(channel < 5 && value <= 255);
   if (channel == 4 && value == 40) nowMs += baseWriteDelayMs;
   if (channel == 0 && value == 40) nowMs += gripWriteDelayMs;
-  duty[channel] = value;
+  if (channel != 2 || value || (!stuckDuty && !staleDuty)) duty[channel] = value;
   const int signedPwm = channel == 3 && !pins[27] ? -int(value) : int(value);
   writes.push_back({nowMs, uint8_t(channel + 1), signedPwm});
 }
@@ -150,6 +158,7 @@ static void captureBoundaries() {
 #include "shoulder_roundtrip_cases.h"
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "network/driver_diagnostics.h"
 #if !MOTIONBRAIN_MANUAL_ONLY
 #include "network/gripper_pin_status.h"
 #endif

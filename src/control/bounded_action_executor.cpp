@@ -189,7 +189,7 @@ void Executor::finish(uint32_t now, State state, Reason reason, bool targetReach
     reason = Reason::DeadlineExceeded;
   }
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
-  if (state == State::Completed && !verified) {
+  if (state == State::Completed && (!verified || !record.outputOff)) {
     state = State::OutcomeUnknown;
     reason = Reason::OutputUnconfirmed;
   }
