@@ -260,3 +260,28 @@ class ReplayTest(unittest.TestCase):
             self.assertIsNone(records[1]['boxes']['local'][0]['score'])
             with self.assertRaises(FileExistsError):
                 replay.replay(self.root, self.root, out, 'ort-cpu')
+
+    def test_optional_gripper_checks_are_independent_and_reject_train_overlap(self):
+        data.write(self.root / 'manifest.json', self.doc)
+        (self.root / 'model.onnx').write_bytes(b'net')
+        data.write(self.root / 'trained.json',
+                   dict(sha256=data.sha(b'net'), plan=dict(classes=data.CLASSES, source={},
+                                                           nms=data.NMS, score=data.SCORE)))
+        raw = np.zeros((1, 25200, 7), np.float32)
+        raw[0, :2] = [[160, 320, 64, 160, 1, .9, 0], [480, 320, 128, 160, 1, 0, .8]]
+        with patch.object(replay, 'runtime') as create, patch.object(replay, 'GripperVerifier') as fit:
+            net = create.return_value
+            net.info = dict(provider='CPUExecutionProvider')
+            net.session.run.return_value = [raw]
+            fit.return_value.training_hashes = set()
+            fit.return_value.info = {}
+            fit.return_value.filter.side_effect = lambda im, boxes: boxes[:1]
+            result = replay.replay(self.root, self.root, self.root / 'run', 'ort-cpu', self.root)
+            self.assertEqual(net.session.run.call_count, 3)
+            self.assertEqual(result['results']['recovered']['bothWithoutExtras'], 2)
+            for name in ('verified', 'cameraOnly'):
+                self.assertEqual(result['results'][name]['bothWithoutExtras'], 0)
+                self.assertEqual(result['results'][name]['classes']['pink_pillar']['hits'], 2)
+            fit.return_value.training_hashes.add(self.rows[0]['sourceSha256'])
+            with self.assertRaisesRegex(ValueError, 'overlaps'):
+                replay.replay(self.root, self.root, self.root / 'bad', 'ort-cpu', self.root)

@@ -16,6 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
+from learning.robot_gripper_verifier import GripperVerifier
 from learning.robot_yolo_tracking import CUTOFF, RECOVERY_CUTOFF, YOLO_PRIORITY, PillarTracker
 from tools.train_robot_yolo import finish, runtime
 
@@ -67,7 +68,7 @@ def latency(ms):
     return dict(p50Ms=float(np.median(ms)), p95Ms=float(np.percentile(ms, 95)))
 
 
-def replay(root, model, output, engine):
+def replay(root, model, output, engine, verifier_training=None):
     raw = data.read(root / 'manifest.json')
     manifest = json.loads(raw)
     receipt = json.loads(data.read(model / 'trained.json'))
@@ -75,6 +76,11 @@ def replay(root, model, output, engine):
             or receipt['plan']['nms'] != data.NMS):
         raise ValueError('model and decoder disagree')
     weights = data.read(model / 'model.onnx', receipt['sha256'])
+    verifiers = {}
+    if verifier_training is not None:
+        for key, watches in [('cameraOnly', False), ('verified', True)]:
+            verifiers[key] = GripperVerifier(verifier_training, receipt['plan']['source'],
+                                             watches=watches)
     output.mkdir(parents=True, exist_ok=False)
     net = runtime(weights, engine, output / 'inference')
     net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
@@ -82,12 +88,18 @@ def replay(root, model, output, engine):
                     colorOnly=PillarTracker(0, use_flow=False, prefer_yolo=False),
                     local=PillarTracker(use_flow=False), longFlow=PillarTracker(2),
                     longLocal=PillarTracker(2, use_flow=False), recovered=PillarTracker(recover=True))
+    trackers.update({key: PillarTracker(recover=True) for key in verifiers})
     truth, detect_ms, extra_ms = [], [], []
     variants = {key: [] for key in ['raw', 'topOne', 'lowerCutoff', *trackers]}
     counts = {key: Counter() for key in trackers}
     path = output / 'predictions.jsonl'
     with path.open('x') as stream:
         for i, seconds, image, labels in frames(root, manifest):
+            if verifiers:
+                row = manifest['rows'][i]
+                identities = {row['sourceSha256'], row['sha256'], data.sha(image.tobytes())}
+                if identities & verifiers['verified'].training_hashes:
+                    raise ValueError('replay image overlaps gripper training data')
             start = perf_counter_ns()
             tensor = net.session.run(None, {'images': data.blob(image)})[0]
             decoded = data.decode(tensor)
@@ -97,6 +109,8 @@ def replay(root, model, output, engine):
             sources = {}
             for key, tracker in trackers.items():
                 inputs = decoded if tracker.recover else detections
+                if key in verifiers:
+                    inputs = verifiers[key].filter(image, data.filter_boxes(decoded, RECOVERY_CUTOFF))
                 predictions[key], sources[key] = tracker.step(i, seconds, image, inputs)
                 if key == 'combined':
                     extra_ms.append((perf_counter_ns() - detected) / 1e6)
@@ -116,6 +130,7 @@ def replay(root, model, output, engine):
                    predictionsSha256=data.sha(data.read(path)), runtime=net.info,
                    threshold=CUTOFF, recoveryCutoff=RECOVERY_CUTOFF, yoloPriority=YOLO_PRIORITY,
                    profile=profile, controlEligible=False,
+                   gripperVerifiers={k: v.info for k, v in verifiers.items()},
                    detection=latency(detect_ms), trackingExtra=latency(extra_ms),
                    combined=latency(np.add(detect_ms, extra_ms)), sources=counts,
                    gapSeconds={key: t.max_gap_seconds for key, t in trackers.items()},
@@ -129,11 +144,13 @@ def main():
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--model', type=Path, required=True, help='completed robot YOLO training directory')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--verifier-training', type=Path,
+                        help='original YOLO dataset with training camera boxes for gripper checks')
     parser.add_argument('--engine', choices=('ort-cpu', 'coreml'), default='ort-cpu')
     args = parser.parse_args()
     cv2.setNumThreads(0)
     cv2.ocl.setUseOpenCL(False)
-    result = replay(args.dataset, args.model, args.output, args.engine)
+    result = replay(args.dataset, args.model, args.output, args.engine, args.verifier_training)
     print(json.dumps({k: v['bothWithoutExtras'] for k, v in result['results'].items()}))
 
 

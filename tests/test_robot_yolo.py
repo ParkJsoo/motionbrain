@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from learning import robot_yolo as data
+from learning.robot_gripper_verifier import GripperVerifier, synthetic_watch
 from tools import train_robot_yolo as cli
 
 LABELS = b'0 .25 .5 .125 .25\n1 .75 .5 .25 .25\n'
@@ -52,6 +53,33 @@ class DatasetTest(unittest.TestCase):
             data.dataset(self.root)
         self.save(trainingViews=['side', 'wide'])
         self.assertEqual(len(data.dataset(self.root)[0]['train']), 2)
+
+    def test_gripper_verifier_uses_only_training_labels_and_checks_manifest(self):
+        with self.assertRaisesRegex(ValueError, 'camera regions'):
+            GripperVerifier(self.root, data.dataset(self.root)[1])
+        self.rows[0]['cameraBackground'] = [0, 0, 96, 64]
+        image = np.zeros((640, 640, 3), np.uint8)
+        for i in range(400, 560, 10):
+            cv2.line(image, (i, 240), (i-35, 399), (200, 200, 200), 4)
+        patch = synthetic_watch(np.random.default_rng(3))
+        image[:64, :96] = patch
+        png = cv2.imencode('.png', image)[1].tobytes()
+        (self.root/'raw/train.png').write_bytes(png)
+        self.rows[0]['sha256'] = data.sha(png)
+        self.save()
+        _, source = data.dataset(self.root)
+        with self.assertRaisesRegex(ValueError, 'training dataset'):
+            GripperVerifier(self.root, dict(source, frames={}))
+        v = GripperVerifier(self.root, source)
+        self.assertEqual((v.info['positive'], v.info['camera'], v.info['watches']), (2, 1, 1))
+        self.assertIn(data.sha(image.tobytes()), v.training_hashes)
+        self.assertNotIn(self.rows[1]['sha256'], v.training_hashes)
+        pillar, jaw = data.parse_boxes(LABELS)
+        watch = data.Box('gripper', 0, 0, 96, 64)
+        self.assertEqual(v.filter(image, [watch, pillar, jaw]), [pillar, jaw])
+        self.assertEqual(v.filter(image, []), [])
+        self.assertEqual(GripperVerifier(self.root, source, watches=False).info['watches'], 0)
+        np.testing.assert_array_equal(patch, synthetic_watch(np.random.default_rng(3)))
 
     def test_background_is_train_only_and_separate_from_targets(self):
         for bad in ([130, 260, 160, 300], [2, 0, 1, 8], [-3, 4, 8, 12], [0, 1, 4, None]):
