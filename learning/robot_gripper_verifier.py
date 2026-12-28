@@ -45,6 +45,12 @@ class GripperVerifier:
         groups, source = data.dataset(root, backgrounds=backgrounds, identities=identities)
         if source != expected_source:
             raise ValueError('gripper training data must match the YOLO training dataset')
+        if not backgrounds:
+            raise ValueError('expected annotated training camera regions')
+        if (not callable(getattr(cv2, 'HOGDescriptor', None))
+                or not callable(getattr(getattr(cv2, 'ml', None), 'SVM_create', None))):
+            raise RuntimeError('gripper verification requires OpenCV HOGDescriptor and ml.SVM_create; '
+                               'use opencv-python-headless==4.12.0.88 in a separate environment')
         self.training_hashes = {value for kind, value in identities['train'] if kind == 'hash'}
         self.hog = cv2.HOGDescriptor(WINDOW, (16, 16), (8, 8), (8, 8), 9)
         rng = np.random.default_rng(SEED)
@@ -55,8 +61,6 @@ class GripperVerifier:
             positive.append(self.features(crop(image, boxes[1], rng)))
             if name in backgrounds:
                 negative.append(self.features(crop(image, backgrounds[name])))
-        if not negative:
-            raise ValueError('expected annotated training camera regions')
         self.info = dict(manifestSha256=source['manifestSha256'], seed=SEED,
                          positive=len(positive), camera=len(negative),
                          watches=len(groups['train']) if watches else 0)

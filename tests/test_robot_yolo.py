@@ -54,9 +54,27 @@ class DatasetTest(unittest.TestCase):
         self.save(trainingViews=['side', 'wide'])
         self.assertEqual(len(data.dataset(self.root)[0]['train']), 2)
 
-    def test_gripper_verifier_uses_only_training_labels_and_checks_manifest(self):
+    def test_gripper_verifier_requires_annotations_and_matching_manifest(self):
         with self.assertRaisesRegex(ValueError, 'camera regions'):
             GripperVerifier(self.root, data.dataset(self.root)[1])
+        self.rows[0]['cameraBackground'] = [0, 0, 96, 64]
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'training dataset'):
+            GripperVerifier(self.root, dict(data.dataset(self.root)[1], frames={}))
+
+    def test_gripper_verifier_refuses_missing_opencv_features(self):
+        self.rows[0]['cameraBackground'] = [0, 0, 96, 64]
+        self.save()
+        _, source = data.dataset(self.root)
+        for feature in ('HOGDescriptor', 'ml'):
+            with self.subTest(feature=feature), patch.object(cv2, feature, None, create=True):
+                with self.assertRaisesRegex(RuntimeError, 'opencv-python-headless==4.12.0.88'):
+                    GripperVerifier(self.root, source)
+
+    @unittest.skipUnless(callable(getattr(cv2, 'HOGDescriptor', None))
+                         and callable(getattr(getattr(cv2, 'ml', None), 'SVM_create', None)),
+                         'requires OpenCV HOG and SVM')
+    def test_gripper_verifier_uses_only_training_labels(self):
         self.rows[0]['cameraBackground'] = [0, 0, 96, 64]
         image = np.zeros((640, 640, 3), np.uint8)
         for i in range(400, 560, 10):
@@ -68,8 +86,6 @@ class DatasetTest(unittest.TestCase):
         self.rows[0]['sha256'] = data.sha(png)
         self.save()
         _, source = data.dataset(self.root)
-        with self.assertRaisesRegex(ValueError, 'training dataset'):
-            GripperVerifier(self.root, dict(source, frames={}))
         v = GripperVerifier(self.root, source)
         self.assertEqual((v.info['positive'], v.info['camera'], v.info['watches']), (2, 1, 1))
         self.assertIn(data.sha(image.tobytes()), v.training_hashes)

@@ -161,7 +161,8 @@ def _visible_jaw(image, hsv, center):
     points = cv2.findNonZero(cv2.inRange(patch, (8, 105, 115), (35, 255, 255)))
     if points is None or len(points) < 200:
         return None
-    plate = points[:, 0].astype(np.float32) - 110
+    # findNonZero returns (N, 1, 2) in OpenCV 4 and (N, 2) in OpenCV 5.
+    plate = points.reshape(-1, 2).astype(np.float32) - 110
     ux, uy, _, _ = cv2.fitLine(plate, cv2.DIST_L2, 0, .01, .01).ravel()
     basis = np.array([[ux, -uy], [uy, ux]])
     axis, normal = (plate @ basis).T

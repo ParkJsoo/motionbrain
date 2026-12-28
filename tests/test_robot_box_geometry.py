@@ -88,6 +88,10 @@ class GeometryTest(TestCase):
         scene[256:264, 352:368] = (110, 55, 122)
         with patch.object(model, 'candidates', return_value=[]):
             result = model.refine(scene, [self.g])
+            find_points = cv2.findNonZero
+            for shape in ((-1, 2), (-1, 1, 2)):
+                with patch.object(cv2, 'findNonZero', side_effect=lambda m: find_points(m).reshape(shape)):
+                    self.assertEqual(model.refine(scene, [self.g]), result)
             self.assertEqual(len(result), 1)
             self.assertEqual(result[0].x, 210)
             self.assertIsNone(result[0].score)

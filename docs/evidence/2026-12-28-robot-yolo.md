@@ -209,6 +209,8 @@ python3 tools/replay_robot_yolo_tracking.py --dataset .local/robot-sequence \
 
 [학습과 평가 도구](../../tools/train_robot_yolo.py)는 Python 3.12.11, NumPy 2.2.6, OpenCV 4.12.0, PyTorch 2.14.1, ONNX 1.19.1, ONNX Runtime 1.23.2에서 확인했다. 원본 영상, 주석과 학습 결과물은 비공개여서 공개 코드만으로 같은 수치를 재현할 수 없다.
 
+집게 후보를 검증하는 재생과 외부 카메라 검출에는 OpenCV의 `HOGDescriptor`와 `ml.SVM_create`가 모두 필요하다. `opencv-python-headless==5.1.0.95`에는 두 기능이 없어 집게 검증기를 준비할 때 중단한다. 이 경로는 별도 Python 3.12 가상환경에 `opencv-python-headless==4.12.0.88`을 설치해 실행한다. 턱 위치 보정은 OpenCV 4와 5의 좌표 배열 형식을 모두 처리한다.
+
 - 데이터 폴더의 `manifest.json`에 `labels` 배열을 `["pink_pillar", "gripper"]`, `crop`을 `[420, 90, 1380, 1050]`, `size`를 640으로 둔다. `rows`의 각 항목에 `name`, 촬영 ID `session`, 구도 `view`, `split`과 원본·PNG·주석 파일의 SHA-256을 각각 `sourceSha256`, `sha256`, `labelSha256`에 넣는다. 원본 해시는 자료 준비 시 계산하고 도구에서는 중복을 검사한다.
 - `split`은 `train`, `val`, `test`, `wide`, `december` 다섯 종류다. `raw/<name>.png`에 대응하는 `labels/<name>.txt`에 종류 번호(기둥 0, 집게 1), 정규화된 중심 x·y와 너비·높이를 공백으로 구분해 한 대상씩 두 줄로 쓴다.
 - 내보낸 `model.onnx`는 RGB 0~1 범위의 FP32 입력 `images [1,3,640,640]`을 받아 `[1,25200,7]`을 출력한다. 각 후보는 픽셀 단위의 중심 x·y, 너비·높이, 물체 존재 확률과 두 종류의 확률이다. 최종 신뢰도 하한과 중복 억제는 모델 외부에서 적용한다.
