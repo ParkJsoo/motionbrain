@@ -75,11 +75,25 @@ def prompts(values, protocol='distances'):
     return {'image': question, 'imageWithPixels': question + SUFFIX.format(**numbers)}
 
 
-def prepare(dataset, reference, *, protocol='distances'):
+def loaded_model(port, model):
+    # Snapshot reported by Ollama, not an OS measurement of peak memory.
+    models = vlm.request(port, '/api/ps')['models']
+    matches = [m for m in models if m['name'] == model]
+    if len(matches) != 1 or matches[0]['digest'] != vlm.pinned_digest(model):
+        raise ValueError('expected the pinned model to be loaded')
+    entry = matches[0]
+    size, vram = entry['size'], entry['size_vram']
+    if type(size) is not int or type(vram) is not int or size <= 0 or not 0 <= vram <= size:
+        raise ValueError('invalid runtime memory counters')
+    return {'sizeBytes': size, 'vramBytes': vram,
+            'quantization': entry['details']['quantization_level']}
+
+
+def prepare(dataset, reference, *, protocol='distances', model=vlm.MODEL):
     key_sha, cases = vlm.load_cases(dataset)
     ref_sha, raw = vlm.panel(reference)
     ref = vision.rgb(raw, (320, 300))
-    plan = {'schema': 'motionbrain.paired_vlm.v1', 'model': vlm.MODEL, 'digest': vlm.DIGEST,
+    plan = {'schema': 'motionbrain.paired_vlm.v1', 'model': model, 'digest': vlm.pinned_digest(model),
             'keySha256': key_sha, 'tableReferenceSha256': ref_sha,
             'tableBottomY': vision.reference_bottom(ref), 'opencv': cv2.__version__,
             'cropBox': list(vlm.DETAIL_BOX), 'options': vlm.OPTIONS, 'format': vlm.FORMAT,
@@ -128,12 +142,14 @@ def summarize(rows):
     return scores
 
 
-def run(port, dataset, reference, output, *, protocol='distances'):
+def run(port, dataset, reference, output, *, protocol='distances', model=vlm.MODEL,
+        record_memory=False):
     if not 1 <= port <= 65535:
         raise ValueError('invalid port')
-    plan, panels = prepare(dataset, reference, protocol=protocol)
+    plan, panels = prepare(dataset, reference, protocol=protocol, model=model)
+    plan['recordMemory'] = record_memory
     output.mkdir(parents=True, exist_ok=False)
-    vlm.check_model(port)
+    vlm.check_model(port, model)
     plan['ollama'] = vlm.request(port, '/api/version')['version']
     vlm.write_new(output / 'plan.json', plan)
     rows = []
@@ -143,7 +159,7 @@ def run(port, dataset, reference, output, *, protocol='distances'):
         row = dict(case, pixelRule=vision.pixel_baseline(case['measurements']))
         for arm in case['order']:
             try:
-                row[arm] = vlm.predict(port, panels[name], questions[arm])
+                row[arm] = vlm.predict(port, panels[name], questions[arm], model=model)
                 vlm.write_new(output / f'{name}-{arm}.json', row[arm])
             except (OSError, HTTPException, KeyError, TypeError, ValueError) as exc:
                 vlm.write_new(output / 'failure.json', {'id': name, 'arm': arm, 'error': type(exc).__name__,
@@ -151,8 +167,10 @@ def run(port, dataset, reference, output, *, protocol='distances'):
                 raise
         row['agreementOnly'] = agreement_only(row['imageWithPixels'], row['pixelRule'])
         rows.append(row)
-    vlm.check_model(port)
+    vlm.check_model(port, model)
     result = {'completed': True, 'plan': plan, 'rows': rows, 'score': summarize(rows)}
+    if record_memory:
+        result['loadedModel'] = loaded_model(port, model)
     vlm.write_new(output / 'evaluation.json', result)
     return result
 
@@ -163,11 +181,14 @@ def main():
     parser.add_argument('--reference', type=Path, required=True, help='separate 320x300 resting side crop')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--protocol', choices=PROTOCOLS, default='distances')
+    parser.add_argument('--model', choices=vlm.MODEL_DIGESTS, default=vlm.MODEL)
+    parser.add_argument('--record-memory', action='store_true', help='sample Ollama /api/ps after the last pair')
     parser.add_argument('--port', type=int, default=19538)
     args = parser.parse_args()
     cv2.setNumThreads(0)
     try:
-        result = run(args.port, args.dataset, args.reference, args.output, protocol=args.protocol)
+        result = run(args.port, args.dataset, args.reference, args.output, protocol=args.protocol,
+                     model=args.model, record_memory=args.record_memory)
     except (OSError, HTTPException, KeyError, TypeError, ValueError,
             Image.DecompressionBombError, cv2.error) as exc:
         print(f'Comparison incomplete: {exc}', file=sys.stderr)

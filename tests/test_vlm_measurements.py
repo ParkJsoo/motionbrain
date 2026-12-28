@@ -121,10 +121,14 @@ class PairingTest(unittest.TestCase):
     def save(self):
         (self.root / 'source-key.json').write_text(json.dumps({'rows': self.rows}))
 
-    def simulate(self, outputs):
+    def simulate(self, outputs, *, model=vlm.MODEL, record_memory=False):
         def answer(port, path, data=None):
             if path == '/api/tags':
-                return {'models': [{'name': vlm.MODEL, 'digest': vlm.DIGEST}]}
+                return {'models': [{'name': model, 'digest': vlm.pinned_digest(model)}]}
+            if path == '/api/ps':
+                return {'models': [{'name': model, 'digest': vlm.pinned_digest(model),
+                                    'size': 1234, 'size_vram': 1200,
+                                    'details': {'quantization_level': 'Q4_K_M'}}]}
             if path == '/api/version':
                 return {'version': 'test'}
             self.assertEqual(path, '/api/chat')
@@ -132,13 +136,14 @@ class PairingTest(unittest.TestCase):
             state = next(states)
             if state is None:
                 raise TimeoutError
-            return {'done': True, 'done_reason': 'stop', 'model': vlm.MODEL, 'message': {
+            return {'done': True, 'done_reason': 'stop', 'model': model, 'message': {
                 'role': 'assistant', 'content': json.dumps(dict(jaws='closed', base='gap', state=state))}}
 
         states = iter(outputs)
         requests = []
         with patch.object(vlm, 'request', side_effect=answer):
-            result = paired.run(19538, self.root, self.ref, self.out)
+            result = paired.run(19538, self.root, self.ref, self.out, model=model,
+                                record_memory=record_memory)
         return result, requests
 
     def test_controlled_pairs_counterbalance_and_no_truth_leak(self):
@@ -163,6 +168,52 @@ class PairingTest(unittest.TestCase):
         self.save()
         self.out = self.root / 'changed-truth'
         self.assertEqual(self.simulate(outputs)[1], calls)
+
+    @patch.object(paired, 'loaded_model', side_effect=ValueError('missing snapshot'))
+    def test_missing_requested_snapshot_preserves_individual_results_only(self, loaded):
+        with self.assertRaisesRegex(ValueError, 'missing snapshot'):
+            self.simulate(['unknown'] * 4, record_memory=True)
+        loaded.assert_called_once_with(19538, vlm.MODEL)
+        self.assertFalse((self.out / 'evaluation.json').exists())
+        self.assertEqual(len(list(self.out.glob('*-image*.json'))), 4)
+
+    def test_only_model_changes_between_runs(self):
+        states = ['unknown', 'air_held', 'air_held', 'released_standing']
+        small, calls = self.simulate(states)
+        self.assertNotIn('loadedModel', small)
+        self.out = self.root / 'large'
+        model = 'qwen2.5vl:7b'
+        large, other = self.simulate(states, model=model, record_memory=True)
+        self.assertEqual(large['plan']['model'], model)
+        self.assertNotEqual(small['plan']['digest'], large['plan']['digest'])
+        self.assertEqual(small['plan']['cases'], large['plan']['cases'])
+        self.assertEqual([dict(c, model=model) for c in calls], other)
+        self.assertEqual(large['loadedModel'],
+                         {'sizeBytes': 1234, 'vramBytes': 1200, 'quantization': 'Q4_K_M'})
+
+    @patch.object(vlm, 'request')
+    def test_unpinned_model_never_receives_image(self, send):
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            vlm.predict(19538, b'image', model='unlisted')
+        send.assert_not_called()
+        send.return_value = {'models': [{'name': 'qwen2.5vl:7b', 'digest': vlm.DIGEST}]}
+        with self.assertRaisesRegex(ValueError, 'expected local'):
+            paired.run(19538, self.root, self.ref, self.out, model='qwen2.5vl:7b')
+        send.assert_called_once_with(19538, '/api/tags')
+
+    @patch.object(vlm, 'request')
+    def test_wrong_response_model_or_runtime_digest_is_rejected(self, send):
+        send.return_value = {'model': vlm.MODEL, 'message': {'content': '{}'}}
+        with self.assertRaisesRegex(ValueError, 'unexpected model'):
+            vlm.predict(19538, b'image', model='qwen2.5vl:7b')
+        send.return_value = {'models': [{'name': vlm.MODEL, 'digest': 'bad'}]}
+        with self.assertRaisesRegex(ValueError, 'pinned model'):
+            paired.loaded_model(19538, vlm.MODEL)
+        for size, vram in [(False, 0), (0, 0), (15, -1), (100, 101)]:
+            send.return_value = {'models': [{'name': vlm.MODEL, 'digest': vlm.DIGEST,
+                                             'size': size, 'size_vram': vram}]}
+            with self.assertRaisesRegex(ValueError, 'memory counters'):
+                paired.loaded_model(19538, vlm.MODEL)
 
     def test_timeout_on_second_arm_no_partial_score_or_retry(self):
         with self.assertRaises(TimeoutError):

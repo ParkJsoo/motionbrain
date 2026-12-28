@@ -15,6 +15,10 @@ from PIL import Image
 
 MODEL = 'qwen2.5vl:3b'
 DIGEST = 'fb90415cde1ef08aa669ae74b082d49b158729b6db1ab183c941417d507e71a1'
+MODEL_DIGESTS = {
+    MODEL: DIGEST,
+    'qwen2.5vl:7b': '5ced39dfa4bac325dc183dd1e4febaa1c46b3ea28bce48896c8e69c1e79611cc',
+}
 CLUES = {
     'air_held': ('closed', 'gap'),
     'table_supported_jaws_closed': ('closed', 'on_table'),
@@ -81,11 +85,18 @@ def request(port, path, payload=None):
         conn.close()
 
 
-def check_model(port):
+def pinned_digest(model):
+    if model not in MODEL_DIGESTS:
+        raise ValueError('unsupported local model')
+    return MODEL_DIGESTS[model]
+
+
+def check_model(port, model=MODEL):
+    digest = pinned_digest(model)
     models = request(port, '/api/tags')['models']
-    matches = [m['digest'] for m in models if m['name'] == MODEL]
-    if matches != [DIGEST]:
-        raise ValueError(f'expected local {MODEL} with digest {DIGEST}')
+    matches = [m['digest'] for m in models if m['name'] == model]
+    if matches != [digest]:
+        raise ValueError(f'expected local {model} with digest {digest}')
 
 
 def panel(path):
@@ -128,15 +139,16 @@ def detail_panel(raw):
         return out.getvalue()
 
 
-def predict(port, raw, prompt=PROMPT):
+def predict(port, raw, prompt=PROMPT, *, model=MODEL):
+    pinned_digest(model)
     message = {'role': 'user', 'content': prompt,
                'images': [base64.b64encode(raw).decode('ascii')]}
-    payload = {'model': MODEL, 'stream': False, 'messages': [message],
+    payload = {'model': model, 'stream': False, 'messages': [message],
                'format': FORMAT, 'options': OPTIONS, 'keep_alive': '30s'}
     start = time.monotonic()
     result = request(port, '/api/chat', payload)
     elapsed = round((time.monotonic() - start) * 1000, 2)
-    if (result['model'] != MODEL or result['done'] is not True
+    if (result['model'] != model or result['done'] is not True
             or result['done_reason'] != 'stop' or result['message']['role'] != 'assistant'):
         raise ValueError(f"unexpected model or incomplete response (reason={result.get('done_reason')!r}, "
                          f"tokens={result.get('eval_count')}, chars={len(result['message']['content'])})")
