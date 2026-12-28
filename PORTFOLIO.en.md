@@ -74,6 +74,7 @@ Adding pose information reduced error in the external view. The command mean per
 - Faster R-CNN MobileNetV3 scored 0/4 each on paired object and gripper detection, relative position and direction in the four target images of a new six-image session. After retraining, all three scored 8/8 on the eight target images among 12 training images. One false positive object detection remained. Independent evaluation of the update remains open. [Detection study (Korean)](docs/evidence/2026-10-30-cv-development.md)
 - I split 55 image pairs from one recorded demonstration into eight segments for vision-language model (VLM) assessment. I compared the final reading of an upright object after release with the on-site observation. [Assessment scope (Korean)](docs/visual-action-learning.md)
 - I ran Qwen2.5-VL 3B locally on six image pairs from two other demonstrations. Median request times were 9.68 seconds for full panels and 1.65 seconds for gripper details. Both settings predicted an upright, released object every time, matching just 1/6 labels. [Recorded image comparison (Korean)](docs/visual-action-learning.md#로컬-vlm으로-저장-영상-판독하기)
+- I added OpenCV measurements of both jaw clearances and the block’s height relative to a reference. On the same six pairs, the base prompt went from one match to two but missed all four suspended blocks. A simple rule matched four and abstained twice. [Paired comparison (Korean)](docs/visual-action-learning.md#같은-영상을-주고-opencv-측정값만-추가하면-달라지는가)
 
 </details>
 
