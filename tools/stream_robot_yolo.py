@@ -2,6 +2,8 @@
 """Read-only YOLO/OpenCV sidecar for an external-stream directory on macOS."""
 import argparse
 import json
+import math
+import time
 from pathlib import Path
 import sys
 
@@ -12,16 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from learning import robot_yolo as data
 from learning.robot_box_geometry import GripperGeometry
 from learning.robot_gripper_verifier import GripperVerifier
-from learning.robot_yolo_stream import Recorder, Detector, consume
+from learning.live_recorder import LiveRecorder
+from learning.robot_yolo_stream import Recorder, MemoryReader, Detector, consume
 from tools.train_robot_yolo import runtime, finish
 
 
-def run(args):
-    root = args.stream.resolve(strict=True)
-    output = args.output.resolve()
-    if output.is_relative_to(root):
-        raise ValueError('output must be outside the recording')
-    reader = Recorder(root)
+def prepare(args, output):
     receipt = json.loads(data.read(args.model / 'trained.json'))
     plan = receipt['plan']
     if tuple(plan['classes']) != data.CLASSES or plan['score'] != data.SCORE or plan['nms'] != data.NMS:
@@ -37,15 +35,61 @@ def run(args):
     net = runtime(weights, args.engine, output / 'inference', fast_prediction=args.fast_prediction)
     net.session.run(None, {'images': np.zeros((1, 3, data.SIZE, data.SIZE), np.float32)})
     detector = Detector(net, verifier, geometry)
+    return detector, receipt['sha256']
+
+
+def complete(args, output, detector, model_sha, summary):
+    net = detector.net
+    rows = output / 'predictions.jsonl'
+    summary.update(profile=finish(net, detector.calls+1), runtime=net.info, calls=detector.calls,
+                   crop=data.CROP, size=data.SIZE, templates=args.gripper_templates,
+                   modelSha256=model_sha, predictionsSha256=data.sha(rows.read_bytes()))
+    data.write(output / 'evaluation.json', summary)
+    return summary
+
+
+def run(args):
+    root = args.stream.resolve(strict=True)
+    output = args.output.resolve()
+    if output.is_relative_to(root):
+        raise ValueError('output must be outside the recording')
+    reader = Recorder(root)
+    detector, model_sha = prepare(args, output)
     rows = output / 'predictions.jsonl'
     with rows.open('x') as stream:
         summary = consume(reader, detector, stream, follow=args.mode == 'follow',
                           max_age_ms=args.max_age_ms, timeout=args.idle_timeout)
-    summary.update(profile=finish(net, detector.calls+1), runtime=net.info, calls=detector.calls,
-                   crop=data.CROP, size=data.SIZE, templates=args.gripper_templates,
-                   modelSha256=receipt['sha256'], predictionsSha256=data.sha(rows.read_bytes()))
-    data.write(output / 'evaluation.json', summary)
+    summary = complete(args, output, detector, model_sha, summary)
     print(json.dumps(summary, allow_nan=False))
+
+
+def capture_memory(args, root, helper, plan, *, before_start):
+    """Own one new LiveRecorder. The read-only CLI never opens a camera."""
+    root = root.resolve()
+    if root.exists() or not callable(before_start):
+        raise ValueError('fresh recording path and preflight required')
+    camera = LiveRecorder(root, helper, plan)
+    if not all(math.isfinite(v) and v > 0 for v in (args.max_age_ms, args.idle_timeout)):
+        raise ValueError('positive finite limits required')
+    output = args.output.resolve()
+    if output.is_relative_to(root) or root.is_relative_to(output):
+        raise ValueError('output must be outside the recording')
+    started = time.monotonic()
+    detector, model_sha = prepare(args, output)
+    ready = time.monotonic()
+    with (output / 'predictions.jsonl').open('x') as stream:
+        if before_start() is not True or root.exists():
+            raise ValueError('camera preflight failed')
+        try:
+            camera.start()
+            camera.wait_ready(timeout=30)
+            reader = MemoryReader(camera)
+            summary = consume(reader, detector, stream, follow=True, max_age_ms=args.max_age_ms,
+                              timeout=args.idle_timeout)
+        finally:
+            camera.close()
+    summary.update(preloadMs=1000*(ready-started), readyAt=ready, cameraStartAt=camera.started)
+    return complete(args, output, detector, model_sha, summary)
 
 
 def main():

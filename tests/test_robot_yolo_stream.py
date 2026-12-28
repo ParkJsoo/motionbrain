@@ -260,3 +260,126 @@ class StreamTest(unittest.TestCase):
         self.clock.tick = self.close
         self.assertEqual(self.run_stream(follow=True)['counts'], {'staleBefore': 1})
         self.reader.image.assert_not_called()
+
+
+class MemoryTest(unittest.TestCase):
+    def setUp(self):
+        import threading
+        from tools import stream_robot_yolo as cli
+        self.cli = cli
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.args = Mock(output=root / 'detector', max_age_ms=500, idle_timeout=5)
+        self.clock = Clock()
+        self.cam = Mock(spec=cli.LiveRecorder, root=root / 'camera', started=None, closed=None,
+                        clock_before=sample(40), lock=threading.Lock(), done=True, published=[{}, {}])
+        self.enterContext(patch.object(cli, 'LiveRecorder', return_value=self.cam))
+        self.cam.frames = [dict(frameIndex=i, frameId=f's:{i}', sourceEarliest=99.80+.1*i,
+                                convertedHostPtsSeconds=99.80+.1*i, stdoutReadAt=99.85+.1*i)
+                           for i in range(2)]
+        self.cam.latest_frame = dict(**self.cam.frames[-1], pixels=bytes(1920*1080*4),
+                                     metadata=dict(width=1920, height=1080, videoRotationAngle=0,
+                                                   videoMirrored=False, rowBytes=7680, storageEncoding=ENCODING))
+        self.cam.terminal = dict(status='completed', reason='duration_complete')
+        self.cam.close.return_value = dict(status='completed', reason=None, recordedFrames=2,
+                                           terminalStatus='completed', frames=self.cam.frames,
+                                           clockBridge=dict(validPythonBounds=[40, 110]))
+        self.detector = Mock()
+        self.detector.predict.return_value = dict(boxes=[])
+        self.log = io.StringIO()
+
+    def consume(self):
+        ingress = self.cam.root / 'host-ingress'
+        ingress.mkdir(parents=True)
+        anchor = ingress / 'clock-before.json'
+        anchor.touch()
+        os.utime(anchor, (40, 40))
+        reader = self.cli.MemoryReader(self.cam)
+        with patch('learning.robot_yolo_stream._read', side_effect=AssertionError):
+            return consume(reader, self.detector, self.log, follow=True, clock=self.clock)
+
+    def test_latest_validated_pixels_only_no_disk_or_camera_lock(self):
+        def predict(image, frame):
+            self.assertFalse(self.cam.lock.locked())
+            self.assertEqual(image.shape, (640, 640, 3))
+            self.assertEqual(frame['frameIndex'], 1)
+            return dict(boxes=[])
+        self.detector.predict.side_effect = predict
+        summary = self.consume()
+        self.assertEqual(summary['counts'], dict(superseded=1, processed=1))
+        self.assertEqual(summary['mode'], 'memory')
+        self.assertIsNone(summary['nativeDropped'])
+        self.assertIsNone(summary['sampledOut'])
+        self.detector.reset.assert_called_once()
+        self.detector.predict.assert_called_once()
+
+    def test_storage_failure_during_inference_suppresses_result(self):
+        self.cam._check_budget.side_effect = [None, ValueError('storage_budget_exceeded')]
+        with self.assertRaisesRegex(ValueError, 'storage_budget_exceeded'):
+            self.consume()
+        self.assertNotIn('processed', self.log.getvalue())
+
+    def test_missing_archive_receipt_blocks_completion(self):
+        self.cam.close.return_value['recordedFrames'] = 1
+        with self.assertRaisesRegex(ValueError, 'recordedFrames'):
+            self.consume()
+
+    def test_reject_wrong_pixels(self):
+        self.cam.latest_frame['frameIndex'] = 0
+        with self.assertRaisesRegex(ValueError, 'frameIndex'):
+            self.consume()
+        self.detector.predict.assert_not_called()
+
+    def test_memory_sleep_drops_result(self):
+        self.clock.time = lambda: 200.
+        self.assertEqual(self.consume()['counts'], dict(superseded=1, staleBefore=1))
+        self.detector.predict.assert_not_called()
+
+    def test_preload_and_preflight_precede_start_and_exception_closes(self):
+        steps = []
+        def prepare(args, output):
+            output.mkdir()
+            steps.append('warm')
+            return self.detector, 'sha'
+        def preflight():
+            steps.append('check')
+            return True
+        self.cam.start.side_effect = lambda: steps.append('start')
+        self.cam.wait_ready.side_effect = ValueError('timeout')
+        with patch.object(self.cli, 'prepare', prepare), self.assertRaisesRegex(ValueError, 'timeout'):
+            self.cli.capture_memory(self.args, self.cam.root, 'helper', {}, before_start=preflight)
+        self.assertEqual(steps, ['warm', 'check', 'start'])
+        self.cam.close.assert_called_once()
+        self.assertFalse((self.args.output / 'evaluation.json').exists())
+
+    def test_failed_preflight_never_opens_camera(self):
+        self.args.output.mkdir()
+        with patch.object(self.cli, 'prepare', return_value=(self.detector, 'sha')):
+            with self.assertRaisesRegex(ValueError, 'preflight'):
+                self.cli.capture_memory(self.args, self.cam.root, 'helper', {}, before_start=lambda: False)
+        self.cam.start.assert_not_called()
+
+    def test_session_appearing_during_preflight_is_untouched(self):
+        self.args.output.mkdir()
+        def concurrent_start():
+            self.cam.root.mkdir()
+            return True
+        with patch.object(self.cli, 'prepare', return_value=(self.detector, 'sha')):
+            with self.assertRaisesRegex(ValueError, 'preflight'):
+                self.cli.capture_memory(self.args, self.cam.root, 'helper', {}, before_start=concurrent_start)
+        self.cam.start.assert_not_called()
+        self.cam.close.assert_not_called()
+
+    def test_new_arrival_while_flushing_backlog(self):
+        flush = self.log.flush
+        def publish():
+            if len(self.cam.frames) == 2:
+                f = dict(self.cam.frames[-1], frameIndex=2, frameId='s:2', sourceEarliest=99.96,
+                         convertedHostPtsSeconds=99.96, stdoutReadAt=99.99)
+                self.cam.frames.append(f)
+                self.cam.published.append({})
+                self.cam.close.return_value['recordedFrames'] = 3
+                self.cam.latest_frame = dict(self.cam.latest_frame, **f)
+            flush()
+        self.log.flush = publish
+        self.assertEqual(self.consume()['counts'], dict(superseded=2, processed=1))
+        self.assertEqual(self.detector.predict.call_args.args[1]['frameIndex'], 2)

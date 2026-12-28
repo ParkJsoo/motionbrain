@@ -121,9 +121,82 @@ class Recorder:
         stored = _read(self.root, f['imageFile'])
         require(f, storedByteLength=len(stored), imageSha256=data.sha(stored))
         raw = decode(stored, f['rawByteLength'], f['pixelSha256'])
-        x, y, right, bottom = data.CROP
-        crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right, :3]
-        return cv2.resize(crop, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
+        return crop_frame(raw)
+
+
+def crop_frame(raw):
+    x, y, right, bottom = data.CROP
+    crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right, :3]
+    return cv2.resize(crop, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
+
+
+class MemoryReader:
+    """Observe validated LiveRecorder pixels while its archive writer works independently."""
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.root, self.before = camera.root, camera.clock_before
+        self.pixels = None
+        self.end_record = None
+
+    def image(self, frame):
+        if frame['frameIndex'] != self.index:
+            raise ValueError('wrong memory frame')
+        return crop_frame(self.pixels)
+
+    def check(self):
+        with self.camera.lock:
+            self.camera._check_budget()
+
+    def arrivals(self, timeout, clock):
+        cam = self.camera
+        count = 0
+        deadline = clock.monotonic() + timeout
+        while True:
+            # Only snapshot references under the lock. Never block acquisition on YOLO.
+            with cam.lock:
+                cam._check_budget()
+                done = cam.done
+                frames = cam.frames[count:]
+                if frames:
+                    latest = cam.latest_frame
+            if not frames:
+                if done:
+                    break
+                if clock.monotonic() >= deadline:
+                    raise ValueError('live receipt timeout')
+                clock.sleep(.002)
+                continue
+            deadline = clock.monotonic() + timeout
+            self.index = count + len(frames) - 1
+            require(latest, **frames[-1])
+            require(latest['metadata'], width=1920, height=1080, videoMirrored=False,
+                    videoRotationAngle=0, rowBytes=7680, storageEncoding=ENCODING)
+            self.pixels = latest['pixels']
+            for frame in frames:
+                require(frame, frameIndex=count)
+                due = frame['stdoutReadAt']
+                if not frame['sourceEarliest'] <= due <= clock.monotonic():
+                    raise ValueError('invalid live receipt time')
+                # Flushing skipped rows can take long enough for a newer packet to arrive.
+                with cam.lock:
+                    superseded = count < len(cam.frames) - 1
+                yield dict(frame, qualityFlags=[]), due, superseded
+                count += 1
+            self.pixels = None
+        # A native end event alone cannot confirm pending archive writes.
+        summary = cam.close()
+        require(summary, status='completed', reason=None, recordedFrames=count,
+                terminalStatus='completed')
+        require(cam.terminal, status='completed', reason='duration_complete')
+        if not count or len(cam.published) != count:
+            raise ValueError('live frame count mismatch')
+        start, end = summary['clockBridge']['validPythonBounds']
+        if not start <= summary['frames'][0]['sourceEarliest'] <= summary['frames'][-1]['stdoutReadAt'] <= end:
+            raise ValueError('live receipt outside clock bracket')
+        # Live protocol v1 does not publish native drop or sample counts.
+        self.end_record = dict(recordedFrames=count, droppedFrames=None, sampledOutFrames=None,
+                               status='completed', reason=cam.terminal['reason'])
 
 
 class Detector:
@@ -210,6 +283,10 @@ def arrivals(reader, follow, timeout, clock):
 def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5, clock=time):
     if not (math.isfinite(max_age_ms) and max_age_ms > 0 and math.isfinite(timeout) and timeout > 0):
         raise ValueError('positive finite limits required')
+    memory = isinstance(reader, MemoryReader)
+    if memory and not follow:
+        raise ValueError('memory stream requires live timing')
+    mode = 'memory' if memory else ('follow' if follow else 'replay')
     counts = Counter()
     age_key = 'ptsToReadMs' if follow else 'historicalPtsToReadMs'
     timings = {k: [] for k in (age_key, 'waitMs', 'loadMs', 'predictMs', 'readToDetectionMs')}
@@ -223,13 +300,13 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
     def emit(f, status, **details):
         counts[status] += 1
         row = dict(index=f['frameIndex'], frameId=f['frameId'], status=status,
-                   mode='follow' if follow else 'replay', sourceEarliest=f['sourceEarliest'],
+                   mode=mode, sourceEarliest=f['sourceEarliest'],
                    controlEligible=False, qualityFlags=f['qualityFlags'],
                    stdoutReadAt=f['stdoutReadAt'], pts=f['convertedHostPtsSeconds'], **details)
         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
 
     def process(f, due, age):
-        if follow:
+        if follow and not memory:
             published = (reader.root / 'host-ingress' / f"{f['frameIndex']:04}.json").stat().st_mtime
 
         def expired(elapsed_ms):
@@ -237,7 +314,9 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
             if follow:
                 wall = clock.time()
                 discontinuity = abs(wall - clock.monotonic() - wall_offset)
-                elapsed_ms = max(elapsed_ms + discontinuity*1000, abs(wall-published)*1000)
+                elapsed_ms += discontinuity*1000
+                if not memory:
+                    elapsed_ms = max(elapsed_ms, abs(wall-published)*1000)
             return age + elapsed_ms > max_age_ms
 
         start = clock.monotonic()
@@ -253,6 +332,8 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
             emit(f, 'staleBefore', waitMs=wait_ms, loadMs=1000*(loaded-start))
             return
         result = detector.predict(image, f)
+        if memory:
+            reader.check()
         last = clock.monotonic()
         latency = dict(waitMs=wait_ms, loadMs=1000*(loaded-start),
                        predictMs=1000*(last-loaded), readToDetectionMs=1000*(last-due))
@@ -264,7 +345,8 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
         else:
             emit(f, 'processed', **latency, **result)
 
-    for f, due, superseded in arrivals(reader, follow, timeout, clock):
+    source = reader.arrivals(timeout, clock) if memory else arrivals(reader, follow, timeout, clock)
+    for f, due, superseded in source:
         if first is None:
             first = due
         age = 1000*(f['stdoutReadAt'] - f['sourceEarliest'])
@@ -280,7 +362,7 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
     terminal = reader.end_record
     stats = {k: dict(n=len(values), p50=float(np.median(values)), p95=float(np.percentile(values, 95)))
              for k, values in timings.items() if values}
-    return dict(mode='follow' if follow else 'replay', controlEligible=False, maxAgeMs=max_age_ms,
+    return dict(mode=mode, controlEligible=False, maxAgeMs=max_age_ms,
                 recorded=terminal['recordedFrames'], nativeDropped=terminal['droppedFrames'],
                 sampledOut=terminal['sampledOutFrames'], recorderStatus=terminal['status'],
                 recorderReason=terminal['reason'], counts=dict(counts), timing=stats,
