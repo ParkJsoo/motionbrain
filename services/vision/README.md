@@ -33,3 +33,55 @@ curl -fsS -H 'X-Frame-Id: saved-001' -H 'Content-Type: image/png' \
 - 원본은 좌상단 (420, 90)에서 우하단 (1380, 1050) 직전까지 잘라 640×640으로 축소한다. `boxes`는 점수 0.65 이상 후보이며 `xywh`는 **보낸 이미지**의 좌상단 기준 픽셀 좌표와 너비·높이다. `pillar`는 색상 검사 뒤 선택된 결과다. 누락·모호한 경우에는 null과 `pillarSource`를 확인한다. 집게 후보에는 시계열 검증을 적용하지 않는다.
 - `sourceFrameId`, `detectionSourceFrameId`, `imageSha256`(전송 바이트), `modelSha256`을 요청 측 기록과 대조한다. `cropSha256`은 추론에 사용한 BGR 픽셀의 해시다. `timingMs`는 서버 내부 전처리·추론·후처리 시간이다. 통신 시간과 촬영 시점은 포함하지 않는다. 원본 시각과 관측 유효성은 호출 측에서 별도로 확인해야 한다.
 - 잘못된 입력은 400·408·413·415·422, 점유 중에는 429, 모델 미준비·추론 실패는 503이다. 오류·시간 초과·식별자 불일치·오래된 관측에서는 관련 판단을 보류한다. 이전 검출을 재사용하거나 같은 프레임을 자동 재전송하지 않는다.
+
+## Docker Compose로 실행
+
+저장소 루트에서 Docker Compose v2를 사용한다. Ubuntu 24.04 이미지에는 CPU 추론에 필요한 소스와 의존성만 복사한다. 모델과 학습 설정은 실행할 때 파일 두 개만 읽기 전용으로 연결한다. 컨테이너는 일반 사용자로 실행하며 호스트의 루프백 주소에만 포트를 공개한다.
+
+기본 프로젝트 이름은 `motionbrain-vision`이다. 여러 워크트리에서 동시에 실행한다면 시작 전에 워크트리마다 `COMPOSE_PROJECT_NAME`과 `VISION_PORT`를 모두 다르게 지정한다. 예를 들어 두 번째 작업은 `export COMPOSE_PROJECT_NAME=motionbrain-vision-b VISION_PORT=18475`를 사용하고 아래 포트 설정을 생략한다. 종료할 때도 같은 프로젝트 이름을 유지한다.
+
+```sh
+export VISION_MODEL_DIR=/absolute/path/to/fit
+export VISION_PORT=18473
+docker compose -f services/vision/compose.yaml up --build -d --wait
+curl -fsS "http://127.0.0.1:$VISION_PORT/v1/model"
+docker compose -f services/vision/compose.yaml ps
+```
+
+두 파일이 없으면 마운트가 실패하고, 해시·계약이 다르면 준비 검사에 실패한다. 실패 원인은 `docker compose -f services/vision/compose.yaml logs vision`으로 확인한다. 모델 교체 시 파일 마운트를 갱신하려면 `up -d --force-recreate --wait`를 사용한다. 종료할 때는 같은 환경 변수로 다음 명령을 실행한다.
+
+```sh
+docker compose -f services/vision/compose.yaml down
+```
+
+## 같은 프레임으로 실행기 비교
+
+Docker를 18473에서 실행하고 위의 Python 환경을 활성화한다. Mac 터미널에서 동일한 모델 디렉터리를 지정한 뒤 아래 명령으로 서버를 하나 더 연다. 비교 후 Ctrl+C로 종료한다.
+
+```sh
+VISION_ENGINE=coreml python -m uvicorn services.vision.api:app --host 127.0.0.1 --port 18474 --workers 1 --no-access-log --no-proxy-headers
+```
+
+다른 터미널에서 같은 Python 환경으로 실행한다. 기존 YOLO 데이터셋의 `manifest.json`, `raw/`, `labels/`가 필요하다. 두 포트는 신뢰하는 로컬 서버여야 한다.
+
+```sh
+python -m unittest services.vision.test_api services.vision.test_compare
+python -m services.vision.compare /absolute/path/to/dataset --cpu-port 18473 --coreml-port 18474
+```
+
+모델·파이프라인과 입력 해시를 확인하고 `test`, `wide`, `december`의 PNG만 순서대로 전송한다. 같은 클래스의 상자를 IoU 0.95 이상으로 일대일 대응시킨다. 기둥은 선택 근거가 같고 좌표가 같은 기준을 충족하거나 양쪽 모두 같은 사유로 미선택일 때 일치로 센다. `missing`은 해당 클래스의 후보가 없는 프레임 수다. HTTP 오류나 데이터 불일치가 있으면 비교를 중단한다.
+
+### 저장 프레임 비교 결과
+
+Apple M3 Pro에서 YOLO v4 학습 결과(모델 해시 앞 12자리 `109a6d44c4c2`)와 기존 개발 자료(목록 해시 앞 12자리 `6a7b535da675`)를 사용했다. 각 구간 16장씩 총 48장의 640×640 PNG를 예열 후 각 서버에 한 번씩 번갈아 요청하는 비교를 두 차례 진행했다. 표에는 첫 측정을 기록했다. 시간 단위는 ms이며 각 칸은 중앙값 / 95백분위다.
+
+| 환경 | 전처리 | 추론 | 후처리 | HTTP 왕복 | 초당 요청 수 | 종료 전 RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Docker Desktop Ubuntu, ONNX Runtime CPU 1스레드 | 7.9 / 8.7 | 174.5 / 181.1 | 1.0 / 1.1 | 189.0 / 196.5 | 5.23 | 248 MiB |
+| macOS, ONNX Runtime Core ML | 11.8 / 13.4 | 11.9 / 15.9 | 1.9 / 2.5 | 28.3 / 33.7 | 35.31 | 367 MiB |
+
+두 환경의 후보 상자와 기둥 선택은 각각 48/48장에서 일치했다. 두 환경 모두 기둥 미검출은 0/48장, 집게 미검출은 1/48장이었다. 초당 요청 수는 각 서버의 요청 수를 해당 HTTP 왕복 시간 합으로 나눈 값이다. RSS는 비교 직후 Linux 컨테이너의 `/proc/1/status`와 Mac의 `ps`에서 읽은 서버 프로세스 상주 메모리다. 운영체제별 집계 방식이 다르며 VM 전체나 가속기 메모리는 포함하지 않았다.
+
+두 번째 측정에서도 48/48장의 결과가 같은 기준으로 일치했고 두 환경 모두 집게 후보가 한 장에서 없었다. HTTP 왕복 중앙값과 95백분위는 Docker CPU 190.2 / 208.8 ms, Mac Core ML 28.1 / 32.5 ms였다. 별도로 첫 측정과 같은 48장에서 기존 `Detector.detect`에 동일한 점수 기준을 적용해 Docker API와 비교했을 때 후보 상자 95개가 모두 대응했다.
+
+기존 자료에서 실행기 간 일관성을 확인했다. 독립 정확도, 카메라 입력부터 제어까지의 지연, 지속 부하 처리량은 평가하지 않았다. 모델과 원본 프레임은 저장소에 포함하지 않는다.
