@@ -22,7 +22,7 @@
 
 ## 처리량과 시간 제한
 
-M3 Pro CPU에서 OpenCV 4.12.0 단일 스레드로 실행했다. 매 영상 첫 장으로 한 번 준비한 뒤 첫 장을 포함해 시간을 쟀다. JPEG 바이트를 읽은 뒤 영상 해석부터 검출·추적 결과가 나올 때까지 측정했다. 파일 입출력, 모델 로딩, 결과 저장과 화면 표시는 제외했다.
+M3 Pro CPU에서 OpenCV 4.12.0에 `setNumThreads(1)`을 지정했다. 이 Mac의 [GCD 기반 OpenCV 구현](https://github.com/opencv/opencv/blob/4.12.0/modules/core/src/parallel.cpp#L590-L624)에서 `getNumThreads()`가 반환한 12는 실제로 쓴 스레드 수를 측정한 값이 아니다. 매 영상 첫 장으로 한 번 준비한 뒤 첫 장을 포함해 시간을 쟀다. JPEG 바이트를 읽은 뒤 영상 해석부터 검출·추적 결과가 나올 때까지 측정했다. 파일 입출력, 모델 로딩, 결과 저장과 화면 표시는 제외했다.
 
 | 간격 | 총 프레임 수 / 처리 시간 | 처리 시간 중앙값 | 95백분위 | 개별 처리 40ms 초과 | 대기 포함 40ms 초과 추정 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -45,13 +45,37 @@ M3 Pro CPU에서 OpenCV 4.12.0 단일 스레드로 실행했다. 매 영상 첫 
 
 검출이 0/50인 세 물체 세션에서 각각 0·25·49번 프레임의 전체 후보를 다시 확인했다. 병은 6장 모두 꽃병(`vase`), 휴대전화는 3장 모두 리모컨(`remote`)으로 분류됐다. 이 확인은 9장에 한정된다. 연속 장면에 촬영 라벨만 있고 위치·ID 정답은 없으므로 위치 정확도나 이동 추적 성능을 산출하지 않았다. 분홍 기둥은 이 모델의 [80개 분류 항목](../../config/coco80.labels)에 없다.
 
+## 프레임을 생략하지 않고 YOLO 추론 시간을 줄인 결과
+
+위 실험에서 지연의 대부분은 검출을 실행한 프레임에서 발생했다. 이번에는 같은 보행자 영상 250장 전부에서 YOLO를 실행했다. **YOLOv5s는 기존 OpenCV 경로에서 한 장에 236.2ms, Core ML에서 9.4ms가 걸렸다.** 두 값 모두 영상 해석부터 추적까지 걸린 시간의 중앙값이다. 같은 정답 상자 1,289개에 대응했고 인접한 프레임에서 ID가 유지된 횟수도 1,251회로 같았다.
+
+| 모델과 처리 방식 | 모델 실행 중앙값 | 전체 중앙값 | 전체 95백분위 | 처리량 | 40ms 초과 | 위치 일치 / 1,515 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5s, 기존 OpenCV | 205.4ms | 236.2ms | 241.3ms | 4.2fps | 250 | 1,289 |
+| 5s, OpenCV 후보 처리 개선 | 207.2ms | 210.2ms | 217.8ms | 4.7fps | 250 | 1,289 |
+| 5s, ONNX Runtime CPU | 186.0ms | 189.0ms | 195.2ms | 5.3fps | 250 | 1,289 |
+| 5s, ONNX Runtime Core ML | 6.6ms | 9.4ms | 10.1ms | 106.3fps | 0 | 1,289 |
+| 5n, ONNX Runtime Core ML | 3.7ms | 6.3ms | 8.7ms | 152.9fps | 0 | 1,252 |
+
+두 영상의 프레임별 시간을 합쳐 계산했다. Core ML은 두 모델의 순서를 바꿔 다시 실행했고 표에는 두 번째 실행을 실었다. 첫 실행에서 5s와 5n의 전체 처리 시간 중앙값은 각각 9.3ms와 6.0ms였다. 두 실행의 위치 일치 수는 모델별로 같았다. 여기서 모델 실행 시간에는 추론 엔진의 순전파 호출(`forward` 또는 `session.run`)만 포함한다. 전체 시간에는 JPEG 해석, 입력 크기 조정과 여백 추가, 후보 처리, 중복 제거, 추적까지 포함한다. 매 시퀀스 첫 장으로 한 번 준비한 뒤 측정했다. 미리 컴파일을 시험한 환경에서 5s Core ML 실행의 초기화는 약 803ms, 첫 준비 요청은 50ms였다. 설치 후 최초 컴파일 비용이나 카메라·영상 전송·표시 지연까지 측정한 값은 아니다.
+
+[검출 경로](../../learning/yolo_runtime.py)에서 바꾼 부분은 다음과 같다.
+
+1. 후보 25,200개의 물체 존재 확률을 배열로 한 번에 비교한다. 최종 신뢰도는 존재 확률에 종류별 확률을 곱한 값이다. 존재 확률부터 0.20 미만인 후보는 이후 연산을 건너뛰고 나머지에 기존 좌표 변환과 중복 억제를 적용한다. OpenCV에서 이 처리만 바꾼 경우, 저장 영상 730장 모두 기존과 같은 종류·좌표·신뢰도·ID를 반환했다.
+2. 공식 FP16 모델을 그대로 사용하면 이 환경에서는 Core ML을 선택해도 ONNX Runtime이 모든 연산을 CPU 제공자에 넘겼다. 두 모델의 상수, 가중치와 입출력을 메모리에서 FP32로 변환했다. 원본 파일과 학습된 값은 그대로다. ONNX Runtime CPU와 Core ML에는 같은 변환본을 사용했다.
+3. Core ML 실행에서 ONNX Runtime의 CPU 대체 경로를 차단했다. 각 모델에서 보행자 250장, 프로젝트 480장과 준비 12회를 합친 742회 모두 실행 구간 안에 Core ML 연산이 기록됐다. [Core ML 설정](https://onnxruntime.ai/docs/execution-providers/CoreML-ExecutionProvider.html)은 `MLComputeUnits=ALL`이다. 내부 CPU·GPU·Neural Engine별 사용량은 측정하지 않았다.
+
+프로젝트 480장의 전체 처리 시간 중앙값은 앞선 OpenCV 5s 실행에서 226.3ms, Core ML 5s에서 두 차례 각각 7.4ms와 7.5ms였다. **컵 88/100, 병 49/150, 휴대전화 50/100, 배경 오탐 0/130은 그대로였다.** 5s의 보행자 예측 1,755개와 프로젝트 예측 187개를 영상별 같은 프레임에서 종류와 IoU로 대조하니 1,942개 모두 ID가 같고 상자 경계의 최대 차이는 0.001px 미만이었다. 이는 두 실행이 얼마나 일치하는지 측정한 값이다.
+
+경량 모델 5n은 프로젝트 영상에서 병 102/150, 휴대전화 98/100을 찾았으나 컵은 0/100이었다. 배경 오탐은 0/130이었다. 두 모델 모두 보행자 개발 영상과 앞서 본 프로젝트 영상에 한정된 결과다. 분홍 기둥 검출과 실제 구동 성능은 평가하지 않았다.
+
 ## 재현 방법
 
 Python 3.12, NumPy 2.2.6, OpenCV 4.12.0에서 확인했다. [YOLOv5 v7.0](https://github.com/ultralytics/yolov5/releases/tag/v7.0)의 `yolov5s.onnx`와 위 MOT15의 두 시퀀스를 로컬에 준비한다. 도구가 모델과 라벨 파일의 SHA-256을 확인한다. [기존 OpenCV DNN 검출기](../../ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/vision_detection.py)의 입력은 640×640, 신뢰도 하한은 0.20, 중복 억제 임계값은 0.45다.
 
 ```sh
 for n in 1 4 8; do
-  python3 tools/replay_yolo_tracking.py --model .local/models/yolov5s.onnx \
+  python3 tools/replay_yolo_tracking.py --model .local/models/yolov5s.onnx --engine opencv \
     --dataset .local/MOT15/train/TUD-Campus .local/MOT15/train/TUD-Stadtmitte \
     --every "$n" --output ".local/yolo-every-$n" || break
 done
@@ -60,3 +84,18 @@ done
 프로젝트 영상은 [촬영 도구](../../tools/capture_vision_dataset.py)가 저장한 `motionbrain.vision_dataset.v1` 세션 폴더들을 `--dataset`에 전달한다. 이 형식은 `--every 1`만 지원한다. 요청 시각 사이가 1초를 넘거나 저장 실패가 있으면 기존 추적을 끊는다. 비공개 촬영 원본은 제공하지 않는다.
 
 매 실행은 새 출력 폴더에 조건과 입력 순서를 담은 `plan.json`, 세션별 개별 프레임 기록 `000.jsonl` 등과 전체 완료 후 `evaluation.json`을 쓴다. 프레임별 `source`는 직접 검출(`yolo`), 광류 추정(`flow`), 촬영 실패(`captureFailed`)를 구분한다. 중단된 실행의 부분 기록은 전체 점수로 쓰지 않는다.
+
+이전 검출 간격 실험은 `--engine opencv`로 재현한다. 생략하면 후보 처리만 개선한 `opencv-fast`를 사용한다. 두 OpenCV 경로 모두 기존 Python 환경에서 실행할 수 있다. 아래 예시는 Apple Silicon Mac의 Python 3.12에서 별도 환경을 만들어 5s의 추론 엔진을 비교한다. 모델 파일도 비교하려면 같은 배포판의 `yolov5n.onnx`와 새 출력 경로를 쓴다.
+
+```sh
+python3 -m venv .local/yolo-env
+.local/yolo-env/bin/python -m pip install numpy==2.2.6 opencv-python==4.12.0.88 onnx==1.19.1 onnxruntime==1.23.2
+for engine in opencv opencv-fast ort-cpu coreml; do
+  .local/yolo-env/bin/python tools/replay_yolo_tracking.py \
+    --model .local/models/yolov5s.onnx --every 1 --engine "$engine" \
+    --dataset .local/MOT15/train/TUD-Campus .local/MOT15/train/TUD-Stadtmitte \
+    --output ".local/yolo-speed-$engine" || break
+done
+```
+
+Core ML 제공자가 없거나 실행별 연산 기록을 검증하지 못하면 전체 평가를 저장하지 않는다. 모델 파일을 읽은 뒤 엔진 초기화에 걸린 시간은 `setupMs`, 각 영상의 준비 요청 시간은 `warmupMs`, 실제 검출을 수행한 프레임의 모델 실행 시간은 `forwardMs`로 기록한다. `elapsedMs`는 한 프레임의 전체 처리 시간이다.
