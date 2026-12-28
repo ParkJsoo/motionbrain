@@ -11,6 +11,7 @@ from learning.yolo_tracking import Box, iou, match
 
 CLASSES = ('pink_pillar', 'gripper')
 SPLITS = ('train', 'val', 'test', 'wide', 'december')
+TEST_SPLITS = SPLITS[2:]
 SIZE = 640
 CROP = (420, 90, 1380, 1050)
 SCORE, NMS = .25, .45
@@ -57,7 +58,19 @@ def parse_boxes(data):
     return [labels[i] for i in range(2)]
 
 
-def dataset(root):
+def camera_region(coords, targets):
+    """Training-only background box, in absolute xyxy crop pixels."""
+    if (not isinstance(coords, list) or len(coords) != 4
+            or any(type(v) not in (int, float) or not 0 <= v <= SIZE for v in coords)):
+        raise ValueError('invalid camera region')
+    x, y, right, bottom = coords
+    box = Box('camera_background', x, y, right - x, bottom - y)
+    if any(iou(box, target) > 0 for target in targets):
+        raise ValueError('camera overlaps target')
+    return box
+
+
+def dataset(root, *, backgrounds=None, identities=None):
     raw = read(root / 'manifest.json')
     doc = json.loads(raw)
     if tuple(doc['labels']) != CLASSES or doc['size'] != SIZE or tuple(doc['crop']) != CROP:
@@ -71,7 +84,7 @@ def dataset(root):
             raise ValueError('invalid sample identity')
         if sessions.setdefault(session, split) != split:
             raise ValueError('capture session crosses splits')
-        if not row['view'] or not isinstance(row['view'], str):
+        if not isinstance(row['view'], str) or not row['view'].strip() or row['view'].strip() != row['view']:
             raise ValueError('missing camera view')
         if split == 'train':
             views.add(row['view'])
@@ -88,12 +101,37 @@ def dataset(root):
         if decoded in seen:
             raise ValueError('duplicate decoded image')
         seen.add(decoded)
+        if identities is not None:
+            identities.setdefault(split, set()).update({
+                ('session', session), ('hash', row['sourceSha256']),
+                ('hash', row['sha256']), ('hash', decoded)})
         boxes = parse_boxes(read(root / 'labels' / (name + '.txt'), row['labelSha256']))
+        if 'cameraBackground' in row:
+            if split != 'train':
+                raise ValueError('camera regions are training only')
+            camera = camera_region(row['cameraBackground'], boxes)
+            if backgrounds is not None:
+                backgrounds[name] = camera
         groups[split].append((name, image, boxes))
-    if len(views) != 1 or not all(groups.values()):
-        raise ValueError('expected one training view and all evaluation splits')
+    if 'trainingViews' in doc:
+        if doc['trainingViews'] != sorted(views):
+            raise ValueError('training views differ from declared list')
+    elif len(views) != 1:
+        raise ValueError('multiple training views require explicit declaration')
+    if not all(groups.values()):
+        raise ValueError('missing dataset split')
     return groups, dict(manifestSha256=sha(raw), frames={k: len(v) for k, v in groups.items()},
                         sessions=dict(Counter(sessions.values())))
+
+
+def fresh_tests(root, previous_ids):
+    """Reject any prior session, encoded image or pixel array in the new test pool."""
+    identities = {}
+    groups, source = dataset(root, identities=identities)
+    seen = set().union(*previous_ids.values())
+    if any(identities[k] & seen for k in TEST_SPLITS):
+        raise ValueError('external test overlaps previous sessions or images')
+    return {k: groups[k] for k in TEST_SPLITS}, source
 
 
 def blob(bgr):

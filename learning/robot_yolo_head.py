@@ -92,11 +92,25 @@ def targets(boxes, anchors, stride):
     return y.reshape(-1, 3, 7)
 
 
-def augmented(image, boxes, rng):
+def occlude_pillar(frame, pillar, rng):
+    """Cover a narrow diagonal band while preserving both ends of the pillar."""
+    import cv2
+    if pillar.label != CLASSES[0]:
+        raise ValueError('expected pillar annotation')
+    center = pillar.y + rng.uniform(.33, .64) * pillar.h
+    delta = rng.uniform(.055, .15) * pillar.h
+    left = round(pillar.x - .10 * pillar.w)
+    right = round(pillar.x + 1.10 * pillar.w)
+    gray = int(rng.integers(15, 64))
+    cv2.line(frame, (left, round(center + delta)), (right, round(center - delta)),
+             (gray, gray, gray), max(1, round(pillar.h * rng.uniform(.10, .20))), cv2.LINE_AA)
+
+
+def augmented(image, boxes, rng, occlusion_rng=None):
     """Keep originals and add two scale/translation variants, training only."""
     import cv2
     yield image, boxes
-    for _ in range(2):
+    for variant in range(2):
         scale = rng.uniform(.82, 1.05)
         low = -scale * np.min([(b.x, b.y) for b in boxes], axis=0)
         high = SIZE - scale * np.max([(b.x + b.w, b.y + b.h) for b in boxes], axis=0)
@@ -106,11 +120,32 @@ def augmented(image, boxes, rng):
         dx, dy = shift
         frame = cv2.warpAffine(image, np.array([[scale, 0, dx], [0, scale, dy]]),
                                (SIZE, SIZE), borderValue=(114, 114, 114))
-        yield frame, [Box(b.label, scale*b.x + dx, scale*b.y + dy, scale*b.w, scale*b.h)
-                      for b in boxes]
+        transformed = [Box(b.label, scale*b.x + dx, scale*b.y + dy, scale*b.w, scale*b.h)
+                       for b in boxes]
+        if variant == 1 and occlusion_rng is not None:
+            occlude_pillar(frame, transformed[0], occlusion_rng)
+        yield frame, transformed
 
 
-def sample(features, boxes, anchors, rng):
+def background_cells(positive, stride, count, rng, camera):
+    """Prefer background cells centered on the camera, never a target cell."""
+    candidates = np.flatnonzero(~positive)
+    if camera is None:
+        return rng.choice(candidates, count, replace=False)
+    rows, cols = np.divmod(candidates, SIZE // stride)
+    x, y = (cols + .5) * stride, (rows + .5) * stride
+    inside = ((x >= camera.x) & (x < camera.x + camera.w) &
+              (y >= camera.y) & (y < camera.y + camera.h))
+    # Draw at least half the budget randomly from the rest of the grid.
+    preferred = candidates[inside]
+    if len(preferred) > count // 2:
+        preferred = rng.choice(preferred, count // 2, replace=False)
+    other = np.setdiff1d(candidates, preferred, assume_unique=True)
+    remaining = rng.choice(other, count - len(preferred), replace=False)
+    return np.concatenate((preferred, remaining))
+
+
+def sample(features, boxes, anchors, rng, camera=None):
     """Cache every positive cell and a bounded random subset of background cells."""
     batches, covered = [], np.zeros(2, dtype=bool)
     for level, stride in enumerate(STRIDES):
@@ -118,7 +153,7 @@ def sample(features, boxes, anchors, rng):
         y = targets(boxes, anchors[level], stride)
         covered |= y[:, :, 5:].any(axis=(0, 1))
         positive = y[:, :, 4].any(1)
-        neg = rng.choice(np.flatnonzero(~positive), SAMPLES[level] - positive.sum(), replace=False)
+        neg = background_cells(positive, stride, SAMPLES[level] - positive.sum(), rng, camera)
         ids = np.concatenate([np.flatnonzero(positive), neg])
         batches.append((x[ids], y[ids]))
     if not covered.all():

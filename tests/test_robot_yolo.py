@@ -34,9 +34,51 @@ class DatasetTest(unittest.TestCase):
                                   labelSha256=data.sha(LABELS)))
         self.save()
 
-    def save(self):
-        doc = dict(labels=data.CLASSES, crop=data.CROP, size=640, rows=self.rows)
+    def save(self, **options):
+        doc = dict(labels=data.CLASSES, crop=data.CROP, size=640, rows=self.rows, **options)
         (self.root / 'manifest.json').write_text(json.dumps(doc))
+
+    def test_multiple_training_views_need_an_exact_list(self):
+        png = cv2.imencode('.png', np.full((640, 640, 3), 100, np.uint8))[1].tobytes()
+        (self.root / 'raw/wide_train.png').write_bytes(png)
+        (self.root / 'labels/wide_train.txt').write_bytes(LABELS)
+        self.rows.append(dict(self.rows[0], name='wide_train', session='extra', view='wide',
+                              sha256=data.sha(png), sourceSha256=data.sha(b'extra')))
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'explicit declaration'):
+            data.dataset(self.root)
+        self.save(trainingViews=['side'])
+        with self.assertRaisesRegex(ValueError, 'declared list'):
+            data.dataset(self.root)
+        self.save(trainingViews=['side', 'wide'])
+        self.assertEqual(len(data.dataset(self.root)[0]['train']), 2)
+
+    def test_background_is_train_only_and_separate_from_targets(self):
+        for bad in ([130, 260, 160, 300], [2, 0, 1, 8], [-3, 4, 8, 12], [0, 1, 4, None]):
+            self.rows[0]['cameraBackground'] = bad
+            self.save()
+            with self.assertRaises(ValueError):
+                data.dataset(self.root)
+        self.rows[0]['cameraBackground'] = [70, 30, 100, 60]
+        self.save()
+        backgrounds = {}
+        groups, _ = data.dataset(self.root, backgrounds=backgrounds)
+        self.assertEqual(backgrounds, {'train': data.Box('camera_background', 70, 30, 30, 30)})
+        self.assertEqual(len(groups['train'][0][2]), 2)
+        self.rows[2]['cameraBackground'] = [10, 30, 50, 120]
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'training only'):
+            data.dataset(self.root)
+
+    def test_new_test_pool_rejects_any_previous_session_or_image(self):
+        ids = {}
+        data.dataset(self.root, identities=ids)
+        self.assertEqual(len(ids['wide']), 4)
+        for identity in ids['wide']:
+            with self.assertRaisesRegex(ValueError, 'external test overlaps'):
+                data.fresh_tests(self.root, {'val': {identity}})
+        tests, _ = data.fresh_tests(self.root, {'train': ids['train']})
+        self.assertEqual(tuple(tests), data.TEST_SPLITS)
 
     def test_session_leak_and_duplicate_source(self):
         groups, source = data.dataset(self.root)
@@ -99,6 +141,17 @@ class DatasetTest(unittest.TestCase):
             self.assertEqual(list(result['results']), ['test', 'wide', 'december'])
             self.assertEqual(result['results']['test']['model']['both'], 0)
             self.assertFalse(result['controlEligible'])
+            with self.assertRaisesRegex(ValueError, 'external test overlaps'):
+                cli.evaluate(self.root, output, self.root / 'overlap', 'ort-cpu', val, self.root)
+            with self.assertRaisesRegex(ValueError, 'reference threshold'):
+                cli.evaluate(self.root, output, self.root / 'bad', 'ort-cpu', val,
+                             reference_threshold=.1)
+            net.session.run.return_value[0][0, :2] = [
+                [160, 320, 80, 160, 1, .6, 0], [480, 320, 160, 160, 1, 0, .9]]
+            dual = cli.evaluate(self.root, output, self.root / 'dual', 'ort-cpu', val,
+                                reference_threshold=.65)
+            self.assertEqual(dual['results']['wide']['model']['both'], 1)
+            self.assertEqual(dual['results']['wide']['atReference']['both'], 0)
             with self.assertRaises(FileExistsError):
                 cli.evaluate(self.root, output, val, 'ort-cpu')
             (val / 'predictions.jsonl').write_bytes(b'')
@@ -137,6 +190,42 @@ class DetectionTest(unittest.TestCase):
 @unittest.skipUnless(importlib.util.find_spec('torch') and importlib.util.find_spec('onnx'),
                      'optional training dependencies')
 class HeadTest(unittest.TestCase):
+    def test_occlusion_changes_only_second_variant_without_perturbing_random_sequence(self):
+        from learning import robot_yolo_head as head
+        boxes = data.parse_boxes(LABELS)
+        original = np.full((640, 640, 3), 170, np.uint8)
+        plain_rng = np.random.default_rng(23)
+        masked_rng = np.random.default_rng(23)
+        plain = list(head.augmented(original, boxes, plain_rng))
+        masked = list(head.augmented(original, boxes, masked_rng, np.random.default_rng(24)))
+        self.assertEqual(plain_rng.random(), masked_rng.random())
+        self.assertTrue((original == 170).all())
+        for i, ((first, a), (second, b)) in enumerate(zip(plain, masked)):
+            self.assertEqual(a, b)
+            if i < 2:
+                np.testing.assert_array_equal(first, second)
+            else:
+                y, _ = np.where((first != second).any(axis=2))
+                self.assertGreater(y.min(), a[0].y)
+                self.assertLess(y.max(), a[0].y + a[0].h)
+
+    def test_camera_sampling_respects_budget_and_target_cells(self):
+        from learning import robot_yolo_head as head
+        positive = np.zeros(400, bool)
+        positive[0] = True
+        rng = np.random.default_rng(5)
+        region = data.Box('camera_background', 0, 0, 64, 64)
+        ids = head.background_cells(positive, 32, 12, rng, region)
+        self.assertEqual(len(set(ids)), 12)
+        self.assertNotIn(0, ids)
+        self.assertTrue({1, 20, 21}.issubset(ids))
+        image = np.zeros((640, 640, 3), np.uint8)
+        boxes = data.parse_boxes(LABELS) + [region]
+        for _, transformed in head.augmented(image, boxes, rng):
+            scale = transformed[0].w / boxes[0].w
+            self.assertAlmostEqual(transformed[0].x - transformed[2].x, boxes[0].x * scale)
+            self.assertEqual(transformed[2].label, region.label)
+
     def test_targets_decode_back_to_boxes_and_conflicts_fail(self):
         from learning import robot_yolo_head as head
         anchors = np.full((3, 2), 110)
