@@ -13,6 +13,8 @@ import {
 import './styles.css'
 import { Live } from './Live'
 import { Monitor } from './Monitor'
+import { Simulation } from './Simulation'
+import { axes } from './simProtocol'
 
 const pages = [
   { id: 'live', title: '실시간 관제', Icon: Radio },
@@ -25,11 +27,13 @@ const pages = [
 ]
 
 function currentPage() {
+  if (location.hash === '#simulation') return { id: 'simulation', title: '모의 조작', Icon: Joystick }
   return pages.find(p => '#' + p.id === location.hash) ?? pages.find(p => p.id === 'overview')!
 }
 
 function App() {
   const [page, setPage] = useState(currentPage)
+  const sim = page.id === 'simulation'
   const [collapsed, setCollapsed] = useState(false)
   const [position, setPosition] = useState(16)
   const help = useRef<HTMLDialogElement>(null)
@@ -48,7 +52,7 @@ function App() {
       <a className="brand" href="#overview" aria-label="MotionBrain 홈"><Orbit size={30}/><span>MotionBrain</span></a>
       <nav aria-label="관제 메뉴">
         {pages.map(({ id, title, Icon }) =>
-          <a href={'#' + id} key={id} title={title} aria-current={page.id === id ? 'page' : undefined}>
+          <a href={'#' + id} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
             <Icon size={19}/><span>{title}</span>
           </a>)}
       </nav>
@@ -61,14 +65,15 @@ function App() {
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
         <h1>{page.title}</h1>
-        {page.id === 'live' ? <span className="mode"><Radio size={16}/>운영 서버</span> :
+        {sim ? <a className="mode" href="#control"><History size={16}/>기록 보기</a> :
+        page.id === 'live' ? <span className="mode"><Radio size={16}/>운영 서버</span> :
         <button className="mode" onClick={() => help.current?.showModal()} aria-label="기록 모드 안내">
           <History size={16}/>기록 모드<CircleHelp size={14}/>
         </button>}
-        <span className="lock"><LockKeyhole size={14}/>읽기 전용</span>
+        <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : '읽기 전용'}</span>
       </header>
       <main>
-        {page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
+        {sim ? <Simulation/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
             <div>
               <div className="eyebrow">전체 팔 개발 시험 <ChevronRight size={14}/> 5회차
@@ -237,7 +242,8 @@ function Control() {
     <div className="panelTitle"><h3><Joystick size={19}/>축별 제어</h3><small>조작 잠금</small></div>
     <div className="copy">
       <p>기록 모드에서는 조작할 수 없습니다. 출력은 시험 종료 시점의 기록입니다.</p>
-      {['집게', '손목', '팔꿈치', '어깨', '베이스'].map((name, i) =>
+      <a className="outline" href="#simulation"><Joystick size={16}/>모의 조작 열기<ArrowRight size={14}/></a>
+      {axes.map((name, i) =>
         <div className="axis" key={name}><span>M{i + 1}　{name}</span><b>OFF</b>
           <button disabled aria-label={name + ' 음의 방향'}>−</button><button disabled aria-label={name + ' 양의 방향'}>+</button></div>)}
     </div>
