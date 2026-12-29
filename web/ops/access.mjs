@@ -33,16 +33,23 @@ export async function authenticate(base, packet, gatewayKey) {
       return audit.parse({ type: 'audit', user, rows: await call('/simulation/decisions') })
     },
     async commands({ before, review }) {
+      let saved = null
       if (review) {
         if (!canControl) throw Error('조회 전용')
         const { target, stage, note } = review
         const result = await call('/simulation/commands/' + target + '/reviews', { stage, note }, randomUUID())
         if (result.stage !== stage) throw Error('처리 확인 실패')
+        const [row] = await call('/simulation/commands?target=' + target)
+        if (row?.request_key !== target ||
+            !row.reviews.some(r => r.stage === stage && r.actor === user.actor && r.note === note)) {
+          throw Error('처리 대상 미확인')
+        }
+        saved = { target, id: row.id, stage }
       }
       const cursor = before === null ? '' : '&before=' + before
       const rows = await call('/simulation/commands?limit=21' + cursor)
       return commandPage.parse({ type: 'commands', before, more: rows.length > 20,
-        rows: rows.slice(0, 20), saved: Boolean(review) })
+        rows: rows.slice(0, 20), saved })
     },
     async record(key, event) {
       const response = await fetch(base + '/simulation/commands/' + key + '/events', {

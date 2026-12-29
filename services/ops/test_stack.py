@@ -139,6 +139,37 @@ class Stack(unittest.TestCase):
         self.assertEqual([e['kind'] for e in events], ['observation', 'command', 'output', 'succeed'])
         self.assertIsNone(events[2]['payload']['mechanical_stop'])
 
+    def test_command_warning_survives_window_and_clears_after_recovery(self):
+        job = self.advance(self.new_job(), 'assign', 'check', 'start')
+        path = 'jobs/' + job['job_id'] + '/events'
+
+        def add(**data):
+            nonlocal job
+            job = self.post(path, dict(data, version=job['version']))
+            return job['id']
+
+        def warnings():
+            return [w for w in self.get('monitor')['warnings'] if w['job_id'] == job['job_id']]
+
+        stage = add(kind='stage', name='observe', decision='확인')
+        base = dict(stage_id=stage, observed_at='2026-12-29T09:00:00Z')
+        key = uid()
+        add(kind='command', command_id=uid(), phase='not_sent', **base)
+        add(kind='command', command_id=key, phase='known_terminal', **base)
+        self.assertEqual([w['command_id'] for w in warnings()], [key])
+        add(kind='output', command_id=key, response_received=True, five_axes_off=True,
+            mechanical_stop=None, scene_stable=None, **base)
+        self.assertEqual(warnings(), [])
+        unknown = add(kind='command', command_id=uid(), phase='outcome_unknown', **base)
+        for i in range(12):
+            add(kind='stage', name='verify', decision=str(i))
+        self.assertEqual([w['event_id'] for w in warnings()], [str(unknown)])
+        self.step(job, 'succeed', status=409)
+        job = self.step(job, 'interrupt')
+        self.assertEqual(warnings()[0]['phase'], 'outcome_unknown')
+        self.step(job, 'recover', role='admin')
+        self.assertEqual(warnings(), [])
+
     def test_read_only_journal_comparison(self):
         from .reconcile import report
         from .test_reconcile import fixture

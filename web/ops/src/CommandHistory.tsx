@@ -51,9 +51,12 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
   const visible = (mode === 'issues' ? (openOnly ? pending : issues) : rows).filter(row =>
     [row.actor, row.request_key, describe(row.action), outcomes[row.outcome], row.events.at(-1)?.detail]
       .join(' ').toLowerCase().includes(search.trim().toLowerCase()))
-  const current = visible.find(row => row.request_key === selected) ?? visible[0]
+  const current = selected ? visible.find(row => row.request_key === selected) : visible[0]
   const next = current && stages[current.reviews.length]
-  function load(before: number | null = null) { query({ type: 'commands', before }) }
+  function load(before: number | null = null) {
+    if (before !== page?.before) setSelected('')
+    query({ type: 'commands', before })
+  }
   function show(tab: 'all' | 'issues') {
     if (!mode) load()
     setMode(tab)
@@ -62,6 +65,7 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
     setOpenOnly(false)
   }
   return <section className="cmdPanel" aria-label="모의 명령 기록">
+    <fieldset disabled={loading} aria-label="명령 조회와 장애 처리">
     <div className="cmdTools">
       <button aria-pressed={mode === 'all'} onClick={() => show('all')}><History size={17}/>명령 실행 이력</button>
       <button aria-pressed={mode === 'issues'} onClick={() => show('issues')}><TriangleAlert size={17}/>장애 분석</button>
@@ -80,7 +84,7 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
       <div className="cmdSummary" role="status">
         {loading ? '조회 중' : unavailable ? '저장 또는 조회 결과 미확인 · 새로고침 후 처리 이력을 확인하세요.' :
           page && <>현재 페이지 {rows.length}건　장애 {issues.length}건　미해결 {pending.length}건
-            {page.saved && <b className="off">처리 기록 저장됨</b>}</>}
+            {page.saved && <b className="off">#{page.saved.id} · {labels[page.saved.stage]} 기록 저장됨</b>}</>}
       </div>
       {!unavailable && page && <div className="cmdGrid">
         <div className="cmdList" aria-label="명령 목록">
@@ -93,6 +97,9 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
             <ChevronRight size={15}/>
           </button>)}
         </div>
+        {selected && !current && <p className="cmdDetail" role="status">
+          선택한 명령이 현재 목록을 벗어났습니다. 이전 기록이나 검색 조건을 확인하고 다시 선택하세요.
+        </p>}
         {current && <div className="cmdDetail" key={current.request_key}>
           <h3>#{current.id}　{describe(current.action)}
             <span className={incident(current) ? 'cmdWarn' : 'cmdNormal'}>{outcomes[current.outcome]}</span></h3>
@@ -127,7 +134,9 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
               <form key={next} onSubmit={event => {
                 event.preventDefault()
                 const note = event.currentTarget.querySelector('input')!.value.trim()
-                if (note) query({ type: 'commands', before: page.before,
+                if (!note) return
+                setSelected(current.request_key)
+                query({ type: 'commands', before: page.before,
                   review: { target: current.request_key, stage: next, note } })
               }}>
                 <input aria-label="장애 처리 메모" required maxLength={320} autoComplete="off"
@@ -143,5 +152,6 @@ export function CommandHistory({ viewer, page, loading, unavailable, query }: Pr
         <button className="outline" disabled={!page?.more || loading} onClick={() => load(rows.at(-1)?.id)}>이전 기록</button>
       </div>
     </>}
+    </fieldset>
   </section>
 }

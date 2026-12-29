@@ -12,7 +12,7 @@ import { boardSchema } from '../src/protocol.ts'
 
 const token = 'a'.repeat(64)
 const empty = { cursor: 'a'.repeat(36) + ':0', jobs: [],
-  totals: { devices: 0, jobs: 0, running: 0, queued: 0, incidents: 0 } }
+  totals: { devices: 0, jobs: 0, running: 0, queued: 0, incidents: 0, warnings: 0 }, warnings: [] }
 
 async function setup(t, handle) {
   const api = createServer(handle)

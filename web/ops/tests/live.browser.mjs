@@ -219,6 +219,14 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   await first.locator('.liveList').getByText('긴 장치명 확인').waitFor()
   await first.getByRole('button', { name: '운영 통계' }).click()
   await analysis.getByText(label + ' · ARM-02').waitFor()
+  await step({ kind: 'check', reason: '재점검' })
+  await step({ kind: 'start', reason: '모의 기록' })
+  const stage = await step({ kind: 'stage', name: 'grasp', decision: '검사' })
+  await step({ ...base, kind: 'command', stage_id: stage, command_id: 'lost-01', phase: 'outcome_unknown' })
+  for (let i = 0; i < 12; i++) await step({ kind: 'stage', name: 'check', decision: '확인 ' + i })
+  await first.getByRole('button', { name: '결과 불명 · ARM-01 · lost-01' }).click()
+  await analysis.locator('.traceBody').getByText('결과 불명', { exact: true }).waitFor()
+  await analysis.getByText('출력 기록 없음').waitFor()
   await first.locator('nav a[href="#monitor"]').click()
   await first.locator('.monitor').waitFor()
   assert.deepEqual(errors, [])
@@ -252,6 +260,11 @@ async function verifyAccess(browser, apiPort, accounts, compose, gatewayKey) {
           this.addEventListener('message', event => {
             const packet = JSON.parse(event.data)
             if (packet.type === 'simulation') window.snapshot = packet
+            if (window.deferReceipt && packet.type === 'commands' && packet.saved) {
+              event.stopImmediatePropagation()
+              window.deferReceipt = false
+              window.releaseReceipt = () => this.dispatchEvent(new MessageEvent('message', { data: event.data }))
+            }
           })
         }
       }
@@ -343,6 +356,42 @@ async function verifyAccess(browser, apiPort, accounts, compose, gatewayKey) {
     assert.equal(jog.events.at(-1).cause_actor, 'operator')
     assert.deepEqual(jog.reviews.map(r => r.stage), ['acknowledged','action','resolved'])
     assert.equal(jog.events.at(-1).cause_key, rows.find(r => r.action.kind === 'stop').request_key)
+    // A concurrent insert pushes the selected incident off the first page.
+    async function denied() {
+      const result = await fetch('http://127.0.0.1:' + apiPort + '/v1/simulation/decisions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + accounts.viewer.token,
+          'X-Simulation-Gateway': gatewayKey, 'Idempotency-Key': randomUUID(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ console_id: randomUUID(), action: { kind: 'arm' } }),
+      })
+      assert.equal(result.status, 403)
+      return result.json()
+    }
+    await button(operator, '수동').click()
+    await button(operator, 'STOP').waitFor()
+    await operator.getByText('내 콘솔', { exact: true }).waitFor()
+    for (let i = rows.length + 1; i < 20; i++) await denied()
+    const target = rows.at(-1)
+    await button(operator, '장애 분석').click()
+    await operator.locator('.cmdList button').filter({ hasText: '수동 조작권 요청' }).click()
+    await operator.getByLabel('장애 처리 메모').fill('대상 대조')
+    const other = await denied()
+    await operator.evaluate(() => { window.deferReceipt = true })
+    await button(operator, '확인 기록').click()
+    await operator.waitForFunction(() => window.releaseReceipt !== undefined)
+    assert.ok(await operator.getByLabel('미해결만').isDisabled())
+    assert.ok(await operator.getByLabel('현재 목록 검색').isDisabled())
+    assert.ok(await button(operator, '명령 실행 이력').isDisabled())
+    assert.ok(await button(operator, 'STOP').isEnabled())
+    await operator.evaluate(() => window.releaseReceipt())
+    await operator.getByText('#' + target.id + ' · 확인 기록 저장됨').waitFor()
+    await operator.getByText(/선택한 명령이 현재 목록을/).waitFor()
+    assert.equal(await operator.getByLabel('장애 처리 메모').count(), 0)
+    for (const row of [target, other]) {
+      const result = await fetch('http://127.0.0.1:' + apiPort + '/v1/simulation/commands?target=' + row.request_key,
+        { headers: { Authorization: 'Bearer ' + accounts.viewer.token } })
+      const [item] = await result.json()
+      assert.equal(item.reviews.length, row === target ? 1 : 0)
+    }
     assert.deepEqual(errors, [])
   } finally {
     relay.close()

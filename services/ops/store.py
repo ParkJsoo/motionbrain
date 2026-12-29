@@ -83,6 +83,14 @@ def mutate(db, instance, actor, key, body, job_id=None):
     return change(db, actor, job, body, key, digest)
 
 
+# The monitor and the terminal transition must agree on missing output evidence.
+PENDING_COMMAND = """
+    e.payload->>'phase' <> 'not_sent'
+    AND (e.payload->>'phase' <> 'known_terminal'
+         OR o.payload->'five_axes_off' IS DISTINCT FROM 'true'::jsonb)
+"""
+
+
 def change(db, actor, job, body, key, digest):
     jid, attempt, state = job['id'], job['attempt'], job['state']
     if isinstance(body, Transition):
@@ -97,12 +105,10 @@ def change(db, actor, job, body, key, digest):
                        (jid, attempt))
         elif target in TERMINAL:
             if state == 'running':
-                pending = db.execute("""
+                pending = db.execute(f"""
                     SELECT 1 FROM commands c JOIN events e ON e.id=c.evidence
                     LEFT JOIN events o ON o.id=c.output_event
-                    WHERE c.job_id=%s AND e.attempt=%s AND e.payload->>'phase' <> 'not_sent'
-                      AND (e.payload->>'phase' <> 'known_terminal'
-                           OR o.payload->'five_axes_off' IS DISTINCT FROM 'true'::jsonb)
+                    WHERE c.job_id=%s AND e.attempt=%s AND {PENDING_COMMAND}
                     """, (jid, attempt)).fetchone()
                 require(not pending, 'unresolved_command')
             db.execute("""UPDATE attempts SET ended_at=clock_timestamp(),outcome=%s,reason=%s

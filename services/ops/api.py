@@ -242,7 +242,21 @@ def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = N
                 if event['payload'].get('frames'):
                     event['payload']['frames'] = {k: str(v) for k, v in event['payload']['frames'].items()}
             by_id[event.pop('job_id')]['events'].append(event)
-        return dict(cursor=cursor, totals=totals, jobs=jobs)
+        # Independent of the 30-job / 12-event display window. Recovery closes
+        # the attempt but never changes the original command evidence.
+        warnings = db.execute(f"""
+            SELECT j.id AS job_id, j.device_id, c.command_id, e.id::text AS event_id,
+                   e.payload->>'phase' AS phase, count(*) OVER () AS total
+            FROM jobs j JOIN commands c ON c.job_id=j.id
+            JOIN events e ON e.id=c.evidence AND e.attempt=j.attempt
+            LEFT JOIN events o ON o.id=c.output_event
+            WHERE j.state IN ('running','unresolved') AND {store.PENDING_COMMAND}
+            ORDER BY (e.payload->>'phase'='outcome_unknown') DESC, e.id
+            LIMIT 30""").fetchall()
+        totals['warnings'] = warnings[0]['total'] if warnings else 0
+        for warning in warnings:
+            del warning['total']
+        return dict(cursor=cursor, totals=totals, jobs=jobs, warnings=warnings)
 
 
 def trusted_gateway(request: Request):

@@ -80,7 +80,7 @@ export const commandQuery = z.strictObject({
 })
 export const commandPage = z.strictObject({
   type: z.literal('commands'), before: serial.nullable(), rows: z.array(command).max(20),
-  more: z.boolean(), saved: z.boolean(),
+  more: z.boolean(), saved: z.strictObject({ target: z.guid(), id: serial, stage }).nullable(),
 })
 export type CommandQuery = z.infer<typeof commandQuery>
 export type CommandPage = z.infer<typeof commandPage>

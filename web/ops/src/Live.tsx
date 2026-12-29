@@ -169,6 +169,14 @@ function Dashboard({ board }: { board: Board }) {
       ] as const).map(([title, value, Icon]) =>
         <div key={title}><Icon size={20}/><div><small>{title}</small><strong>{value}</strong></div></div>)}
     </section>
+    {board.warnings.length > 0 && <section className="commandAlerts" aria-label="확인할 명령">
+      <h3 role="status"><TriangleAlert size={18}/>확인할 명령 {totals.warnings}건</h3>
+      <small>진행 중이거나 종료·5축 OFF 근거가 부족합니다. 결과 불명 우선 · 최대 30건</small>
+      <div>{board.warnings.map(w => <button key={w.event_id} className="outline"
+        onClick={() => open({ mode: 'timeline', job: w.job_id, focus: w.event_id })}>
+        {w.phase === 'known_terminal' ? '5축 OFF 미확인' : phase[w.phase]} · {w.device_id} · {w.command_id}
+      </button>)}</div>
+    </section>}
     <AnalysisButtons open={open}/>
     {analysis && <Analysis key={analysis.revision} view={analysis} close={() => setAnalysis(undefined)}/>}
     <div className="liveGrid">

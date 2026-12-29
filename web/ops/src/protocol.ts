@@ -48,9 +48,15 @@ const job = z.object({
 
 export const boardSchema = z.object({
   cursor: z.string().regex(/^[a-f0-9-]{36}:\d{1,19}$/),
-  totals: z.object({ jobs: counter, devices: counter, running: counter, queued: counter, incidents: counter }),
+  totals: z.object({ jobs: counter, devices: counter, running: counter, queued: counter, incidents: counter,
+    warnings: counter }),
+  warnings: z.array(z.object({
+    job_id: z.uuid(), device_id: text, command_id: text, event_id: serial,
+    phase: z.enum(['pending','validating','dispatching','known_terminal','outcome_unknown']),
+  })).max(30),
   jobs: z.array(job).max(30),
-}).refine(b => b.jobs.length === Math.min(30, b.totals.jobs) &&
+}).refine(b => b.warnings.length === Math.min(30, b.totals.warnings) &&
+  b.jobs.length === Math.min(30, b.totals.jobs) &&
   new Set(b.jobs.map(j => j.id)).size === b.jobs.length)
 
 export type Board = z.infer<typeof boardSchema>

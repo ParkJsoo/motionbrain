@@ -34,6 +34,10 @@
 .detailHead h3 { display:block; font-size:20px; margin:4px 0 7px }
 .detailHead>small { font-size:12px }
 .alarm { padding:12px 16px; margin:0 0 16px; background:#342920; color:var(--amber); border:1px solid #69482d; border-radius:8px }
+.commandAlerts { margin-bottom:16px; padding:15px 20px; border:1px solid #69482d; background:#30261e }
+.commandAlerts h3 { color:var(--amber); margin-bottom:5px }
+.commandAlerts>div { display:flex; gap:8px; flex-wrap:wrap; max-height:165px; overflow:auto; margin-top:10px }
+.commandAlerts button { max-width:100%; overflow-wrap:anywhere; height:auto; min-height:38px; white-space:normal; text-align:left }
 .detailHead .alarm { margin:16px 0 0 }
 .jobDetail .panelTitle { height:48px; border-top:1px solid var(--line) }
 .jobDetail ol { list-style:none; margin:0; padding:0 20px }
