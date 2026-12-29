@@ -1,7 +1,7 @@
 // A fresh local Compose project with simulated tasks. Authentication files stay outside dist.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -110,7 +110,30 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   t.diagnostic('10개 탭, 화면 갱신 ' + times.length + '건, p95 ' + p95(times).toFixed(1) + 'ms')
   assert.equal(times.length, 100)
   const base = { stage_id: receipt.id, observed_at: '2026-12-29T12:00:00Z', command_id: 'sim-return-01' }
-  await step({ ...base, kind: 'command', phase: 'known_terminal' })
+  for (let i = 0; i < 20; i++) {
+    await step({ ...base, command_id: 'prior-' + i, phase: 'not_sent', kind: 'command' })
+  }
+  const pair = { checkedMs: 0, fresh: true, ambiguous: false }
+  const frames = {}
+  const model = 'b'.repeat(64)
+  for (const [camera, delta, color] of [['side', -250, '#215064'], ['near', -100, '#602067']]) {
+    const image = await first.evaluate(color => {
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = color
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/jpeg')
+    }, color)
+    const frameId = 'test-' + camera
+    const hash = createHash('sha256').update(Buffer.from(image.split(',')[1], 'base64')).digest('hex')
+    pair[camera] = { frameId, image, earliestMs: delta, latestMs: delta + 10 }
+    frames[camera] = await step({ kind: 'observation', camera, stage_id: base.stage_id,
+      observed_at: new Date(Date.parse(base.observed_at) + delta).toISOString(),
+      frame_id: frameId, image_sha256: hash,
+      detection: camera === 'side' ? { sourceFrameId: frameId, detectionSourceFrameId: frameId,
+        imageSha256: hash, modelSha256: model, pillarSource: 'test', controlEligible: false } : null })
+  }
+  await step({ ...base, kind: 'command', phase: 'known_terminal', frames })
   const output = await step({ ...base, kind: 'output', response_received: true, five_axes_off: true,
     mechanical_stop: null, scene_stable: false })
   await first.getByText('기계 정지 · 미측정').waitFor()
@@ -126,6 +149,44 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   assert.ok(elapsed < 3000)
   assert.equal(await first.locator('[data-event="' + last + '"]').count(), 1)
   await first.getByText('열린 장애 #' + last).waitFor()
+  const analysis = first.locator('.analysisPanel')
+  const jump = first.getByRole('button', { name: '명령 시점 보기' }).first()
+  await jump.click()
+  await analysis.getByRole('button', { name: '이전 명령' }).click()
+  await analysis.locator('.traceList [aria-pressed=true]').getByText('prior-0', { exact: true }).waitFor()
+  await jump.click()
+  await analysis.locator('.traceList [aria-pressed=true]').getByText(base.command_id).waitFor()
+  await analysis.getByText('-250 ms', { exact: true }).waitFor()
+  await analysis.getByText('-100 ms', { exact: true }).waitFor()
+  await analysis.getByText('기계 정지 · 미측정').waitFor()
+  const select = p => analysis.getByLabel('로컬 관측 대조').setInputFiles({
+    name: 'pairs.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ schema: 'motionbrain.ops.observe.v1', pairs: [p] })) })
+  await select(pair)
+  await first.waitForFunction(() => {
+    const images = document.querySelectorAll('.analysisImages img')
+    return images.length === 2 && [...images].every(img => img.naturalWidth > 0)
+  })
+  async function checkPanel(name) {
+    for (const width of [1360, 390]) {
+      await first.setViewportSize({ width, height: 840 })
+      assert.ok(await first.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      if (process.env.OPS_TEST_IMAGES) await analysis.screenshot({
+        path: join(process.env.OPS_TEST_IMAGES, name + width + '.png') })
+    }
+  }
+  await checkPanel('analysis')
+  await select({ ...pair, near: { ...pair.near, image: pair.side.image } })
+  await analysis.getByRole('alert').waitFor()
+  assert.equal(await analysis.locator('img').count(), 0)
+  await first.getByRole('button', { name: '운영 통계' }).click()
+  await analysis.getByText('탁상 로봇팔 · ARM-01').waitFor()
+  await analysis.getByRole('button', { name: '검출 모델별' }).click()
+  const group = analysis.locator('.statGroup').filter({ hasText: model })
+  await group.getByText('미결 1', { exact: true }).waitFor()
+  await group.getByText(/보류 이력 1/).waitFor()
+  await checkPanel('stats')
+  await analysis.getByRole('button', { name: '분석 닫기' }).click()
   await first.getByRole('button', { name: '열린 장애', exact: true }).click()
   assert.equal(await first.locator('.liveList button').count(), 1)
   await first.getByRole('button', { name: '전체', exact: true }).click()
@@ -151,6 +212,13 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   await step({ kind: 'assign', reason: '새 시도' })
   await first.getByText(/모의 작업 · 2회차/).waitFor()
   await first.locator('[data-event="' + output + '"]').getByText(/1회차/).waitFor()
+  const label = '팔'.repeat(319) + '🤖'
+  await post('devices', { id: 'ARM-02', label, source: 'simulation' })
+  const extra = await post('jobs', { device_id: 'ARM-02', title: '긴 장치명 확인' })
+  await post('jobs/' + extra.job_id + '/events', { version: extra.version, kind: 'assign', reason: '할당' })
+  await first.locator('.liveList').getByText('긴 장치명 확인').waitFor()
+  await first.getByRole('button', { name: '운영 통계' }).click()
+  await analysis.getByText(label + ' · ARM-02').waitFor()
   await first.locator('nav a[href="#monitor"]').click()
   await first.locator('.monitor').waitFor()
   assert.deepEqual(errors, [])

@@ -1,7 +1,8 @@
 import { z } from 'zod'
 
 const counter = z.int().nonnegative()
-const text = z.string().min(1).max(320)
+// Match the API's Unicode code point limit, including supplementary characters.
+const text = z.string().regex(/^[^\x00-\x1f]{1,320}$/u)
 const date = z.iso.datetime({ offset: true })
 const serial = z.string().regex(/^\d{1,19}$/)
 const state = z.enum(['queued','assigned','checking','held','running','unresolved',

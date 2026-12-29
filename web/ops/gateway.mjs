@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import sirv from 'sirv'
 import { WebSocket, WebSocketServer } from 'ws'
 import { simulator } from './simulator.mjs'
+import { reportSchema } from './src/analysis.ts'
 import { boardSchema } from './src/protocol.ts'
 
 function portNumber(value) {
@@ -47,12 +48,40 @@ export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, 
   const assets = sirv(dist, { etag: true, extensions: ['html'] })
   const publicFiles = new Set(['/', '/index.html', '/whole-arm-cycle.mp4', '/motionbrain-preview.gif'])
   const host = () => '127.0.0.1:' + server.address().port
+  async function report(req, res) {
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    if (!token || req.method !== 'GET' || req.headers['x-ops-read'] !== 'analysis' ||
+        req.headers['sec-fetch-site'] !== 'same-origin') return res.writeHead(403).end()
+    const query = new URLSearchParams(req.url.slice('/analysis?'.length))
+    for (const [key, value] of query) {
+      if (query.getAll(key).length !== 1 ||
+          !(key === 'job_id' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) ||
+            key === 'before' && /^[1-9][0-9]{0,18}$/.test(value))) return res.writeHead(400).end()
+    }
+    try {
+      const response = await fetch(base + '/analysis?' + query, {
+        headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(5500),
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return res.writeHead(503).end()
+      }
+      const data = reportSchema.parse(await response.json())
+      if (data.job_id !== query.get('job_id')) throw Error('작업 불일치')
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(data))
+    } catch {
+      res.writeHead(503).end()
+    }
+  }
   const server = createServer((req, res) => {
     if (req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
       res.writeHead(403).end()
       return
     }
     const path = req.url.split('?')[0]
+    if (path === '/analysis') return void report(req, res)
     if (!publicFiles.has(path) && !/^\/assets\/index-[A-Za-z0-9_-]+\.(js|css)$/.test(path)) {
       res.writeHead(404).end()
       return

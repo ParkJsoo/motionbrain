@@ -100,3 +100,26 @@ test('잘못된 작업 상태나 누락된 목록을 빈 상태로 표시하지 
   assert.equal(boardSchema.safeParse({ ...empty, totals: { ...empty.totals, jobs: 1 } }).success, false)
   assert.equal(boardSchema.safeParse({ ...empty, jobs: [{ state: 'live' }] }).success, false)
 })
+
+test('분석 조회는 같은 출처와 허용된 검색 조건만 전달하고 응답을 검증한다', async t => {
+  const requests = []
+  const data = { job_id: null, as_of: new Date().toISOString(), queued: 0, more: false, rows: [], statistics: [] }
+  const { origin } = await setup(t, (req, res) => {
+    requests.push([req.method, req.url, req.headers.authorization === 'Bearer ' + token])
+    res.end(JSON.stringify({ ...data, token }))
+  })
+  const headers = { 'Sec-Fetch-Site': 'same-origin', 'X-Ops-Read': 'analysis' }
+  const get = (query, h = headers) => fetch(origin + '/analysis?' + query, { headers: h })
+  assert.equal((await get('', { ...headers, 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+  assert.equal((await get('', { 'Sec-Fetch-Site': 'same-origin' })).status, 403)
+  for (const query of ['before=3&before=2', 'before=0', 'job_id=other', 'token=bad']) {
+    assert.equal((await get(query)).status, 400)
+  }
+  const result = await get('before=5')
+  assert.equal(result.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await result.json(), data)
+  assert.deepEqual(requests, [['GET','/v1/analysis?before=5',true]])
+  assert.equal((await get('job_id=da08bdea-d19f-49fe-a731-640aa1b4adf0')).status, 503)
+  data.queued = -1
+  assert.equal((await get('')).status, 503)
+})
