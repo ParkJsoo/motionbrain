@@ -27,6 +27,7 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
+from learning.instruction_guard import instruction_hold
 from learning.joint_timing import BRAKING_PROFILES, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
@@ -263,6 +264,12 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if p.get('controllerProfile') == SEQUENCE_V2:
+        reason = instruction_hold(p.get('taskInstruction'), p.get('profiles'))
+        if reason:
+            print(json.dumps(dict(planSha256=digest, action='hold', reason=reason, commissioned=[],
+                                  controlEligible=False)), flush=True)
+            return 1
     if args.replay_approach or args.replay_commands:
         from learning.approach_replay import replay_approach, replay_commands, observed_changes
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p

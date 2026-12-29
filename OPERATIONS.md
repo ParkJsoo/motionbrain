@@ -115,6 +115,8 @@ M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한�
 
 `pio run -e esp32dev_dual_view_sequence_v2`로 전용 앱을 빌드한다. [실행기](tools/run_dual_view_policy.py)에서 `controllerProfile`을 `dual_view_sequence_v2`로 지정한다. `responsePolicy.approachEvaluation`은 `close_coordinates`, `poseAwareCandidates`·`useDevicePoseLimits`·`asyncActionLookup`·`ackAlignedGripperCapture`는 모두 `true`로 설정한다. 영상 나이와 시차는 각각 최대 0.69초, 전송 전 영상 유효 여유는 최소 0.4초다. `--observe`는 IDLE에서 관찰만 한다.
 
+V2 실행기는 계획을 읽자마자 `taskInstruction`과 전체 `profiles`를 [등록된 한국어 지시별 방향 목록](learning/instruction_guard.py)과 대조한다. 예를 들어 `열린 빈 집게로 분홍 기둥에 접근하고 닫기 전에 멈추기`에 닫기가 포함되면 계획 전체를 보류한다. 지시 누락·미등록 문장·방향 충돌 시 관측과 재생을 포함해 `hold`, 빈 `commissioned`, 종료 코드 1을 반환한다. 이 검사는 방향만 제한한다. 순서와 횟수, 현재 자세와 실행 승인은 기존 검사에서 별도로 확인해야 한다. 10차 시작 자세 복귀 지시는 오프라인 분석 전용이다.
+
 [V2 정책](learning/sequence_approach.py)은 시연에서 배운 변화 방향과 닫기 직전의 상대 좌표를 쓴다. 새 명령은 계획의 출력·시간 검사를 따로 받는다. 좌우 오차가 크고 턱이 기둥과 겹쳐 보이면 먼저 위로 이격한다. 구동 중에는 현재 명령의 지속·계획 정지·이상 취소만 판단한다. `/actions/stop`의 적용 응답과 `completed/planned_stop` 기록이 모두 있어야 계획 정지로 인정한다. 펄스는 기한 100ms 전까지 출력을 차단하고 기한 안에 5축 OFF를 기록한다. 종료 후 새 두 영상 쌍에서 안정성과 실제 진행을 확인한 뒤 다시 선택한다. `preclose_ready`는 두 쌍 모두 같은 광학 조건과 학습 목표를 만족한 경우다. 접촉이나 파지 성공을 뜻하지 않는다.
 
 V2 HTTP 접근은 외부 카메라와 명령 조회 작업자를 병행해 준비한다. 외부 영상이 준비되면 제어기에서 5축 출력 OFF와 자세를 확인하고 허용된 후보를 게시한 뒤 집게 카메라에 첫 영상을 요청한다. 무구동 관측은 촬영 전 IDLE 확인을 유지한다. 첫 판단에도 OFF 확인 뒤의 외부 영상과 집게 영상을 사용한다. 요청당 2초 기한, 영상 나이와 시차 제한, 명령 전 새 두 쌍 검사를 유지한다. 이 순서는 시작 시 폐기할 요청을 줄이며, 응답 자체가 늦거나 끊길 때는 자동 재요청하지 않는다.
