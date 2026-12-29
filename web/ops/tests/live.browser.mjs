@@ -154,4 +154,94 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   await first.locator('nav a[href="#monitor"]').click()
   await first.locator('.monitor').waitFor()
   assert.deepEqual(errors, [])
+  await Promise.all(pages.map(page => page.close()))
+  const credentials = JSON.parse(await readFile(join(directory, 'actors.json'), 'utf8'))
+  await verifyAccess(browser, apiPort, credentials, compose)
+  t.diagnostic('조회자 거부, 운영자 조작, 감사 이력 보존, 장애 중 새 동작 거부 확인')
 })
+
+async function verifyAccess(browser, apiPort, accounts, compose) {
+  const relay = gateway({ audited: true, apiPort })
+  relay.server.listen(0, '127.0.0.1')
+  await once(relay.server, 'listening')
+  const origin = 'http://127.0.0.1:' + relay.server.address().port
+  const button = (page, name) => page.getByRole('button', { name, exact: true })
+  const errors = []
+  async function open(width) {
+    const page = await browser.newPage({ viewport: { width, height: 860 } })
+    page.setDefaultTimeout(6000)
+    page.on('pageerror', () => errors.push('page'))
+    page.on('websocket', ws => {
+      ws.on('framereceived', ({ payload }) => {
+        if (Object.values(accounts).some(a => payload.includes(a.token))) errors.push('credential')
+      })
+    })
+    await page.addInitScript(() => {
+      window.WebSocket = class extends WebSocket {
+        constructor(...args) {
+          super(...args)
+          window.channel = this
+          this.addEventListener('message', event => {
+            const packet = JSON.parse(event.data)
+            if (packet.type === 'simulation') window.snapshot = packet
+          })
+        }
+      }
+    })
+    await page.goto(origin + '/#authorized')
+    return page
+  }
+  async function login(page, token) {
+    await page.getByLabel('운영 토큰').evaluate((node, secret) => { node.value = secret }, token)
+    await button(page, '로그인').click()
+  }
+  try {
+    const operator = await open(1300), viewer = await open(390)
+    await login(operator, '0'.repeat(64))
+    await operator.getByText('인증 또는 운영 서버 연결 종료').waitFor()
+    await login(operator, accounts.operator.token)
+    await operator.getByText('operator · 운영자').waitFor()
+    await login(viewer, accounts.viewer.token)
+    await viewer.getByText('viewer · 조회 전용').waitFor()
+    assert.ok(await button(viewer, '수동').isDisabled())
+    await viewer.evaluate(() => window.channel.send(JSON.stringify({
+      type: 'request', seq: 50, ticket: window.snapshot.ticket, action: { kind: 'claim', mode: 'manual' },
+    })))
+    await button(operator, '수동').click()
+    await button(operator, 'ARM').click()
+    await button(operator, '손목 양의 방향').click()
+    await viewer.getByText('모의 출력 · 누적 1회').waitFor()
+    assert.ok(await button(viewer, 'STOP').isDisabled())
+    await button(operator, 'STOP').click()
+    await operator.getByText('STOP 잠금', { exact: true }).waitFor()
+    await button(operator, '로그아웃').click()
+    await viewer.getByText('비어 있음').waitFor()
+    await button(viewer, '새로고침').click()
+    await viewer.locator('.simAudit').filter({ hasText: 'STOP' }).waitFor()
+    await viewer.locator('.simAudit').filter({ hasText: 'viewer' }).getByText('거부').waitFor()
+    assert.ok(await viewer.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await operator.getByText('기록 보기', { exact: true }).click()
+    await operator.getByText('모의 조작 열기').click()
+    await operator.getByLabel('운영 토큰').waitFor()
+    await login(operator, accounts.admin.token)
+    await button(operator, '자율').click()
+    await button(operator, 'ARM').click()
+    await operator.locator('.metrics').getByText('ARM', { exact: true }).waitFor()
+    await compose('stop', 'db')
+    if (await button(operator, '1주기 실행').isVisible()) {
+      await operator.evaluate(() => [...document.querySelectorAll('button')]
+        .find(button => button.textContent === '1주기 실행')?.click())
+    }
+    await operator.getByLabel('운영 토큰').waitFor()
+    await viewer.getByLabel('운영 토큰').waitFor({ timeout: 9000 })
+    await compose('up', '-d', '--wait', 'db')
+    await login(operator, accounts.operator.token)
+    await operator.locator('.simAudit').filter({ hasText: 'STOP' }).waitFor()
+    await operator.getByText('비어 있음').waitFor()
+    await operator.getByText('모의 출력 · 누적 1회').waitFor()
+    assert.equal(await operator.locator('.simAudit').count(), 7)
+    assert.deepEqual(errors, [])
+  } finally {
+    relay.close()
+  }
+}

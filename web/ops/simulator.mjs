@@ -1,6 +1,7 @@
-// One virtual arm in one Node process. No persistence, transports or device adapters.
+// One in-memory virtual arm per process. Optional role decisions stay separate from motion.
 import { randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
+import { authenticate } from './access.mjs'
 import { input, interrupts } from './src/simProtocol.ts'
 
 const LEASE = 750, FRESH = 350, ON = 500, GAP = 300
@@ -158,11 +159,11 @@ export class Bench {
   }
 }
 
-export function simulator() {
+export function simulator(api) {
   const bench = new Bench()
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
   function publish(ws) {
-    if (ws.readyState !== WebSocket.OPEN) return
+    if (ws.readyState !== WebSocket.OPEN || (api && !ws.access)) return
     if (ws.bufferedAmount > 32768) return ws.terminate()
     ws.send(JSON.stringify(bench.snapshot(ws.peer)))
   }
@@ -188,18 +189,62 @@ export function simulator() {
         ws.on('pong', () => { ws.awaitingPong = false })
         ws.on('error', () => ws.terminate())
         ws.on('close', () => bench.leave(ws.peer))
+        let authenticating = false, refreshing = false, outstanding = 0
+        const timeout = api && setTimeout(() => ws.terminate(), 3000)
+        if (api) ws.once('close', () => clearTimeout(timeout))
+        function reply(result) {
+          if (!result || ws.readyState !== WebSocket.OPEN) return
+          ws.send(JSON.stringify(result))
+          publish(ws)
+        }
+        async function message(data, binary) {
+          if (binary || ws.readyState !== WebSocket.OPEN) throw Error()
+          const raw = JSON.parse(data.toString())
+          if (api && !ws.access) {
+            if (authenticating) throw Error()
+            authenticating = true
+            const access = await authenticate(api, raw)
+            const history = await access.history()
+            if (ws.readyState !== WebSocket.OPEN) return
+            clearTimeout(timeout)
+            ws.access = access
+            const check = setInterval(() => {
+              access.verify().catch(() => {
+                bench.leave(ws.peer)
+                ws.terminate()
+              })
+            }, 5000)
+            ws.once('close', () => clearInterval(check))
+            ws.send(JSON.stringify(history))
+            return publish(ws)
+          }
+          if (api && raw.type === 'history') {
+            if (refreshing) return
+            refreshing = true
+            const history = await ws.access.history()
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(history))
+            refreshing = false
+            return
+          }
+          const packet = input.parse(raw)
+          if (!api || packet.type === 'pulse') return reply(bench.receive(ws.peer, packet))
+
+          // An authenticated operator may cut output immediately, even during a DB outage.
+          // Outstanding grants still have to pass the original ticket, sequence and lease checks.
+          const interrupt = ws.access.canControl && interrupts(packet.action)
+          const stopped = interrupt && bench.receive(ws.peer, packet)
+          if (++outstanding > 4) throw Error()
+          const allowed = await ws.access.authorize(packet.action)
+          outstanding--
+          if (ws.readyState !== WebSocket.OPEN || ws.peer.closed) return
+          if (!allowed) return reply({ type: 'receipt', seq: packet.seq, ok: false, message: '조회 전용 계정' })
+          reply(stopped || bench.receive(ws.peer, packet))
+        }
         ws.on('message', (data, binary) => {
-          let packet
-          try { packet = !binary && input.parse(JSON.parse(data.toString())) } catch {}
-          if (!packet || ws.readyState !== WebSocket.OPEN) {
+          message(data, binary).catch(() => {
             bench.leave(ws.peer)
-            return ws.terminate()
-          }
-          const reply = bench.receive(ws.peer, packet)
-          if (reply) {
-            ws.send(JSON.stringify(reply))
-            publish(ws)
-          }
+            ws.terminate()
+          })
         })
         publish(ws)
       })

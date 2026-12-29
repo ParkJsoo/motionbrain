@@ -2,14 +2,38 @@ import {
   Activity, Bot, CircleStop, History, Joystick, LockKeyhole, Minus, Plus,
   Power, Radio, RotateCcw, ShieldCheck, Unplug, UserRound,
 } from 'lucide-react'
-import { axes, modes, type Mode } from './simProtocol'
+import { axes, modes, type Action, type Mode } from './simProtocol'
 import { useSimulation } from './useSimulation'
 import './simulation.css'
 
 const clock = new Intl.DateTimeFormat('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 
-export function Simulation() {
-  const { view, busy, status, request, reconnect } = useSimulation()
+function describe(action: Action) {
+  if (action.kind === 'claim') return modes[action.mode] + ' 조작권 요청'
+  if (action.kind === 'jog') return 'M' + action.axis + (action.direction > 0 ? ' +' : ' −')
+  return { arm: 'ARM', disarm: 'DISARM', stop: 'STOP', release: '반납', intervene: '현장 개입', cycle: '자율 주기' }[action.kind]
+}
+
+export function Simulation({ audited }: { audited: boolean }) {
+  const { view, busy, status, request, reconnect, login, logout, refresh, history } = useSimulation(audited)
+  if (audited && (!view || !history)) return <section className="sim">
+    <div className="panelTitle"><h3><LockKeyhole size={18}/>모의 조작 로그인</h3></div>
+    <div className="copy">
+      <p>신뢰하는 이 컴퓨터에서 직접 시작한 npm run sim:ops 서버의 주소를 확인한 뒤 개인별 운영 토큰을 입력하세요.</p>
+      <form className="simLogin" autoComplete="off" onSubmit={event => {
+        event.preventDefault()
+        const field = event.currentTarget.querySelector('input')!
+        login(field.value)
+        field.value = ''
+      }}>
+        <input aria-label="운영 토큰" type="password" autoComplete="off" placeholder="운영 토큰" required
+          pattern="[0-9a-f]{64}" maxLength={64}/>
+        <button className="outline" disabled={status === '연결 중' || location.hostname !== '127.0.0.1'}>로그인</button>
+      </form>
+      <p role="status">{status}</p>
+      <small>연결이 종료되면 다시 로그인해야 합니다. 응답을 받지 못한 요청은 권한 이력을 확인하세요. 자동 재전송은 없습니다.</small>
+    </div>
+  </section>
   if (!view) return <section className="sim">
     <div className="panelTitle"><h3><Unplug size={18}/>{status}</h3></div>
     <div className="copy">
@@ -20,25 +44,31 @@ export function Simulation() {
   </section>
 
   const { owner, client, mode, stopped, armed, motion } = view
-  const mine = owner === client
+  const viewer = history?.user.role === 'viewer'
+  const mine = !viewer && owner === client
   const ready = mine && armed && !stopped && !motion && !busy
   const automatic = mode === 'automatic'
   const active = motion?.phase === 'active'
-  const hint = stopped ? 'STOP 잠금 상태입니다. DISARM 후 다시 ARM하세요.' :
+  const hint = viewer ? '조회 전용 계정입니다. 조작하려면 운영자 계정으로 로그인하세요.' :
+    stopped ? 'STOP 잠금 상태입니다. DISARM 후 다시 ARM하세요.' :
     !owner ? '운전 모드를 선택해 조작권을 획득하세요.' :
     !mine ? '다른 콘솔이 조작 중입니다. 중단 요청은 가능합니다.' :
     !armed ? 'ARM을 눌러 모의 출력을 허용하세요.' : '모드 변경은 조작권 반납 후 가능합니다.'
   return <div className="sim" onKeyDown={event => {
     if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
   }}>
+    {history && <div className="simAccount">
+      <b>{history.user.actor} · {viewer ? '조회 전용' : history.user.role === 'admin' ? '관리자' : '운영자'}</b>
+      <button className="outline" onClick={logout}>로그아웃</button>
+    </div>}
     <div className="simBar">
       <div>
         <div className="eyebrow"><Radio size={15}/>연결됨 · 내 콘솔 {client}</div>
         <h2>가상 로봇팔</h2>
       </div>
       <div className="simActions">
-        <button className="outline" disabled={!owner} onClick={() => request({ kind: 'disarm' })}><Power size={17}/>DISARM</button>
-        <button className="outline simStop" disabled={!owner} onClick={() => request({ kind: 'stop' })}><CircleStop size={18}/>STOP</button>
+        <button className="outline" disabled={viewer || !owner} onClick={() => request({ kind: 'disarm' })}><Power size={17}/>DISARM</button>
+        <button className="outline simStop" disabled={viewer || !owner} onClick={() => request({ kind: 'stop' })}><CircleStop size={18}/>STOP</button>
       </div>
     </div>
     <section className="metrics">
@@ -56,7 +86,7 @@ export function Simulation() {
         <div className="copy">
           <div className="simModes">
             {(Object.keys(modes) as Mode[]).map(key => <button key={key} className="outline"
-              aria-pressed={mode === key} disabled={!!owner || busy} onClick={() => request({ kind: 'claim', mode: key })}>
+              aria-pressed={mode === key} disabled={viewer || !!owner || busy} onClick={() => request({ kind: 'claim', mode: key })}>
               {modes[key]}
             </button>)}
           </div>
@@ -100,7 +130,7 @@ export function Simulation() {
         <div>접근 → 집기 → 들기<small>고정 순서 · 단계 사이 최소 300ms OFF</small></div>
         <div className="simActions">
           <button className="outline" disabled={!automatic || !ready} onClick={() => request({ kind: 'cycle' })}>1주기 실행</button>
-          <button className="outline" disabled={!automatic || !motion} onClick={() => request({ kind: 'intervene' })}>현장 수동 개입 모의</button>
+          <button className="outline" disabled={viewer || !automatic || !motion} onClick={() => request({ kind: 'intervene' })}>현장 수동 개입 모의</button>
         </div>
       </div>
     </section>
@@ -111,6 +141,17 @@ export function Simulation() {
           <div key={item}><LockKeyhole size={14}/>{item}<small>미측정</small></div>)}
       </div>
     </section>
+    {history && <section>
+      <div className="panelTitle"><h3><LockKeyhole size={18}/>조작 권한 이력</h3>
+        <button className="outline" onClick={refresh}><RotateCcw size={14}/>새로고침</button>
+      </div>
+      <small className="copy">로그인 또는 새로고침 시점의 최근 {history.rows.length}건입니다. 권한 허용만으로 실행 여부를 알 수 없습니다.</small>
+      {history.rows.map(row => <div className="simAudit" key={row.id}>
+        <time>{new Date(row.recorded_at).toLocaleString('ko-KR')}</time>
+        <span>{row.actor} · {row.actor_role}</span><span>{describe(row.action)}</span>
+        <b className={row.allowed ? 'off' : 'fail'}>{row.allowed ? '허용' : '거부'}</b>
+      </div>)}
+    </section>}
     <section>
       <div className="panelTitle"><h3><History size={18}/>모의 동작 이력</h3><small>최근 16건 · 최신순</small></div>
       {view.log.length === 0 && <small className="copy">아직 모의 동작이 없습니다.</small>}

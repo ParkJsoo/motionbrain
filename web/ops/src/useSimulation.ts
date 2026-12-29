@@ -1,21 +1,33 @@
 import { useEffect, useRef, useState } from 'react'
-import { interrupts, receipt, state, ticketFor, type Action, type Simulation } from './simProtocol'
+import { audit, type Audit, interrupts, receipt, state, ticketFor, type Action, type Simulation } from './simProtocol'
 
 type Send = (view: Simulation, action: Action) => void
 
-export function useSimulation() {
+export function useSimulation(audited: boolean) {
+  const [history, setHistory] = useState<Audit | null>(null)
+  const token = useRef('')
+  const channel = useRef<WebSocket | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [view, setView] = useState<Simulation | null>(null)
-  const [status, setStatus] = useState('연결 중')
+  const [status, setStatus] = useState(audited ? '계정 인증' : '연결 중')
   const [busy, setBusy] = useState(false)
   const send = useRef<Send | null>(null)
 
   useEffect(() => {
+    const credential = token.current
+    token.current = ''
+    if (audited && !credential) return
     if (document.hidden) {
       setStatus('화면 비활성 · 연결 종료')
       return
     }
-    const ws = new WebSocket('ws://' + location.host + '/simulation')
+    const path = audited ? '/authorized' : '/simulation'
+    const ws = new WebSocket('ws://' + location.host + path)
+    channel.current = ws
+    if (audited) ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'login', token: credential }))
+      ws.onopen = null
+    }
     let closed = false, seq = 0, pending = 0
     let lastState = performance.now(), sent = 0
     let confirm: string | undefined
@@ -26,6 +38,8 @@ export function useSimulation() {
       closed = true
       clearInterval(timer)
       send.current = null
+      channel.current = null
+      setHistory(null)
       ws.close()
       setView(null)
       setBusy(false)
@@ -36,7 +50,7 @@ export function useSimulation() {
     function alive() {
       if (closed) return false
       const now = performance.now()
-      if (document.hidden || location.hash !== '#simulation') leave()
+      if (document.hidden || location.hash !== (audited ? '#authorized' : '#simulation')) leave()
       else if (pending && now - sent >= 350) close('응답 만료')
       else if (now - lastState >= (latest ? 600 : 3000)) close('상태 수신 만료')
       return !closed
@@ -44,11 +58,15 @@ export function useSimulation() {
     const timer = window.setInterval(alive, 50)
     document.addEventListener('visibilitychange', visibility)
     window.addEventListener('pagehide', leave)
-    ws.onclose = ws.onerror = () => close('모의 서버 연결 끊김')
+    ws.onclose = ws.onerror = () => close(audited ? '인증 또는 운영 서버 연결 종료' : '모의 서버 연결 끊김')
     ws.onmessage = event => {
       if (!alive()) return
       try {
         const packet = JSON.parse(event.data)
+        if (audited && packet.type === 'audit') {
+          setHistory(audit.parse(packet))
+          return
+        }
         if (packet.type === 'receipt') {
           const result = receipt.parse(packet)
           // An interrupt can supersede a pending request. Never confirm the old reply.
@@ -90,8 +108,16 @@ export function useSimulation() {
       window.removeEventListener('pagehide', leave)
       leave()
     }
-  }, [attempt])
+  }, [attempt, audited])
 
-  return { view, busy, status, request: (action: Action) => view && send.current?.(view, action),
+  return { view, busy, status, history,
+    refresh: () => channel.current?.send(JSON.stringify({ type: 'history' })),
+    logout: () => channel.current?.close(),
+    login: (value: string) => {
+      token.current = value
+      setStatus('연결 중')
+      setAttempt(i => i + 1)
+    },
+    request: (action: Action) => view && send.current?.(view, action),
     reconnect: () => { setStatus('연결 중'); setAttempt(i => i + 1) } }
 }

@@ -14,7 +14,8 @@
     "live": "node --experimental-strip-types gateway.mjs",
     "test:live": "npm run build && node --experimental-strip-types --test tests/live.browser.mjs",
     "sim": "node --experimental-strip-types gateway.mjs --simulation",
-    "test:sim": "npm run build && node --experimental-strip-types --test tests/simulation.browser.mjs"
+    "test:sim": "npm run build && node --experimental-strip-types --test tests/simulation.browser.mjs",
+    "sim:ops": "node --experimental-strip-types gateway.mjs --audited"
   },
   "dependencies": {
     "lucide-react": "1.90.0",

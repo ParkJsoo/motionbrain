@@ -26,9 +26,10 @@ export function viewer(directory, actor) {
   return account.token
 }
 
-export function gateway({ token, apiPort = 18475, simulate = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
-  const virtual = simulate ? simulator() : null
-  const endpoint = 'http://127.0.0.1:' + portNumber(apiPort) + '/v1/monitor'
+export function gateway({ token, apiPort = 18475, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+  const base = 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
+  const virtual = audited ? simulator(base) : simulate ? simulator() : null
+  const endpoint = base + '/monitor'
   const assets = sirv(dist, { etag: true, extensions: ['html'] })
   const publicFiles = new Set(['/', '/index.html', '/whole-arm-cycle.mp4', '/motionbrain-preview.gif'])
   const host = () => '127.0.0.1:' + server.address().port
@@ -108,7 +109,7 @@ export function gateway({ token, apiPort = 18475, simulate = false, dist = fileU
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy())
-    const sim = req.url === '/simulation' && virtual
+    const sim = req.url === (audited ? '/authorized' : '/simulation') && virtual
     const live = req.url === '/live' && token && subscribers.size < 50
     if ((!sim && !live) || req.headers.host !== host() || req.headers.origin !== 'http://' + host()) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
@@ -151,14 +152,15 @@ export function gateway({ token, apiPort = 18475, simulate = false, dist = fileU
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const simulate = process.argv.includes('--simulation')
-  const port = portNumber(Number(simulate ? process.env.SIM_PORT ?? 18477 : process.env.LIVE_PORT ?? 18476))
+  const audited = process.argv.includes('--audited')
+  const simulate = audited || process.argv.includes('--simulation')
+  const port = portNumber(Number(simulate ? process.env.SIM_PORT ?? (audited ? 18478 : 18477) : process.env.LIVE_PORT ?? 18476))
   const relay = gateway({
-    simulate,
+    simulate, audited,
     token: simulate ? undefined : viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
-    apiPort: simulate ? undefined : Number(process.env.OPS_PORT ?? 18475),
+    apiPort: simulate && !audited ? undefined : Number(process.env.OPS_PORT ?? 18475),
   })
-  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (simulate ? '/#simulation' : '/#live')))
+  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (audited ? '/#authorized' : simulate ? '/#simulation' : '/#live')))
   process.once('SIGTERM', relay.close)
   process.once('SIGINT', relay.close)
 }

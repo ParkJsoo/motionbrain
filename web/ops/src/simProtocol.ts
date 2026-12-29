@@ -42,3 +42,16 @@ export function interrupts(action: Action) {
 export function ticketFor(view: Simulation, action: Action) {
   return interrupts(action) ? view.stopTicket : view.ticket
 }
+
+export const login = z.strictObject({ type: z.literal('login'), token: z.string().regex(/^[a-f0-9]{64}$/) })
+const name = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)
+const role = z.enum(['admin', 'operator', 'viewer'])
+export const identity = z.strictObject({ actor: name, role })
+export const decision = z.strictObject({
+  id: serial, recorded_at: z.iso.datetime({ offset: true }), actor: name, actor_role: role,
+  action, allowed: z.boolean(), console_id: z.guid(), request_key: z.guid(),
+})
+export const audit = z.strictObject({
+  type: z.literal('audit'), user: identity, rows: z.array(decision).max(20),
+})
+export type Audit = z.infer<typeof audit>

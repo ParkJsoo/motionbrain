@@ -16,6 +16,8 @@ import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
 
+// Remember the launcher across in-app navigation without saving credentials.
+const simulationLink = location.hash === '#authorized' ? '#authorized' : '#simulation'
 const pages = [
   { id: 'live', title: '실시간 관제', Icon: Radio },
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
@@ -27,13 +29,14 @@ const pages = [
 ]
 
 function currentPage() {
+  if (location.hash === '#authorized') return { id: 'authorized', title: '모의 조작', Icon: Joystick }
   if (location.hash === '#simulation') return { id: 'simulation', title: '모의 조작', Icon: Joystick }
   return pages.find(p => '#' + p.id === location.hash) ?? pages.find(p => p.id === 'overview')!
 }
 
 function App() {
   const [page, setPage] = useState(currentPage)
-  const sim = page.id === 'simulation'
+  const sim = page.id === 'simulation' || page.id === 'authorized'
   const [collapsed, setCollapsed] = useState(false)
   const [position, setPosition] = useState(16)
   const help = useRef<HTMLDialogElement>(null)
@@ -73,7 +76,7 @@ function App() {
         <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : '읽기 전용'}</span>
       </header>
       <main>
-        {sim ? <Simulation/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
+        {sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
             <div>
               <div className="eyebrow">전체 팔 개발 시험 <ChevronRight size={14}/> 5회차
@@ -242,7 +245,7 @@ function Control() {
     <div className="panelTitle"><h3><Joystick size={19}/>축별 제어</h3><small>조작 잠금</small></div>
     <div className="copy">
       <p>기록 모드에서는 조작할 수 없습니다. 출력은 시험 종료 시점의 기록입니다.</p>
-      <a className="outline" href="#simulation"><Joystick size={16}/>모의 조작 열기<ArrowRight size={14}/></a>
+      <a className="outline" href={simulationLink}><Joystick size={16}/>모의 조작 열기<ArrowRight size={14}/></a>
       {axes.map((name, i) =>
         <div className="axis" key={name}><span>M{i + 1}　{name}</span><b>OFF</b>
           <button disabled aria-label={name + ' 음의 방향'}>−</button><button disabled aria-label={name + ' 양의 방향'}>+</button></div>)}
