@@ -278,6 +278,12 @@ def trusted_gateway(request: Request):
                   and hmac.compare_digest(keys[0], expected), 'gateway_required', 403)
 
 
+@app.get('/v1/simulation/readyz', dependencies=[Depends(trusted_gateway)])
+def relay_ready(actor: Actor, response: Response):
+    store.require(actor[1] == 'viewer', 'viewer_required', 403)
+    return ready(response)
+
+
 @app.post('/v1/simulation/decisions')
 def decide(request: Request, actor: Actor, key: Key, body: SimulationRequest, response: Response):
     # The transaction must commit even for a denied request. Never replay a grant.

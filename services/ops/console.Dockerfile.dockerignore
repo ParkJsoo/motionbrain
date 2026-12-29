@@ -1,0 +1,10 @@
+**
+!web/ops/package*.json
+!web/ops/index.html
+!web/ops/tsconfig.json
+!web/ops/gateway.mjs
+!web/ops/access.mjs
+!web/ops/simulator.mjs
+!web/ops/src/**
+!docs/assets/motionbrain-preview.gif
+!docs/assets/whole-arm-cycle.mp4

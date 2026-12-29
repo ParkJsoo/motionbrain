@@ -1,0 +1,33 @@
+services:
+  db:
+    restart: unless-stopped
+  api:
+    restart: unless-stopped
+  console:
+    build:
+      context: ../..
+      dockerfile: services/ops/console.Dockerfile
+    environment:
+      OPS_SECRETS: /run/secrets
+      CONSOLE_PORT: ${CONSOLE_PORT:-18479}
+    ports:
+      - "127.0.0.1:${CONSOLE_PORT:-18479}:${CONSOLE_PORT:-18479}"
+    depends_on:
+      api:
+        condition: service_healthy
+    secrets:
+      - source: relay
+        target: actors.json
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    networks: [frontend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.CONSOLE_PORT+'/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 8
+secrets:
+  relay:
+    file: ${OPS_SECRETS:?Set OPS_SECRETS}/relay.json

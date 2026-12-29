@@ -40,8 +40,8 @@ export function recorder(directory) {
   return account.token
 }
 
-export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
-  const base = 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
+export function gateway({ token, gatewayKey, apiPort = 18475, container = false, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+  const base = container ? 'http://api:8000/v1' : 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
   if (audited && !/^[a-f0-9]{64}$/.test(gatewayKey)) throw Error('기록 계정 누락')
   const virtual = audited ? simulator(base, gatewayKey) : simulate ? simulator() : null
   const endpoint = base + '/monitor'
@@ -81,6 +81,16 @@ export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, 
       return
     }
     const path = req.url.split('?')[0]
+    if (container && path === '/readyz') {
+      const options = { redirect: 'error', signal: AbortSignal.timeout(3500) }
+      fetch(base + '/simulation/readyz', { ...options, headers: {
+        Authorization: 'Bearer ' + token, 'X-Simulation-Gateway': gatewayKey,
+      } }).then(async response => {
+        await response.body?.cancel()
+        res.writeHead(response.ok ? 200 : 503).end()
+      }).catch(() => res.writeHead(503).end())
+      return
+    }
     if (path === '/capabilities') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         'Cross-Origin-Resource-Policy': 'same-origin' })
@@ -202,17 +212,18 @@ export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, 
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const integrated = process.argv.includes('--console')
+  const container = integrated && process.argv.includes('--container') && process.env.OPS_SECRETS === '/run/secrets'
   const audited = integrated || process.argv.includes('--audited')
   const simulate = audited || process.argv.includes('--simulation')
   const port = portNumber(Number(integrated ? process.env.CONSOLE_PORT ?? 18479 :
     simulate ? process.env.SIM_PORT ?? (audited ? 18478 : 18477) : process.env.LIVE_PORT ?? 18476))
   const relay = gateway({
-    simulate, audited,
+    simulate, audited, container,
     gatewayKey: audited ? recorder(process.env.OPS_SECRETS) : undefined,
     token: simulate && !integrated ? undefined : viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
     apiPort: simulate && !audited ? undefined : Number(process.env.OPS_PORT ?? 18475),
   })
-  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
+  relay.server.listen(port, container ? '0.0.0.0' : '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
   process.once('SIGTERM', relay.close)
   process.once('SIGINT', relay.close)
 }
