@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 import psycopg
 from psycopg.rows import dict_row
 
@@ -195,3 +195,43 @@ def incidents(actor: Actor, after: After = 0, limit: Limit = 100, open_only: boo
             e.recorded_at FROM incidents i JOIN events e ON e.id=i.opened
             WHERE i.opened>%s AND (NOT %s OR i.closed IS NULL) ORDER BY i.opened LIMIT %s""",
                           (after, open_only, limit)).fetchall()
+
+
+@app.get('/v1/monitor')
+def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = None):
+    """Whole dashboard or 204. The cursor and every panel share one fenced snapshot."""
+    with snapshot() as db:
+        last = db.execute('SELECT coalesce(max(id),0) AS id FROM events').fetchone()['id']
+        cursor = f'{app.state.instance}:{last}'
+        if cursor == since:
+            return Response(status_code=204)
+        totals = db.execute("""
+            SELECT count(*) AS jobs,
+                   count(*) FILTER (WHERE state='running') AS running,
+                   count(*) FILTER (WHERE state='queued') AS queued,
+                   (SELECT count(*) FROM devices) AS devices,
+                   (SELECT count(*) FROM incidents WHERE closed IS NULL) AS incidents
+            FROM jobs""").fetchone()
+        jobs = db.execute("""
+            SELECT j.id,j.title,j.device_id,d.label,d.source,j.state,j.attempt,j.version,j.updated_at,
+                   i.opened::text AS incident, e.payload->>'reason' AS reason
+            FROM jobs j JOIN devices d ON d.id=j.device_id
+            JOIN events latest ON latest.job_id=j.id AND latest.version=j.version
+            LEFT JOIN incidents i ON i.job_id=j.id AND i.closed IS NULL
+            LEFT JOIN events e ON e.id=i.opened
+            ORDER BY (i.opened IS NOT NULL) DESC,
+                     (j.state IN ('running','checking','assigned')) DESC, latest.id DESC
+            LIMIT 30""").fetchall()
+        by_id = {j['id']: j for j in jobs}
+        for j in jobs:
+            j['events'] = []
+        for event in db.execute("""
+                SELECT item.* FROM unnest(%s::uuid[]) AS target(jid)
+                CROSS JOIN LATERAL (
+                    SELECT job_id,id::text AS event_id,version,kind,actor,recorded_at,attempt,state,payload
+                    FROM events WHERE job_id=target.jid ORDER BY id DESC LIMIT 12
+                ) AS item ORDER BY item.version DESC""", (list(by_id),)):
+            if 'stage_id' in event['payload']:
+                event['payload']['stage_id'] = str(event['payload']['stage_id'])
+            by_id[event.pop('job_id')]['events'].append(event)
+        return dict(cursor=cursor, totals=totals, jobs=jobs)

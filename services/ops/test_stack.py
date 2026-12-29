@@ -158,6 +158,31 @@ class Stack(unittest.TestCase):
         self.assertEqual((result['commands'], result['matched']), (1, 1))
         self.assertEqual(before, self.get('events?job_id=' + job['job_id']))
 
+    def test_monitor_consistency_cursor_and_bounded_history(self):
+        self.assertEqual(self.client.get('/v1/monitor').status_code, 401)
+        job = self.advance(self.new_job(), 'assign', 'check')
+        for i in range(14):
+            job = self.post('jobs/' + job['job_id'] + '/events',
+                            dict(kind='stage', version=job['version'], name='check', decision=str(i)))
+        held = self.step(job, 'hold')
+        board = self.get('monitor')
+        first = board['jobs'][0]
+        self.assertEqual(first['id'], job['job_id'])
+        self.assertEqual((first['incident'], first['reason']), (str(held['id']), '테스트'))
+        self.assertEqual(first['source'], 'recording')
+        self.assertEqual([e['version'] for e in first['events']],
+                         list(range(first['version'], first['version'] - 12, -1)))
+        self.assertNotIn('fingerprint', json.dumps(board))
+        path = '/v1/monitor?since=' + board['cursor']
+        self.assertEqual(self.client.get(path, headers=self.auth('viewer')).status_code, 204)
+        self.step(held, 'check')
+        fresh = self.get('monitor?since=' + board['cursor'])
+        self.assertNotEqual(fresh['cursor'], board['cursor'])
+        self.assertEqual(fresh['totals']['incidents'], board['totals']['incidents'] - 1)
+        changed = next(j for j in fresh['jobs'] if j['id'] == job['job_id'])
+        self.assertIsNone(changed['incident'])
+        self.assertEqual(changed['state'], 'checking')
+
     def test_recheck_rejects_previous_stage(self):
         job = self.advance(self.new_job(), 'assign', 'check')
         path = 'jobs/' + job['job_id'] + '/events'
@@ -172,17 +197,19 @@ class Stack(unittest.TestCase):
 
     def test_fenced_worker_cannot_read_or_write(self):
         job = self.new_job()
+        cursor = self.get('monitor')['cursor']
         try:
             self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain',
                          '-c', 'UPDATE ops.runtime SET instance=gen_random_uuid()')
             self.assertEqual(self.client.get('/readyz').status_code, 503)
-            for path in ['me', 'events', 'devices', 'jobs', 'jobs/' + job['job_id'], 'incidents']:
+            for path in ['me', 'events', 'devices', 'jobs', 'jobs/' + job['job_id'], 'incidents', 'monitor']:
                 self.assertEqual(self.client.get('/v1/' + path, headers=self.auth('viewer')).status_code, 503)
             self.step(job, 'assign', status=503)
         finally:
             self.compose('up', '-d', '--no-deps', '--force-recreate', '--wait', 'api')
             type(self).connect()
         self.assertEqual(self.get('jobs/' + job['job_id'])['state'], 'queued')
+        self.assertNotEqual(self.get('monitor?since=' + cursor)['cursor'], cursor)
 
     def test_restart_and_storage_outage(self):
         checking = self.advance(self.new_job(), 'assign', 'check')
