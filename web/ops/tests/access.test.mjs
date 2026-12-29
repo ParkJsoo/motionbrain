@@ -11,15 +11,21 @@ import { gateway } from '../gateway.mjs'
 const login = () => ({ type: 'login', token: randomBytes(32).toString('hex') })
 
 async function setup(t) {
-  const control = { role: 'operator', fail: false }
+  const control = { role: 'operator', fail: false, key: login().token, events: [] }
   const server = createServer(async (req, res) => {
     const role = control.role
     res.setHeader('Content-Type', 'application/json')
     if (req.url === '/v1/me') return res.end(JSON.stringify({ actor: 'demo', role }))
     if (req.method === 'GET') return res.end('[]')
-    if (control.fail) return res.writeHead(503).end()
+    if (req.headers['x-simulation-gateway'] !== control.key) return res.writeHead(403).end()
+    if (control.fail && req.url.endsWith('/decisions')) return res.writeHead(503).end()
     let data = ''
     for await (const part of req) data += part
+    if (req.url.endsWith('/events')) {
+      const event = JSON.parse(data)
+      control.events.push(event)
+      return res.end(JSON.stringify({ position: event.position }))
+    }
     res.end(JSON.stringify({
       ...JSON.parse(data), actor: 'demo', actor_role: role, id: 1, allowed: true,
       request_key: control.wrongKey ? randomUUID() : req.headers['idempotency-key'],
@@ -46,9 +52,9 @@ test('기존 API가 저장한 버전 비트 없는 UUID도 감사 이력에서 �
 
 test('역할 변경과 요청 키가 다른 허용 응답을 거부한다', async t => {
   const api = await setup(t)
-  const access = await authenticate('http://127.0.0.1:' + api.port + '/v1', login())
+  const access = await authenticate('http://127.0.0.1:' + api.port + '/v1', login(), api.key)
   api.wrongKey = true
-  await assert.rejects(access.authorize({ kind: 'arm' }))
+  await assert.rejects(access.authorize({ kind: 'arm' }, randomUUID()))
   api.role = 'viewer'
   await assert.rejects(access.verify())
 })
@@ -56,7 +62,7 @@ test('역할 변경과 요청 키가 다른 허용 응답을 거부한다', asyn
 test('감사 서버 장애 중 새 출력을 거부하고 기존 출력에 대한 다른 콘솔의 STOP은 적용한다',
   { timeout: 8000 }, async t => {
     const api = await setup(t)
-    const relay = gateway({ audited: true, apiPort: api.port })
+    const relay = gateway({ dist: 'tests', audited: true, apiPort: api.port, gatewayKey: api.key })
     t.after(relay.close)
     relay.server.listen(0, '127.0.0.1')
     await once(relay.server, 'listening')

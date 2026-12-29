@@ -32,20 +32,35 @@ export class Bench {
     this.log.unshift({ revision: ++this.revision, message, time: Date.now() })
     this.log.length = Math.min(16, this.log.length)
   }
-  disarm(message, release = false) {
+  finish(phase, message, cause) {
+    if (this.trace) {
+      this.finalizing = this.trace
+      this.trace.record(phase, message, cause)
+    }
+    this.trace = null
     this.motion = null
+  }
+  disarm(message, release = false, cause) {
+    this.finish('interrupted', message, cause)
     this.armed = this.stopped = false
-    if (release) this.owner = this.mode = this.stopTicket = null
+    if (release) this.owner = this.mode = this.stopTicket = this.finalizing = null
     this.mark(message)
   }
   leave(peer) {
     peer.closed = true
     if (peer === this.owner) this.disarm('연결 종료 · 조작권 해제', true)
   }
+  recordingFailed(peer, failed) {
+    if (peer !== this.owner || (this.trace !== failed && this.finalizing !== failed)) return false
+    this.disarm('실행 기록 미확인 · 조작권 해제', true)
+    return true
+  }
   activate(now) {
     this.motion.phase = 'active'
     this.until = now + ON
     this.outputs++
+    const m = this.motion
+    this.trace?.record('active', m.name + ' · M' + m.axis + (m.direction > 0 ? ' + ON' : ' − ON'))
     this.mark(this.motion.name + ' · 모의 출력 시작')
   }
   tick() {
@@ -57,11 +72,12 @@ export class Bench {
     if (m.phase === 'pending') return this.disarm('응답 확인 만료 · 조작권 해제', true)
     if (m.phase === 'active') {
       if (m.step === m.total) {
-        this.motion = null
+        this.finish('completed', '모의 동작 종료 · 5축 OFF')
         this.mark('모의 동작 종료 · 5축 OFF')
       } else {
         m.phase = 'gap'
         this.until = now + GAP
+        this.trace?.record('gap', m.name + ' 종료 · 5축 OFF')
         this.mark(m.name + ' 종료 · 5축 OFF')
       }
     } else if (now >= this.until + FRESH) {
@@ -83,7 +99,7 @@ export class Bench {
       stopTicket: this.stopTicket, owner: this.owner?.id ?? null, mode: this.mode, armed: this.armed, stopped: this.stopped,
       motion: this.motion && { ...this.motion }, outputs: this.outputs, log: [...this.log] }
   }
-  receive(peer, packet) {
+  receive(peer, packet, trace) {
     this.tick()
     const now = this.now()
     if (peer.closed) return
@@ -93,6 +109,7 @@ export class Bench {
       if (!fresh || peer !== this.owner || ticket.pulse || ticket.revision !== this.revision) return
       ticket.pulse = true
       this.expires = Math.max(this.expires, ticket.time + LEASE)
+      if (this.trace?.writing) return
       if (this.motion?.phase === 'pending' && packet.confirm === this.confirm) this.activate(now)
       else if (this.motion?.phase === 'gap' && ticket.time >= this.until) {
         this.motion = this.stage(this.motion.step + 1)
@@ -112,13 +129,14 @@ export class Bench {
       if (a.kind === 'intervene' && this.mode !== 'automatic') return reject('자율 모드가 아님')
       if (a.kind === 'release') {
         if (peer !== this.owner) return reject('조작권 없음')
-        this.disarm('조작권 반납 · DISARM', true)
+        this.disarm('조작권 반납 · DISARM', true, trace?.key)
       } else if (a.kind === 'disarm') {
-        this.disarm('DISARM · 5축 OFF')
+        this.disarm('DISARM · 5축 OFF', false, trace?.key)
       } else {
-        this.motion = null
+        const message = a.kind === 'stop' ? 'STOP · 5축 OFF' : '현장 수동 개입 · 자율 취소 및 수동 출력 거부'
+        this.finish('interrupted', message, trace?.key)
         this.stopped = true
-        this.mark(a.kind === 'stop' ? 'STOP · 5축 OFF' : '현장 수동 개입 · 자율 취소 및 수동 출력 거부')
+        this.mark(message)
       }
       return reply(true, this.log[0].message)
     }
@@ -141,6 +159,7 @@ export class Bench {
         this.armed = true
         this.mark('ARM · 모의 출력 허용')
       } else {
+        if (this.finalizing?.writing) return reject('이전 종료 기록 저장 중')
         if (!this.armed || this.motion) return reject('출력 불가')
         if (a.kind === 'cycle' && this.mode === 'automatic') {
           this.motion = this.stage(1)
@@ -149,6 +168,7 @@ export class Bench {
             direction: a.direction, step: 1, total: 1, phase: 'pending' }
         } else return reject('운전 모드 불일치')
         // Activation needs the owner's echo of this receipt on a newer state ticket.
+        this.trace = trace
         this.confirm = randomUUID()
         this.until = now + FRESH
         this.mark(this.motion.name + ' · 응답 확인 대기')
@@ -159,7 +179,28 @@ export class Bench {
   }
 }
 
-export function simulator(api) {
+// Preserve event order per request. Never retry a motion or infer a missing transition.
+export function execution(access, onFailure) {
+  const key = randomUUID(), start = performance.now()
+  let position = 0, chain = Promise.resolve()
+  const trace = {
+    key,
+    writing: false,
+    record(phase, detail, cause_key) {
+      const event = { position: ++position, phase, detail, cause_key,
+        elapsed_ms: Math.round(performance.now() - start) }
+      trace.writing = true
+      chain = chain.then(() => access.record(key, event)).then(() => {
+        if (position === event.position) trace.writing = false
+      })
+      chain.catch(() => onFailure(trace))
+      return chain
+    },
+  }
+  return trace
+}
+
+export function simulator(api, gatewayKey) {
   const bench = new Bench()
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
   function publish(ws) {
@@ -203,7 +244,7 @@ export function simulator(api) {
           if (api && !ws.access) {
             if (authenticating) throw Error()
             authenticating = true
-            const access = await authenticate(api, raw)
+            const access = await authenticate(api, raw, gatewayKey)
             const history = await access.history()
             if (ws.readyState !== WebSocket.OPEN) return
             clearTimeout(timeout)
@@ -231,14 +272,22 @@ export function simulator(api) {
 
           // An authenticated operator may cut output immediately, even during a DB outage.
           // Outstanding grants still have to pass the original ticket, sequence and lease checks.
+          const trace = execution(ws.access, failed => {
+            if (bench.recordingFailed(ws.peer, failed)) ws.terminate()
+          })
           const interrupt = ws.access.canControl && interrupts(packet.action)
-          const stopped = interrupt && bench.receive(ws.peer, packet)
+          const stopped = interrupt && bench.receive(ws.peer, packet, trace)
           if (++outstanding > 4) throw Error()
-          const allowed = await ws.access.authorize(packet.action)
+          const allowed = await ws.access.authorize(packet.action, trace.key)
+          if (!allowed) {
+            outstanding--
+            return reply({ type: 'receipt', seq: packet.seq, ok: false, message: '조회 전용 계정' })
+          }
+          const result = stopped || (ws.readyState === WebSocket.OPEN && bench.receive(ws.peer, packet, trace))
+          const phase = !result?.ok ? 'rejected' : result.confirm ? 'pending' : 'applied'
+          await trace.record(phase, result?.message ?? '처리 전 연결 종료')
           outstanding--
-          if (ws.readyState !== WebSocket.OPEN || ws.peer.closed) return
-          if (!allowed) return reply({ type: 'receipt', seq: packet.seq, ok: false, message: '조회 전용 계정' })
-          reply(stopped || bench.receive(ws.peer, packet))
+          reply(result)
         }
         ws.on('message', (data, binary) => {
           message(data, binary).catch(() => {

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { chromium } from 'playwright-core'
-import { gateway, viewer } from '../gateway.mjs'
+import { gateway, recorder, viewer } from '../gateway.mjs'
 
 const run = promisify(execFile)
 const p95 = samples => samples.sort((a, b) => a - b)[Math.ceil(samples.length * .95) - 1]
@@ -156,12 +156,12 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   assert.deepEqual(errors, [])
   await Promise.all(pages.map(page => page.close()))
   const credentials = JSON.parse(await readFile(join(directory, 'actors.json'), 'utf8'))
-  await verifyAccess(browser, apiPort, credentials, compose)
+  await verifyAccess(browser, apiPort, credentials, compose, recorder(directory))
   t.diagnostic('조회자 거부, 운영자 조작, 감사 이력 보존, 장애 중 새 동작 거부 확인')
 })
 
-async function verifyAccess(browser, apiPort, accounts, compose) {
-  const relay = gateway({ audited: true, apiPort })
+async function verifyAccess(browser, apiPort, accounts, compose, gatewayKey) {
+  const relay = gateway({ audited: true, apiPort, gatewayKey })
   relay.server.listen(0, '127.0.0.1')
   await once(relay.server, 'listening')
   const origin = 'http://127.0.0.1:' + relay.server.address().port
@@ -240,6 +240,15 @@ async function verifyAccess(browser, apiPort, accounts, compose) {
     await operator.getByText('비어 있음').waitFor()
     await operator.getByText('모의 출력 · 누적 1회').waitFor()
     assert.equal(await operator.locator('.simAudit').count(), 7)
+    const res = await fetch('http://127.0.0.1:' + apiPort + '/v1/simulation/commands', {
+      headers: { Authorization: 'Bearer ' + accounts.viewer.token },
+    })
+    const rows = await res.json()
+    assert.deepEqual(rows.map(r => r.outcome), ['applied', 'applied', 'applied', 'interrupted', 'applied', 'applied', 'denied'])
+    const jog = rows.find(r => r.action.kind === 'jog')
+    assert.deepEqual(jog.events.map(e => e.phase), ['pending', 'active', 'interrupted'])
+    assert.equal(jog.events.at(-1).cause_actor, 'operator')
+    assert.equal(jog.events.at(-1).cause_key, rows.find(r => r.action.kind === 'stop').request_key)
     assert.deepEqual(errors, [])
   } finally {
     relay.close()

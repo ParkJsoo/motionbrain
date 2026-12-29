@@ -237,3 +237,73 @@ test('모의 채널은 명시적으로 열어야 하며 잘못된 출처와 실�
     await once(ws, 'close')
   }
 })
+
+test('단계별 저장 확인 전에는 다음 출력이 없고 명령별 기록이 순서대로 연결된다', async () => {
+  const { execution } = await import('../simulator.mjs')
+  const { bench, a, arm, packet, pulse, advance } = fixture()
+  const rows = []
+  const trace = execution({ record: async (key, row) => rows.push({ key, ...row }) }, assert.fail)
+  arm('automatic')
+  const reply = bench.receive(a, packet(a, { kind: 'cycle' }), trace)
+  await trace.record('pending', reply.message)
+  pulse(a, reply.confirm)
+  for (let i = 1; i <= 3; i++) {
+    advance(500)
+    if (i < 3) {
+      pulse(a)
+      advance(300)
+      pulse(a)
+      assert.equal(bench.outputs, i)
+      await new Promise(resolve => setImmediate(resolve))
+      pulse(a)
+      assert.equal(bench.outputs, i + 1)
+    }
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(rows.map(r => r.phase), ['pending','active','gap','active','gap','active','completed'])
+  assert.ok(rows.every((r, i) => r.key === trace.key && r.position === i + 1))
+})
+
+test('응답 확인 만료와 콘솔 단절은 모의 완료와 구분해 남긴다', () => {
+  for (const disconnected of [false, true]) {
+    const { bench, a, arm, packet, advance } = fixture()
+    const events = []
+    arm('manual')
+    bench.receive(a, packet(a, jog), { record: (phase, detail) => events.push({ phase, detail }) })
+    if (disconnected) bench.leave(a)
+    else advance(350)
+    assert.equal(bench.outputs, 0)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].phase, 'interrupted')
+    assert.match(events[0].detail, disconnected ? /연결 종료/ : /확인 만료/)
+  }
+})
+
+test('종료 저장 중에는 새 출력을 차단하고 저장 실패는 원래 점유만 해제한다', async () => {
+  const { execution } = await import('../simulator.mjs')
+  for (const handoff of [false, true]) {
+    const { bench, a, arm, packet, pulse, advance, send } = fixture()
+    let fail
+    const trace = execution({
+      record: (_, event) => event.phase === 'completed'
+        ? new Promise((_, reject) => { fail = reject }) : Promise.resolve(),
+    }, failed => bench.recordingFailed(a, failed))
+    arm('manual')
+    const reply = bench.receive(a, packet(a, jog), trace)
+    await trace.record('pending', reply.message)
+    pulse(a, reply.confirm)
+    advance(500)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(send(a, jog).ok, false)
+    assert.equal(bench.outputs, 1)
+    if (handoff) {
+      assert.ok(send(a, 'release').ok)
+      arm('manual')
+    }
+    fail(Error('저장 실패'))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(bench.armed, handoff)
+    assert.equal(bench.owner, handoff ? a : null)
+    assert.equal(send(a, jog).ok, handoff)
+  }
+})
