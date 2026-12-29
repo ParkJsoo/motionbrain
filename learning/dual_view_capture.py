@@ -566,7 +566,7 @@ def _initial_candidates(camera, ready, candidates, session, boot, stopping, unti
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None, side_ready=None):
+            sample_idle_after=None, side_ready=None, advice_buffer=None):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -623,6 +623,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+    if advice_buffer is not None:
+        if (not sequence_v2 or gripper_gate is not None or live_observation or measure_m3
+                or 'tableGrip' in plan or 'responsePolicy' not in plan):
+            raise ValueError('yolo_advice_requires_stationary_observation')
+        from learning.yolo_advice import advise
     root = Path(root)
     faulted = False
     tracking_failure = None
@@ -876,7 +881,12 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     with camera.lock:
                         camera.check()
                         publish(vote)
-                log.write(json.dumps(vote, allow_nan=False)+'\n')
+                logged = vote
+                if advice_buffer is not None:
+                    # Keep decidedAt and the control mailbox independent of the advisory pass.
+                    detection = advice_buffer.snapshot(frame)
+                    logged = dict(vote, yoloAdvice=advise(policy, vote, frame, detection, side, plan))
+                log.write(json.dumps(logged, allow_nan=False)+'\n')
                 log.flush()
                 if not live_observation:
                     publish(vote)

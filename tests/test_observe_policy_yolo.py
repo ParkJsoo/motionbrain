@@ -43,7 +43,9 @@ class ObserverTests(unittest.TestCase):
         return result['pairs'][0]
 
     def test_late_result_is_not_a_decision_and_replay_has_no_live_clock(self):
+        self.vote['yoloAdvice'] = dict(status='excluded', reason='not_available')
         pair = self.compare()
+        self.assertEqual(pair['yoloAdvice'], self.vote['yoloAdvice'])
         self.assertEqual(pair['recordedAction'], 'hold')
         self.assertEqual(pair['policySideBox'], [20, 10, 50, 30])
         self.assertEqual(pair['externalBoxes'], [dict(label='pink_pillar', x=423, y=96, w=9, h=12)])
@@ -54,6 +56,7 @@ class ObserverTests(unittest.TestCase):
         self.assertTrue(self.compare()['completedByDecision'])
         self.pred['mode'] = 'replay'
         self.assertNotIn('completedByDecision', self.compare())
+        self.assertNotIn('yoloAdvice', self.compare())
 
     def test_expired_pair_and_skipped_frames_stay_visible_without_fallback(self):
         self.vote.update(decidedAt=1.7, features=None)

@@ -426,10 +426,15 @@ def main(argv=None):
         (root/'plan.json').write_bytes(raw)
         print(root, flush=True)
         finish_observer = None
+        advice_buffer = None
         if args.yolo_observer:
             from tools.observe_policy_yolo import observer
+            from learning.yolo_advice import AdviceBuffer, SequenceApproachPolicy
+            if type(policy) is SequenceApproachPolicy:
+                advice_buffer = AdviceBuffer(ctx)
             finish_observer = observers.enter_context(observer(
-                ctx, root, args.yolo_observer, ready=_CaptureStop(ctx), finished=_CaptureStop(ctx)))
+                ctx, root, args.yolo_observer, ready=_CaptureStop(ctx), finished=_CaptureStop(ctx),
+                advice_buffer=advice_buffer))
         stop = _CaptureStop(ctx)
         use_response = 'responsePolicy' in p
         close_context = ctx.Array('c', 8192) if use_response else None
@@ -458,7 +463,7 @@ def main(argv=None):
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
                                     'short_measurement':short_joint, 'live_observation':args.live_observation,
-                                    'side_ready':side_ready})
+                                    'side_ready':side_ready, 'advice_buffer':advice_buffer})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],

@@ -280,7 +280,8 @@ def arrivals(reader, follow, timeout, clock):
         pending = (f, due)
 
 
-def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5, clock=time):
+def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5, clock=time,
+            advice_buffer=None):
     if not (math.isfinite(max_age_ms) and max_age_ms > 0 and math.isfinite(timeout) and timeout > 0):
         raise ValueError('positive finite limits required')
     memory = isinstance(reader, MemoryReader)
@@ -303,6 +304,8 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
                    mode=mode, sourceEarliest=f['sourceEarliest'],
                    controlEligible=False, qualityFlags=f['qualityFlags'],
                    stdoutReadAt=f['stdoutReadAt'], pts=f['convertedHostPtsSeconds'], **details)
+        if advice_buffer is not None and mode == 'follow' and status == 'processed':
+            advice_buffer.publish(f, row, wall_offset)
         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
 
     def process(f, due, age):

@@ -11,6 +11,7 @@ from learning.artifacts import _decode_json, _read
 from learning.dual_view_policy import usable
 from learning import robot_yolo as data
 from learning.robot_yolo_stream import Recorder, consume, require
+from learning.yolo_advice import external_boxes
 from tools import stream_robot_yolo as stream
 
 
@@ -90,24 +91,21 @@ def compare(root, reader, predictions, mode):
         if row['status'] == 'processed':
             # Convert the final crop boxes to original image pixels. The policy
             # box may be registered to a table reference, so keep it separate.
-            pair['externalBoxes'] = []
-            x, y, right, bottom = data.CROP
-            sx, sy = (right-x)/data.SIZE, (bottom-y)/data.SIZE
-            for b in row['boxes']:
-                pair['externalBoxes'].append(dict(b, x=x+sx*b['x'], y=y+sy*b['y'],
-                                                  w=sx*b['w'], h=sy*b['h']))
+            pair['externalBoxes'] = external_boxes(row['boxes'])
             pair['readToDetectionMs'] = row['readToDetectionMs']
             if mode == 'follow':
                 pair['completedByDecision'] = (f['stdoutReadAt'] + row['readToDetectionMs']/1000
                                                <= vote['decidedAt'])
         elif row['status'] not in ('superseded', 'staleBefore', 'staleAfter') or 'boxes' in row:
             raise ValueError('invalid detector result')
+        if mode == 'follow' and 'yoloAdvice' in vote:
+            pair['yoloAdvice'] = vote['yoloAdvice']
         pairs.append(pair)
     return dict(controlEligible=False, trainingEligible=False, mode=mode, planSha256=data.sha(plan_raw),
                 decisionsSha256=data.sha(raw), predictionsSha256=data.sha(predictions), pairs=pairs)
 
 
-def run(root, config, output, *, ready=None, finished=None):
+def run(root, config, output, *, ready=None, finished=None, advice_buffer=None):
     follow = ready is not None
     if (follow and output != root/'yolo-observer') or (not follow and output.is_relative_to(root)):
         raise ValueError('observer output must be separate')
@@ -125,7 +123,8 @@ def run(root, config, output, *, ready=None, finished=None):
             time.sleep(.01)
     reader = Recorder(folder)
     with (output/'predictions.jsonl').open('x') as log:
-        summary = consume(reader, detector, log, follow=follow)
+        options = dict(advice_buffer=advice_buffer) if advice_buffer is not None else {}
+        summary = consume(reader, detector, log, follow=follow, **options)
     if follow and not finished.wait(45):
         raise ValueError('policy capture not confirmed')
     result = compare(root, reader, _read(output, 'predictions.jsonl'), summary['mode'])
@@ -138,10 +137,10 @@ def run(root, config, output, *, ready=None, finished=None):
 
 
 @contextmanager
-def observer(ctx, root, config, *, ready, finished):
+def observer(ctx, root, config, *, ready, finished, advice_buffer=None):
     # Single-writer flags remain usable if the other process dies while waiting.
     job = ctx.Process(target=run, args=(root, config, root/'yolo-observer'),
-                      kwargs=dict(ready=ready, finished=finished))
+                      kwargs=dict(ready=ready, finished=finished, advice_buffer=advice_buffer))
     job.start()
     try:
         deadline = time.monotonic() + 90

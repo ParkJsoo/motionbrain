@@ -153,7 +153,9 @@ class StreamTest(unittest.TestCase):
             else:
                 (self.root / 'closing').rename(self.root / 'host-ingress/recording-summary.json')
         self.clock.tick = tick
-        self.assertEqual(self.run_stream(follow=True)['counts'], dict(processed=2))
+        buffer = Mock()
+        self.assertEqual(self.run_stream(follow=True, advice_buffer=buffer)['counts'], dict(processed=2))
+        self.assertEqual([call.args[1] for call in buffer.publish.call_args_list], self.records())
         self.assertEqual([r['index'] for r in self.records()], [0, 1])
 
     def test_follow_rejects_archive_and_times_out_without_terminal(self):
