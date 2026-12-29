@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, call, patch
 
+from learning.instruction_guard import APPROACH
 from tools import run_dual_view_policy as runner
 
 
@@ -146,12 +147,24 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_failed')
 
-    def test_v2_early_camera_exit_preserves_failure_without_publishing_candidates(self):
+    def _wrist_plan(self):
         from tests.test_autonomous_output import profile
         from tests.test_v2_execution import PLAN
         plan = dict(json.loads(self.plan.read_bytes()), **PLAN)
         plan['profiles'] = {'wrist/up': profile('wrist/up', 178, 1200)}
+        plan['taskInstruction'] = APPROACH
+        return plan
+
+    def test_v2_missing_instruction_stops_before_capture(self):
+        plan = self._wrist_plan()
+        del plan['taskInstruction']
         self.plan.write_text(json.dumps(plan))
+        self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
+        self.assertEqual(json.loads(self.output.getvalue())['reason'], 'instruction_missing')
+        self.ctx.Process.assert_not_called()
+
+    def test_v2_early_camera_exit_preserves_failure_without_publishing_candidates(self):
+        self.plan.write_text(json.dumps(self._wrist_plan()))
         self.child.exitcode = 1
         self.child.is_alive.return_value = False
         with patch.object(runner, 'BoundedActionHTTP'), patch.object(runner, 'IdlePose') as pose, \
@@ -163,10 +176,7 @@ class CaptureShutdownTests(unittest.TestCase):
 
     def test_v2_initial_pose_does_not_depend_on_an_unused_gripper_vote(self):
         from types import SimpleNamespace
-        from tests.test_autonomous_output import profile
-        from tests.test_v2_execution import PLAN
-        plan = dict(json.loads(self.plan.read_bytes()), **PLAN)
-        plan['profiles'] = {'wrist/up': profile('wrist/up', 178, 1200)}
+        plan = self._wrist_plan()
         self.plan.write_text(json.dumps(plan))
         digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
         self.ctx.RawValue.side_effect = lambda *args: SimpleNamespace(value=0)
