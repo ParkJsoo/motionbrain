@@ -116,6 +116,30 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_timeout')
 
+    def test_yolo_is_only_available_in_disk_observation(self):
+        for mode in ([], ['--execute'], ['--observe', '--live-observation'], ['--replay-approach']):
+            with self.subTest(mode=mode), patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+                runner.main(['--plan', str(self.plan), '--yolo-observer', 'config', *mode])
+        self.ctx.Process.assert_not_called()
+
+    def test_observer_compares_only_after_successful_capture(self):
+        self.child.is_alive.return_value = False
+        finish = Mock(return_value=False)
+        with patch('tools.observe_policy_yolo.observer', return_value=nullcontext(finish)), \
+                patch.object(runner, 'BoundedActionExecutor') as executor:
+            argv = ['--plan', str(self.plan), '--observe', '--yolo-observer', 'config']
+            self.child.exitcode = 1
+            self.assertEqual(runner.main(argv), 1)
+            finish.assert_not_called()
+            self.child.exitcode = 0
+            self.assertEqual(runner.main(argv), 1)
+            self.assertEqual(self.output.getvalue().splitlines()[-1], 'yolo_observer_failed')
+            finish.return_value = True
+            self.assertEqual(runner.main(argv), 0)
+            self.assertEqual(self.output.getvalue().splitlines()[-1], 'observation_finished')
+            executor.assert_not_called()
+            self.assertNotIn('yolo', str(self.ctx.Process.call_args.kwargs['kwargs']))
+
     def test_nonzero_capture_exit_is_observation_failure_without_stop_file(self):
         self.child.is_alive.side_effect = [False, False]
         self.child.exitcode = 1

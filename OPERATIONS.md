@@ -103,6 +103,8 @@ V2에서 M1을 수동으로 열면 PWM을 한 번에 최대 10씩 바꾼다. 쓰
 
 `python3 tools/run_dual_view_policy.py --plan plan.json`으로 장치에 연결하지 않고 `autonomousOutput.directions`의 등록 여부·계획 PWM·기한·위반 사유를 확인한다. 등록된 명령 하나라도 기준을 벗어나면 종료 코드 1과 빈 `commissioned` 목록을 반환하고 `--execute`도 촬영 전에 중단한다. 과거 개발용 펄스는 관측과 재생에 남긴다. 실행기가 출력을 올리거나 다른 방향으로 대체하지 않는다. V1의 `responsePolicy` 변위 예측은 해당 명령에만 적용한다. 명령을 바꾸면 같은 조건의 반응 근거가 필요하다.
 
+기본 디스크 수집기의 `--observe`에 `--yolo-observer 설정.json`을 추가하면 별도 프로세스가 같은 외부 영상에서 기둥과 집게를 찾고 수집 종료 후 양안 판단과 대조한다. 준비 중 집게 검증용 SVM을 다시 학습한다. 검출 결과는 제어에 쓰지 않으며 `--execute` 또는 `--live-observation`과 함께 사용할 수 없다. [설정과 저장 영상 재생 결과](docs/evidence/2026-12-28-robot-yolo.md#집게-위-카메라-오탐과-양안-판단-대조)
+
 M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한다. V1에서 `responsePolicy`를 쓰면 모델의 같은 방향에도 동일한 값을 기록한다. 양방향 속도가 같아야 한다. M4가 등록된 계획은 첫 동작 전과 M4 명령 전송 전에 기본 속도와 `/actions`의 `shoulderSpeedBinding: true`를 확인한다. 제어기는 `auto-m4-DDD-<32자리 16진수>` ID의 세 자리 속도를 명령 수락 직전에 다시 확인한다. 기본 속도를 자동 변경하지 않는다. 별도 계측·수동 준비·과거 고정 시연은 각자의 제한을 유지한다.
 
 [일반 타이머 가상 시계 시험](tests/test_bounded_service_native.py)에서 제어 루프를 1ms마다 실행했다. M1·M2·M3·M5 양방향 8건은 1,200ms 명령에서 851ms에 PWM 절댓값 178에 도달했다. M3에 +255를 1,000ms 요청한 별도 1건은 최고 +200이었다. 드라이버의 출력 증가와 차단을 비교한 시험으로, 실물 이동량과 파지 성능은 확인하지 않았다.

@@ -224,6 +224,8 @@ def main(argv=None):
     parser.add_argument('--live-observation', action='store_true',
                         help='observe from validated memory while archiving both views asynchronously')
     modes.add_argument('--observe', action='store_true')
+    parser.add_argument('--yolo-observer', type=Path,
+                        help='compare external detections with --observe decisions in a separate process')
     modes.add_argument('--execute', action='store_true')
     modes.add_argument('--replay-approach', action='store_true',
                        help='compare stationary approach votes in decisions.jsonl next to the saved plan, offline')
@@ -246,6 +248,8 @@ def main(argv=None):
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
     parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
+    if args.yolo_observer and (not args.observe or args.live_observation):
+        parser.error('--yolo-observer requires --observe with the disk recorder')
     if args.live_observation and (not args.observe or args.rerun_url or args.rviz_trace):
         parser.error('--live-observation requires --observe without file-based viewers')
     if args.replay_exclude is not None and not args.replay_approach:
@@ -415,12 +419,17 @@ def main(argv=None):
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
                          or not os.environ.get('MOTIONBRAIN_HTTP_TOKEN')):
         raise ValueError('execution_requires_confirmed_plan_profiles_and_token')
-    with capture_parent(p) as parent:
+    with capture_parent(p) as parent, ExitStack() as observers:
         session = uuid.uuid4().hex
         root = parent/session
         root.mkdir(mode=0o700)
         (root/'plan.json').write_bytes(raw)
         print(root, flush=True)
+        finish_observer = None
+        if args.yolo_observer:
+            from tools.observe_policy_yolo import observer
+            finish_observer = observers.enter_context(observer(
+                ctx, root, args.yolo_observer, ready=_CaptureStop(ctx), finished=_CaptureStop(ctx)))
         stop = _CaptureStop(ctx)
         use_response = 'responsePolicy' in p
         close_context = ctx.Array('c', 8192) if use_response else None
@@ -619,6 +628,8 @@ def main(argv=None):
             outcome = 'observation_failed'
         elif capture_failure is not None:
             outcome = capture_failure
+        elif outcome == 'observation_finished' and finish_observer and not finish_observer():
+            outcome = 'yolo_observer_failed'
         print(outcome, flush=True)
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
