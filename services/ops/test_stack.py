@@ -40,8 +40,24 @@ class Stack(unittest.TestCase):
         cls.env = dict(os.environ, OPS_SECRETS=str(directory), OPS_PORT='0')
         cls.users = json.loads((directory / 'actors.json').read_text())
         cls.addClassCleanup(cls.compose, 'down', '--volumes', '--rmi', 'local')
+        # Start with the original audit-only volume, retaining a decision across upgrade.
+        legacy = directory.parent / 'legacy.sql'
+        legacy.write_text(Path(__file__).with_name('decisions.sql').read_text().split('-- Only decisions')[0])
+        override = directory.parent / 'legacy.json'
+        override.write_text(json.dumps({'services': {'db': {'volumes': [str(legacy) + ':/opt/decisions.sql:ro']}}}))
+        cls.compose('-f', str(override), 'up', '--wait', '-d', 'db')
+        cls.legacy_key = uid()
+        cls.sql(f"""INSERT INTO ops.simulation_decisions(request_key,console_id,actor,actor_role,action,allowed)
+                     VALUES ('{cls.legacy_key}',gen_random_uuid(),'viewer','viewer','{{"kind":"arm"}}',false)""")
+        if cls.sql("SELECT to_regclass('ops.simulation_commands') IS NULL") != 't':
+            raise AssertionError('legacy fixture already has command history')
         cls.compose('up', '--build', '--wait', '--wait-timeout', '75', '-d')
         cls.connect()
+
+    @classmethod
+    def sql(cls, statement):
+        return cls.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain',
+                           '-v', 'ON_ERROR_STOP=1', '-Atc', statement).strip()
 
     def auth(self, role):
         return {'Authorization': 'Bearer ' + self.users[role]['token']}
@@ -69,6 +85,51 @@ class Stack(unittest.TestCase):
         for kind in steps:
             job = self.step(job, kind)
         return job
+
+    def test_upgrade_and_missing_history_permissions(self):
+        self.assertEqual(self.sql(f"SELECT count(*) FROM ops.simulation_decisions "
+                                  f"WHERE request_key='{self.legacy_key}'"), '1')
+        self.assertEqual(self.get('simulation/commands?target=' + self.legacy_key), [])
+        job = self.new_job()
+        path = 'jobs/' + job['job_id'] + '/events'
+        key = uid()
+        payload = dict(kind='assign', reason='신규 시도', version=job['version'])
+        assigned = self.post(path, payload, key=key)
+        checking = self.step(assigned, 'check')
+        self.sql('REVOKE INSERT ON ops.simulation_events FROM ops_writer')
+        try:
+            ready = self.client.get('/readyz')
+            self.assertEqual(ready.status_code, 503)
+            self.assertFalse(ready.json()['features']['history'])
+            self.assertTrue(ready.json()['features']['operations'])
+            self.assertEqual(self.post(path, payload, key=key), assigned)
+            self.step(checking, 'start', status=503)
+            self.post('jobs', dict(title='차단', device_id=job['device_id']), status=503)
+            response = self.client.post('/v1/simulation/decisions', headers=self.auth('operator') |
+                {'Idempotency-Key': uid(), 'X-Simulation-Gateway': self.users['gateway']['token']},
+                json=dict(console_id=uid(), action=dict(kind='arm')))
+            self.assertEqual(response.status_code, 503)
+        finally:
+            self.compose('run', '--rm', '--no-deps', 'migrate')
+        self.sql('ALTER ROLE ops_writer SET default_transaction_read_only=on')
+        try:
+            ready = self.client.get('/readyz')
+            self.assertEqual(ready.status_code, 503)
+            self.assertFalse(any(ready.json()['features'].values()))
+            self.assertEqual(self.client.get('/healthz').status_code, 200)
+        finally:
+            self.sql('ALTER ROLE ops_writer RESET default_transaction_read_only')
+        self.sql('REVOKE INSERT ON ops.jobs FROM ops_writer')
+        try:
+            ready = self.client.get('/readyz')
+            self.assertEqual(ready.status_code, 503)
+            self.assertTrue(ready.json()['features']['history'])
+            self.assertFalse(ready.json()['features']['authenticatedSimulation'])
+        finally:
+            self.sql('GRANT INSERT ON ops.jobs TO ops_writer')
+        self.assertTrue(self.client.get('/readyz').json()['features']['authenticatedSimulation'])
+        self.assertEqual(self.get('jobs/' + job['job_id'])['state'], 'checking')
+        self.assertEqual(self.step(checking, 'start')['state'], 'running')
 
     def test_access(self):
         self.assertEqual(self.client.get('/v1/devices').status_code, 401)

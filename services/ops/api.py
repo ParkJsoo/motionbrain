@@ -62,6 +62,7 @@ async def lifespan(app):
     app.state.users, app.state.gateway = credentials()
     app.state.instance = uuid4()
     with database() as db:
+        store.require_storage(db, bool(app.state.gateway))
         store.takeover(db, app.state.instance)
     yield
 
@@ -112,7 +113,7 @@ def write(actor, key, body, job_id=None):
     admin_only = isinstance(body, Device) or getattr(body, 'kind', None) == 'recover'
     store.require(actor[1] == 'admin' or (actor[1] == 'operator' and not admin_only), 'forbidden', 403)
     with database() as db:
-        return store.mutate(db, app.state.instance, actor, key, body, job_id)
+        return store.mutate(db, app.state.instance, actor, key, body, job_id, bool(app.state.gateway))
 
 
 @contextmanager
@@ -130,10 +131,16 @@ def health():
 
 
 @app.get('/readyz')
-def ready():
+def ready(response: Response):
+    # Keep the connection's real write mode. snapshot() forces read-only.
     with database() as db:
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         store.current(db, app.state.instance)
-    return {'ready': True, 'hardwareAccess': False}
+        features = store.features(db, bool(app.state.gateway))
+    ready = features['operations'] and (not app.state.gateway or features['authenticatedSimulation'])
+    if not ready:
+        response.status_code = 503
+    return {'ready': ready, 'hardwareAccess': False, 'features': features}
 
 
 @app.get('/v1/me')
@@ -280,6 +287,8 @@ def decide(request: Request, actor: Actor, key: Key, body: SimulationRequest, re
     allowed = actor[1] in ('operator', 'admin')
     with database() as db:
         store.current(db, app.state.instance, write=True)
+        if tracked:
+            store.require_storage(db, True)
         row = db.execute('''INSERT INTO simulation_decisions
             (request_key,console_id,actor,actor_role,action,allowed)
             VALUES (%s,%s,%s,%s,%s,%s)

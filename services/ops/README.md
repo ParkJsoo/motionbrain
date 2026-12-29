@@ -15,13 +15,15 @@ docker compose -f services/ops/compose.yaml up --build -d --wait
 curl -fsS "http://127.0.0.1:$OPS_PORT/readyz"
 ```
 
-종료할 때는 같은 환경 변수를 유지하고 `docker compose -f services/ops/compose.yaml down`을 실행한다. 볼륨에 기록이 남는다. 최초 빈 볼륨에서만 `schema.sql`을 적용한다. 자격 증명 파일을 덮어쓰지 말고 볼륨과 함께 보호한다. 기존 DB의 자동 마이그레이션은 제공하지 않는다.
+종료할 때는 같은 환경 변수를 유지하고 `docker compose -f services/ops/compose.yaml down`을 실행한다. 볼륨에 기록이 남는다. 최초 빈 볼륨에서만 `schema.sql`을 적용한다. 기존 볼륨은 업그레이드 전에 백업한다. Compose는 DB가 준비되면 일회성 `migrate` 서비스에서 `decisions.sql`을 한 트랜잭션으로 적용한 뒤 API를 기동한다. 버전 1의 감사·명령 이력 테이블 추가와 해당 권한 부여만 지원한다. 기존 행이나 사용자 토큰은 변경하지 않는다. 기본 스키마 버전이 다르거나 적용에 실패하면 새 API를 기동하지 않는다. 자격 증명 파일을 덮어쓰지 말고 볼륨과 함께 보호한다.
 
 DB는 내부 네트워크에서만 접근한다. API는 전용 DB 계정으로 실행하고 호스트에는 루프백으로만 공개한다. DB 관리자 비밀번호는 API에 제공하지 않는다. API 계정은 감사 이벤트를 수정하거나 삭제할 권한이 없다. 신뢰할 수 있는 로컬 개발 환경에서 사용한다. 외부 공개용 TLS, 조직 계정 연동, 자격 증명 교체 자동화는 포함하지 않는다.
 
 ## API 사용
 
-`/healthz`는 프로세스 응답, `/readyz`는 현재 쓰기 인스턴스와 DB 연결, `/openapi.json`은 요청 규격을 제공한다. 사용자용 `/v1` 경로에는 `Authorization: Bearer <토큰>`이 필요하다. 토큰을 명령 인수나 로그에 넣지 않는다. `actors.json`은 사용자 이름별로 `role`과 서로 다른 64자리 16진수 `token`을 저장한다. 기본 예제는 사용자 역할별 한 계정과 전용 중계 계정 gateway를 생성하며 운영자를 구분하려면 개인별 항목을 사용한다. 변경한 설정은 API 재생성 시 반영된다.
+`/healthz`는 프로세스 응답, `/readyz`는 현재 쓰기 인스턴스와 DB 연결 및 기능별 저장 권한, `/openapi.json`은 요청 규격을 제공한다. 사용자용 `/v1` 경로에는 `Authorization: Bearer <토큰>`이 필요하다. 토큰을 명령 인수나 로그에 넣지 않는다. `actors.json`은 사용자 이름별로 `role`과 서로 다른 64자리 16진수 `token`을 저장한다. 기본 예제는 사용자 역할별 한 계정과 전용 중계 계정 gateway를 생성하며 운영자를 구분하려면 개인별 항목을 사용한다. 변경한 설정은 API 재생성 시 반영된다.
+
+`/readyz`의 `features`에는 기본 운영(`operations`), 권한 이력(`decisions`), 모의 명령 이력(`history`), 중계 계정을 포함한 인증 모의 조작(`authenticatedSimulation`) 준비 여부가 표시된다. DB가 읽기 전용이거나 운영 테이블·필수 권한이 없으면 503을 반환한다. 중계 계정이 있으면 명령 이력도 필수다. 시작 전에는 인스턴스 인계를 차단하고 기동 중에는 새 작업 등록·할당·실행 시작·인증 모의 명령 허용을 차단한다. 기존 영수증 대조와 중단·복구는 해당 기록을 쓸 수 있는 범위에서 유지한다. 준비 검사는 열 형식·제약 조건 전체나 백업 복원 성공을 보장하지 않는다.
 
 | 역할 | 범위 |
 |---|---|
@@ -112,16 +114,16 @@ python -m unittest services.ops.test_reconcile
 - `GET /v1/simulation/decisions?limit=20`으로 최신순 조회한다. 다음 페이지는 마지막 항목의 id를 `before`로 전달한다. 모든 인증 계정이 조회할 수 있다. API DB 계정은 행을 변경하거나 삭제할 수 없다.
 - 이 기록은 역할에 따른 허용·거부만 증명한다. API에 직접 보낸 요청도 포함되며 콘솔 ID는 요청자가 제공한다. 조작권 획득, 모의 출력 시작과 종료, 실제 장치 동작의 근거로 사용하지 않는다. 작업 이력과 모니터 집계에는 포함하지 않는다.
 
-새 볼륨에는 자동 설치된다. 기존 볼륨은 백업 후 위에서 설정한 동일한 Compose 환경에서 아래 명령으로 감사 테이블을 추가한다. 기존 작업 테이블과 볼륨은 유지한다.
+일반 기동 시 자동 설치된다. 감사 테이블과 권한만 다시 적용하려면 기존 볼륨을 백업한 뒤 동일한 Compose 환경에서 아래 명령을 사용한다. 기존 작업 테이블과 볼륨은 유지한다.
 
 ```sh
-docker compose -f services/ops/compose.yaml exec -T db psql -U postgres -d motionbrain -v ON_ERROR_STOP=1 -1 < services/ops/decisions.sql
+docker compose -f services/ops/compose.yaml run --rm migrate
 docker compose -f services/ops/compose.yaml up --build -d --wait
 ```
 
 ## 모의 명령 실행 이력과 장애 처리
 
-새 환경에서는 위의 초기화를 사용한다. 기존 환경은 백업 후 위의 `decisions.sql` 설치 명령을 다시 실행한다. 기존 `actors.json`에는 보안 난수로 생성한 별도 64자리 소문자 16진수 토큰과 `role` 값이 `gateway`인 `gateway` 항목 하나를 추가하고 API를 다시 생성한다. 기존 사용자 토큰을 재사용하지 않는다. 이 계정은 Node 모의 중계 전용이다. 사용자 로그인이나 브라우저 입력에 사용하지 않는다. 중계 계정이 없는 경우 기존 조회·작업 API는 계속 동작한다.
+새 환경에서는 위의 초기화를 사용한다. 기존 환경은 백업 후 전체 Compose를 다시 기동해 이력 테이블을 추가한다. 기존 `actors.json`에는 보안 난수로 생성한 별도 64자리 소문자 16진수 토큰과 `role` 값이 `gateway`인 `gateway` 항목 하나를 추가하고 API를 다시 생성한다. 기존 사용자 토큰을 재사용하지 않는다. 이 계정은 Node 모의 중계 전용이다. 사용자 로그인이나 브라우저 입력에 사용하지 않는다. 중계 계정이 없는 경우 기존 조회·작업 API는 계속 동작한다.
 
 - 중계 서버가 사용자 인증과 `X-Simulation-Gateway` 헤더를 함께 제출한 권한 판정만 명령 이력에 등록한다. 별도 API 호출이나 과거 권한 이력에 실행을 추정해 붙이지 않는다.
 - 중계 전용 `POST /v1/simulation/commands/{request_key}/events`는 같은 헤더로 증거를 추가한다. 명령 키와 1부터 증가하는 position을 조합해 순서를 검사한다. 중복·누락·시간 역행·종료 후 변경을 거부한다. 사용자 토큰만으로는 기록할 수 없다.

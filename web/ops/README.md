@@ -60,7 +60,7 @@ image_sha256 = hashlib.sha256(jpeg).hexdigest()
 
 ## 운영 계정으로 모의 조작
 
-[운영 백엔드](../../services/ops/README.md#모의-조작-권한-감사)와 감사 테이블이 필요하다. 기존 볼륨은 [실행 이력 설치 안내](../../services/ops/README.md#모의-명령-실행-이력과-장애-처리)에 따라 테이블과 중계 전용 gateway 계정을 추가한다. Node가 같은 `OPS_SECRETS`의 `actors.json`을 읽을 수 있어야 한다. 새 볼륨에는 자동 설치된다. 백엔드와 같은 `OPS_PORT`를 사용해 저장소 루트에서 실행한다.
+[운영 백엔드](../../services/ops/README.md#모의-조작-권한-감사)와 감사 테이블이 필요하다. 기존 볼륨은 [실행 이력 설치 안내](../../services/ops/README.md#모의-명령-실행-이력과-장애-처리)에 따라 백업과 중계 전용 gateway 계정 준비 후 Compose를 기동한다. 자동 마이그레이션이 끝나면 `/readyz`의 `features.authenticatedSimulation`이 참인지 확인한다. Node가 같은 `OPS_SECRETS`의 `actors.json`을 읽을 수 있어야 한다. 새 볼륨에는 자동 설치된다. 백엔드와 같은 `OPS_PORT`를 사용해 저장소 루트에서 실행한다.
 
 ```sh
 (cd web/ops && npm ci && npm run build && npm run sim:ops)

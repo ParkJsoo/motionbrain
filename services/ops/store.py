@@ -46,6 +46,42 @@ def current(db, instance, *, write=False):
     require(row and row['instance'] == instance and row['schema_version'] == 1, 'inactive_worker', 503)
 
 
+def features(db, gateway):
+    # Check each required privilege separately. A comma-separated ACL test
+    # would pass if just one of the requested privileges were available.
+    rows = db.execute("""
+        SELECT c.relname AS name,
+               has_table_privilege(c.oid, 'SELECT') AS readable,
+               has_table_privilege(c.oid, 'INSERT') AS writable,
+               has_table_privilege(c.oid, 'UPDATE') AS editable,
+               CASE WHEN c.relname='runtime' THEN has_column_privilege(c.oid,'instance','UPDATE')
+                    WHEN c.relname='commands' THEN has_column_privilege(c.oid,'output_event','UPDATE')
+               END AS linkable
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='ops' AND c.relkind='r'
+    """).fetchall()
+    tables = {r['name']: r for r in rows if r['readable']}
+
+    def inserts(*names):
+        return all(name in tables and tables[name]['writable'] for name in names)
+
+    writable = db.execute("""SELECT NOT pg_is_in_recovery()
+                             AND current_setting('transaction_read_only')='off' AS ok""").fetchone()['ok']
+    operations = (writable and inserts('devices', 'jobs', 'attempts', 'events', 'incidents', 'commands')
+                  and all(tables[k]['editable'] for k in ('jobs', 'attempts', 'incidents'))
+                  and tables['commands']['linkable'] and 'runtime' in tables and tables['runtime']['linkable'])
+    audit = writable and inserts('simulation_decisions')
+    history = audit and inserts('simulation_commands', 'simulation_events', 'simulation_reviews')
+    return dict(operations=operations, decisions=audit, history=history,
+                authenticatedSimulation=bool(gateway) and operations and history)
+
+
+def require_storage(db, gateway):
+    available = features(db, gateway)
+    require(available['operations'] and (not gateway or available['authenticatedSimulation']),
+            'required_storage_unavailable', 503)
+
+
 def takeover(db, instance):
     # No dispatch, replay or automatic retry after a process replacement.
     row = db.execute('UPDATE runtime SET instance=%s WHERE singleton AND schema_version=1 RETURNING *',
@@ -57,7 +93,7 @@ def takeover(db, instance):
         change(db, ('system', 'system'), job, event, None, None)
 
 
-def mutate(db, instance, actor, key, body, job_id=None):
+def mutate(db, instance, actor, key, body, job_id, gateway):
     current(db, instance, write=True)
     payload = body.model_dump(mode='json')
     kind = 'register' if isinstance(body, Device) else 'enqueue' if isinstance(body, Job) else body.kind
@@ -68,6 +104,8 @@ def mutate(db, instance, actor, key, body, job_id=None):
     if previous:
         require(previous.pop('fingerprint') == digest, 'idempotency_conflict')
         return previous
+    if kind in ('enqueue', 'assign', 'start'):
+        require_storage(db, gateway)
     if isinstance(body, Device):
         db.execute('INSERT INTO devices VALUES (%s,%s,%s)', (body.id, body.label, body.source))
         return append(db, actor, kind, body.id, payload, key=key, digest=digest)

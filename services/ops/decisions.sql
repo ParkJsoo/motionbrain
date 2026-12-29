@@ -1,4 +1,11 @@
 -- Additive install for both new and existing operations volumes. Run as DB owner.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM ops.runtime WHERE singleton AND schema_version=1) THEN
+        RAISE EXCEPTION 'Unsupported operations schema';
+    END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS ops.simulation_decisions (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
