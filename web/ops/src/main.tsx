@@ -4,16 +4,18 @@ import {
   Activity, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
   CirclePause, Clock3, Crosshair, Eye, Gauge, History, Joystick, LayoutGrid, ListChecks,
   LockKeyhole, Maximize2, Minimize2, Orbit, PanelLeft, Pause, Play, RotateCcw,
-  ScanEye, ShieldCheck, TriangleAlert, X,
+  Radio, ScanEye, ShieldCheck, TriangleAlert, X,
 } from 'lucide-react'
 import {
   decision, deficit, duration, finalAngle, minimum, retreat,
   stageAt, stages, timestamp, trials,
 } from './record'
 import './styles.css'
+import { Live } from './Live'
 import { Monitor } from './Monitor'
 
 const pages = [
+  { id: 'live', title: '실시간 관제', Icon: Radio },
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
   { id: 'monitor', title: '모니터링', Icon: Activity },
   { id: 'control', title: '조작 콘솔', Icon: Joystick },
@@ -23,7 +25,7 @@ const pages = [
 ]
 
 function currentPage() {
-  return pages.find(p => '#' + p.id === location.hash) ?? pages[0]
+  return pages.find(p => '#' + p.id === location.hash) ?? pages.find(p => p.id === 'overview')!
 }
 
 function App() {
@@ -59,13 +61,14 @@ function App() {
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
         <h1>{page.title}</h1>
+        {page.id === 'live' ? <span className="mode"><Radio size={16}/>운영 서버</span> :
         <button className="mode" onClick={() => help.current?.showModal()} aria-label="기록 모드 안내">
           <History size={16}/>기록 모드<CircleHelp size={14}/>
-        </button>
+        </button>}
         <span className="lock"><LockKeyhole size={14}/>읽기 전용</span>
       </header>
       <main>
-        {page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
+        {page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
             <div>
               <div className="eyebrow">전체 팔 개발 시험 <ChevronRight size={14}/> 5회차

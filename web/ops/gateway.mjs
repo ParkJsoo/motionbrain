@@ -1,0 +1,157 @@
+// One read-only upstream per console, independent of the number of browser tabs.
+import { createServer } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import sirv from 'sirv'
+import { WebSocket, WebSocketServer } from 'ws'
+import { boardSchema } from './src/protocol.ts'
+
+function portNumber(value) {
+  if (!Number.isInteger(value) || value < 1 || value > 65535) throw Error('잘못된 포트')
+  return value
+}
+
+export function viewer(directory, actor) {
+  let account
+  try {
+    account = JSON.parse(readFileSync(join(directory, 'actors.json'), 'utf8'))[actor]
+  } catch {
+    throw Error('OPS_SECRETS 계정 설정을 확인하세요.')
+  }
+  if (account?.role !== 'viewer' || !/^[a-f0-9]{64}$/.test(account.token)) {
+    throw Error('조회 전용 계정이 필요합니다.')
+  }
+  return account.token
+}
+
+export function gateway({ token, apiPort, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+  const endpoint = 'http://127.0.0.1:' + portNumber(apiPort) + '/v1/monitor'
+  const assets = sirv(dist, { etag: true, extensions: ['html'] })
+  const publicFiles = new Set(['/', '/index.html', '/whole-arm-cycle.mp4', '/motionbrain-preview.gif'])
+  const host = () => '127.0.0.1:' + server.address().port
+  const server = createServer((req, res) => {
+    if (req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
+      res.writeHead(403).end()
+      return
+    }
+    const path = req.url.split('?')[0]
+    if (!publicFiles.has(path) && !/^\/assets\/index-[A-Za-z0-9_-]+\.(js|css)$/.test(path)) {
+      res.writeHead(404).end()
+      return
+    }
+    res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws://" + host() +
+      "; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    if (req.headers.range) {
+      const range = /^bytes=(\d{1,12})-(\d{0,12})$/.exec(req.headers.range)
+      if (!range || (range[2] && Number(range[2]) < Number(range[1]))) {
+        res.writeHead(416).end()
+        return
+      }
+    }
+    assets(req, res)
+  })
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 256, perMessageDeflate: false })
+  let timer, reading = false, cached, cursor, lastBeat = 0
+  const subscribers = sockets.clients
+
+  function send(ws, message) {
+    if (ws.readyState !== WebSocket.OPEN) return
+    if (ws.bufferedAmount > 1024 * 1024) return ws.terminate()
+    ws.send(message)
+  }
+
+  async function poll() {
+    if (reading || !subscribers.size) return
+    reading = true
+    try {
+      const url = new URL(endpoint)
+      if (cursor) url.searchParams.set('since', cursor)
+      const response = await fetch(url, {
+        headers: { Authorization: 'Bearer ' + token },
+        redirect: 'error', signal: AbortSignal.timeout(1200),
+      })
+      if (response.status === 200) {
+        const board = boardSchema.parse(await response.json())
+        cursor = board.cursor
+        cached = JSON.stringify({ type: 'snapshot', board })
+      } else if (response.status !== 204 || !cached) {
+        await response.body?.cancel()
+        throw Error('조회 실패')
+      }
+      const beat = Date.now() - lastBeat >= 750
+      if (beat) lastBeat = Date.now()
+      for (const ws of subscribers) {
+        if (ws.cursor !== cursor) {
+          send(ws, cached)
+          ws.cursor = cursor
+        } else if (beat) send(ws, JSON.stringify({ type: 'current', cursor }))
+      }
+    } catch {
+      cached = cursor = undefined
+      const beat = Date.now() - lastBeat >= 750
+      if (beat) lastBeat = Date.now()
+      for (const ws of subscribers) {
+        if (beat || ws.cursor !== null) send(ws, '{"type":"unavailable"}')
+        ws.cursor = null
+      }
+    } finally {
+      reading = false
+      if (subscribers.size) timer = setTimeout(poll, cursor ? 75 : 400)
+      else cached = cursor = undefined
+    }
+  }
+
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => socket.destroy())
+    if (req.url !== '/live' || req.headers.host !== host() ||
+        req.headers.origin !== 'http://' + host() || subscribers.size >= 50) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      return
+    }
+    sockets.handleUpgrade(req, socket, head, ws => {
+      ws.on('error', () => ws.terminate())
+      ws.on('message', () => ws.close(1008, 'read only'))
+      ws.on('close', () => {
+        if (!subscribers.size) {
+          clearTimeout(timer)
+          if (!reading) cached = cursor = undefined
+        }
+      })
+      if (subscribers.size === 1) poll()
+    })
+  })
+  const ping = setInterval(() => {
+    for (const ws of subscribers) {
+      if (ws.waiting) ws.terminate()
+      else {
+        ws.waiting = true
+        ws.once('pong', () => { ws.waiting = false })
+        ws.ping()
+      }
+    }
+  }, 5000)
+  ping.unref()
+  server.on('close', () => clearInterval(ping))
+  return {
+    server,
+    close() {
+      for (const ws of subscribers) ws.terminate()
+      sockets.close()
+      server.close()
+    },
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = portNumber(Number(process.env.LIVE_PORT ?? 18476))
+  const relay = gateway({
+    token: viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
+    apiPort: Number(process.env.OPS_PORT ?? 18475),
+  })
+  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + '/#live'))
+  process.once('SIGTERM', relay.close)
+  process.once('SIGINT', relay.close)
+}
