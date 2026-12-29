@@ -143,6 +143,42 @@ def ready(response: Response):
     return {'ready': ready, 'hardwareAccess': False, 'features': features}
 
 
+@app.get('/metrics', include_in_schema=False)
+def metrics(request: Request):
+    path = SECRETS / 'metrics_token'
+    if not path.is_file():
+        raise HTTPException(404)
+    token = path.read_text().strip()
+    auth = request.headers.getlist('authorization')
+    if (not re.fullmatch('[a-f0-9]{64}', token) or len(auth) != 1 or not auth[0].isascii()
+            or not hmac.compare_digest(auth[0], 'Bearer ' + token)):
+        raise HTTPException(401)
+    values = {'storage_ready': 0}
+    try:
+        with database() as db:
+            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+            store.current(db, app.state.instance)
+            features = store.features(db, bool(app.state.gateway))
+            counts = db.execute(f"""
+                SELECT count(*) FILTER (WHERE state='queued') AS queued,
+                       count(*) FILTER (WHERE state='running') AS running,
+                       count(*) FILTER (WHERE state='held') AS held,
+                       (SELECT count(*) FROM incidents WHERE closed IS NULL) AS incidents,
+                       (SELECT count(*) FROM jobs j JOIN commands c ON c.job_id=j.id
+                        JOIN events e ON e.id=c.evidence AND e.attempt=j.attempt
+                        LEFT JOIN events o ON o.id=c.output_event
+                        WHERE j.state IN ('running','unresolved') AND {store.PENDING_COMMAND}
+                       ) AS pending_commands
+                FROM jobs""").fetchone()
+        values.update(counts, storage_ready=int(features['authenticatedSimulation']))
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+    # Missing observations remain absent during outages. Never emit IDs or payloads.
+    return Response(''.join(f'# TYPE mb_ops_{k} gauge\nmb_ops_{k} {v}\n' for k, v in values.items()),
+                    media_type='text/plain; version=0.0.4')
+
+
 @app.get('/v1/me')
 def me(actor: Actor):
     with snapshot():

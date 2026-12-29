@@ -6,7 +6,7 @@ Ubuntu 24.04, Docker Engine 28 이상과 Compose v2.30 이상, Python 3.12를 �
 
 ```sh
 export COMPOSE_PROJECT_NAME=mbops-site
-export OPS_PORT=18475 CONSOLE_PORT=18479
+export OPS_PORT=18475 CONSOLE_PORT=18479 PROMETHEUS_PORT=18480 GRAFANA_PORT=18481
 export OPS_SECRETS="$HOME/.config/motionbrain/$COMPOSE_PROJECT_NAME"
 # 최초 설치에서만 실행한다. 이미 존재하는 경로는 거부한다.
 python3.12 -m services.ops.bootstrap "$OPS_SECRETS"
@@ -44,7 +44,7 @@ python3.12 -m services.ops.recovery backup "$archive"
 
 ```sh
 export OPS_SECRETS="$HOME/.config/motionbrain/drill-$(date -u +%Y%m%dT%H%M%SZ)"
-export OPS_PORT=18575 CONSOLE_PORT=18579
+export OPS_PORT=18575 CONSOLE_PORT=18579 PROMETHEUS_PORT=18580 GRAFANA_PORT=18581
 python3.12 -m services.ops.recovery restore "$archive" "$digest"
 ```
 
@@ -56,3 +56,12 @@ curl -fsS "http://127.0.0.1:$CONSOLE_PORT/readyz"
 ```
 
 콘솔에서 마지막 작업과 감사 이력, 미해결 명령을 백업 시점과 대조한다. 실제 전환 전에는 원본에 대한 신규 입력을 동결하고 최종 백업 시점부터 누락된 기록을 확인한다. 복원 소요 시간과 누락 구간을 기록하고 단일 설치에만 입력을 허용한다. 문제가 있으면 새 설치를 종료하고 기존 볼륨과 기존 소스 버전으로 돌아간다. 두 DB의 변경을 자동 병합하지 않는다.
+
+## 운영 모니터링
+
+`deploy.yaml`은 [Prometheus](http://127.0.0.1:18480)와 [Grafana 운영 상태](http://127.0.0.1:18481/d/mb-ops)를 함께 기동한다. 기본 루프백 포트는 각각 `PROMETHEUS_PORT`, `GRAFANA_PORT`로 조정한다. 콘솔 내부 수집 포트 9091은 콘솔 화면 포트로 사용할 수 없다. 기존 설치는 시작 전에 `python3.12 -m services.ops.bootstrap --monitor "$OPS_SECRETS"`로 누락된 수집 키와 Grafana 초기 관리자 비밀번호만 생성한다.
+
+- Grafana는 최초 기동 시 `admin`과 비밀 파일 `grafana_password`를 사용한다. 익명 조회는 꺼져 있다. 비밀번호 변경은 Grafana에서 수행한다. 파일을 바꿔도 기존 볼륨의 암호는 바뀌지 않는다.
+- Prometheus는 10초마다 API와 콘솔을 수집하고 5초마다 경보 규칙을 평가한다. API 수집에는 별도 인증 키가 필요하다. 시계열에는 작업·장치 ID, 사용자, 명령 본문을 넣지 않는다. 보관 설정은 15일과 1GB 중 먼저 도달하는 기준을 적용한다. WAL과 임시 작업 공간은 추가로 필요하다. Prometheus 자체 UI에는 인증이 없으므로 신뢰된 호스트에서만 사용한다.
+- 수집 실패가 30초 지속되면 컨테이너와 키를, 준비 실패가 15초 지속되면 DB·권한과 중계 계정을 확인한다. 열린 장애·미확인 명령이 1분 지속되면 콘솔에서 해당 시도의 기록을 대조한다. 패널의 데이터 부재를 정상이나 0건으로 해석하지 않는다.
+- 경보는 Prometheus의 Alerts와 Grafana 패널에 표시한다. 외부 알림 발송과 모니터링 호스트 자체의 장애 감지는 별도 구성이 필요하다. 설정 변경 시 `ops up -d --force-recreate --no-deps --wait prometheus grafana`로 두 서비스만 재생성하고 경보와 대시보드를 확인한다.

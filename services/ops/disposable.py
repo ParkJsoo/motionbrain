@@ -22,7 +22,8 @@ class Project:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = str(sock.getsockname()[1])
-        self.env = dict(os.environ, OPS_SECRETS=str(directory), OPS_PORT='0', CONSOLE_PORT=self.port)
+        self.env = dict(os.environ, OPS_SECRETS=str(directory), OPS_PORT='0', CONSOLE_PORT=self.port,
+                        PROMETHEUS_PORT='0', GRAFANA_PORT='0')
 
     @property
     def users(self):
@@ -44,6 +45,8 @@ class Project:
         self.compose('up', '--build', '-d', '--wait', '--wait-timeout', '120')
         self.api = self.url('api', 8000)
         self.console = self.url('console', self.port)
+        self.prometheus = self.url('prometheus', 9090)
+        self.grafana = self.url('grafana', 3000)
 
     def auth(self, role):
         return {'Authorization': 'Bearer ' + self.users[role]['token']}

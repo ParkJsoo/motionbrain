@@ -201,6 +201,7 @@ export function gateway({ token, gatewayKey, apiPort = 18475, container = false,
   server.on('close', () => clearInterval(ping))
   return {
     server,
+    liveCount: () => subscribers.size,
     close() {
       virtual?.close()
       for (const ws of subscribers) ws.terminate()
@@ -224,6 +225,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     apiPort: simulate && !audited ? undefined : Number(process.env.OPS_PORT ?? 18475),
   })
   relay.server.listen(port, container ? '0.0.0.0' : '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
+  if (container) {
+    // Internal Compose network only. Never include session or job identifiers.
+    const metrics = createServer(async (req, res) => {
+      if (req.url !== '/metrics' || req.method !== 'GET') return res.writeHead(404).end()
+      const ready = await fetch('http://127.0.0.1:' + port + '/readyz',
+        { signal: AbortSignal.timeout(4000) }).then(r => r.ok, () => false)
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' })
+      res.end('# TYPE mb_ops_console_ready gauge\nmb_ops_console_ready ' + Number(ready) +
+        '\n# TYPE mb_ops_live_clients gauge\nmb_ops_live_clients ' + relay.liveCount() + '\n')
+    })
+    metrics.listen(9091, '0.0.0.0')
+    relay.server.on('close', () => metrics.close())
+  }
   process.once('SIGTERM', relay.close)
   process.once('SIGINT', relay.close)
 }
