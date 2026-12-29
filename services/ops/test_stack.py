@@ -139,6 +139,25 @@ class Stack(unittest.TestCase):
         self.assertEqual([e['kind'] for e in events], ['observation', 'command', 'output', 'succeed'])
         self.assertIsNone(events[2]['payload']['mechanical_stop'])
 
+    def test_read_only_journal_comparison(self):
+        from .reconcile import report
+        from .test_reconcile import fixture
+
+        job = self.advance(self.new_job(), 'assign', 'check', 'start')
+        path = 'jobs/' + job['job_id'] + '/events'
+        stage = self.post(path, dict(kind='stage', name='approach', decision='접근', version=job['version']))
+        cid = uid()
+        self.post(path, dict(kind='command', phase='known_terminal', command_id=cid, stage_id=stage['id'],
+                             observed_at='2026-12-28T13:00:00Z', version=stage['version']))
+        before = self.get('events?job_id=' + job['job_id'])
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(
+                base_url=self.client.base_url, headers=self.auth('viewer'), trust_env=False) as client:
+            journal = Path(tmp) / 'test.sqlite'
+            fixture(journal, cid)
+            result = report(client, job['job_id'], journal)
+        self.assertEqual((result['commands'], result['matched']), (1, 1))
+        self.assertEqual(before, self.get('events?job_id=' + job['job_id']))
+
     def test_recheck_rejects_previous_stage(self):
         job = self.advance(self.new_job(), 'assign', 'check')
         path = 'jobs/' + job['job_id'] + '/events'
