@@ -126,8 +126,10 @@ class Recorder:
 
 def crop_frame(raw):
     x, y, right, bottom = data.CROP
-    crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right, :3]
-    return cv2.resize(crop, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
+    crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right]
+    # A :3 slice leaves a four-byte pixel stride and forces an implicit NumPy copy.
+    bgr = cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
+    return cv2.resize(bgr, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
 
 
 class MemoryReader:
