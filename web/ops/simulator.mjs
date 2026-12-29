@@ -1,0 +1,212 @@
+// One virtual arm in one Node process. No persistence, transports or device adapters.
+import { randomUUID } from 'node:crypto'
+import { WebSocket, WebSocketServer } from 'ws'
+import { input, interrupts } from './src/simProtocol.ts'
+
+const LEASE = 750, FRESH = 350, ON = 500, GAP = 300
+const sequence = [
+  { name: '접근', axis: 4, direction: 1 },
+  { name: '집기', axis: 1, direction: -1 },
+  { name: '들기', axis: 4, direction: -1 },
+]
+
+export class Bench {
+  revision = 0
+  outputs = 0
+  log = []
+  owner = null
+  stopTicket = null
+  mode = null
+  armed = false
+  stopped = false
+  motion = null
+  lastClient = 0
+  constructor(now = () => performance.now()) {
+    this.now = now
+  }
+  join() {
+    return { id: ++this.lastClient, tickets: new Map(), seq: -1 }
+  }
+  mark(message) {
+    this.log.unshift({ revision: ++this.revision, message, time: Date.now() })
+    this.log.length = Math.min(16, this.log.length)
+  }
+  disarm(message, release = false) {
+    this.motion = null
+    this.armed = this.stopped = false
+    if (release) this.owner = this.mode = this.stopTicket = null
+    this.mark(message)
+  }
+  leave(peer) {
+    peer.closed = true
+    if (peer === this.owner) this.disarm('연결 종료 · 조작권 해제', true)
+  }
+  activate(now) {
+    this.motion.phase = 'active'
+    this.until = now + ON
+    this.outputs++
+    this.mark(this.motion.name + ' · 모의 출력 시작')
+  }
+  tick() {
+    const now = this.now()
+    if (!this.owner) return
+    if (now >= this.expires) return this.disarm('유지 신호 만료 · 조작권 해제', true)
+    const m = this.motion
+    if (!m || now < this.until) return
+    if (m.phase === 'pending') return this.disarm('응답 확인 만료 · 조작권 해제', true)
+    if (m.phase === 'active') {
+      if (m.step === m.total) {
+        this.motion = null
+        this.mark('모의 동작 종료 · 5축 OFF')
+      } else {
+        m.phase = 'gap'
+        this.until = now + GAP
+        this.mark(m.name + ' 종료 · 5축 OFF')
+      }
+    } else if (now >= this.until + FRESH) {
+      this.disarm('다음 단계 확인 만료 · 조작권 해제', true)
+    }
+  }
+  stage(step) {
+    return { ...sequence[step - 1], step, total: sequence.length, phase: 'pending' }
+  }
+  snapshot(peer) {
+    this.tick()
+    const ticket = randomUUID()
+    const now = this.now()
+    for (const [key, issued] of peer.tickets) {
+      if (now - issued.time >= FRESH || peer.tickets.size >= 12) peer.tickets.delete(key)
+    }
+    peer.tickets.set(ticket, { revision: this.revision, time: now, pulse: false })
+    return { type: 'simulation', ticket, revision: this.revision, client: peer.id,
+      stopTicket: this.stopTicket, owner: this.owner?.id ?? null, mode: this.mode, armed: this.armed, stopped: this.stopped,
+      motion: this.motion && { ...this.motion }, outputs: this.outputs, log: [...this.log] }
+  }
+  receive(peer, packet) {
+    this.tick()
+    const now = this.now()
+    if (peer.closed) return
+    const ticket = peer.tickets.get(packet.ticket)
+    const fresh = ticket && now - ticket.time < FRESH
+    if (packet.type === 'pulse') {
+      if (!fresh || peer !== this.owner || ticket.pulse || ticket.revision !== this.revision) return
+      ticket.pulse = true
+      this.expires = Math.max(this.expires, ticket.time + LEASE)
+      if (this.motion?.phase === 'pending' && packet.confirm === this.confirm) this.activate(now)
+      else if (this.motion?.phase === 'gap' && ticket.time >= this.until) {
+        this.motion = this.stage(this.motion.step + 1)
+        this.activate(now)
+      }
+      return
+    }
+
+    const { seq, action: a } = packet
+    const reply = (ok, message, confirm) => ({ type: 'receipt', seq, ok, message, confirm })
+    const reject = message => reply(false, message)
+    if (seq <= peer.seq) return reject('중복 또는 역순 요청')
+    peer.seq = seq
+    // A delayed interrupt still applies across stages, but never across handoff.
+    if (interrupts(a)) {
+      if (!this.owner || packet.ticket !== this.stopTicket) return reject('조작권 변경')
+      if (a.kind === 'intervene' && this.mode !== 'automatic') return reject('자율 모드가 아님')
+      if (a.kind === 'disarm') {
+        this.disarm('DISARM · 5축 OFF')
+      } else {
+        this.motion = null
+        this.stopped = true
+        this.mark(a.kind === 'stop' ? 'STOP · 5축 OFF' : '현장 수동 개입 · 자율 취소 및 수동 출력 거부')
+      }
+      return reply(true, this.log[0].message)
+    }
+    if (!fresh) return reject('요청 기한 만료')
+    peer.tickets.delete(packet.ticket)
+    if (ticket.revision !== this.revision) return reject('상태 변경 · 다시 확인하세요')
+    if (a.kind === 'claim') {
+      if (this.owner) return reject('다른 조작자가 점유 중')
+      this.owner = peer
+      this.stopTicket = randomUUID()
+      this.expires = now + LEASE
+      this.mode = a.mode
+      this.mark('콘솔 ' + peer.id + ' · 조작권 획득')
+    } else {
+      if (peer !== this.owner) return reject('조작권 없음')
+      if (a.kind === 'release') {
+        this.disarm('조작권 반납 · DISARM', true)
+      } else if (this.stopped) {
+        return reject('STOP 잠금 · DISARM 필요')
+      } else if (a.kind === 'arm') {
+        if (this.armed) return reject('이미 ARM 상태')
+        this.armed = true
+        this.mark('ARM · 모의 출력 허용')
+      } else {
+        if (!this.armed || this.motion) return reject('출력 불가')
+        if (a.kind === 'cycle' && this.mode === 'automatic') {
+          this.motion = this.stage(1)
+        } else if (a.kind === 'jog' && this.mode !== 'automatic') {
+          this.motion = { name: 'M' + a.axis + (a.direction === 1 ? ' +' : ' −'), axis: a.axis,
+            direction: a.direction, step: 1, total: 1, phase: 'pending' }
+        } else return reject('운전 모드 불일치')
+        // Activation needs the owner's echo of this receipt on a newer state ticket.
+        this.confirm = randomUUID()
+        this.until = now + FRESH
+        this.mark(this.motion.name + ' · 응답 확인 대기')
+        return reply(true, this.log[0].message, this.confirm)
+      }
+    }
+    return reply(true, this.log[0].message)
+  }
+}
+
+export function simulator() {
+  const bench = new Bench()
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
+  function publish(ws) {
+    if (ws.readyState !== WebSocket.OPEN) return
+    if (ws.bufferedAmount > 32768) return ws.terminate()
+    ws.send(JSON.stringify(bench.snapshot(ws.peer)))
+  }
+  let beats = 0
+  const clock = setInterval(() => {
+    bench.tick()
+    beats++
+    for (const ws of sockets.clients) {
+      if (beats % 50 === 0) {
+        if (ws.awaitingPong) { ws.terminate(); continue }
+        ws.awaitingPong = true
+        ws.ping()
+      }
+      publish(ws)
+    }
+  }, 100)
+  clock.unref()
+  return {
+    upgrade(req, socket, head) {
+      if (sockets.clients.size >= 16) return socket.destroy()
+      sockets.handleUpgrade(req, socket, head, ws => {
+        ws.peer = bench.join()
+        ws.on('pong', () => { ws.awaitingPong = false })
+        ws.on('error', () => ws.terminate())
+        ws.on('close', () => bench.leave(ws.peer))
+        ws.on('message', (data, binary) => {
+          let packet
+          try { packet = !binary && input.parse(JSON.parse(data.toString())) } catch {}
+          if (!packet || ws.readyState !== WebSocket.OPEN) {
+            bench.leave(ws.peer)
+            return ws.terminate()
+          }
+          const reply = bench.receive(ws.peer, packet)
+          if (reply) {
+            ws.send(JSON.stringify(reply))
+            publish(ws)
+          }
+        })
+        publish(ws)
+      })
+    },
+    close() {
+      clearInterval(clock)
+      for (const ws of sockets.clients) ws.terminate()
+      sockets.close()
+    },
+  }
+}
