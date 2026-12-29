@@ -1,0 +1,81 @@
+# MotionBrain 관제 운영 백엔드
+
+FastAPI와 PostgreSQL 16으로 모의 작업과 과거 기록을 관리한다. API는 작업의 단계, 양안 관측, 추론 모델, 명령 기록, 출력 확인과 장애 이력을 연결한다. 등록 가능한 장치 출처는 `simulation`과 `recording`이다. 실행 중이라는 표시는 운영 기록의 상태다. 서버에는 실물 명령 전송, 자동 재개, 카메라 접속과 학습 경로가 없다.
+
+## 시작과 종료
+
+저장소 루트에서 Python 3.12와 Docker Compose v2를 사용한다. 프로젝트 이름과 로컬 포트를 워크트리마다 다르게 지정한다. 아래에서 인증 정보 생성은 처음 한 번만 실행한다.
+
+```sh
+export OPS_SECRETS="$PWD/.local/ops-secrets"
+export COMPOSE_PROJECT_NAME=motionbrain-ops-dev
+export OPS_PORT=18475
+python3.12 -m services.ops.bootstrap "$OPS_SECRETS"
+docker compose -f services/ops/compose.yaml up --build -d --wait
+curl -fsS "http://127.0.0.1:$OPS_PORT/readyz"
+```
+
+종료할 때는 같은 환경 변수를 유지하고 `docker compose -f services/ops/compose.yaml down`을 실행한다. 볼륨에 기록이 남는다. 최초 빈 볼륨에서만 `schema.sql`을 적용한다. 자격 증명 파일을 덮어쓰지 말고 볼륨과 함께 보호한다. 기존 DB의 자동 마이그레이션은 제공하지 않는다.
+
+DB는 내부 네트워크에서만 접근한다. API는 전용 DB 계정으로 실행하고 호스트에는 루프백으로만 공개한다. DB 관리자 비밀번호는 API에 제공하지 않는다. API 계정은 감사 이벤트를 수정하거나 삭제할 권한이 없다. 신뢰할 수 있는 로컬 개발 환경에서 사용한다. 외부 공개용 TLS, 조직 계정 연동, 자격 증명 교체 자동화는 포함하지 않는다.
+
+## API 사용
+
+`/healthz`는 프로세스 응답, `/readyz`는 현재 쓰기 인스턴스와 DB 연결, `/openapi.json`은 요청 규격을 제공한다. `/v1` 경로에는 `Authorization: Bearer <토큰>`이 필요하다. 토큰을 명령 인수나 로그에 넣지 않는다. `actors.json`은 사용자 이름별로 `role`과 서로 다른 64자리 16진수 `token`을 저장한다. 기본 예제 계정은 역할당 한 개이며 운영자를 구분하려면 개인별 항목을 사용한다. 변경한 설정은 API 재생성 시 반영된다.
+
+| 역할 | 범위 |
+|---|---|
+| viewer | 본인 역할, 장치, 작업·시도, 이벤트와 장애 조회 |
+| operator | 조회, 작업 등록, 단계·근거 기록과 일반 상태 변경 |
+| admin | 운영자 권한, 장치 등록과 미결 건 수동 종결 |
+
+다음 예제는 모의 장치와 대기 작업을 한 번 등록한다. 같은 장치 ID를 다시 등록하면 충돌 응답이 온다.
+
+```sh
+python3.12 -m venv .local/ops-venv
+source .local/ops-venv/bin/activate
+python -m pip install -r services/ops/requirements-test.txt
+python - <<'PY'
+import json, os, uuid
+from pathlib import Path
+import httpx
+
+users = json.loads((Path(os.environ['OPS_SECRETS']) / 'actors.json').read_text())
+with httpx.Client(base_url='http://127.0.0.1:' + os.environ['OPS_PORT'], trust_env=False,
+                  headers={'Authorization': 'Bearer ' + users['admin']['token']}) as client:
+    def post(path, data):
+        return client.post('/v1/' + path, headers={'Idempotency-Key': str(uuid.uuid4())},
+                           json=data).raise_for_status().json()
+    post('devices', dict(id='sim-arm', label='모의 팔', source='simulation'))
+    job = post('jobs', dict(device_id='sim-arm', title='기둥 집기'))
+    print(job['job_id'], job['state'], job['version'])
+PY
+```
+
+- 모든 POST는 UUID 형식의 `Idempotency-Key`와 최대 16 KiB의 JSON 본문을 요구한다. 키를 요청과 함께 보관한다. 응답 유실 후 동일한 사용자·경로·본문·키를 보내면 최초 영수증을 반환한다. 현재 상태는 작업 상세에서 다시 읽는다. 같은 키를 다른 요청에 쓰거나 오래된 버전으로 갱신하면 409다.
+- `GET /v1/me`, `/v1/devices`, `/v1/jobs?device_id=sim-arm`, `/v1/jobs/{job_id}`에서 역할·점유·작업·시도별 결과를 조회한다.
+- `POST /v1/jobs/{job_id}/events`는 작업의 현재 `version`과 `kind`를 받는다. 일반 상태 변경에는 `reason`도 필요하다. 상태별 허용 동작은 아래 표와 같다.
+- `GET /v1/events?after=0&limit=100`은 ID 오름차순의 감사 이력이다. 마지막 ID를 다음 `after`에 사용한다. `job_id`로 작업을 지정할 수 있다. 트랜잭션 취소로 ID 간격이 생길 수 있다. `GET /v1/incidents`는 열린 장애, `?open_only=false`는 종결 기록도 반환한다. 장애의 `opened`와 `closed`는 근거 이벤트 ID다.
+
+| 현재 상태 | 허용 동작과 결과 |
+|---|---|
+| queued | assign → assigned, 장치 독점과 새 시도 생성 |
+| assigned | check → checking, hold → held, skip → not_started |
+| checking | start → running, hold → held, skip → not_started |
+| held | check → checking, skip → not_started |
+| running | succeed → succeeded, fail → failed, abort → aborted, interrupt → unresolved |
+| unresolved | 관리자가 recover로 사유를 기록해 aborted로 종결 |
+| failed, aborted, not_started | retry → queued, 직전 시도 보존 |
+| succeeded | 종결 |
+
+검사·실행 중 `stage`의 `name`과 `decision`을 기록하고 반환된 이벤트 ID를 `stage_id`로 사용한다. 보류 후 재검사할 때는 새 단계를 생성한다. 해당 단계의 근거에는 시간대가 있는 원본 시각 `observed_at`을 넣는다. 서버 기록 시각은 `recorded_at`이다.
+
+- `observation`은 `side` 또는 `near` 카메라, 프레임 ID와 이미지 SHA-256을 기록한다. 외부 카메라 추론은 [추론 API](../vision/README.md)의 응답에서 `sourceFrameId`, `detectionSourceFrameId`, `imageSha256`, `modelSha256`, `pillarSource`, `controlEligible`만 골라 `detection`에 넣는다. 두 ID나 이미지 해시가 다르면 거부한다.
+- `command`는 기존 명령 ID와 원장 단계만 기록한다. `output`은 같은 시도·단계·명령에 귀속시킨다. 응답 수신, 5축 출력 OFF, 기계 정지와 장면 안정은 독립 항목이다. 미측정 상태는 null로 남긴다. 기록은 운영자가 제출한 근거이며 실물 안전 판정에 사용할 수 없다.
+- 실행 중 미결 명령이나 출력 OFF 미확인 건은 일반 종료할 수 없다. `interrupt` 후 관리자가 이력을 확인하고 종결한다. `recover`는 실물 결과를 확정하지 않으며 원본 이벤트를 변경하지 않는다.
+
+## 일관성과 복구
+
+한 인스턴스와 워커 하나로 실행한다. 작업 버전·시도·장애·감사 이벤트를 한 트랜잭션에서 변경한다. 작은 단일 장치 환경에 맞춰 DB의 한 행으로 쓰기 순서를 직렬화한다. 새 인스턴스가 시작하면 이전 인스턴스의 조회와 쓰기를 차단하고 검사 중인 작업은 보류, 실행 중인 작업은 미결로 전환한다. DB 오류 시 새 기록을 거부한다. 타임아웃 뒤에는 영수증과 최신 상태를 대조한다.
+
+`python -m unittest -v services.ops.test_stack`은 별도 임의 이름·포트·일회용 볼륨으로 Compose를 실행한다. 실제 PostgreSQL에서 권한, 동시 중복 요청, 장치 점유, 시도 보존, 단계 간 증거 연결, DB 중단과 API 재시작을 확인한 뒤 해당 테스트 자원만 정리한다.

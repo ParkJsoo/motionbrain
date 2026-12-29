@@ -1,0 +1,89 @@
+"""Inputs describe recorded or simulated events. No executable command body."""
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+Identifier = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9:_-]{1,120}$')]
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320,
+                                        pattern=r'^[^\x00-\x1f]+$')]
+CommandId = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9_.:-]{1,128}$')]
+Digest = Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
+
+
+class Device(Input):
+    id: Identifier
+    label: Text
+    source: Literal['simulation', 'recording']
+
+
+class Job(Input):
+    device_id: Identifier
+    title: Text
+
+
+class Change(Input):
+    version: int = Field(strict=True, ge=1, le=2147483647)
+
+
+class Transition(Change):
+    kind: Literal['assign', 'check', 'hold', 'start', 'succeed', 'fail', 'abort',
+                  'skip', 'interrupt', 'recover', 'retry']
+    reason: Text
+
+
+class Stage(Change):
+    kind: Literal['stage']
+    name: Identifier
+    decision: Text
+
+
+class Evidence(Change):
+    stage_id: int = Field(strict=True, gt=0, le=9223372036854775807)
+    observed_at: AwareDatetime
+
+
+class Detection(Input):
+    sourceFrameId: Identifier
+    detectionSourceFrameId: Identifier
+    modelSha256: Digest
+    imageSha256: Digest
+    controlEligible: Literal[False]
+    pillarSource: Identifier
+
+
+class Observation(Evidence):
+    kind: Literal['observation']
+    camera: Literal['side', 'near']
+    frame_id: Identifier
+    image_sha256: Digest
+    detection: Detection | None = None
+
+    @model_validator(mode='after')
+    def validate_source(self):
+        d = self.detection
+        if d and (self.camera != 'side' or d.sourceFrameId != self.frame_id
+                  or d.detectionSourceFrameId != self.frame_id or d.imageSha256 != self.image_sha256):
+            raise ValueError('mismatched detection')
+        return self
+
+
+class Command(Evidence):
+    kind: Literal['command']
+    command_id: CommandId
+    phase: Literal['pending', 'validating', 'dispatching', 'not_sent', 'known_terminal', 'outcome_unknown']
+
+
+class Output(Evidence):
+    kind: Literal['output']
+    command_id: CommandId
+    response_received: bool = Field(strict=True)
+    five_axes_off: bool | None = Field(strict=True)
+    mechanical_stop: bool | None = Field(strict=True)
+    scene_stable: bool | None = Field(strict=True)
+
+
+Event = Annotated[Transition | Stage | Observation | Command | Output, Field(discriminator='kind')]

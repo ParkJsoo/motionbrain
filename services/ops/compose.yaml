@@ -1,0 +1,48 @@
+name: motionbrain-ops
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: motionbrain
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password, app_password]
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./schema.sql:/opt/schema.sql:ro
+      - ./init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "motionbrain"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [database]
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    secrets: [app_password, actors]
+    networks: [database, frontend]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${OPS_PORT:-18475}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz',timeout=3).close()"]
+      interval: 3s
+      timeout: 4s
+      retries: 10
+networks:
+  database:
+    internal: true
+  frontend: {}
+volumes:
+  data: {}
+secrets:
+  db_password:
+    file: ${OPS_SECRETS:?Set OPS_SECRETS}/db_password
+  app_password:
+    file: ${OPS_SECRETS:?Set OPS_SECRETS}/app_password
+  actors:
+    file: ${OPS_SECRETS:?Set OPS_SECRETS}/actors.json

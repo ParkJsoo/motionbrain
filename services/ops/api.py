@@ -1,0 +1,197 @@
+"""Single-worker FastAPI for local operations history, without device access."""
+from contextlib import asynccontextmanager, contextmanager
+import hmac
+import json
+from pathlib import Path
+import re
+from typing import Annotated
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+import psycopg
+from psycopg.rows import dict_row
+
+from . import store
+from .contracts import Device, Event, Identifier, Job
+
+SECRETS = Path('/run/secrets')
+Limit = Annotated[int, Query(ge=1, le=200)]
+After = Annotated[int, Query(ge=0, le=9223372036854775807)]
+
+
+def credentials():
+    users = json.loads((SECRETS / 'actors').read_text())
+    identities = {}
+    for actor, account in users.items():
+        token, role = account['token'], account['role']
+        if (not re.fullmatch('[A-Za-z0-9_-]{1,64}', actor) or actor == 'system'
+                or role not in ('admin', 'operator', 'viewer') or token in identities
+                or not re.fullmatch('[0-9a-f]{64}', token)):
+            raise ValueError('invalid operator configuration')
+        identities[token] = (actor, role)
+    if not any(role == 'admin' for _, role in identities.values()):
+        raise ValueError('missing administrator')
+    return identities
+
+
+@contextmanager
+def database():
+    try:
+        with psycopg.connect(host='db', dbname='motionbrain', user='ops_writer',
+                             password=(SECRETS / 'app_password').read_text().strip(),
+                             row_factory=dict_row, connect_timeout=3,
+                             options='-c search_path=ops -c statement_timeout=5000 -c lock_timeout=3000') as db:
+            yield db
+    except psycopg.errors.UniqueViolation as exc:
+        detail = 'device_busy' if exc.diag.constraint_name == 'one_owner' else 'already_recorded'
+        raise HTTPException(409, detail) from None
+    except (psycopg.Error, OSError):
+        raise HTTPException(503, 'storage_unavailable') from None
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.users = credentials()
+    app.state.instance = uuid4()
+    with database() as db:
+        store.takeover(db, app.state.instance)
+    yield
+
+
+app = FastAPI(title='MotionBrain Operations', version='1.0.0', lifespan=lifespan,
+              docs_url=None, redoc_url=None)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request, exc):
+    return JSONResponse({'detail': 'invalid_request'}, status_code=422)
+
+
+@app.middleware('http')
+async def bounded(request: Request, call_next):
+    if request.method == 'POST':
+        length = request.headers.get('content-length', '')
+        if not re.fullmatch('[0-9]{1,8}', length) or 'transfer-encoding' in request.headers:
+            return JSONResponse({'detail': 'length_required'}, 411)
+        if int(length) > 16384:
+            return JSONResponse({'detail': 'payload_too_large'}, 413)
+    response = await call_next(request)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+def identity(request: Request):
+    headers = request.headers.getlist('authorization')
+    if len(headers) == 1 and headers[0].isascii():
+        for token, actor in request.app.state.users.items():
+            if hmac.compare_digest(headers[0], 'Bearer ' + token):
+                return actor
+    raise HTTPException(401, 'unauthorized', headers={'WWW-Authenticate': 'Bearer'})
+
+
+Actor = Annotated[tuple[str, str], Depends(identity)]
+
+
+def request_key(request: Request, key: Annotated[UUID, Header(alias='Idempotency-Key')]):
+    store.require(len(request.headers.getlist('idempotency-key')) == 1, 'ambiguous_key', 400)
+    return key
+
+
+Key = Annotated[UUID, Depends(request_key)]
+
+
+def write(actor, key, body, job_id=None):
+    admin_only = isinstance(body, Device) or getattr(body, 'kind', None) == 'recover'
+    store.require(actor[1] == 'admin' or (actor[1] == 'operator' and not admin_only), 'forbidden', 403)
+    with database() as db:
+        return store.mutate(db, app.state.instance, actor, key, body, job_id)
+
+
+@contextmanager
+def snapshot():
+    # The fence and the data must come from the same snapshot, even across takeover.
+    with database() as db:
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        store.current(db, app.state.instance)
+        yield db
+
+
+@app.get('/healthz')
+def health():
+    return {'alive': True}
+
+
+@app.get('/readyz')
+def ready():
+    with database() as db:
+        store.current(db, app.state.instance)
+    return {'ready': True, 'hardwareAccess': False}
+
+
+@app.get('/v1/me')
+def me(actor: Actor):
+    with snapshot():
+        return dict(actor=actor[0], role=actor[1])
+
+
+@app.post('/v1/devices')
+def register(actor: Actor, key: Key, body: Device):
+    return write(actor, key, body)
+
+
+@app.get('/v1/devices')
+def devices(actor: Actor, limit: Limit = 100, after: Identifier | None = None):
+    with snapshot() as db:
+        return db.execute("""SELECT d.*, j.id AS active_job, j.state
+            FROM devices d LEFT JOIN jobs j ON d.id=j.device_id AND
+            j.state IN ('assigned','checking','held','running','unresolved')
+            WHERE d.id>%s ORDER BY d.id LIMIT %s""", (after or '', limit)).fetchall()
+
+
+@app.post('/v1/jobs')
+def enqueue(actor: Actor, key: Key, body: Job):
+    return write(actor, key, body)
+
+
+@app.get('/v1/jobs')
+def jobs(actor: Actor, limit: Limit = 100, offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+         device_id: Identifier | None = None):
+    with snapshot() as db:
+        return db.execute("""SELECT * FROM jobs WHERE (%s::text IS NULL OR device_id=%s)
+            ORDER BY updated_at DESC,id LIMIT %s OFFSET %s""",
+                          (device_id, device_id, limit, offset)).fetchall()
+
+
+@app.get('/v1/jobs/{job_id}')
+def job(actor: Actor, job_id: UUID):
+    with snapshot() as db:
+        row = db.execute('''SELECT j.*,d.source FROM jobs j JOIN devices d ON j.device_id=d.id
+                            WHERE j.id=%s''', (job_id,)).fetchone()
+        store.require(row, 'job_missing', 404)
+        row['attempts'] = db.execute('SELECT * FROM attempts WHERE job_id=%s ORDER BY number',
+                                     (job_id,)).fetchall()
+        return row
+
+
+@app.post('/v1/jobs/{job_id}/events')
+def update(job_id: UUID, actor: Actor, key: Key, body: Event):
+    return write(actor, key, body, job_id)
+
+
+@app.get('/v1/events')
+def events(actor: Actor, after: After = 0, limit: Limit = 100, job_id: UUID | None = None):
+    with snapshot() as db:
+        return db.execute(f"""SELECT {store.EVENT_FIELDS} FROM events
+            WHERE id>%s AND (%s::uuid IS NULL OR job_id=%s) ORDER BY id LIMIT %s""",
+                          (after, job_id, job_id, limit)).fetchall()
+
+
+@app.get('/v1/incidents')
+def incidents(actor: Actor, after: After = 0, limit: Limit = 100, open_only: bool = True):
+    with snapshot() as db:
+        return db.execute("""SELECT i.*,e.device_id,e.attempt,e.kind,e.payload->>'reason' AS reason,
+            e.recorded_at FROM incidents i JOIN events e ON e.id=i.opened
+            WHERE i.opened>%s AND (NOT %s OR i.closed IS NULL) ORDER BY i.opened LIMIT %s""",
+                          (after, open_only, limit)).fetchall()

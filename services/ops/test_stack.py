@@ -1,0 +1,195 @@
+"""End-to-end tests own a unique Compose project and disposable PostgreSQL volume."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from uuid import uuid4
+
+import httpx
+
+from .bootstrap import generate
+
+
+def uid():
+    return str(uuid4())
+
+
+class Stack(unittest.TestCase):
+    @classmethod
+    def compose(cls, *args):
+        return subprocess.run(['docker', 'compose', '-p', cls.project, '-f',
+                               str(Path(__file__).with_name('compose.yaml')), *args],
+                              env=cls.env, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+    @classmethod
+    def connect(cls):
+        address = cls.compose('port', 'api', '8000').strip()
+        if not address.startswith('127.0.0.1:'):
+            raise RuntimeError('non-local test service')
+        cls.client = httpx.Client(base_url='http://' + address, trust_env=False, timeout=10)
+        cls.addClassCleanup(cls.client.close)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.project = 'mbops-test-' + uuid4().hex
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve() / 'secrets'
+        generate(directory)
+        cls.env = dict(os.environ, OPS_SECRETS=str(directory), OPS_PORT='0')
+        cls.users = json.loads((directory / 'actors.json').read_text())
+        cls.addClassCleanup(cls.compose, 'down', '--volumes', '--rmi', 'local')
+        cls.compose('up', '--build', '--wait', '--wait-timeout', '75', '-d')
+        cls.connect()
+
+    def auth(self, role):
+        return {'Authorization': 'Bearer ' + self.users[role]['token']}
+
+    def post(self, path, payload, *, key=None, role='operator', status=200):
+        headers = self.auth(role) | {'Idempotency-Key': key or uid()}
+        response = self.client.post('/v1/' + path, headers=headers, json=payload)
+        self.assertEqual(response.status_code, status, response.text[:200])
+        return response.json()
+
+    def get(self, path):
+        return self.client.get('/v1/' + path, headers=self.auth('viewer')).raise_for_status().json()
+
+    def new_job(self, device=None):
+        if device is None:
+            device = uid()
+            self.post('devices', dict(id=device, label='기록', source='recording'), role='admin')
+        return self.post('jobs', dict(title='기둥 집기', device_id=device))
+
+    def step(self, job, kind, **kwargs):
+        return self.post('jobs/' + job['job_id'] + '/events',
+                         dict(kind=kind, version=job['version'], reason='테스트'), **kwargs)
+
+    def advance(self, job, *steps):
+        for kind in steps:
+            job = self.step(job, kind)
+        return job
+
+    def test_access(self):
+        self.assertEqual(self.client.get('/v1/devices').status_code, 401)
+        self.assertEqual(self.get('me')['role'], 'viewer')
+        self.post('devices', dict(id='demo', label='demo', source='simulation'), status=403)
+        self.post('devices', dict(id='demo', label='demo', source='live'), role='admin', status=422)
+        self.post('jobs', dict(device_id='demo', title='test'), role='viewer', status=403)
+        self.assertEqual(self.client.post('/v1/jobs', json={}, headers=self.auth('admin')).status_code, 422)
+        self.assertFalse(self.client.get('/readyz').json()['hardwareAccess'])
+        self.assertEqual(self.client.post('/actions').status_code, 404)
+
+    def test_concurrent_replays_and_exclusive_assignment(self):
+        job = self.new_job()
+        key = uid()
+        with ThreadPoolExecutor(8) as pool:
+            replies = list(pool.map(lambda _: self.step(job, 'assign', key=key), range(8)))
+        self.assertEqual(len({r['id'] for r in replies}), 1)
+        self.step(job, 'assign', status=409)
+        self.step(job, 'assign', key=key, role='admin', status=409)
+        self.step(replies[0], 'check', key=key, status=409)
+        other = self.new_job(job['device_id'])
+        self.assertEqual(self.step(other, 'assign', status=409)['detail'], 'device_busy')
+        self.assertEqual(self.get('jobs/' + other['job_id'])['attempts'], [])
+        self.step(replies[0], 'skip')
+        self.assertEqual(self.step(other, 'assign')['state'], 'assigned')
+        self.assertEqual(len(self.get('jobs?device_id=' + job['device_id'])), 2)
+
+    def test_holds_and_attempts(self):
+        job = self.new_job()
+        self.step(job, 'start', status=409)
+        held = self.advance(job, 'assign', 'check', 'hold')
+        self.assertIn(held['id'], [i['opened'] for i in self.get('incidents')])
+        self.step(held, 'start', status=409)
+        second = self.advance(held, 'skip', 'retry', 'assign', 'check', 'start', 'fail')
+        attempts = self.get('jobs/' + job['job_id'])['attempts']
+        self.assertEqual([a['outcome'] for a in attempts], ['not_started', 'failed'])
+        self.assertIsNone(attempts[0]['started_at'])
+        self.assertIsNotNone(attempts[1]['started_at'])
+        self.assertEqual(second['attempt'], 2)
+        self.assertNotIn(held['id'], [i['opened'] for i in self.get('incidents')])
+        self.assertIn(held['id'], [i['opened'] for i in self.get('incidents?open_only=false')])
+
+    def test_evidence_and_cursor(self):
+        job = self.advance(self.new_job(), 'assign', 'check', 'start')
+        path = 'jobs/' + job['job_id'] + '/events'
+        stage = self.post(path, dict(kind='stage', name='lift', decision='들기', version=job['version']))
+        base = dict(stage_id=stage['id'], observed_at='2026-12-28T13:00:00Z')
+        detection = dict(sourceFrameId='s1', detectionSourceFrameId='stale', controlEligible=False,
+                         imageSha256='a'*64, modelSha256='b'*64, pillarSource='yolo')
+        obs = dict(base, version=stage['version'], kind='observation', camera='side',
+                   frame_id='s1', image_sha256='a'*64, detection=detection)
+        self.post(path, obs, status=422)
+        detection['detectionSourceFrameId'] = 's1'
+        self.post(path, dict(obs, stage_id=job['id']), status=409)
+        observed = self.post(path, obs)
+        self.assertEqual(self.get('jobs/' + job['job_id'])['source'], 'recording')
+        cmd = dict(base, version=observed['version'], kind='command',
+                   command_id='motion.' + uid(), phase='known_terminal')
+        recorded = self.post(path, cmd)
+        self.step(recorded, 'succeed', status=409)
+        self.post(path, dict(cmd, version=recorded['version']), status=409)
+        out = dict(base, version=recorded['version'], kind='output', command_id=cmd['command_id'],
+                   response_received=True, five_axes_off=True, mechanical_stop=None, scene_stable=None)
+        self.post(path, dict(out, observed_at='2026-12-27T13:00:00Z'), status=409)
+        end = self.step(self.post(path, out), 'succeed')
+        self.step(end, 'retry', status=409)
+        events = self.get(f"events?job_id={job['job_id']}&after={stage['id']}")
+        self.assertEqual([e['kind'] for e in events], ['observation', 'command', 'output', 'succeed'])
+        self.assertIsNone(events[2]['payload']['mechanical_stop'])
+
+    def test_recheck_rejects_previous_stage(self):
+        job = self.advance(self.new_job(), 'assign', 'check')
+        path = 'jobs/' + job['job_id'] + '/events'
+        stage = dict(kind='stage', name='observe', decision='관측')
+        previous = self.post(path, dict(stage, version=job['version']))
+        again = self.advance(previous, 'hold', 'check')
+        data = dict(kind='observation', observed_at='2026-12-28T13:00:00Z',
+                    camera='near', frame_id='n1', image_sha256='a'*64)
+        self.post(path, dict(data, version=again['version'], stage_id=previous['id']), status=409)
+        new = self.post(path, dict(stage, version=again['version']))
+        self.post(path, dict(data, version=new['version'], stage_id=new['id']))
+
+    def test_fenced_worker_cannot_read_or_write(self):
+        job = self.new_job()
+        try:
+            self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain',
+                         '-c', 'UPDATE ops.runtime SET instance=gen_random_uuid()')
+            self.assertEqual(self.client.get('/readyz').status_code, 503)
+            for path in ['me', 'events', 'devices', 'jobs', 'jobs/' + job['job_id'], 'incidents']:
+                self.assertEqual(self.client.get('/v1/' + path, headers=self.auth('viewer')).status_code, 503)
+            self.step(job, 'assign', status=503)
+        finally:
+            self.compose('up', '-d', '--no-deps', '--force-recreate', '--wait', 'api')
+            type(self).connect()
+        self.assertEqual(self.get('jobs/' + job['job_id'])['state'], 'queued')
+
+    def test_restart_and_storage_outage(self):
+        checking = self.advance(self.new_job(), 'assign', 'check')
+        running = self.step(self.advance(self.new_job(), 'assign', 'check'), 'start')
+        path = 'jobs/' + running['job_id'] + '/events'
+        stage = self.post(path, dict(kind='stage', name='approach', decision='접근', version=running['version']))
+        key = uid()
+        payload = dict(kind='command', phase='outcome_unknown', command_id=uid(), stage_id=stage['id'],
+                       observed_at='2026-12-28T13:00:00Z', version=stage['version'])
+        receipt = self.post(path, payload, key=key)
+        self.compose('stop', 'db')
+        try:
+            self.assertEqual(self.client.get('/readyz').status_code, 503)
+            self.assertEqual(self.client.get('/healthz').status_code, 200)
+            self.step(receipt, 'interrupt', status=503)
+        finally:
+            self.compose('up', '-d', '--wait', 'db')
+        self.compose('up', '-d', '--no-deps', '--force-recreate', '--wait', 'api')
+        type(self).connect()
+        self.assertEqual(self.post(path, payload, key=key), receipt)
+        self.assertEqual(self.get('jobs/' + checking['job_id'])['state'], 'held')
+        events = self.get('events?job_id=' + running['job_id'])
+        self.assertEqual(sum(e['kind'] == 'command' for e in events), 1)
+        self.assertEqual(events[-1]['state'], 'unresolved')
+        self.step(events[-1], 'start', status=409)
+        self.step(events[-1], 'recover', status=403)
+        closed = self.step(events[-1], 'recover', role='admin')
+        self.assertEqual(closed['state'], 'aborted')
+        self.assertEqual(self.get('jobs/' + running['job_id'])['attempts'][0]['outcome'], 'aborted')
