@@ -1,0 +1,30 @@
+.monitor .intro,.import,.pairPicker,.bounds,.event { display:flex; align-items:center; gap:12px }
+.monitor .intro,.pairPicker,.import,.bounds { flex-wrap:wrap }
+.monitor .metrics { margin-bottom:18px }
+.monitor strong { font-size:clamp(16px,1.6vw,22px) }
+.monitor .hold,.event>svg { color:#ffcc84 }
+.paired { width:100%; max-width:1040px; margin:auto; display:block }
+.pairPicker { margin-bottom:16px; gap:8px }
+.pairPicker [aria-pressed=true] { background:#123246; border-color:#307ca0; color:var(--accent) }
+.cameras { display:grid; grid-template-columns:1.33fr 1fr; gap:16px }
+.cameras section { display:flex; flex-direction:column }
+.cameras .panelTitle small { max-width:40%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.cameraFrame { display:grid; place-items:center; background:#080e16; flex:1 }
+.cameraFrame div { position:relative; width:100% }
+.cameraFrame img { display:block; width:100%; height:auto }
+.detection { position:absolute; border:2px solid var(--accent); pointer-events:none }
+.bounds { padding:13px 18px; justify-content:space-between; color:var(--muted); font-size:13px; gap:6px }
+.bounds b { color:#e6edf3; font-family:ui-monospace,monospace; font-weight:500 }
+.alerts { margin-top:18px }
+.event,.alerts p { padding:16px 20px; margin:0 }
+.event+.event { border-top:1px solid var(--line) }
+.event small { margin-top:4px }
+.event .link { margin-left:auto }
+.monitor .notice { margin:16px 12px }
+@media (max-width:830px) {
+  .cameras { grid-template-columns:1fr }
+  .event { display:grid; grid-template-columns:20px 1fr auto; gap:10px; padding:14px }
+  .event div { grid-column:span 2 }
+  .event .link { grid-column:2; margin-left:0 }
+  nav a { font-size:clamp(10px,2.95vw,12px); white-space:nowrap }
+}
