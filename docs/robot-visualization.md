@@ -24,6 +24,24 @@ result = compare(test_rgb_frame, view_id, reference)
 
 이 값은 같은 화면에서의 기하학적 일치만 뜻한다. 자세나 부착 위치가 달라지면 투영 관계가 바뀔 수 있다. 하트 모양, 턱 가장자리, 고정점, 배경, 집게 위 영상과 실행 전 검사는 그대로 유지한다. 비교 결과는 학습과 구동에 사용하지 않는다.
 
+### 손목과 턱의 방향을 반영한 비교
+
+[방향 비교 모듈](../learning/m3_direction_replay.py)은 같은 네 장과 평가 영상을 사용해 전완축 추정, 턱 방향만 적용한 추정, 턱 방향과 윗변 위치를 함께 적용한 추정을 비교한다.
+
+```python
+from learning.m3_direction_replay import DirectionReference, anchor_evidence, compare_direction
+
+direction = DirectionReference.fit(idle_rgb_frames, view_id)
+comparison = compare_direction(test_rgb_frame, view_id, direction)
+anchor = anchor_evidence(test_rgb_frame, view_id)
+```
+
+손목의 분홍 표식에서 인접 녹색 표식으로 향하는 방향과 턱 아랫변 20열의 직선 방향을 대조한다. 화면 오른쪽이 0도이고 아래쪽으로 돌면 양수다. 이 각도는 영상에 투영된 방향이다. 두 번째 추정은 노란 중심에서 끝까지의 기준 벡터를 턱 방향에 맞춰 회전한다. 세 번째 추정은 턱을 따라가는 성분을 유지하고 수직 성분을 표식 위 19열에서 측정한 윗변 위치와 기준 영상의 윗변 대비 끝점 거리로 계산한다.
+
+세 오차는 각각 `baseline.errorPx`, `rotatedErrorPx`, `errorPx`다. 기준이 없으면 `None`으로 방향만 관측한다. 기준 재사용이나 판독 실패는 `reason`과 함께 분모에 남긴다. 윗변을 읽은 열과 평가용 윤곽 끝 5열은 분리하지만 같은 영상과 턱을 쓴다. 개발 영상에서 정한 창과 각도 범위는 다른 구도나 새로운 움직임에서 별도 검증해야 한다.
+
+고정점은 방향 추정과 분리해 기존 시작 검사의 지정 픽셀과 노란 성분을 확인한다. `anchor_color_only`는 해당 색 검사만 통과한 결과다. 촬영 내부 배경 정합, 과거 구도와의 일치, M3 실행 조건은 별도로 확인한다. 이 비교에 쓰는 짧은 윗변 구간은 기존 턱 전체 검사를 바꾸지 않는다.
+
 ## 설치와 모델 표시
 
 Mac에서는 Docker Desktop을 실행한다. 컨테이너는 호스트 플랫폼의 ROS2 Jazzy 이미지를 사용한다. Apple Silicon에서 x86 이미지의 Qt GUI가 정지하면 네이티브 arm64 이미지를 다시 빌드한다. Mesa 소프트웨어 OpenGL을 사용하되 Gazebo의 Qt Quick 백엔드를 `software`로 바꾸지 않는다. Gazebo 장면 플러그인에는 OpenGL이 필요하다.
