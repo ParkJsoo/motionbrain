@@ -1,0 +1,146 @@
+"""In-memory requests with a tiny fixed-output graph, never a camera or trained weights."""
+import asyncio
+import io
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+from fastapi.testclient import TestClient
+from onnx import TensorProto, helper, numpy_helper
+from PIL import Image
+
+from learning import robot_yolo as yolo
+from services.vision import api
+from services.vision.engine import Engine
+
+HEADERS = {'X-Frame-Id': 'record:51', 'Content-Type': 'image/png'}
+
+
+def image(size=(640, 640), fmt='PNG'):
+    out = io.BytesIO()
+    Image.new('RGB', size, (80, 90, 120)).save(out, fmt)
+    return out.getvalue()
+
+
+def graph(root):
+    rows = np.zeros((1, 25200, 7), dtype=np.float32)
+    rows[0, :2] = [[320, 220, 40, 100, 1, .91, .01], [240, 100, 80, 60, 1, .1, .99]]
+    node = helper.make_node('Constant', [], ['output0'], value=numpy_helper.from_array(rows))
+    net = helper.make_graph([node], 'fixture',
+                            [helper.make_tensor_value_info('images', TensorProto.FLOAT, [1, 3, 640, 640])],
+                            [helper.make_tensor_value_info('output0', TensorProto.FLOAT, list(rows.shape))])
+    raw = helper.make_model(net, opset_imports=[helper.make_opsetid('', 17)], ir_version=9).SerializeToString()
+    receipt = dict(sha256=yolo.sha(raw), plan=dict(classes=yolo.CLASSES, score=yolo.SCORE,
+                                                   nms=yolo.NMS, controlEligible=False))
+    (root / 'model.onnx').write_bytes(raw)
+    (root / 'trained.json').write_text(json.dumps(receipt))
+
+
+class VisionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        graph(self.root)
+        self.engine = Engine(self.root, 'ort-cpu')
+        self.client = self.enterContext(TestClient(api.create_app(lambda: self.engine)))
+
+    def post(self, body, **headers):
+        return self.client.post('/v1/detect', content=body, headers=HEADERS | headers)
+
+    def test_contract_and_projection(self):
+        self.assertTrue(self.client.get('/readyz').json()['ready'])
+        info = self.client.get('/v1/model').json()
+        self.assertEqual(info['provider'], 'CPUExecutionProvider')
+        raw = image()
+        first = self.post(raw).json()
+        self.assertEqual(first['modelSha256'], info['modelSha256'])
+        self.assertEqual(first['imageSha256'], yolo.sha(raw))
+        self.assertEqual(first['boxes'][0]['xywh'], [300, 170, 40, 100])
+        self.assertIsNone(first['pillar'])  # No pink support for the mock candidate.
+        self.assertFalse(first['controlEligible'])
+        second = self.post(image((1920, 1080), 'JPEG'),
+                           **{'Content-Type': 'image/jpeg', 'X-Frame-Id': 'other'}).json()
+        self.assertEqual(second['sourceFrameId'], 'other')
+        self.assertEqual(second['detectionSourceFrameId'], 'other')
+        self.assertEqual(second['boxes'][0]['xywh'], [870, 345, 60, 150])
+        self.assertEqual(second['imageSize'], [1920, 1080])
+        self.assertGreater(second['timingMs']['total'], 0)
+        self.assertEqual(self.client.post('/actions').status_code, 404)
+
+    def test_bad_upload_and_recovery(self):
+        self.assertEqual(self.post(b'').status_code, 400)
+        self.assertEqual(self.post(b'not png').status_code, 422)
+        self.assertEqual(self.post(image((320, 240))).status_code, 422)
+        self.assertEqual(self.post(image(), **{'Content-Type': 'image/jpeg'}).status_code, 422)
+        self.assertEqual(self.post(b'{}', **{'Content-Type': 'application/json'}).status_code, 415)
+        self.assertEqual(self.post(image(), **{'X-Frame-Id': 'a/b'}).status_code, 422)
+        self.assertEqual(self.client.post('/v1/detect').status_code, 422)
+        with patch.object(api, 'MAX_BYTES', 10):
+            self.assertEqual(self.post(image()).status_code, 413)
+            self.assertEqual(self.post(iter([b'a'*8, b'b'*8])).status_code, 413)
+        self.assertEqual(self.post(image()).status_code, 200)
+
+    def test_reject_incomplete_corrupt_and_transparent_png(self):
+        raw = image()
+        corrupt = bytearray(raw)
+        corrupt[-16] ^= 1  # IDAT CRC
+        hidden = io.BytesIO()
+        Image.new('RGB', (640, 640), 'pink').save(hidden, 'PNG', transparency=(255, 192, 203))
+        for invalid in (raw[:-20], raw[:-1], bytes(corrupt), raw + raw, hidden.getvalue()):
+            self.assertEqual(self.post(invalid).status_code, 422)
+        self.assertEqual(self.post(raw).status_code, 200)
+
+    def test_bad_hash_or_contract_not_ready(self):
+        path = self.root / 'trained.json'
+        receipt = json.loads(path.read_bytes())
+        for bad in [dict(receipt, sha256='0'*64), dict(receipt, plan=dict(receipt['plan'], classes=[]))]:
+            path.write_text(json.dumps(bad))
+            with TestClient(api.create_app(lambda: Engine(self.root, 'ort-cpu'))) as client:
+                self.assertEqual(client.get('/healthz').status_code, 200)
+                self.assertEqual(client.get('/readyz').status_code, 503)
+                self.assertEqual(client.get('/v1/model').status_code, 503)
+                self.assertEqual(client.post('/v1/detect', headers=HEADERS, content=image()).status_code, 503)
+
+    def test_runtime_failure_closes_gate(self):
+        with patch.object(self.engine, 'forward', side_effect=RuntimeError('private')):
+            response = self.post(image())
+            self.assertEqual(response.status_code, 503)
+            self.assertNotIn('private', response.text)
+        self.assertEqual(self.client.get('/readyz').status_code, 503)
+        self.assertEqual(self.post(image()).status_code, 503)
+
+
+class BackpressureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnected_request_does_not_release_running_model(self):
+        entered, finish = threading.Event(), threading.Event()
+
+        class Blocked:
+            def predict(self, *args):
+                entered.set()
+                finish.wait(3)
+                return {}
+
+        app = api.create_app(Blocked)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            async def submit():
+                return await client.post('/v1/detect', headers=HEADERS, content=b'frame')
+
+            task = asyncio.create_task(submit())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertTrue((await client.get('/readyz')).json()['busy'])
+                self.assertEqual((await submit()).status_code, 429)
+            finally:
+                finish.set()
+            async with asyncio.timeout(2):
+                while app.state.busy:
+                    await asyncio.sleep(.005)
+            self.assertEqual((await submit()).status_code, 200)

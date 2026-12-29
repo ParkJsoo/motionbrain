@@ -1,0 +1,26 @@
+name: motionbrain-vision
+services:
+  vision:
+    build:
+      context: ../..
+      dockerfile: services/vision/Dockerfile
+    ports:
+      - "127.0.0.1:${VISION_PORT:-18473}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ${VISION_MODEL_DIR:?Set VISION_MODEL_DIR}/model.onnx
+        target: /model/model.onnx
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${VISION_MODEL_DIR:?Set VISION_MODEL_DIR}/trained.json
+        target: /model/trained.json
+        read_only: true
+        bind:
+          create_host_path: false
