@@ -13,9 +13,11 @@ const group = z.object({
   model: z.union([digest, z.enum(['multiple','none'])]).nullable(),
   attempts: count.positive(), succeeded: count, failed: count, aborted: count, not_started: count,
   held: count, unresolved: count, ongoing: count, had_hold: count, had_unknown: count,
-  interventions: count, observations: count, commands: count,
+  interventions: count, intervention_unreported: count, success_without_output: count,
+  observations: count, commands: count,
 }).refine(g => g.succeeded + g.failed + g.aborted + g.not_started + g.held + g.unresolved + g.ongoing === g.attempts &&
-  Math.max(g.interventions, g.had_hold, g.had_unknown) <= g.attempts &&
+  g.success_without_output <= g.succeeded &&
+  Math.max(g.interventions + g.intervention_unreported, g.had_hold, g.had_unknown) <= g.attempts &&
   !!g.device === !!g.label && !(g.device && g.model))
 
 const frame = z.object({

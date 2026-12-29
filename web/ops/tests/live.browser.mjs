@@ -95,7 +95,7 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
     { kind: 'assign', reason: '모의 작업 할당' },
     { kind: 'check', reason: '두 카메라 관측 확인' },
     { kind: 'stage', name: 'observe', decision: '촬영 시각 대조' },
-    { kind: 'hold', reason: '집게 위 카메라 관측 지연' },
+    { kind: 'hold', reason: '집게 위 카메라 관측 지연', intervention: true },
     { kind: 'check', reason: '새 관측으로 재검사' },
     { kind: 'start', reason: '모의 실행 시작' },
     { kind: 'stage', name: 'approach', decision: '접근 위치 확인' },
@@ -149,6 +149,7 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   assert.ok(elapsed < 3000)
   assert.equal(await first.locator('[data-event="' + last + '"]').count(), 1)
   await first.getByText('열린 장애 #' + last).waitFor()
+  await first.locator('.detailHead').getByText(/개입 있음 명시 · 출력 기록 있음/).waitFor()
   const analysis = first.locator('.analysisPanel')
   const jump = first.getByRole('button', { name: '명령 시점 보기' }).first()
   await jump.click()
@@ -184,7 +185,8 @@ test('실제 PostgreSQL → FastAPI → Node → Chrome 상태 갱신, 이탈, �
   await analysis.getByRole('button', { name: '검출 모델별' }).click()
   const group = analysis.locator('.statGroup').filter({ hasText: model })
   await group.getByText('미결 1', { exact: true }).waitFor()
-  await group.getByText(/보류 이력 1/).waitFor()
+  await group.getByText(/보류 이력 1.*개입 명시 1회.*개입 미기재 0회/).waitFor()
+  await group.getByText(/출력 기록 없는 성공 0회/).waitFor()
   await checkPanel('stats')
   await analysis.getByRole('button', { name: '분석 닫기' }).click()
   await first.getByRole('button', { name: '열린 장애', exact: true }).click()

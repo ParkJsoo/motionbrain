@@ -1,8 +1,9 @@
 """Inputs describe recorded or simulated events. No executable command body."""
+import re
 from uuid import UUID
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 Identifier = Annotated[str, StringConstraints(pattern=r'^[A-Za-z0-9:_-]{1,120}$')]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320,
@@ -46,6 +47,16 @@ class Stage(Change):
 class Evidence(Change):
     stage_id: int = Field(strict=True, gt=0, le=9223372036854775807)
     observed_at: AwareDatetime
+
+    @field_validator('observed_at', mode='before')
+    @classmethod
+    def explicit_time(cls, value):
+        # Reject unit guessing and sub-microsecond truncation before comparison.
+        if not isinstance(value, str) or not re.fullmatch(
+                r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+                r'(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})', value):
+            raise ValueError('expected timestamp with explicit timezone and microsecond precision')
+        return value
 
     @model_validator(mode='after')
     def postgres_offset(self):

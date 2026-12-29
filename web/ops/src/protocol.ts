@@ -29,7 +29,7 @@ const payload = z.union([
     five_axes_off: z.boolean().nullable(), mechanical_stop: z.boolean().nullable(),
     scene_stable: z.boolean().nullable() }),
   z.object({ kind: z.enum(['assign','check','hold','start','succeed','fail','abort',
-    'skip','interrupt','recover','retry']), reason: text }),
+    'skip','interrupt','recover','retry']), reason: text, intervention: z.boolean().optional() }),
   z.object({ title: text, device_id: text }),
 ])
 const event = z.object({
@@ -40,6 +40,7 @@ const event = z.object({
 const job = z.object({
   id: z.uuid(), title: text, label: text, device_id: text, source: z.enum(['simulation','recording']),
   version: z.int().positive(), state, attempt: counter, updated_at: date,
+  manual: z.boolean().nullable(), has_output: z.boolean(),
   incident: serial.nullable(), reason: text.nullable(), events: z.array(event).min(1).max(12),
 }).refine(j => j.events[0].state === j.state &&
   j.events.every((e, i) => e.version === j.version - i &&

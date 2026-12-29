@@ -2,20 +2,28 @@
 from .store import require
 
 
+# A retry requests a future assignment. The event retains the previous
+# attempt number for navigation, but cannot amend its intervention evidence.
+ATTEMPT_EVIDENCE = """
+    bool_or((e.payload->>'intervention')::boolean) FILTER (WHERE e.kind <> 'retry') AS manual,
+    bool_or(e.kind='output') AS has_output
+"""
+
+
 def statistics(db):
     # Collapse every attempt once before grouping. Multiple detectors are a separate
     # cohort, not repeated credits for the same outcome.
-    return db.execute("""
+    return db.execute(f"""
         WITH samples AS (
             SELECT d.source, d.id AS device, d.label, a.job_id, a.number,
                 coalesce(a.outcome, j.state) AS terminal,
                 bool_or(e.kind='hold') AS held_once,
                 bool_or(e.kind='interrupt') AS unresolved_once,
-                bool_or(e.payload->>'intervention'='true') AS manual,
+                {ATTEMPT_EVIDENCE},
                 count(*) FILTER (WHERE e.kind='command') AS commands,
                 count(*) FILTER (WHERE e.kind='observation') AS observations,
-                CASE count(DISTINCT e.payload#>>'{detection,modelSha256}')
-                  WHEN 0 THEN 'none' WHEN 1 THEN max(e.payload#>>'{detection,modelSha256}')
+                CASE count(DISTINCT e.payload#>>'{{detection,modelSha256}}')
+                  WHEN 0 THEN 'none' WHEN 1 THEN max(e.payload#>>'{{detection,modelSha256}}')
                   ELSE 'multiple' END AS model
             FROM attempts a JOIN jobs j ON j.id=a.job_id JOIN devices d ON d.id=j.device_id
             JOIN events e ON e.job_id=a.job_id AND e.attempt=a.number
@@ -31,6 +39,8 @@ def statistics(db):
             count(*) FILTER (WHERE held_once) AS had_hold,
             count(*) FILTER (WHERE unresolved_once) AS had_unknown,
             count(*) FILTER (WHERE manual) AS interventions,
+            count(*) FILTER (WHERE manual IS NULL) AS intervention_unreported,
+            count(*) FILTER (WHERE terminal='succeeded' AND NOT has_output) AS success_without_output,
             sum(commands)::bigint AS commands, sum(observations)::bigint AS observations
         FROM samples GROUP BY GROUPING SETS ((source),(source,device,label),(source,model))
         ORDER BY source,device NULLS FIRST,model NULLS FIRST

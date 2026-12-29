@@ -230,7 +230,12 @@ def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = N
             LIMIT 30""").fetchall()
         by_id = {j['id']: j for j in jobs}
         for j in jobs:
-            j['events'] = []
+            j.update(events=[], manual=None, has_output=False)
+        for summary in db.execute(f"""
+                SELECT j.id, {analysis.ATTEMPT_EVIDENCE}
+                FROM jobs j JOIN events e ON e.job_id=j.id AND e.attempt=j.attempt
+                WHERE j.id=ANY(%s) GROUP BY j.id""", (list(by_id),)):
+            by_id[summary.pop('id')].update(summary)
         for event in db.execute("""
                 SELECT item.* FROM unnest(%s::uuid[]) AS target(jid)
                 CROSS JOIN LATERAL (

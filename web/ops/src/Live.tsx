@@ -117,7 +117,8 @@ function Evidence({ entry }: { entry: Entry }) {
         {key} · {v === null ? '미측정' : v ? '예' : '아니요'}
       </span>)}</div><small>관측 {p.observed_at} · 단계 #{p.stage_id}</small></>
   }
-  return <p>{reason(p.reason)}</p>
+  return <p>{reason(p.reason)}{p.intervention !== undefined &&
+    <small>{p.kind === 'retry' ? '재할당 요청 · ' : ''}개입 {p.intervention ? '있음' : '없음'} 명시</small>}</p>
 }
 
 function Detail({ job, open }: { job: Job, open: (view: AnalysisView) => void }) {
@@ -129,6 +130,10 @@ function Detail({ job, open }: { job: Job, open: (view: AnalysisView) => void })
       <div className="jobLine"><small>{job.label} · {job.device_id}</small><Badge state={job.state}/></div>
       <h3>{job.title}</h3>
       <small>{job.source === 'recording' ? '과거 기록' : '모의 작업'} · {attempt} · {job.id}</small>
+      {job.attempt > 0 && <small>{job.state === 'queued' ? '이전 시도' : '해당 시도'} ·
+        {job.manual === null ? ' 개입 미기재' : job.manual ? ' 개입 있음 명시' : ' 개입 없음 기재'}
+        {' · '}{job.has_output ? '출력 기록 있음' : '출력 기록 없음'}</small>}
+      {job.state === 'succeeded' && <small>운영자가 기록한 성공 · 실물 성공 검증 별도</small>}
       <button className="link traceJump" onClick={() => open({ mode: 'timeline', job: job.id })}>이 작업 시간축</button>
       {job.incident && <div className="alarm"><TriangleAlert size={18}/><div>
         <b>열린 장애 #{job.incident}</b><div>{reason(job.reason!)}</div></div></div>}

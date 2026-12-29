@@ -20,13 +20,14 @@ function Breakdown({ group }: { group: Stat }) {
     ? '여러 모델 사용' : group.model === 'none' ? '모델 미기록' : group.model || '전체 시도'
   return <div className="statGroup">
     <div className="analysisLine"><b>{name}</b>
-      <span>성공 {group.succeeded} / {group.attempts}회</span></div>
+      <span>성공 기록 {group.succeeded} / {group.attempts}회</span></div>
     <div className="statTrack" aria-hidden="true">{outcomes.map(([field,,color]) =>
       <span key={field} style={{ width: group[field] / group.attempts * 100 + '%', background: color }}/>)}</div>
     <div className="statLegend">{outcomes.map(([field, label, color]) =>
       <span key={field}><i style={{ background: color }}/>{label} {group[field]}</span>)}</div>
     <small>보류 이력 {group.had_hold} · 미결 이력 {group.had_unknown} · 개입 명시 {group.interventions}회
-     　|　관측 {group.observations} · 명령 {group.commands}건</small>
+      {' · '}개입 미기재 {group.intervention_unreported}회</small>
+    <small>관측 {group.observations} · 명령 {group.commands}건 · 출력 기록 없는 성공 {group.success_without_output}회</small>
   </div>
 }
 
@@ -40,7 +41,7 @@ function Statistics({ report }: { report: Report }) {
       </div>
       <small>전체 작업 기준 · 대기 작업 {report.queued}건 별도</small>
     </div>
-    <small className="analysisHint">할당 1건을 한 시도로 계산합니다. 보류·미결 이력과 개입은 중복될 수 있습니다.
+    <small className="analysisHint">할당 1건을 한 시도로 계산합니다. 성공은 운영 기록 기준이며 실물 성능은 별도 검증이 필요합니다. 보류·미결 이력과 개입은 중복될 수 있습니다.
       {by === 'model' && ' 검출 모델을 기록한 시도의 결과이며 제어 성능으로 해석할 수 없습니다.'}</small>
     {!report.statistics.length && <p className="copy">아직 할당된 시도가 없습니다.</p>}
     {(['recording','simulation'] as const).map(source => {

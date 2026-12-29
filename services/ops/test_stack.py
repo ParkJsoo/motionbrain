@@ -378,6 +378,42 @@ class Stack(unittest.TestCase):
         review(lost, 'acknowledged')
         emit(lost, 1, 'applied', status=409)
 
+    def test_attempt_evidence_and_explicit_clock(self):
+        job = self.advance(self.new_job(), 'assign', 'check', 'start')
+        path = 'jobs/' + job['job_id'] + '/events'
+        device = job['device_id']
+
+        def recorded(**data):
+            nonlocal job
+            job = self.post(path, dict(data, version=job['version']))
+            return job['id']
+
+        def summary():
+            return next(g for g in self.get('analysis')['statistics'] if g['device'] == device)
+
+        stage = recorded(kind='stage', name='grasp', decision='검사')
+        frame = dict(kind='observation', stage_id=stage, camera='side', frame_id='s', image_sha256='a'*64)
+        for invalid in (1000, '1000', 1010.5, '2026-12-29T00:00:00', '2026-12-29T00:00:00.000000999Z'):
+            self.post(path, dict(frame, observed_at=invalid, version=job['version']), status=422)
+        recorded(**frame, observed_at='2026-12-29T00:00:00.123456+09:00')
+        recorded(kind='fail', reason='검사 실패')
+        before = summary()
+        recorded(kind='retry', reason='재할당 요청', intervention=True)
+        self.assertEqual(summary(), before)
+        self.assertIsNone(self.get('monitor')['jobs'][0]['manual'])
+        job = self.advance(job, 'assign', 'check', 'start')
+        stage = recorded(kind='stage', name='observe', decision='확인')
+        recorded(kind='command', phase='not_sent', stage_id=stage, command_id=uid(),
+                 observed_at='2026-12-29T10:00:00Z')
+        recorded(kind='succeed', reason='등록 결과', intervention=True)
+        detail = self.get('monitor')['jobs'][0]
+        self.assertTrue(detail['manual'])
+        self.assertFalse(detail['has_output'])
+        self.assertTrue(detail['events'][0]['payload']['intervention'])
+        group = summary()
+        self.assertEqual([group[k] for k in ('attempts','interventions','intervention_unreported',
+                                            'succeeded','success_without_output')], [2,1,1,1,1])
+
     def test_analysis(self):
         self.assertEqual(self.client.get('/v1/analysis').status_code, 401)
         self.assertEqual(self.client.get('/v1/analysis?job_id=' + uid(),
