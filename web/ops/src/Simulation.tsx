@@ -2,20 +2,15 @@ import {
   Activity, Bot, CircleStop, History, Joystick, LockKeyhole, Minus, Plus,
   Power, Radio, RotateCcw, ShieldCheck, Unplug, UserRound,
 } from 'lucide-react'
-import { axes, modes, type Action, type Mode } from './simProtocol'
+import { axes, describe, modes, type Mode } from './simProtocol'
 import { useSimulation } from './useSimulation'
 import './simulation.css'
+import { CommandHistory } from './CommandHistory'
 
 const clock = new Intl.DateTimeFormat('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 
-function describe(action: Action) {
-  if (action.kind === 'claim') return modes[action.mode] + ' 조작권 요청'
-  if (action.kind === 'jog') return 'M' + action.axis + (action.direction > 0 ? ' +' : ' −')
-  return { arm: 'ARM', disarm: 'DISARM', stop: 'STOP', release: '반납', intervene: '현장 개입', cycle: '자율 주기' }[action.kind]
-}
-
 export function Simulation({ audited }: { audited: boolean }) {
-  const { view, busy, status, request, reconnect, login, logout, refresh, history } = useSimulation(audited)
+  const { view, busy, status, request, reconnect, login, logout, refresh, history, report } = useSimulation(audited)
   if (audited && (!view || !history)) return <section className="sim">
     <div className="panelTitle"><h3><LockKeyhole size={18}/>모의 조작 로그인</h3></div>
     <div className="copy">
@@ -80,6 +75,7 @@ export function Simulation({ audited }: { audited: boolean }) {
       </strong></div>
     </section>
 
+    {history && <CommandHistory viewer={viewer} {...report}/>}
     <div className="simGrid">
       <section>
         <div className="panelTitle"><h3><UserRound size={18}/>조작권 관리</h3><small>유지 기한 750ms</small></div>

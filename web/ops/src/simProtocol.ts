@@ -55,3 +55,33 @@ export const audit = z.strictObject({
   type: z.literal('audit'), user: identity, rows: z.array(decision).max(20),
 })
 export type Audit = z.infer<typeof audit>
+
+export function describe(action: Action) {
+  if (action.kind === 'claim') return modes[action.mode] + ' 조작권 요청'
+  if (action.kind === 'jog') return 'M' + action.axis + (action.direction > 0 ? ' +' : ' −')
+  return { arm: 'ARM', disarm: 'DISARM', stop: 'STOP', release: '반납', intervene: '현장 개입', cycle: '자율 주기' }[action.kind]
+}
+
+const stamp = z.iso.datetime({ offset: true })
+const stage = z.enum(['acknowledged', 'action', 'resolved'])
+const phase = z.enum(['pending','active','gap','completed','interrupted','rejected','applied'])
+const note = z.string().trim().min(1).max(320).regex(/^[^\u0000-\u001f]+$/u)
+const command = decision.extend({
+  outcome: z.union([phase, z.enum(['denied','waiting','unknown'])]),
+  events: z.array(z.strictObject({
+    phase, step: serial.max(3), elapsed_ms: serial, detail: z.string(), recorded_at: stamp,
+    cause_key: z.guid().nullable(), cause_actor: name.nullable(),
+  })).max(8),
+  reviews: z.array(z.strictObject({ stage, note: z.string(), actor: name, recorded_at: stamp })).max(3),
+})
+export const commandQuery = z.strictObject({
+  type: z.literal('commands'), before: serial.nullable(),
+  review: z.strictObject({ target: z.guid(), stage, note }).optional(),
+})
+export const commandPage = z.strictObject({
+  type: z.literal('commands'), before: serial.nullable(), rows: z.array(command).max(20),
+  more: z.boolean(), saved: z.boolean(),
+})
+export type CommandQuery = z.infer<typeof commandQuery>
+export type CommandPage = z.infer<typeof commandPage>
+export type Command = z.infer<typeof command>

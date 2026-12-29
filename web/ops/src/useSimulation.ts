@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { audit, type Audit, interrupts, receipt, state, ticketFor, type Action, type Simulation } from './simProtocol'
+import { commandPage, type CommandPage, type CommandQuery, audit, type Audit, interrupts, receipt, state, ticketFor, type Action, type Simulation } from './simProtocol'
 
 type Send = (view: Simulation, action: Action) => void
 
 export function useSimulation(audited: boolean) {
   const [history, setHistory] = useState<Audit | null>(null)
+  const [page, setPage] = useState<CommandPage | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [unavailable, setUnavailable] = useState(false)
+  const querying = useRef(false)
   const token = useRef('')
   const channel = useRef<WebSocket | null>(null)
   const [attempt, setAttempt] = useState(0)
@@ -40,6 +44,10 @@ export function useSimulation(audited: boolean) {
       send.current = null
       channel.current = null
       setHistory(null)
+      setPage(null)
+      querying.current = false
+      setLoading(false)
+      setUnavailable(false)
       ws.close()
       setView(null)
       setBusy(false)
@@ -63,6 +71,13 @@ export function useSimulation(audited: boolean) {
       if (!alive()) return
       try {
         const packet = JSON.parse(event.data)
+        if (audited && (packet.type === 'commands' || packet.type === 'commands-unavailable')) {
+          if (packet.type === 'commands') setPage(commandPage.parse(packet))
+          setUnavailable(packet.type !== 'commands')
+          querying.current = false
+          setLoading(false)
+          return
+        }
         if (audited && packet.type === 'audit') {
           setHistory(audit.parse(packet))
           return
@@ -111,6 +126,12 @@ export function useSimulation(audited: boolean) {
   }, [attempt, audited])
 
   return { view, busy, status, history,
+    report: { page, loading, unavailable, query: (payload: CommandQuery) => {
+      if (querying.current || channel.current?.readyState !== WebSocket.OPEN) return
+      querying.current = true
+      setLoading(true)
+      channel.current.send(JSON.stringify(payload))
+    } },
     refresh: () => channel.current?.send(JSON.stringify({ type: 'history' })),
     logout: () => channel.current?.close(),
     login: (value: string) => {

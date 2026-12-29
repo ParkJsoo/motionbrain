@@ -1,7 +1,7 @@
 // A token belongs to one authenticated socket. Never forward it in a URL or a response.
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { audit, decision, identity, login } from './src/simProtocol.ts'
+import { audit, commandPage, decision, identity, login } from './src/simProtocol.ts'
 
 export async function authenticate(base, packet, gatewayKey) {
   const { token } = login.parse(packet)
@@ -14,12 +14,12 @@ export async function authenticate(base, packet, gatewayKey) {
       headers, redirect: 'error', signal: AbortSignal.timeout(body ? 250 : 1100),
       method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
     })
-    if (response.status !== 200 && !(body && response.status === 403)) {
+    if (response.status !== 200 && !(path === '/simulation/decisions' && response.status === 403)) {
       await response.body?.cancel()
       throw Error('권한 확인 실패')
     }
     const data = await response.json()
-    if (body && data.allowed !== (response.status === 200)) throw Error('권한 응답 불일치')
+    if (body && path === '/simulation/decisions' && data.allowed !== (response.status === 200)) throw Error('권한 응답 불일치')
     return data
   }
   const user = identity.parse(await call('/me'))
@@ -31,6 +31,18 @@ export async function authenticate(base, packet, gatewayKey) {
     },
     async history() {
       return audit.parse({ type: 'audit', user, rows: await call('/simulation/decisions') })
+    },
+    async commands({ before, review }) {
+      if (review) {
+        if (!canControl) throw Error('조회 전용')
+        const { target, stage, note } = review
+        const result = await call('/simulation/commands/' + target + '/reviews', { stage, note }, randomUUID())
+        if (result.stage !== stage) throw Error('처리 확인 실패')
+      }
+      const cursor = before === null ? '' : '&before=' + before
+      const rows = await call('/simulation/commands?limit=21' + cursor)
+      return commandPage.parse({ type: 'commands', before, more: rows.length > 20,
+        rows: rows.slice(0, 20), saved: Boolean(review) })
     },
     async record(key, event) {
       const response = await fetch(base + '/simulation/commands/' + key + '/events', {

@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { authenticate } from './access.mjs'
-import { input, interrupts } from './src/simProtocol.ts'
+import { commandQuery, input, interrupts } from './src/simProtocol.ts'
 
 const LEASE = 750, FRESH = 350, ON = 500, GAP = 300
 const sequence = [
@@ -60,7 +60,7 @@ export class Bench {
     this.until = now + ON
     this.outputs++
     const m = this.motion
-    this.trace?.record('active', m.name + ' · M' + m.axis + (m.direction > 0 ? ' + ON' : ' − ON'))
+    this.trace?.record('active', m.total === 1 ? m.name + ' ON' : m.name + ' · M' + m.axis + (m.direction > 0 ? ' + ON' : ' − ON'))
     this.mark(this.motion.name + ' · 모의 출력 시작')
   }
   tick() {
@@ -202,7 +202,7 @@ export function execution(access, onFailure) {
 
 export function simulator(api, gatewayKey) {
   const bench = new Bench()
-  const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: api ? 2048 : 512, perMessageDeflate: false })
   function publish(ws) {
     if (ws.readyState !== WebSocket.OPEN || (api && !ws.access)) return
     if (ws.bufferedAmount > 32768) return ws.terminate()
@@ -230,7 +230,7 @@ export function simulator(api, gatewayKey) {
         ws.on('pong', () => { ws.awaitingPong = false })
         ws.on('error', () => ws.terminate())
         ws.on('close', () => bench.leave(ws.peer))
-        let authenticating = false, refreshing = false, outstanding = 0
+        let authenticating = false, refreshing = false, reporting = false, outstanding = 0
         const timeout = api && setTimeout(() => ws.terminate(), 3000)
         if (api) ws.once('close', () => clearTimeout(timeout))
         function reply(result) {
@@ -258,6 +258,20 @@ export function simulator(api, gatewayKey) {
             ws.once('close', () => clearInterval(check))
             ws.send(JSON.stringify(history))
             return publish(ws)
+          }
+          if (api && raw.type === 'commands') {
+            if (reporting) return
+            reporting = true
+            let result
+            try {
+              result = await ws.access.commands(commandQuery.parse(raw))
+            } catch {
+              result = { type: 'commands-unavailable' }
+            } finally {
+              reporting = false
+            }
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(result))
+            return
           }
           if (api && raw.type === 'history') {
             if (refreshing) return
