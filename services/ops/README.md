@@ -52,7 +52,8 @@ with httpx.Client(base_url='http://127.0.0.1:' + os.environ['OPS_PORT'], trust_e
 PY
 ```
 
-- 모든 POST는 UUID 형식의 `Idempotency-Key`와 최대 16 KiB의 JSON 본문을 요구한다. 키를 요청과 함께 보관한다. 응답 유실 후 동일한 사용자·경로·본문·키를 보내면 최초 영수증을 반환한다. 현재 상태는 작업 상세에서 다시 읽는다. 같은 키를 다른 요청에 쓰거나 오래된 버전으로 갱신하면 409다.
+- 모든 POST는 UUID 형식의 `Idempotency-Key`와 최대 16 KiB의 JSON 본문을 요구한다.
+- 장치·작업 API에서는 키를 요청과 함께 보관한다. 응답 유실 후 동일한 사용자·경로·본문·키를 보내면 최초 영수증을 반환한다. 현재 상태는 작업 상세에서 다시 읽는다. 같은 키를 다른 요청에 쓰거나 오래된 버전으로 갱신하면 409다.
 - `GET /v1/me`, `/v1/devices`, `/v1/jobs?device_id=sim-arm`, `/v1/jobs/{job_id}`에서 역할·점유·작업·시도별 결과를 조회한다.
 - `POST /v1/jobs/{job_id}/events`는 작업의 현재 `version`과 `kind`를 받는다. 일반 상태 변경에는 `reason`도 필요하다. 상태별 허용 동작은 아래 표와 같다.
 - `GET /v1/events?after=0&limit=100`은 ID 오름차순의 감사 이력이다. 마지막 ID를 다음 `after`에 사용한다. `job_id`로 작업을 지정할 수 있다. 트랜잭션 취소로 ID 간격이 생길 수 있다. `GET /v1/incidents`는 열린 장애, `?open_only=false`는 종결 기록도 반환한다. 장애의 `opened`와 `closed`는 근거 이벤트 ID다.
@@ -100,3 +101,18 @@ python -m unittest services.ops.test_reconcile
 인증된 `GET /v1/monitor`는 장치·작업·대기·실행·열린 장애의 전체 건수, 최대 30개 작업과 작업별 최근 이벤트 12개를 같은 DB 시점에서 읽는다. 열린 장애를 먼저, 그다음 실행·검사·할당을 우선하며 같은 순위에서는 마지막 이벤트가 최신인 작업부터 정렬한다. 목록 밖의 작업도 전체 건수에 포함된다. 전체 이력은 기존 `/v1/events`에서 조회한다.
 
 반환된 `cursor`를 다음 요청의 `since`로 전달하면 서버 인스턴스와 마지막 이벤트가 같을 때만 204를 반환한다. 인스턴스 교체 시 같은 이벤트 번호여도 새 응답을 받는다. 성공한 200 응답은 전체 화면을 대체한다. 이 경로의 이벤트·장애·단계 번호는 JavaScript 정밀도 손실을 막기 위해 문자열로 전달한다. 연결이 끊기면 이전 화면은 과거 시점으로만 취급한다.
+
+## 모의 조작 권한 감사
+
+`POST /v1/simulation/decisions`는 인증된 사용자의 모의 조작 요청에 대한 역할 판정을 PostgreSQL에 추가한다. 요청 본문에는 `console_id`(연결별 UUID)와 `action`만 넣는다. `action.kind`는 `claim`(mode 필요), `jog`(axis와 direction 필요), `arm`, `cycle`, `release`, `stop`, `disarm`, `intervene` 중 하나다. 사용자의 이름과 역할은 서버가 인증 정보로 확인한다.
+
+- operator와 admin은 권한 허용(200), viewer는 거부(403)로 저장한다. 인증 실패(401)와 잘못된 본문(422)은 판정 전에 거부한다. 요청마다 새 UUID를 `Idempotency-Key`로 보낸다. 감사 API는 장치·작업 API와 독립적으로 키를 관리한다. 감사 API에 같은 키를 다시 보내면 409이며 허용을 재발급하지 않는다.
+- `GET /v1/simulation/decisions?limit=20`으로 최신순 조회한다. 다음 페이지는 마지막 항목의 id를 `before`로 전달한다. 모든 인증 계정이 조회할 수 있다. API DB 계정은 행을 변경하거나 삭제할 수 없다.
+- 이 기록은 역할에 따른 허용·거부만 증명한다. API에 직접 보낸 요청도 포함되며 콘솔 ID는 요청자가 제공한다. 조작권 획득, 모의 출력 시작과 종료, 실제 장치 동작의 근거로 사용하지 않는다. 작업 이력과 모니터 집계에는 포함하지 않는다.
+
+새 볼륨에는 자동 설치된다. 기존 볼륨은 백업 후 위에서 설정한 동일한 Compose 환경에서 아래 명령으로 감사 테이블을 추가한다. 기존 작업 테이블과 볼륨은 유지한다.
+
+```sh
+docker compose -f services/ops/compose.yaml exec -T db psql -U postgres -d motionbrain -v ON_ERROR_STOP=1 -1 < services/ops/decisions.sql
+docker compose -f services/ops/compose.yaml up --build -d --wait
+```

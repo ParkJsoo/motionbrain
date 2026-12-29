@@ -87,3 +87,5 @@ GRANT INSERT ON devices,jobs,attempts,events,incidents,commands TO ops_writer;
 GRANT UPDATE ON jobs,attempts,incidents TO ops_writer;
 GRANT UPDATE (output_event) ON commands TO ops_writer;
 GRANT UPDATE (instance) ON runtime TO ops_writer;
+
+\ir decisions.sql

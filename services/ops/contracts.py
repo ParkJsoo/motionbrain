@@ -1,4 +1,5 @@
 """Inputs describe recorded or simulated events. No executable command body."""
+from uuid import UUID
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -87,3 +88,23 @@ class Output(Evidence):
 
 
 Event = Annotated[Transition | Stage | Observation | Command | Output, Field(discriminator='kind')]
+
+
+class Claim(Input):
+    kind: Literal['claim']
+    mode: Literal['manual', 'automatic', 'local']
+
+
+class Jog(Input):
+    kind: Literal['jog']
+    axis: int = Field(strict=True, ge=1, le=5)
+    direction: Annotated[int, Field(strict=True, ge=-1, le=-1)] | Annotated[int, Field(strict=True, ge=1, le=1)]
+
+
+class Switch(Input):
+    kind: Literal['arm', 'stop', 'disarm', 'release', 'cycle', 'intervene']
+
+
+class SimulationRequest(Input):
+    console_id: UUID
+    action: Annotated[Claim | Jog | Switch, Field(discriminator='kind')]

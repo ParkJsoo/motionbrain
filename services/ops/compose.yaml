@@ -9,6 +9,7 @@ services:
     volumes:
       - data:/var/lib/postgresql/data
       - ./schema.sql:/opt/schema.sql:ro
+      - ./decisions.sql:/opt/decisions.sql:ro
       - ./init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "motionbrain"]

@@ -239,3 +239,39 @@ class Stack(unittest.TestCase):
         closed = self.step(events[-1], 'recover', role='admin')
         self.assertEqual(closed['state'], 'aborted')
         self.assertEqual(self.get('jobs/' + running['job_id'])['attempts'][0]['outcome'], 'aborted')
+
+    def test_simulation_decisions(self):
+        path = 'simulation/decisions'
+        console = uid()
+        body = dict(console_id=console, action=dict(kind='jog', axis=3, direction=-1))
+        self.assertEqual(self.client.get('/v1/' + path).status_code, 401)
+        cursor = self.get('monitor')['cursor']
+        denied = self.post(path, body, role='viewer', status=403)
+        self.assertFalse(denied['allowed'])
+        self.assertEqual(denied['actor'], 'viewer')
+        self.assertEqual(denied, self.get(path + '?limit=1')[0])
+        key = uid()
+        grant = self.post(path, body, key=key)
+        self.assertTrue(grant['allowed'])
+        self.assertEqual(grant['action'], body['action'])
+        self.assertEqual(grant['actor_role'], 'operator')
+        self.post(path, body, key=key, status=409)
+        self.post(path, body, key=key, role='viewer', status=409)
+        self.post(path, dict(body, actor='operator'), role='viewer', status=422)
+        for entry in [dict(kind='stop', token='x'), dict(kind='claim', mode='live'),
+                      dict(kind='jog', axis=6, direction=1),
+                      dict(kind='jog', axis=1, direction=True),
+                      dict(kind='jog', axis=1, direction=0)]:
+            self.post(path, dict(body, action=entry), status=422)
+        last = self.post(path, dict(body, action=dict(kind='claim', mode='local')), role='admin')
+        self.assertTrue(last['allowed'])
+        self.assertEqual(self.get(path + '?before=' + str(last['id']) + '&limit=2'), [grant, denied])
+        self.assertEqual(cursor, self.get('monitor')['cursor'])
+        self.assertNotIn('token', json.dumps(self.get(path)))
+        self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain',
+                     '-v', 'ON_ERROR_STOP=1', '-f', '/opt/decisions.sql')
+        self.assertEqual(self.get(path + '?limit=1'), [last])
+        rights = self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain',
+                              '-Atc', "SELECT has_table_privilege('ops_writer', "
+                              "'ops.simulation_decisions', 'DELETE,UPDATE,TRUNCATE')")
+        self.assertEqual(rights.strip(), 'f')

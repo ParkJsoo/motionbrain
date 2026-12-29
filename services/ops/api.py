@@ -12,9 +12,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from . import store
-from .contracts import Device, Event, Identifier, Job
+from .contracts import Device, Event, Identifier, Job, SimulationRequest
 
 SECRETS = Path('/run/secrets')
 Limit = Annotated[int, Query(ge=1, le=200)]
@@ -235,3 +236,27 @@ def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = N
                 event['payload']['stage_id'] = str(event['payload']['stage_id'])
             by_id[event.pop('job_id')]['events'].append(event)
         return dict(cursor=cursor, totals=totals, jobs=jobs)
+
+
+@app.post('/v1/simulation/decisions')
+def decide(actor: Actor, key: Key, body: SimulationRequest, response: Response):
+    # The transaction must commit even for a denied request. Never replay a grant.
+    allowed = actor[1] in ('operator', 'admin')
+    with database() as db:
+        store.current(db, app.state.instance, write=True)
+        row = db.execute('''INSERT INTO simulation_decisions
+            (request_key,console_id,actor,actor_role,action,allowed)
+            VALUES (%s,%s,%s,%s,%s,%s)
+            RETURNING id,recorded_at,request_key,console_id,actor,actor_role,action,allowed''',
+                         (key, body.console_id, *actor, Jsonb(body.action.model_dump()), allowed)).fetchone()
+    if not allowed:
+        response.status_code = 403
+    return row
+
+
+@app.get('/v1/simulation/decisions')
+def decisions(actor: Actor, before: After | None = None, limit: Limit = 20):
+    with snapshot() as db:
+        return db.execute('''SELECT id,recorded_at,request_key,console_id,actor,actor_role,action,allowed
+            FROM simulation_decisions WHERE (%s::bigint IS NULL OR id < %s)
+            ORDER BY id DESC LIMIT %s''', (before, before, limit)).fetchall()
