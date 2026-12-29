@@ -186,9 +186,9 @@ export function execution(access, onFailure) {
   const trace = {
     key,
     writing: false,
-    record(phase, detail, cause_key) {
-      const event = { position: ++position, phase, detail, cause_key,
-        elapsed_ms: Math.round(performance.now() - start) }
+    elapsed: () => Math.round(performance.now() - start),
+    record(phase, detail, cause_key, elapsed_ms = trace.elapsed()) {
+      const event = { position: ++position, phase, detail, cause_key, elapsed_ms }
       trace.writing = true
       chain = chain.then(() => access.record(key, event)).then(() => {
         if (position === event.position) trace.writing = false
@@ -277,6 +277,7 @@ export function simulator(api, gatewayKey) {
           })
           const interrupt = ws.access.canControl && interrupts(packet.action)
           const stopped = interrupt && bench.receive(ws.peer, packet, trace)
+          const stoppedMs = stopped ? trace.elapsed() : undefined
           if (++outstanding > 4) throw Error()
           const allowed = await ws.access.authorize(packet.action, trace.key)
           if (!allowed) {
@@ -285,7 +286,7 @@ export function simulator(api, gatewayKey) {
           }
           const result = stopped || (ws.readyState === WebSocket.OPEN && bench.receive(ws.peer, packet, trace))
           const phase = !result?.ok ? 'rejected' : result.confirm ? 'pending' : 'applied'
-          await trace.record(phase, result?.message ?? '처리 전 연결 종료')
+          await trace.record(phase, result?.message ?? '처리 전 연결 종료', undefined, stoppedMs)
           outstanding--
           reply(result)
         }

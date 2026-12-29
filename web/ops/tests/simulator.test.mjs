@@ -307,3 +307,14 @@ test('종료 저장 중에는 새 출력을 차단하고 저장 실패는 원래
     assert.equal(send(a, jog).ok, handoff)
   }
 })
+
+test('중단 처리 경과 시간은 뒤늦은 저장 응답과 분리한다', async () => {
+  const { execution } = await import('../simulator.mjs')
+  const events = []
+  const trace = execution({ record: (_, event) => events.push(event) }, assert.fail)
+  const stoppedMs = trace.elapsed()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  await trace.record('applied', 'STOP', undefined, stoppedMs)
+  assert.equal(events[0].elapsed_ms, stoppedMs)
+  assert.ok(trace.elapsed() > stoppedMs)
+})
