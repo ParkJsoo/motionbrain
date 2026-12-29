@@ -3,7 +3,8 @@ import json
 import time
 from itertools import groupby
 
-from learning.action_execution import SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_IDS, V2_PREFIX, finite
+from learning.action_execution import (SEQUENCE_V2 as PROFILE, STOP_RESERVE_MS, V2_CLOSE_IDS, V2_M4_IDS,
+                                       V2_PREFIX, V2_PWM_CLOSE_PREFIX, finite, m4_bound_speed, v2_m4_scale_matches)
 from learning.action_journal import _resolutions, digest, resolution_valid, validate_row
 from learning.artifacts import _decode_json
 from learning.m3_maintenance import (AFTER_SCHEMA, _expect, _hex, _idle, _initial_outputs,
@@ -192,6 +193,8 @@ def _verify_locked_m4(rows, boot, resolutions, before):
             state='completed', reason='planned_stop')
     row = rows[-1]
     request = _request(row, boot)
+    # 이 정비는 과거 204 기준의 특정 미결 동작에만 해당한다.
+    _require(request['commandId'].startswith('auto-m4-204-'), 'v2_m4_request_changed')
     _expect(request, 'v2_m4_request_changed', kind='shoulder', motor=4, durationMs=1500,
             percent=75, targetDegrees=218.5)
     _require(row['phase'] == 'outcome_unknown' and row['commandId'] not in resolutions and ordinal <= 32,
@@ -404,13 +407,12 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
 
 
 def _request(row, boot):
-    from learning.autonomous_output import output_check
-
     request = validate_row(row)
     cid = request['commandId']
     _expect(row['request'], 'v2_proposal_required', sequenceProfile=PROFILE)
     if request['motor'] == 4:
-        _require(cid.startswith('auto-m4-204-') and not output_check(request, 204, False)['violations'],
+        # canonical_request는 ID별 백분율을 확인한다. 60% 하한은 양안 접근 계획에서만 적용한다.
+        _require(cid.startswith(V2_M4_IDS) and 1000 <= request['durationMs'] <= 1500,
                  'v2_shoulder_limits')
     else:
         # canonical_request가 V2 펄스의 형식·시간·출력·닫기 전용 ID를 검사한다.
@@ -779,6 +781,20 @@ def _verify_cancelled(row, before, boot, cursor, ordinal, history, previous):
     return last
 
 
+def _check_pwm_capability(request, initial):
+    # 과거 부팅은 당시의 원행·출력·사전 조회를 재생한다. 현재 부팅의 장치 표시를 소급하지 않는다.
+    if initial is None:
+        return
+    cap = initial['capability']
+    if request['kind'] == 'shoulder':
+        _require(v2_m4_scale_matches(cap, m4_bound_speed(request['commandId'])), 'v2_pwm_contract_changed')
+        return
+    general_close = request['commandId'].startswith(V2_PWM_CLOSE_PREFIX)
+    if general_close or abs(request['pwm']) < 153:
+        _require(type(cap.get('fullScalePwm')) is int and cap['fullScalePwm'] == 255
+                 and (not general_close or cap.get('graspPwm') == 'c105e0ff'), 'v2_pwm_contract_changed')
+
+
 def _progress(rows, boot, resolutions=None, *, initial=None, cancelled_before=None):
     """현재 부팅에서 실제 등록된 명령만 센다. 취소·실패·미결은 새 ID로 넘기지 않는다."""
     from learning.action_execution import (SCHEMA as RESULT_SCHEMA, checked_record, selected_output_window,
@@ -809,6 +825,7 @@ def _progress(rows, boot, resolutions=None, *, initial=None, cancelled_before=No
         if row['phase'] == 'not_sent':
             _expect(result, 'v2_unsent_unverified', dispatchAttempted=False)
             continue
+        _check_pwm_capability(request, initial)
         if row['phase'] == 'outcome_unknown':
             resolution = (resolutions or {}).get(row['commandId'])
             cursor = _resolved_timer_cursor(row, resolution, cursor, ordinal)
@@ -839,7 +856,7 @@ def _progress(rows, boot, resolutions=None, *, initial=None, cancelled_before=No
         if request['motor'] == 4:
             check_v2_shoulder(record, log['entries'])
             shoulder = result['m4PreflightEvidence']['fullStatusReceipt']['json']['shoulderAngle']
-            _expect(shoulder, 'v2_speed_changed', motorDefaultSpeed=int(request['commandId'][8:11]))
+            _expect(shoulder, 'v2_speed_changed', motorDefaultSpeed=m4_bound_speed(request['commandId']))
             delta = request['targetDegrees'] - shoulder['angleDeg']
         label = next(k for k, pair in ACTIONS.items() if pair == (request['motor'], 1 if delta > 0 else -1))
         cursor = transition_output(result, label, request, cursor, None)['last']
@@ -925,6 +942,8 @@ def verify_proposal(db, rows, resolutions, proposal):
     request = _request(proposal, boot)
     prior = rows[:-1]
     reviewed = _review(db, prior, resolutions, boot)
+    setup = db.execute('SELECT proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+    _check_pwm_capability(request, _decode_json(setup[0].encode())['after'])
     if request['commandId'].startswith(V2_CLOSE_IDS):
         from learning.action_execution import verified_release_output
         # 이전 부팅도 포함한다. _review가 대조한 정상 열기만 출력 잠금을 해제한다.

@@ -2,6 +2,9 @@
 #define CONTROL_BOUNDED_ACTION_SERVICE_H
 
 #include <Arduino.h>
+#if MOTIONBRAIN_MANUAL_ONLY && (!MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 || MOTIONBRAIN_ENABLE_FINITE_PROFILE_RUNTIME || MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY || MOTIONBRAIN_WRIST_STAGE_TRACE)
+#error "Manual-only control requires the exclusive V2 manual lease and timer guards"
+#endif
 #include "control/bounded_action_executor.h"
 
 // Experimental physical entry point is opt-in until the documented bench tests

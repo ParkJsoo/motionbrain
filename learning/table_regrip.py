@@ -1,7 +1,7 @@
 """탁상 지지를 유지한 채 열고, 새 정지 관측마다 정렬 또는 닫기 한 번을 선택한다."""
 import re
 
-from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, finite, verified_release_output
+from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_RAMP_PREFIX, V2_SERVO_PREFIX, finite, verified_release_output
 from learning.action_journal import digest
 from learning.artifacts import _decode_json
 from learning.joint_timing import pulse_timing
@@ -33,9 +33,16 @@ def regrip_contract(plan):
     profiles = regrip_profiles(released=released)
     if depth:
         from learning.table_depth import depth_profile, check_route
-        check_route(c, plan['controllerBootId'])
+        supplied = plan.get('profiles')
+        shoulder = supplied.get('shoulder/down') if isinstance(supplied, dict) else None
+        speed = shoulder.get('motorDefaultSpeed') if isinstance(shoulder, dict) else None
+        if type(speed) is not int or speed not in V2_SERVO_PREFIX:
+            raise ValueError('invalid_table_regrip_contract')
+        check_route(c, plan['controllerBootId'], V2_SERVO_PREFIX[speed])
         budget = 7 if 'sideRecovery' in c['depthRoute'] else 9
-        profiles['shoulder/down'] = depth_profile()
+        if 'settledOnset' in c['depthRoute']:
+            budget = 2
+        profiles['shoulder/down'] = depth_profile(speed=speed)
     if released:
         event = c['completedRelease']
         if (not isinstance(event, dict) or set(event) != {'commandId', 'start', 'settled'}
@@ -87,6 +94,9 @@ class RegripCatalog(TableGripCatalog):
             if self.resuming:
                 # 근접 재진입은 영상에 움직임이 늦게 나타나도 검토 기한을 연장하지 않는다.
                 self.timings[SHOULDER].update(nearReviewMs=350, quietReviewMs=350)
+                if 'settledOnset' in self.depth:
+                    # 첫 검토는 유지하고 전송 지연과 정지 응답 여유를 먼저 뺀다.
+                    self.timings[SHOULDER].update(quietReviewMs=430, stopReserveMs=120, tableOnset=True)
         self.released = self.contract.get('completedRelease')
         self.budget = plan['maxActions']
         self.path = self.contract.get('alignmentPath')
@@ -115,6 +125,20 @@ class RegripCatalog(TableGripCatalog):
                 raise ValueError('unverified_regrip_history')
             if boot != self.boot:
                 raise ValueError('unverified_regrip_boot')
+            records = journal.connection.execute(
+                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
+                (-1 if self.resuming else count+1+int(bool(self.depth)),)
+            ).fetchall()
+            if recovery and 'settledOnset' in self.depth:
+                from learning.table_onset import verified_parent
+                rows, cursor = verified_parent(self, rows, boot, cursor)
+            if recovery and 'recoveryRestart' in self.depth:
+                from learning.table_depth import recovery_restart
+                boot, cursor, records = recovery_restart(
+                    self.depth['recoveryRestart'], rows, records, boot, cursor, c['shoulderDeg'])
+                if journal.connection.execute(
+                        'SELECT 1 FROM withdrawn_v2_setup WHERE boot_id=?', (boot,)).fetchone():
+                    raise ValueError('recovery_setup_withdrawn')
             # 전체 원장을 먼저 고정한다. 출력 경로를 역추적할 때만 미전송 꼬리를 제외한다.
             if recovery:
                 end = len(rows)
@@ -125,10 +149,6 @@ class RegripCatalog(TableGripCatalog):
             if any(cp['commandCount'] > len(rows)-count-int(bool(self.released))-len(self.path or [])-int(self.resuming)-len(recovery)
                    for cp in _manual_history(journal.connection)):
                 raise ValueError('manual_output_after_close')
-            records = journal.connection.execute(
-                'SELECT boot_id,sha256,proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT ?',
-                (-1 if self.resuming else count+1+int(bool(self.depth)),)
-            ).fetchall()
         if self.depth:
             from learning.table_depth import restart
             if recovery:
@@ -293,6 +313,38 @@ def adjustment_scene(contract, f, label):
 
 
 class RegripPolicy(TableGripPolicy):
+    def predict(self, side, near, **kwargs):
+        vote = super().predict(side, near, **kwargs)
+        if ('settledOnset' in self.contract.get('depthRoute', {}) and not kwargs.get('active_action')
+                and vote['action'] != 'hold'):
+            # 전송 전 열린 턱만 고정 좌표와 대조한다. 구동 중에는 매번 새 윤곽으로 제동한다.
+            import numpy as np
+            import cv2
+            from learning.table_calibration import verify_fixed_fingers
+            try:
+                vote['fingerMatch'] = verify_fixed_fingers(self.onset_anchors, np.asarray(near.convert('L')))
+            except (ValueError, cv2.error) as exc:
+                return self.result('hold', 'onset_finger_mismatch', vote['features'], detail=str(exc))
+        return vote
+
+    def observe(self, side, near, *, postclose=False):
+        raw = super().observe(side, near, postclose=postclose)
+        if 'calibration' not in self.contract.get('depthRoute', {}):
+            return raw
+        from learning.table_calibration import calibrated
+        return calibrated(self, raw)
+
+    def _ready(self, f):
+        from learning.table_calibration import other_scale
+        return (super()._ready(f) and
+                ('rawNear' not in f or super()._ready(other_scale(self, f))))
+
+    def _held(self, f):
+        from learning.table_calibration import other_scale
+        return (super()._held(f) and
+                ('calibration' not in self.contract.get('depthRoute', {}) or
+                 'rawNear' in f and super()._held(other_scale(self, f))))
+
     def configure(self, plan):
         super().configure(plan)
         c = regrip_contract(plan)
@@ -331,6 +383,12 @@ class RegripPolicy(TableGripPolicy):
                 raise ValueError('unverified_release_geometry')
             # 턱 간격 기준만 교체한다. 닫기의 측면 겹침과 깊이는 새 영상으로 다시 검사한다.
             self.anchor = dict(self.anchor, gap=ref['gap'])
+            if 'calibration' in c.get('depthRoute', {}):
+                from learning.table_calibration import register
+                register(self, c['depthRoute']['calibration'])
+                if 'settledOnset' in c['depthRoute']:
+                    from learning.table_onset import configure as configure_onset
+                    configure_onset(self, c['depthRoute']['settledOnset'])
 
     @staticmethod
     def _wrist_needed(f):

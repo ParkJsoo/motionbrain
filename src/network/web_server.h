@@ -84,6 +84,7 @@ public:
   bool isActive() const;
   void clearManualControlLeases() { clearAllManualLeases(); }
   bool hasManualControlLeases() const;
+  void expireManualLeases();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   bool permitsManualOutput(uint8_t motor, bool forward, uint64_t epoch, uint32_t now) const {
     return manualLeases_.permits(motor, forward, epoch, now);
@@ -119,7 +120,6 @@ private:
   void appendRuntimeDiagnosticsJson(String& json) const;
   void sendErrorJson(int statusCode, const char* error, const String& details = "");
   void sendCommandResult(const CommandResult& result, const String& extraJson = "");
-  void expireManualLeases();
   bool submitManualRun(const Command& command,uint8_t motorId,bool positive,uint32_t handlerAt);
   void handleManualLeases();
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY

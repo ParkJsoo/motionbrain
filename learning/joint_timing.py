@@ -1,6 +1,7 @@
 """기존 V2 접근 펄스의 시간 계획. 관측이 없을 때 구동을 계속할 권한을 주지 않는다."""
 from learning.action_execution import PULSE_CUTOFF_LEAD_MS, SEQUENCE_V2, STOP_RESERVE_MS
 from learning.attended_collection_profile import ordinary_output_limits
+from learning.autonomous_output import SERVO_MIN, descent_profile
 
 PROFILE = 'approach_onset_v1'
 BRAKE_PROFILE = 'approach_m5_brake_v2'
@@ -36,16 +37,14 @@ def pulse_timing(label):
                 borrowedDirection=label == 'base/right')
 
 
-def servo_profiles():
+def servo_profiles(*, speed=255):
     """거리별로 명령을 다시 등록하지 않는다. M4 목표는 격자의 하한을 나타낸다."""
-    from learning.autonomous_output import SERVO_MIN
     profiles = {}
     for label, motor, pwm in (('base/left', 5, 178), ('base/right', 5, -204),
                               ('elbow/down', 3, 178), ('wrist/up', 2, 178)):
         profiles[label] = dict(command=dict(kind='pulse', motor=motor, pwm=pwm, percent=0,
                                             targetDegrees=0, durationMs=pulse_timing(label)['durationMs']))
-    profiles['shoulder/down'] = dict(motorDefaultSpeed=204, command=dict(
-        kind='shoulder', motor=4, pwm=0, percent=75, targetDegrees=SERVO_MIN, durationMs=1500))
+    profiles['shoulder/down'] = descent_profile(SERVO_MIN, speed)
     return profiles
 
 
@@ -63,7 +62,7 @@ def check_joint_timing(plan, profiles):
             or 'responsePolicy' not in plan or not profiles):
         raise ValueError('invalid_joint_timing_profile')
     if plan['jointTiming'] == VISUAL_SERVO:
-        if (profiles != servo_profiles() or type(plan.get('maxActions')) is not int
+        if (profiles not in (servo_profiles(), servo_profiles(speed=204)) or type(plan.get('maxActions')) is not int
                 or not 1 <= plan['maxActions'] <= 8):
             raise ValueError('visual_servo_profile_mismatch')
         timings = {k: pulse_timing(k) for k in profiles if k != 'shoulder/down'}
@@ -120,9 +119,8 @@ def check_joint_timing(plan, profiles):
     if shoulder:
         profile = profiles['shoulder/down']
         target = 216.875 if centered else 217.5 if depth else 218.5
-        if (profile.get('motorDefaultSpeed') != 204 or
-                profile['command'] != dict(kind='shoulder', motor=4, pwm=0, percent=75,
-                                           targetDegrees=target, durationMs=1500)):
+        if dict(command=profile['command'], motorDefaultSpeed=profile.get('motorDefaultSpeed')) not in (
+                descent_profile(target), descent_profile(target, 204)):
             raise ValueError('shoulder_reentry_profile_mismatch')
         # AS5600 목표 제어. 400ms는 유효한 관측 중 정지 요청 시점이며 기동 보장이 아니다.
         timings['shoulder/down'] = dict(durationMs=1500, cutoffMs=650, nearReviewMs=400,

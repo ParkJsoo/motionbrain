@@ -7,24 +7,25 @@ import unittest
 from unittest.mock import Mock
 
 from learning.action_execution import BoundedActionExecutor
-from learning.postclose_cycle import Catalog, LABELS, STAGES
+from learning.postclose_cycle import Catalog, LABELS, STAGES, _jaw_binding
 from learning.postclose_simulation import CycleSimulationPort, cycle_blockers, simulate_postclose
 from learning.gazebo_action_port import standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
 from learning.m4_round_trip import sensor_degrees, table_targets
 from learning.dual_view_policy import ACTIONS, VisualControl, run_actions
-from tests.test_dual_view_policy import command, pair
+from tests.test_dual_view_policy import command
 from tests.test_gazebo_action_port import SteppedWorld
 from tests.test_action_execution import FakeClock, FakePort
-from tests.test_postclose_cycle import PROFILES, episode, off, slipped_object
+from tests.test_postclose_cycle import PROFILES, episode, off, set_jaws, slipped_object
 
 
 class CycleFixture(CycleSimulationPort):
     def __init__(self):
         coefficients = standard_motor_coefficients()
         coefficients[4] = math.radians(20.01) / (.5 * 191)
-        super().__init__(SteppedWorld(), radians_per_pwm_second=coefficients, shoulder_zero_degrees=200)
-        self.start, self.steps = episode()
+        super().__init__(SteppedWorld(), radians_per_pwm_second=coefficients, shoulder_zero_degrees=200,
+                         virtual_table=True)
+        self.start, self.steps = episode(simulation=True)
         self.start.update(clockId=self.host_clock_id, bootId=self.boot, cursor=0)
         for i, window in enumerate([self.start, *self.steps]):
             for key in ('off', 'endOff'):
@@ -74,6 +75,11 @@ class CycleFixture(CycleSimulationPort):
         for row in step['pairs']:
             row.update(previousCommandId=result['commandId'],
                        closeCommandId=result['commandId'] if stage == 'close' else None)
+        if stage == 'lower':
+            last = step['pairs'][-1]
+            step['virtualSupport'] = dict(bootId=self.boot, commandId=result['commandId'], cursor=len(self.entries),
+                                          at=step['endOff']['at'], frames=[last['frameId'], last['nearFrameId']],
+                                          supported=True)
         assert self.active is None
         self.index += 1
         self.advance()
@@ -96,14 +102,31 @@ class SimulatedCycleTest(unittest.TestCase):
         port = self.port
         port.world.now = .05
         label = 'elbow/down'
-        catalog = Catalog({label: dict(command=command(*ACTIONS[label]))})
-        self.executor.limits = Catalog({**PROFILES, label: dict(command=command(*ACTIONS[label]))})
+        profile = dict(command=dict(command(*ACTIONS[label]), durationMs=300))
+        catalog = Catalog({label: profile})
+        self.executor.limits = Catalog({**PROFILES, label: profile})
         records = []
+        frames = {}
+        initial = deepcopy(port.start['pairs'][0])
+        set_jaws(initial, 116, top=80, depth=65)
+
+        def frame(index):
+            stamp = index/100
+            clock = dict(sourceEarliest=stamp, sourceLatest=stamp, availableAt=stamp)
+            row = dict(initial, action=label, policyAction=label, modelAction=label, eligibleActions=[label],
+                       frameId=f'side:{index}', nearFrameId=f'cam:{index}', extClock=clock, nearClock=clock.copy(),
+                       decidedAt=stamp, candidateVerifiedOffAt=.05, stage='approach')
+            if port.active:
+                cid = port.active['commandId']
+                row.update(activeCommandId=cid, activeAcknowledgedAt=port.records[cid]['startedAtMs']/1000)
+            row['jawBinding'] = _jaw_binding(row)
+            frames.setdefault(row['frameId'], row)
+            return row
 
         def latest():
             now = port.monotonic()
             index = round(now * 100)
-            return dict(pair(label, now, index), previousPair=pair(label, now-.01, index-1))
+            return dict(frame(index), previousPair=frame(index-1))
 
         control = VisualControl(latest, .69, .69, clock=port.monotonic)
         reason = run_actions(control, catalog, self.executor, port.boot,
@@ -112,6 +135,9 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertEqual(port.submit_count, 1)
         cursor = len(port.entries)
         port.start['cursor'] = cursor
+        records[0]['startPairs'] = [frames[key] for key, _ in records[0]['admissionPairs']]
+        for row in port.start['pairs']:
+            row['previousCommandId'] = records[0]['commandId']
         for window in [port.start, *port.steps]:
             for key in ('off', 'endOff'):
                 if key in window:
@@ -126,8 +152,64 @@ class SimulatedCycleTest(unittest.TestCase):
         approach = self.approach()
         result = simulate_postclose(PROFILES, self.port.start, self.executor, self.port, approach=approach)
         self.assertTrue(result['complete'], result['reason'])
+        self.assertTrue(result['approachBound'] and result['sameEpisodeSimulationComplete'])
+        candidate = result['verdict']['checks'][0]['preLift']
+        self.assertEqual(candidate['state'], 'lift_candidate')
+        self.assertFalse(candidate['controlEligible'])
+        self.assertTrue(result['visualReturnObserved'] and result['virtualSupportAssumed'])
+        self.assertFalse(result['loadTransferVerified'] or result['controlEligible'])
         self.assertEqual(self.port.submit_count, 6)
         self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_no_close_on_spliced_approach_or_missing_progress_in_either_view(self):
+        approach = self.approach()
+        for case, reason in (('admission', 'approach_pair_mismatch'), ('changed_parent', 'approach_pair_mismatch'),
+                             ('repeated', 'approach_feedback_disconnected'), ('session', 'approach_feedback_disconnected'),
+                             ('near', 'no_approach_progress'), ('side', 'no_approach_progress'),
+                             ('regressed', 'no_approach_progress'), ('unsteady', 'approach_scene_unstable'),
+                             ('hold', 'approach_admission_unverified')):
+            with self.subTest(case=case):
+                current, start = deepcopy((approach, self.port.start))
+                if case == 'admission':
+                    current['admissionPairs'][0][1] = 'cam:8'
+                elif case == 'changed_parent':
+                    start['pairs'][0]['previousCommandId'] = 'other'
+                elif case in ('repeated', 'session'):
+                    current['motionFeedback'][1]['frames'][1] = 'cam:7' if case == 'repeated' else 'new:12'
+                elif case == 'hold':
+                    current['startPairs'][-1]['lastUnsafeHold'] = .07
+                elif case == 'unsteady':
+                    set_jaws(start['pairs'][0], 116, top=82, depth=74)
+                else:
+                    for row in current['startPairs']:
+                        set_jaws(row, 116, top=85 if case == 'near' else 80,
+                                 depth={'near': 65, 'side': 74, 'regressed': 80}[case])
+                result = simulate_postclose(PROFILES, start, self.executor, self.port, approach=current)
+                self.assertEqual(result['reason'], reason)
+                self.assertFalse(result['sameEpisodeSimulationComplete'])
+                self.assertEqual(self.port.submit_count, 1)
+
+    def test_approach_cannot_end_with_off_center_or_variable_clearance(self):
+        approach = self.approach()
+        for case, reason in (('offset', 'preclose_alignment_unverified'), ('margin', 'preclose_alignment_unverified'),
+                             ('overlap', 'approach_scene_unstable'), ('contours', 'approach_scene_unstable')):
+            with self.subTest(case=case):
+                current, start = deepcopy((approach, self.port.start))
+                if case in ('offset', 'margin'):
+                    gap, dx = (100, 17) if case == 'offset' else (76, 0)
+                    for row in current['startPairs']:
+                        set_jaws(row, gap, top=80, depth=65, dx=dx)
+                    for row in start['pairs']:
+                        set_jaws(row, gap, top=85, depth=74, dx=dx)
+                else:
+                    row = start['pairs'][0]
+                    if case == 'overlap':
+                        row['jawEvidence']['sideOverlapDepthPx'] = [50]*3
+                    else:
+                        set_jaws(row, 116, (5, 5), top=85, depth=74)
+                    row['jawBinding'] = _jaw_binding(row)
+                report = simulate_postclose(PROFILES, start, self.executor, self.port, approach=current)
+                self.assertEqual((report['reason'], self.port.submit_count), (reason, 1))
 
     def test_approach_receipt_required_before_close(self):
         self.approach()
@@ -167,10 +249,59 @@ class SimulatedCycleTest(unittest.TestCase):
         out = self.cycle()
         self.assertTrue(out['complete'], (out['stage'], out['reason'], self.port.submit_count))
         self.assertFalse(out['controlEligible'])
+        self.assertFalse(out['sameEpisodeSimulationComplete'] or out['approachBound'])
         self.assertEqual([r['actionLabel'] for r in out['actions']], list(LABELS))
         self.assertEqual(self.port.submit_count, 5)
         self.assertFalse(self.port.cancel_count)
         self.assertEqual(len(out['verdict']['checks']), 5)
+
+    def test_virtual_table_must_be_explicit_before_close(self):
+        self.port.virtual_table = False
+        self.assertEqual(self.cycle()['reason'], 'virtual_table_unavailable')
+        self.assertEqual(self.port.submit_count, 0)
+
+    def test_table_return_alone_does_not_authorize_open(self):
+        settle = self.port.settle
+
+        def no_support(stage, result):
+            step = settle(stage, result)
+            step.pop('virtualSupport', None)
+            return step
+
+        self.port.settle = no_support
+        report = self.cycle()
+        self.assertTrue(report['visualReturnObserved'])
+        self.assertFalse(report['virtualSupportAssumed'] or report['loadTransferVerified'])
+        self.assertEqual((report['reason'], self.port.submit_count), ('virtual_support_unconfirmed', 3))
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_virtual_support_must_match_final_lower_observation(self):
+        settle = self.port.settle
+
+        def other_frame(stage, result):
+            step = settle(stage, result)
+            if stage == 'lower':
+                step['virtualSupport']['frames'][1] = step['pairs'][-2]['nearFrameId']
+            return step
+
+        self.port.settle = other_frame
+        report = self.cycle()
+        self.assertEqual((report['reason'], self.port.submit_count), ('virtual_support_unconfirmed', 3))
+
+    def test_drift_during_lower_stops_before_open(self):
+        self.port.steps[2]['off']['state']['shoulderAngle']['angleDeg'] += .2
+        report = self.cycle()
+        self.assertEqual((report['reason'], self.port.submit_count), ('post_stop_drift', 3))
+
+    def test_insufficient_wait_after_close_prevents_lift(self):
+        self.port.steps[0]['pairs'][0]['nearClock']['sourceEarliest'] -= .16
+        report = self.cycle()
+        self.assertEqual((report['reason'], self.port.submit_count), ('settling_interval_missing', 1))
+
+    def test_insufficient_wait_after_lift_prevents_lower(self):
+        self.port.steps[1]['pairs'][0]['extClock']['sourceEarliest'] -= .16
+        report = self.cycle()
+        self.assertEqual((report['reason'], self.port.submit_count), ('settling_interval_missing', 2))
 
     def test_projected_table_round_trip_with_synthetic_hold_and_ideal_stops(self):
         # 현재 정지각 하나를 닫기 직전이라고 가정한다. 물체 이동·투표와 즉시 정지는 합성이다.
@@ -195,6 +326,7 @@ class SimulatedCycleTest(unittest.TestCase):
                 y = 643 - (830 - obj['bottom'])
                 obj.update(bbox=[762, y, 57, 184], center=[790.5, y+92], bottom=y+184)
                 row.update(referenceHeight=184, eligibleActions=catalog.eligible_at(angle))
+                row['jawBinding'] = _jaw_binding(row)
         result = self.cycle(profiles)
         self.assertTrue(result['complete'], result['reason'])
         self.assertFalse(result['controlEligible'])
@@ -232,6 +364,18 @@ class SimulatedCycleTest(unittest.TestCase):
             row['external'] = deepcopy(self.port.steps[1]['pairs'][0]['external'])
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual(self.port.submit_count, 3)
+
+    def test_slip_between_close_frames_blocks_lift_even_when_last_frame_matches(self):
+        set_jaws(self.port.steps[0]['pairs'][0], 60, top=40)
+        result = self.cycle()
+        self.assertEqual((result['reason'], self.port.submit_count), ('object_slipped', 1))
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_one_sided_close_does_not_submit_lift(self):
+        set_jaws(self.port.steps[0]['pairs'][1], 60, (8, 5))
+        result = self.cycle()
+        self.assertEqual((result['reason'], self.port.submit_count), ('one_sided_close', 1))
+        self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
 
     def test_no_release_if_object_slips_during_lowering(self):
         moved = slipped_object()
@@ -312,6 +456,21 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertEqual(self.cycle()['reason'], 'future_stop_observation')
         self.assertEqual(self.port.submit_count, 5)
 
+    def test_output_after_last_stop_invalidates_complete_episode(self):
+        approach = self.approach()
+        settle = self.port.settle
+
+        def extra_write(stage, result):
+            window = settle(stage, result)
+            if stage == 'retreat':
+                self.port._write(dict(result['action']['request'], motor=1), 100, 0, 'driver_write')
+            return window
+
+        self.port.settle = extra_write
+        report = simulate_postclose(PROFILES, self.port.start, self.executor, self.port, approach=approach)
+        self.assertEqual((report['stage'], report['reason']), ('retreat', 'unexpected_simulation_output'))
+        self.assertFalse(report['complete'] or report['sameEpisodeSimulationComplete'])
+
     def test_changed_output_cursor_after_lift_stops_before_lower(self):
         self.port.steps[1]['endOff']['state']['outputProof']['sequenceAfter'] += 1
         result = self.cycle()
@@ -337,6 +496,7 @@ class SimulatedCycleTest(unittest.TestCase):
         for row in self.port.start['pairs']:
             row['nearClock']['sourceEarliest'] -= seconds
             row['nearClock']['sourceLatest'] -= seconds
+            row['jawBinding'] = _jaw_binding(row)
 
     def test_fresh_votes_without_dispatch_reserve_block_close(self):
         # Latest pair is 291 ms old. Both votes are valid, but only 399 ms remain.

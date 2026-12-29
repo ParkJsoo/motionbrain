@@ -40,9 +40,15 @@ class MotorOutputNativeTest(unittest.TestCase):
         if result.returncode:
             raise AssertionError(f"Production motor driver compilation failed:\n{result.stderr}")
 
+    def test_setup_failure_keeps_directions_low(self):
+        self.run_case("setup-failure")
+
     def run_case(self, name):
         result = subprocess.run([str(self.binary), name], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_all_five_motors_all_percentages_and_directions(self):
+        self.run_case("full")
 
     def test_ramp_signed_pwm_matches_writes_and_action_ownership(self):
         self.run_case("ramp")

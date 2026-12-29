@@ -4,7 +4,8 @@ import cv2
 import numpy as np
 
 from learning.open_side_approach import (
-    LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, observe_cross_checked_side, observe_side_tip,
+    LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, _distal_mark_pixels, observe_cross_checked_side,
+    observe_side_tip,
 )
 from learning.relative_response_policy import distal_depth
 from learning.supervised_collection import PROFILES, SCHEMA, number as _number, plan_digest, validate_plan
@@ -33,7 +34,89 @@ def _contour(mask, box):
     return largest[:, 0, :] + (left, top)
 
 
-def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence_tip=None):
+def _closed_jaw_anchor(patch, hsv, gray, edge, sx, sy):
+    """전완 표식으로 찾은 끝점과 노란 표식을 같은 밝기 90의 턱에서 확인한다."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < 90))
+    visible = np.unique(labels[edge])
+    hits = visible[visible != 0]
+    aligned = [i for i in hits if stats[i, cv2.CC_STAT_LEFT] == sx]
+    if len(aligned) != 1 or sx <= 0 or len(hits) > 2:
+        return None
+    anchor = labels == aligned[0]
+    mark = _distal_mark_pixels(hsv, anchor, sx, sy, width=48, dark_fringe=(patch >= 90) & (gray < 90))
+    fragment = None
+    if len(hits) == 2:
+        # 전완 판독기가 찾은 본체와 왼쪽 끝 조각을 구분한다. 조각은 표식
+        # 소속·깊이에 보태지 않고 밝기 95에서 같은 턱으로 이어지는지 확인한다.
+        fragment = labels == next(i for i in hits if i != aligned[0])
+        ys, xs = np.where(fragment)
+        edge_y = np.nonzero(anchor[:, sx:sx+5])[0]
+        if not (0 < xs.min() < sx and xs.max() < sx+48 and ys.min() >= sy-28 and ys.max() <= sy+28
+                and len(edge_y) >= 4 and abs(np.median(edge_y)-sy) <= .5):
+            return None
+    return (anchor, mark, fragment) if mark is not None else None
+
+
+def _same_closed_jaw(anchor, hsv, gray, labels, label, edge, sx, sy, threshold):
+    """밝은 홈이 끝단을 분리해도 표식을 감싼 본체만 물체에 투영한다."""
+    body = labels == label
+    if threshold > 90:
+        return np.all(body[anchor]) and not np.any((labels[edge] != 0) & ~body[edge])
+    if not np.all(anchor[body]):
+        return False
+    hits = set(np.unique(labels[edge])) - {0}
+    if hits == {label}:
+        return True
+    # 더 어두운 기준에서만 갈라진 한 조각이어야 한다. 다른 물체나 배선은 합치지 않는다.
+    fragments = hits - {label}
+    if len(fragments) != 1 or _distal_mark_pixels(
+            hsv, body, sx, sy, width=48, dark_fringe=(labels == 0) & (gray < threshold)) is None:
+        return False
+    ys, xs = np.where(labels == fragments.pop())
+    return (xs.max() < sx+48 and ys.min() >= sy-28 and ys.max() <= sy+28
+            and np.all(anchor[ys, xs]))
+
+
+def _solid_face(body):
+    """손목 판독과 같은 6×6 면으로 이어진 가장 큰 부분만 남긴다."""
+    kernel = np.ones((6, 6), np.uint8)
+    solid = cv2.erode(body.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=4)
+    if count < 2:
+        return None
+    label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
+    # 짝수 커널의 침식 기준점 (3, 3)을 반전해 원본 좌표를 유지한다.
+    face = cv2.dilate(np.uint8(labels == label), kernel, anchor=(2, 2)) != 0
+    return face & body
+
+
+def _closed_jaw_face(body, sx, sy, mark, neutral):
+    face = _solid_face(body)
+    if face is None or not np.any(face[max(0, sy-8):sy+9, sx:sx+48]):
+        return None
+    # 최소 표식 너비(8px)만큼의 표식 픽셀이 같은 면에 직접 닿아야 한다.
+    # 한 픽셀 이웃 검사는 표식에만 사용하고 겹침 투영에는 포함하지 않는다.
+    adjacent = cv2.dilate(face.astype(np.uint8), np.ones((3, 3), np.uint8))[mark]
+    if np.count_nonzero(adjacent) < 8:
+        return None
+    # 색이 번진 경계를 제거한 뒤에도 표식 쪽에서 투영부까지 같은 폭으로 이어져야 한다.
+    # 원래 닿은 표식 픽셀 중 8개 이상이 한 픽셀 이내의 추가 차이로 남아야 한다.
+    neutral_face = face & neutral
+    core = _solid_face(neutral_face)
+    if core is None or not np.any(core[max(0, sy-8):sy+9, sx:sx+48]):
+        return None
+    # 6×6 면의 가는 가장자리는 표식에 닿더라도 깊이로 세지 않는다.
+    # 이웃한 다른 무채색 조각이 접점을 제공하지 않도록 같은 성분만 쓴다.
+    _, labels = cv2.connectedComponents(np.uint8(neutral_face), connectivity=4)
+    component = labels == labels[core][0]
+    directly = cv2.dilate(component.astype(np.uint8), np.ones((3, 3), np.uint8))[mark]
+    nearby = cv2.dilate(core.astype(np.uint8), np.ones((5, 5), np.uint8))[mark]
+    if not np.any(directly) or np.count_nonzero(adjacent & nearby) < 8:
+        return None
+    return face, core
+
+
+def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence_tip=None, postclose=False):
     """표식에서 추적한 같은 턱 성분을 밝기 기준별로 물체 상자 안에 투영한다."""
     if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
             or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
@@ -42,9 +125,13 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence
     x, y, w, h = box
     if not (x >= 25 and y >= 60 and 0 < w <= 130 and h > 0 and x+130 <= 1920 and y+135 <= 1080):
         return None
-    depths = distal_depth(side, box)
+    # 새 근접 범위에서 복구한 턱은 기존 25px 안에 다른 검은 면이 보여도
+    # 넓은 창에서 표식과 같은 면인지 확인한다. 실패 시 좁은 창으로 되돌리지 않는다.
+    left = 45 if postclose else 25
+    depths = distal_depth(side, box, left_margin=left)
     if depths is None:
         return None
+    mode = None
     try:
         if sequence_tip is not None:
             # 동일 원본의 observe_open_side(check_repeated_tip=True)로 교차 확인한 끝점.
@@ -55,29 +142,58 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence
                 return None
             tip = observed['toolPoint']
         else:
-            tip, _ = observe_side_tip(side, view_id=view_id)
+            tip, mode = observe_side_tip(side, view_id=view_id)
     except ValueError:
         return None
-    patch = side[y-60:y+135, x-25:x+130].max(axis=2)
-    sx, sy = round(tip[0])-x+25, round(tip[1])-y+60
+    if postclose and (mode != 'paired_markers' or view_id != LEGACY_SIDE_VIEW):
+        return None
+    rgb = side[y-60:y+135, x-left:x+130]
+    patch = rgb.max(axis=2)
+    sx, sy = round(tip[0])-x+left, round(tip[1])-y+60
     if not (0 <= sx < patch.shape[1] and 0 <= sy < patch.shape[0]):
         return None
-    # 두 구도의 판독기 모두 턱끝 왼쪽 경계 5열에서 중앙 y를 구한다. 같은 영역의
-    # ±8행 안에 별도 검은 성분도 보이면 물체 인쇄나 배경과 구별할 수 없다.
+    # 두 구도의 판독기 모두 턱끝 왼쪽 경계 5열에서 중앙 y를 구한다.
     edge = np.s_[max(0, sy-8):sy+9, sx:sx+5]
+    if postclose:
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        reference = _closed_jaw_anchor(patch, hsv, gray, edge, sx, sy)
+        if reference is None:
+            return None
+        anchor, mark, fragment = reference
+        membership = anchor if fragment is None else anchor | fragment
     masks = []
     for threshold in (65, 80, 95):
         _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
         label = 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
         visible = labels[edge]
-        if not np.any(visible == label) or np.any((visible != 0) & (visible != label)):
-            return None
-        masks.append(labels[60:60+h, 25:25+w] == label)
+        if postclose:
+            if (stats[label, cv2.CC_STAT_LEFT] == 0
+                    or not _same_closed_jaw(membership, hsv, gray, labels, label, edge, sx, sy, threshold)):
+                return None
+            body = labels == label
+            if fragment is not None:
+                body &= ~fragment
+            # 노란 표식과 같은 채도 경계로 무채색 쪽만 투영한다.
+            faces = _closed_jaw_face(body, sx, sy, mark, hsv[:, :, 1] < 55)
+            if faces is None:
+                return None
+            face, core = faces
+            inside = face[60:60+h, left:left+w]
+            # 물체 안에 보이는 면이 노란 표식의 세로 탐색 범위보다 아래로 이어지면
+            # 다른 검은 부분을 말단으로 오인할 수 있다. 잘라서 깊이를 대신하지 않는다.
+            if inside[max(0, sy+29-60):].any():
+                return None
+            masks.append(core[60:60+h, left:left+w])
+        else:
+            if not np.any(visible == label) or np.any((visible != 0) & (visible != label)):
+                return None
+            masks.append(labels[60:60+h, left:left+w] == label)
     return depths, masks
 
 
-def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None):
-    measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip)
+def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None, postclose=False):
+    measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip, postclose=postclose)
     if measured is None:
         return None
     depths, masks = measured
@@ -100,17 +216,22 @@ def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None):
     return result
 
 
-def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *, view_id=LEGACY_SIDE_VIEW):
+def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *, view_id=LEGACY_SIDE_VIEW,
+                             extended_tips=False):
     """등록된 측면 구도의 표식 턱과 물체의 투영 겹침, 근접 원본의 윤곽 간 거리를 읽는다.
 
     4인수 호출은 정지 관측기의 기존 등록 구도를 사용한다. 광각 구도는 view_id를 명시한다.
     """
     evidence = dict(sideDistalDepthPx=None, sideOverlapDepthPx=None, sideJawComponentVerified=False,
                     nearGapPx=None, nearContourDistancesPx=None)
-    measured = _marked_jaw_projection(np.asarray(side_rgb), side_box, view_id)
+    _near_evidence(evidence, near_jpeg, near_observation)
+    distances = evidence['nearContourDistancesPx']
+    closed = (extended_tips and distances is not None and max(distances) <= UNRESOLVED_PX
+              and near_observation['nearClosingVisibilityGate']['passed'] is True)
+    measured = _marked_jaw_projection(np.asarray(side_rgb), side_box, view_id, postclose=closed)
     if measured is not None:
         evidence.update(measured)
-    return _near_evidence(evidence, near_jpeg, near_observation)
+    return evidence
 
 
 def _near_evidence(evidence, near_jpeg, near_observation):

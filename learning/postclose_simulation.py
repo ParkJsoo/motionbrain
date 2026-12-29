@@ -10,19 +10,23 @@ from learning.device_adapter import DeviceReadError
 from learning.gazebo_action_port import GazeboActionPort
 from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
-from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, STAGES, _check_motion,
-                                      _check_table_pose, _off, _require, _votes, replay_postclose,
-                                      route_blockers)
+from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, M4_SETTLE_SECONDS,
+                                      MAX_STOP_DRIFT_DEG, STAGES,
+                                      _between, _check_motion, _check_table_pose, _open_scene,
+                                      _off, _require, _sequence, _stationary_context, _votes,
+                                      replay_postclose, route_blockers)
+from learning.sequence_approach import JITTER
 
 
 class CycleSimulationPort(GazeboActionPort):
     """가상 관절 다섯 개에 정지 출력을 적용한다. 어깨 속도 기준은 가상 포트의 255다."""
 
-    def __init__(self, world, **kwargs):
+    def __init__(self, world, *, virtual_table=False, **kwargs):
         # Engine readback advances the clock on every zero write. Its deadline
         # contract cannot be represented by this instantaneous simulation.
         if isinstance(world, GazeboWorld):
             raise ValueError('instantaneous_simulation_required')
+        self.virtual_table = virtual_table is True
         super().__init__(world, **kwargs)
 
     def preflight(self, request):
@@ -104,6 +108,11 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         _require(abs(angle - measured) <= .5, 'pose_changed_since_observation')
         if stage != 'lower':
             _check_table_pose(profiles, start, measured, actual)
+        if stage in ('close', 'lift', 'release'):
+            _require(executor.port.virtual_table is True, 'virtual_table_unavailable')
+        if stage == 'release':
+            _require(max(abs(v-angle) for v in (actual, measured)) <= MAX_STOP_DRIFT_DEG,
+                     'return_pose_changed')
         poses.append(dict(shoulderDeg=measured, offConfirmedAt=snapshot['at']))
         _require(catalog.request(label, measured, boot, cid) == req, 'pose_or_profile_changed')
         _check_motion(label, req, measured, actual)
@@ -142,6 +151,37 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
                 admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]], **timing)
 
 
+def _approach_progress(approach, start):
+    # 현재 합성 회차에서 검증한 접근은 한 번의 M3 하강뿐이다.
+    _require(approach['actionLabel'] == 'elbow/down', 'unsupported_simulated_approach')
+    before, after = approach['startPairs'], start['pairs']
+    boundary = approach['offConfirmedAt']
+    table = after[-1]
+    _stationary_context(before, 'approach', boundary, None, start['bankSha256'])
+    initial = _open_scene(before, table, boundary, closing=False)
+    final = _open_scene(after, table, start['off']['at'], closing=True)
+    _sequence(before[-1], after[0])
+    _require(approach['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in before]
+             and all(r.get('previousCommandId') == approach['commandId'] for r in after),
+             'approach_pair_mismatch')
+    dispatch = approach['action']['startHostBounds']['earliest']
+    _votes(before, approach['actionLabel'], boundary, dispatch, [approach['actionLabel']])
+    oldest = min(before[0][k]['sourceEarliest'] for k in CLOCKS)
+    _require(all(finite(r.get('lastUnsafeHold')) and 0 <= r['lastUnsafeHold'] <= oldest for r in before)
+             and dispatch-min(before[-1][k]['sourceEarliest'] for k in CLOCKS) <= AGE-DISPATCH_RESERVE,
+             'approach_admission_unverified')
+    _require(min(after[0][k]['sourceEarliest'] for k in CLOCKS)
+             > approach['action']['outputOffHostBounds']['latest'] + .6, 'approach_not_settled')
+    for old in initial:
+        for new in final:
+            # 물체가 이동해서 겹쳐 보이는 경우를 거른다. 두 구도에서 진전이 모두 필요하다.
+            gain = min(new['depth'])-max(old['depth'])
+            _require(max(abs(a-b) for a, b in zip(old['obj'], new['obj'])) <= 4
+                     and abs(old['nx']-new['nx']) <= JITTER and abs(old['gap']-new['gap']) <= JITTER
+                     and new['ny']-old['ny'] > JITTER and gain > JITTER
+                     and gain+new['top']-old['top'] > JITTER, 'no_approach_progress')
+
+
 def _approach_boundary(executor, start, approach):
     port = executor.port
     cursor = start['cursor']
@@ -164,27 +204,47 @@ def _approach_boundary(executor, start, approach):
              and action['record'] == port.records[req['commandId']], 'approach_not_completed')
     ack = last = action['startHostBounds']['latest']
     seen = set()
+    prior = approach['startPairs'][-1]
     for row in approach['motionFeedback']:
         _require(row['decision'] == 'continue' and 'sideStop' not in row
-                 and row.get('unsafeHoldSinceAdmission', False) is False
+                 and row.get('unsafeHoldSinceAdmission') is False
                  and row['acknowledged'] == ack and finite(row['at'])
                  and last <= row['at'] <= action['outputOffHostBounds']['latest']
                  and type(row['postAckPair']) is bool, 'approach_feedback_invalid')
         last = row['at']
         if row['postAckPair']:
             frames = row['frames']
-            _require(row['modelAction'] == row['effectiveAction'] == approach['actionLabel']
-                     and row.get('activeCommandId') in (None, req['commandId'])
-                     and row.get('activeAcknowledgedAt') in (None, ack)
+            _require(ack < row['at'] and row['modelAction'] == row['effectiveAction'] == approach['actionLabel']
+                     and row.get('activeCommandId') == req['commandId']
+                     and row.get('activeAcknowledgedAt') == ack
                      and isinstance(frames, list) and len(frames) == 2
                      and all(isinstance(k, str) and k for k in frames), 'approach_feedback_invalid')
+            if frames != [prior['frameId'], prior['nearFrameId']] or not seen:
+                _require(_between(frames, prior, start['pairs'][0]), 'approach_feedback_disconnected')
+                prior = dict(frameId=frames[0], nearFrameId=frames[1])
             seen.add(tuple(frames))
-    _require(len(seen) == approach['observedRunningPairs'], 'approach_feedback_missing')
+    _require(len(seen) == approach['observedRunningPairs']
+             and any(r['postAckPair'] and r['at'] < action['startHostBounds']['earliest']
+                     + action['record']['elapsedMs']/1000 for r in approach['motionFeedback']),
+             'approach_feedback_missing')
     previous = transition_output(approach, approach['actionLabel'], req,
                                  action['outputSequenceBounds']['first'] - 1, None)
     _require(previous['last'] == cursor and previous['ordinal'] == len(port.records)
              and previous['clock'] == port.host_clock_id and previous['off'] <= start['off']['at'],
              'stale_approach_boundary')
+    _approach_progress(approach, start)
+    return req['commandId']
+
+
+def _virtual_support(window, boot, cursor):
+    """외부 영상과 각도만으로는 하중 이전을 알 수 없다. 가상 관측기에서만 별도 가정을 받는다."""
+    evidence = window.get('virtualSupport')
+    row = window['pairs'][-1]
+    return (isinstance(evidence, dict) and evidence.get('supported') is True
+            and evidence.get('bootId') == boot and evidence.get('commandId') == window['result']['commandId']
+            and type(evidence.get('cursor')) is int and evidence['cursor'] == cursor
+            and evidence.get('at') == window['endOff']['at']
+            and evidence.get('frames') == [row['frameId'], row['nearFrameId']])
 
 
 def simulate_postclose(profiles, start, executor, observer, *, approach=None):
@@ -193,7 +253,9 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
         raise ValueError('simulation_port_required')
     profiles, start = deepcopy((profiles, start))
     actions, history = [], []
-    report = dict(simulation=True, controlEligible=False, complete=False, actions=actions, history=history)
+    report = dict(simulation=True, controlEligible=False, complete=False, actions=actions, history=history,
+                  approachBound=False, sameEpisodeSimulationComplete=False, virtualSupportAssumed=False,
+                  visualReturnObserved=False, loadTransferVerified=False)
     try:
         catalog = Catalog(profiles)
         report['stage'] = 'close'
@@ -203,22 +265,38 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
         cursor = start['cursor']
         _require(start['clockId'] == executor.port.host_clock_id and start['bootId'] == executor.port.boot,
                  'changed_simulation_clock')
-        _approach_boundary(executor, start, approach)
+        approach_id = _approach_boundary(executor, start, approach)
+        report.update(approachBound=bool(approach_id), approachCommandId=approach_id)
+        _require(executor.port.virtual_table is True, 'virtual_table_unavailable')
         while True:
-            verdict = replay_postclose(profiles, start, history)
-            report.update(stage=verdict['stage'], verdict=verdict)
-            if verdict['complete'] or verdict['action'] == 'hold':
-                return dict(report, complete=verdict['complete'], reason=verdict['reason'])
+            verdict = replay_postclose(profiles, start, history, approach_id=approach_id)
+            report.update(stage=verdict['stage'], verdict=verdict,
+                          visualReturnObserved=verdict['visualReturnObserved'])
+            label = verdict['action']
+            if (verdict['stage'] == 'release' and verdict.get('visualProposal') == 'gripper/open'
+                    and verdict['reason'] == 'load_transfer_unverified'):
+                # 가상 탁상의 지지 가정은 이 모의 포트의 다음 제출에만 사용한다.
+                _require(_virtual_support(history[-1], start['bootId'], cursor), 'virtual_support_unconfirmed')
+                report['virtualSupportAssumed'] = True
+                label = verdict['visualProposal']
+            if verdict['complete'] or label == 'hold':
+                return dict(report, complete=verdict['complete'], reason=verdict['reason'],
+                            sameEpisodeSimulationComplete=bool(approach_id and verdict['complete']))
             stage = verdict['stage']
             _require(len(history) < len(STAGES) and STAGES[len(history)] == stage, 'invalid_stage')
             window = history[-1] if history else start
-            result = _command(executor, observer, profiles, catalog, start, window, stage, verdict['action'], cursor)
+            result = _command(executor, observer, profiles, catalog, start, window, stage, label, cursor)
             actions.append(result)
             if (result['executionState'] != 'known_terminal' or result.get('cancelAttempted')
                     or result.get('replayed') or result['action']['record']['state'] != 'completed'):
                 return dict(report, reason='command_not_completed')
             cursor = result['action']['outputSequenceBounds']['last']
             settled = deepcopy(observer.settle(stage, deepcopy(result)))
+            _require(len(executor.port.entries) == cursor and executor.port.active is None,
+                     'unexpected_simulation_output')
+            delay = M4_SETTLE_SECONDS if result['action']['request']['motor'] == 4 else .6
+            _require(min(settled['pairs'][0][k]['sourceEarliest'] for k in CLOCKS)
+                     > result['action']['outputOffHostBounds']['latest'] + delay, 'settling_interval_missing')
             _require(settled['endOff']['at'] <= executor.clock.monotonic(), 'future_stop_observation')
             measured = _off(settled['endOff'], start['bootId'], cursor, settled['off']['at'])
             actual = executor.port.shoulder_angle()
@@ -226,5 +304,7 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             if stage in ('close', 'lower', 'release'):
                 _check_table_pose(profiles, start, measured, actual)
             history.append(dict(result=result, off=settled['off'], endOff=settled['endOff'], pairs=settled['pairs']))
+            if stage == 'lower':
+                history[-1]['virtualSupport'] = settled.get('virtualSupport')
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError, DeviceReadError) as exc:
         return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)

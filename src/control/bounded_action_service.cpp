@@ -36,7 +36,7 @@ namespace {
 enum class ControlOwner { None, Manual, Sequence };
 ControlOwner controlOwner = ControlOwner::None;
 #endif
-class HardwarePort : public bounded::Port {
+class ControlChecks {
 public:
   bounded::Executor* owner = nullptr;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
@@ -45,9 +45,11 @@ public:
   uint64_t admissionUs = 0;
 #endif
   bool deadlineReady = false;
-  uint8_t motorDefaultSpeed() const override { return motorControl.getDefaultSpeed(); }
 #endif
-  bool allowed() const override {
+  bool allowed() const {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (motorControl.driverBlocked()) return false;
+#endif
     Command command;
     command.type = CommandType::MOTOR_RUN;
     CommandResult result;
@@ -70,7 +72,7 @@ public:
     return true;
   }
 #endif
-  bool idle() const override {
+  bool idle() const {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     if (controlOwner == ControlOwner::Manual || webServer.hasManualControlLeases()) return false;
 #endif
@@ -93,6 +95,21 @@ public:
       !angleController.isActive() && !shoulderAngleController.isActive() &&
       !teleopAdapter.isControlActive() && !teleopAdapter.isDeadmanHeld();
   }
+};
+
+#if MOTIONBRAIN_MANUAL_ONLY
+ControlChecks port;
+char manualBootId[33] = {};
+// 수동 전용 이미지에는 자율 실행기와 명령 원장을 생성하지 않는다.
+bounded::Executor* core = nullptr;
+#else
+class HardwarePort : public ControlChecks, public bounded::Port {
+public:
+  bool allowed() const override { return ControlChecks::allowed(); }
+  bool idle() const override { return ControlChecks::idle(); }
+#if MOTIONBRAIN_DUAL_VIEW_TIMER
+  uint8_t motorDefaultSpeed() const override { return motorControl.getDefaultSpeed(); }
+#endif
   bool start(const bounded::Request& request) override {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     controlOwner = ControlOwner::Sequence;
@@ -176,7 +193,7 @@ public:
     if (count < 6 || count > log.count()) return false;
     const bool pulse = request.kind == bounded::Kind::Pulse;
     const bool planned = reason == bounded::Reason::PlannedStop;
-    const int limit = pulse ? direction * request.pwm : motorDefaultSpeed() * request.percent / 100;
+    const int limit = pulse ? direction * request.pwm : motor_pwm::fromPercent(request.percent);
     uint32_t previous = 0;
     int peak = 0;
     bool off = false;
@@ -251,6 +268,9 @@ public:
     return at;
   }
   bool outputIsOff(const bounded::Request&) const override {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (!motorControl.confirmDriverOff()) return false;
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
     if (!fiveOff(owner->activeOrdinal())) return false;
 #endif
@@ -264,6 +284,7 @@ public:
 };
 HardwarePort port;
 bounded::Executor* core = nullptr;
+#endif
 void clearFinishedContext() {
   if (core && !core->active()) motorControl.setActionOrdinal(0);
 }
@@ -271,8 +292,16 @@ void clearFinishedContext() {
 
 namespace BoundedActions {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+static bool manualReady() {
+  if (motorControl.driverBlocked()) return false;
+#if MOTIONBRAIN_MANUAL_ONLY
+  return manualBootId[0] && port.deadlineReady;
+#else
+  return enabled() && core && !core->sequenceLocked();
+#endif
+}
 bool manualOutputAllowed(uint8_t motor, bool forward) {
-  return controlOwner == ControlOwner::Manual && !active() && !core->sequenceLocked() &&
+  return controlOwner == ControlOwner::Manual && !active() && manualReady() &&
          systemState.getState() == SystemState::ARMED &&
          (motor != MotorControl::MOTOR_4 || shoulderAngleController.manualDirectionAllowed(
              forward == RobotArm::SHOULDER_UP_IS_FORWARD)) &&
@@ -290,7 +319,7 @@ bool beforeLegacyCommand(CommandType type, bool webLease) {
   (void)webLease;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   if (type == CommandType::ARM && !active()) {
-    if (!enabled() || !core || core->sequenceLocked() ||
+    if (!manualReady() ||
         systemState.getState() != SystemState::IDLE || !port.idle()) return false;
     webServer.clearManualControlLeases();
     return true;
@@ -300,7 +329,7 @@ bool beforeLegacyCommand(CommandType type, bool webLease) {
       cancel(bounded::Reason::OperatorOverride);
       return false;
     }
-    if (!enabled() || !core || core->sequenceLocked() || controlOwner == ControlOwner::Sequence ||
+    if (!manualReady() || controlOwner == ControlOwner::Sequence ||
         systemState.getState() != SystemState::ARMED || !port.allowed() ||
         commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive() ||
         teleopAdapter.isDeadmanHeld() || (controlOwner == ControlOwner::None && !port.idle())) return false;
@@ -349,26 +378,30 @@ bool beforeLegacyCommand(CommandType type, bool webLease) {
   }
 }
 void init() {
-  if (core) return;
+  if (core || *outputBootId()) return;
   // Called after Wi-Fi initialization, when ESP32's hardware entropy source is active.
   char bootId[33];
   snprintf(bootId, sizeof(bootId), "%08lx%08lx%08lx%08lx",
     static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()),
     static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+#if MOTIONBRAIN_MANUAL_ONLY
+  memcpy(manualBootId, bootId, sizeof(bootId));
+#else
   static bounded::Executor instance(port, bootId);
   core = &instance;
   port.owner = core;
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   port.deadlineReady = motorControl.initBoundedDeadline();
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  // 웹 수동 조작과 자율 동작에서 동일한 기본 속도를 유지한다.
-  // 75%에서 정수 PWM 153을 내는 최소 기준 속도.
-  port.deadlineReady = port.deadlineReady && motorControl.setDefaultSpeed(204);
+  port.deadlineReady = port.deadlineReady && motorControl.getDefaultSpeed() == motor_pwm::FULL_SCALE;
 #endif
 #endif
 }
 bool enabled() {
-#if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_MANUAL_ONLY
+  return false;
+#elif MOTIONBRAIN_DUAL_VIEW_TIMER
   return MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS && port.deadlineReady;
 #else
   return MOTIONBRAIN_ENABLE_BOUNDED_ACTIONS != 0;
@@ -377,6 +410,11 @@ bool enabled() {
 bool active() { return core && core->active(); }
 const bounded::Executor* executor() { return core; }
 void cancel(bounded::Reason reason) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 영구 출력 오류로 종료된 원장의 시각과 미확인 상태를 보존한다.
+  if (motorControl.driverBlocked() && active() &&
+      core->registry().at(core->activeOrdinal()-1)->state == bounded::State::OutcomeUnknown) return;
+#endif
   if (core) core->cancel(millis(), reason);
   clearFinishedContext();
 }
@@ -429,26 +467,41 @@ void finishWristIfDue() {
 }
 #endif
 void tick() {
-  if (!core) return;
+  if (!core && !*outputBootId()) return;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (!motorControl.driverBlocked()) {
+    motorControl.checkDriverOutputs();
+    if (motorControl.driverBlocked()) {
+      // 먼저 잠금을 풀고 기존 정지 경로를 사용한다. ARM이나 갱신으로 해제할 수 없다.
+      motorControl.hardStopAll();
+      systemState.transitionTo(SystemState::FAULT);
+    }
+  }
   if (systemState.getState() != SystemState::ARMED) releaseOwner();
+  if (motorControl.driverBlocked()) {
+    if (active()) cancel(bounded::Reason::OutputUnconfirmed);
+    return;
+  }
+  // 주 루프에서 드라이버가 만료 축을 정리해 세대를 바꾸기 전에 만료를 기록한다.
+  if (controlOwner == ControlOwner::Manual) webServer.expireManualLeases();
   if (controlOwner == ControlOwner::Manual &&
       (!port.allowed() || teleopAdapter.isDeadmanHeld() || teleopAdapter.isControlActive())) {
     webServer.clearManualControlLeases();
     if (motorControl.hasPendingOutput()) motorControl.hardStopAll();
   }
 #endif
+  if (!core) return;
   WRIST_STAGE(Check);
-  if (active() && teleopAdapter.isDeadmanHeld()) core->cancel(millis(), bounded::Reason::OperatorOverride);
+  if (active() && teleopAdapter.isDeadmanHeld()) cancel(bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   if (active() && !motorControl.serviceBoundedDeadline())
-    core->cancel(millis(), bounded::Reason::StateChanged);
+    cancel(bounded::Reason::StateChanged);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   if (active() && shoulderAngleController.isActive()) {
     float angle;
     const auto& running = *core->registry().at(core->activeOrdinal() - 1);
     if (!shoulderAngleController.boundedAngle(angle))
-      core->cancel(millis(), bounded::Reason::StateChanged);
+      cancel(bounded::Reason::StateChanged);
     else if (port.direction < 0 && millis() - running.startedAtMs >= bounded::SHOULDER_DOWN_CUTOFF_MS)
       shoulderAngleController.settleAtCutoff();
   }
@@ -456,10 +509,10 @@ void tick() {
 #endif
 #if MOTIONBRAIN_M3_STOP_WINDOW || MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   if (active() && (commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive()))
-    core->cancel(millis(), bounded::Reason::OperatorOverride);
+    cancel(bounded::Reason::OperatorOverride);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE
   else if (active() && !port.allowed())
-    core->cancel(millis(), bounded::Reason::StateChanged);
+    cancel(bounded::Reason::StateChanged);
 #endif
   else
     core->tick(millis());
@@ -521,6 +574,12 @@ bounded::SubmitResult submit(const bounded::Request& request) {
 }
 void appendStatusJson(String& json) {
   json += "{\"schemaVersion\":\"motionbrain.bounded_action.v1\",\"enabled\":";
+#if MOTIONBRAIN_MANUAL_ONLY
+  json += "false,\"profile\":\"manual_only_v1\",\"clockDomain\":\"controller_boot_millis\",\"bootId\":\"";
+  json += outputBootId();
+  json += "\",\"active\":false,\"recordCount\":0,\"fullScalePwm\":255,\"manualReady\":";
+  json += manualReady() ? "true}" : "false}";
+#else
   json += enabled() ? "true" : "false";
   json += ",\"profile\":\"";
 #if MOTIONBRAIN_M3_RETURN_MEASUREMENT
@@ -565,8 +624,9 @@ void appendStatusJson(String& json) {
   json += ",\"depthDescentGrid\":\"d3e970a1\",\"depthDescentMinEighths\":1684";
   json += ",\"graspClose\":\"c105e001\"";
   json += ",\"graspRamp\":\"c105e002\"";
+  json += ",\"fullScalePwm\":255,\"graspPwm\":\"c105e0ff\"";
   json += ",\"sequenceLocked\":";
-  json += !core || core->sequenceLocked() ? "true" : "false";
+  json += !core || core->sequenceLocked() || motorControl.driverBlocked() ? "true" : "false";
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   json += ",\"m3CutoffMs\":";
   json += bounded::M3_CUTOFF_MS;
@@ -580,6 +640,7 @@ void appendStatusJson(String& json) {
   json += ",\"recordCapacity\":1,\"clockDomain\":\"controller_boot_millis\"}";
 #else
   json += ",\"recordCapacity\":32,\"clockDomain\":\"controller_boot_millis\"}";
+#endif
 #endif
 }
 void appendRecordJson(String& json, const bounded::Record& r, const bool* cancelApplied) {
@@ -605,7 +666,7 @@ void appendRecordJson(String& json, const bounded::Record& r, const bool* cancel
 }
 void appendOutputJson(String& json, bool paged, uint32_t after, size_t limit) {
   const auto& log = motorControl.outputLog();
-  json += "{\"bootId\":\""; if (core) json += core->bootId();
+  json += "{\"bootId\":\""; json += outputBootId();
   json += "\",\"evidence\":\"driver_write\",\"clockDomain\":\"controller_boot_millis\",\"dropped\":";
   json += log.dropped();
   const auto page = collection_http::outputPage(log, after, limit);
@@ -632,5 +693,11 @@ void appendOutputJson(String& json, bool paged, uint32_t after, size_t limit) {
   }
   json += "]}";
 }
-const char* outputBootId() { return core ? core->bootId() : ""; }
+const char* outputBootId() {
+#if MOTIONBRAIN_MANUAL_ONLY
+  return manualBootId;
+#else
+  return core ? core->bootId() : "";
+#endif
+}
 }

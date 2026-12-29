@@ -6,10 +6,24 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
+import numpy as np
+
 from learning.action_recorder import recording_bridge
 from learning.mac_clock_bridge import MARGIN_SECONDS, SCHEMA
 
-from learning.robot_yolo_stream import ENCODING, FILES, Recorder, SUFFIX, consume, data
+from learning.robot_yolo_stream import ENCODING, FILES, Recorder, SUFFIX, consume, crop_frame, data
+
+
+class CropFrameTest(unittest.TestCase):
+    def test_bgra_preserves_original_detector_input(self):
+        pixels = np.random.default_rng(42).integers(256, size=(1080, 1920, 4), dtype=np.uint8)
+        x, y, right, bottom = data.CROP
+        expected = cv2.resize(pixels[y:bottom, x:right, :3], (data.SIZE, data.SIZE),
+                              interpolation=cv2.INTER_AREA)
+        actual = crop_frame(pixels.tobytes())
+        self.assertEqual(actual.dtype, expected.dtype)
+        np.testing.assert_array_equal(actual, expected)
 
 
 def sample(seconds):
@@ -153,7 +167,9 @@ class StreamTest(unittest.TestCase):
             else:
                 (self.root / 'closing').rename(self.root / 'host-ingress/recording-summary.json')
         self.clock.tick = tick
-        self.assertEqual(self.run_stream(follow=True)['counts'], dict(processed=2))
+        buffer = Mock()
+        self.assertEqual(self.run_stream(follow=True, advice_buffer=buffer)['counts'], dict(processed=2))
+        self.assertEqual([call.args[1] for call in buffer.publish.call_args_list], self.records())
         self.assertEqual([r['index'] for r in self.records()], [0, 1])
 
     def test_follow_rejects_archive_and_times_out_without_terminal(self):

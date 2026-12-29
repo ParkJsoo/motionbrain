@@ -44,7 +44,7 @@ static unsigned tokenCalls = 0;
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t, uint8_t) {}
 void digitalWrite(uint8_t, uint8_t) {}
-void ledcSetup(uint8_t, uint32_t, uint8_t) {}
+uint32_t ledcSetup(uint8_t, uint32_t, uint8_t) { return 1000; }
 void ledcAttachPin(uint8_t, uint8_t) {}
 void ledcWrite(uint8_t, uint32_t duty) { ++totalWrites; if (duty) ++nonzeroWrites; }
 

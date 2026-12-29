@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include "system/system_init.h"
 #include "applied_output_log.h"
+#include "pwm_scale.h"
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#include "output_readback.h"
+#endif
 
 #ifndef MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
 #define MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER 0
@@ -116,7 +120,7 @@ public:
   /**
    * 모터 정방향 구동 (속도 비율 지정)
    * @param motorId 모터 번호 (1 ~ 5, M1 ~ M5)
-   * @param percent 속도 비율 (0 ~ 100, 기본 속도의 퍼센트)
+   * @param percent 속도 비율 (0 ~ 100, 일반·V2는 PWM 255 기준)
    * @return 성공 여부
    */
   bool forward(uint8_t motorId, uint8_t percent);
@@ -131,7 +135,7 @@ public:
   /**
    * 모터 역방향 구동 (속도 비율 지정)
    * @param motorId 모터 번호 (1 ~ 5, M1 ~ M5)
-   * @param percent 속도 비율 (0 ~ 100, 기본 속도의 퍼센트)
+   * @param percent 속도 비율 (0 ~ 100, 일반·V2는 PWM 255 기준)
    * @return 성공 여부
    */
   bool reverse(uint8_t motorId, uint8_t percent);
@@ -169,6 +173,24 @@ public:
   uint8_t pwmChannel(uint8_t motorId) const { return PWM_CHANNELS[motorId-1]; }
 #endif
   bool hardStop(uint8_t motorId);
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // 주 루프의 진단용 순차 읽기. 핀 전압이나 축의 회전 여부는 알 수 없다.
+  using OutputRegisters = output_readback::Sample;
+  OutputRegisters outputRegisters(uint8_t motorId) const;
+  void checkDriverOutputs();
+  bool confirmDriverOff();
+  bool driverBlocked() const { return firstFault_.reason != nullptr; }
+  const output_readback::Fault& firstDriverFault() const { return firstFault_; }
+  uint8_t checkedDriveMask() const { return checkedDriveMask_; }
+#if !MOTIONBRAIN_MANUAL_ONLY
+  // 하위 3비트 순서는 M1의 AIN1, AIN2, PWMA. 출력 제어에는 사용하지 않는다.
+  struct GripperPins {
+    unsigned gpioEnable, inputEnable, inputHigh, openDrain;
+    unsigned mux[3], route[3], channel, timer;
+  };
+  GripperPins gripperPins() const;
+#endif
+#endif
 
   /**
    * 모든 모터 즉시 정지 (상태 무시, PWM=0, 방향 핀=LOW)
@@ -315,6 +337,7 @@ private:
   static const uint8_t PWM_CHANNEL_M5 = 4;  // 모터 M5 (베이스) PWM 채널
   // PWM 채널 배열 — emergencyStop/update 루프에서 산술 의존 방지
   static const uint8_t PWM_CHANNELS[NUM_MOTORS];
+  static const uint8_t PWM_PINS[NUM_MOTORS];
   
   // PWM 설정
   static const uint32_t PWM_FREQUENCY = 1000;  // 1kHz
@@ -323,6 +346,9 @@ private:
   // 점진적 속도 변경 설정
   static const uint8_t RAMP_STEP_SIZE = 10;      // 속도 변경 단계 크기 (한 번에 변경할 속도)
   static const uint32_t RAMP_INTERVAL_MS = 50;   // 속도 변경 간격 (밀리초)
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool manualGripRenewed_ = false;  // 현재 M1 조작에서 유지 요청까지 승인됐는지
+#endif
   
   // 모터 상태 배열
   bool enabled_[NUM_MOTORS];           // 각 모터 활성화 여부
@@ -335,7 +361,12 @@ private:
   uint8_t defaultSpeed_;               // 기본 속도 (0 ~ 255)
   
   // 드라이버별 오류 상태 추적
-  bool driverError_[NUM_DRIVERS];      // 각 드라이버 오류 상태
+  bool driverError_[NUM_DRIVERS];  // 해당 드라이버의 제어기 출력 경로 오류
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  output_readback::Fault firstFault_{};
+  uint8_t checkedDriveMask_ = 0;
+  void latchDriverError(uint8_t motor, int16_t expected, OutputRegisters observed, const char* reason);
+#endif
   
   /**
    * 안전 검사 (private)

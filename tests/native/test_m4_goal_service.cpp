@@ -19,7 +19,7 @@ ShoulderAngleController shoulderAngleController;
 SerialFake Serial;WiFiFake WiFi;
 uint32_t now=100;uint32_t millis(){return now;}
 void pinMode(uint8_t,uint8_t){}void digitalWrite(uint8_t,uint8_t){}
-void ledcSetup(uint8_t,uint32_t,uint8_t){}void ledcAttachPin(uint8_t,uint8_t){}
+uint32_t ledcSetup(uint8_t,uint32_t,uint8_t){ return 1000; }void ledcAttachPin(uint8_t,uint8_t){}
 void ledcWrite(uint8_t,uint32_t){}
 void step(uint32_t dt=20){now+=dt;shoulderAngleSensor.sample=now;M4GoalService::update();motorControl.update();}
 int main(int argc,char** argv){

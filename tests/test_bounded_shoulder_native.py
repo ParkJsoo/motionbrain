@@ -47,9 +47,12 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         cls.sequence = Path(cls.temp.name) / "sequence"
         cls.trace = Path(cls.temp.name) / "trace"
         cls.v2 = Path(cls.temp.name) / "sequence-v2"
-        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2):
+        cls.manual = Path(cls.temp.name) / "manual"
+        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2, cls.manual):
             variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
-            if binary == cls.v2:
+            if binary == cls.manual:
+                variant += ["-DMOTIONBRAIN_MANUAL_ONLY=1"]
+            if binary in (cls.v2, cls.manual):
                 variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1", str(ROOT / "src/network/manual_control_lease.cpp")]
             if binary == cls.trace:
                 variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
@@ -58,10 +61,39 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             if result.returncode:
                 raise AssertionError("Integrated M4 compilation failed:\n" + result.stderr)
 
-    def v2_case(self, mode):
-        out = subprocess.run([str(self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
+    def v2_case(self, mode, binary=None):
+        out = subprocess.run([str(binary or self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
         self.assertEqual(out.returncode, 0, out.stderr)
         return [json.loads(line) for line in out.stdout.splitlines()]
+
+    def test_manual_only_uses_v2_interlocks_without_action_executor(self):
+        status, outputs = self.v2_case('identity', self.manual)
+        self.assertEqual(status['profile'], 'manual_only_v1')
+        self.assertFalse(status['enabled'])
+        self.assertTrue(status['manualReady'])
+        self.assertEqual(status['bootId'], outputs['bootId'])
+        self.assertEqual(status['clockDomain'], outputs['clockDomain'])
+        self.assertEqual(status['clockDomain'], 'controller_boot_millis')
+        self.assertEqual([row['pwm'] for row in outputs['entries']], [0] * 5)
+        self.assertNotIn('graspClose', status)
+        for mode in ('manual', 'manual-grip', 'manual-grip-stop', 'route-failure'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode, self.manual), self.v2_case(mode))
+
+    def test_full_scale_pwm_and_ordinary_angle(self):
+        from learning.action_execution import selected_output_window
+        for mode, peak in [('close-full', -255), ('open-full', 255), ('pulse-low', 1),
+                           ('m4-full', 255), ('m4-general-angle', 153)]:
+            with self.subTest(mode=mode):
+                (status, record, log), = self.v2_case(mode)
+                self.assertEqual(status['fullScalePwm'], 255)
+                self.assertEqual(status['graspPwm'], 'c105e0ff')
+                self.assertFalse(status['sequenceLocked'])
+                self.assertTrue(record['outputOff'])
+                rows = [e for e in log['entries'] if e['actionOrdinal'] == record['ordinal']]
+                self.assertEqual(max((e['pwm'] for e in rows), key=abs), peak)
+                self.assertEqual([e['pwm'] for e in rows[-5:]], [0]*5)
+                selected_output_window(log, record, 5, 0)
 
     def test_sequence_v2_planned_stop_and_32_ids(self):
         (first, planned, _), (last, complete, log) = self.v2_case('chain')
@@ -78,10 +110,50 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         self.assertFalse(race['cancelApplied'])
         self.assertEqual(race['reason'], 'duration_elapsed')
 
-    def test_v2_ui_lease_and_sequence_ownership(self):
-        for mode in ('manual', 'manual-conflict'):
+    def test_v2_gripper_pin_snapshot_is_read_only(self):
+        snapshot, = self.v2_case('gripper-pins')
+        self.assertEqual(snapshot, dict(speed=0, pins=dict(
+            gpioEnable=5, inputEnable=3, inputHigh=1, openDrain=1,
+            mux=[2, 2, 1], route=[256, 0xc22, 71], channel=2, timer=0x800008)))
+
+    def test_driver_readback_stops_all_without_claiming_chip_feedback(self):
+        for binary in (self.manual, self.v2):
+            for mode, reason in (('pin', 'direction_pin'), ('latch', 'direction_latch'),
+                                 ('route', 'pwm_route'), ('duty', 'pwm_duty'), ('idle', 'pwm_duty')):
+                with self.subTest(build=binary.name, case=mode):
+                    before, tripped, after = self.v2_case('driver-' + mode, binary)
+                    diag = tripped['driverDiagnostics']
+                    self.assertEqual(before['driverDiagnostics'], dict(
+                        chipFault=None, terminalVoltage=None, checkedDriveMask=0, firstFault=None))
+                    self.assertEqual(tripped, after)
+                    self.assertIsNone(diag['chipFault'])
+                    self.assertIsNone(diag['terminalVoltage'])
+                    self.assertEqual(diag['checkedDriveMask'], 0 if mode == 'idle' else 1)
+                    fault = diag['firstFault']
+                    self.assertEqual(fault['reason'], reason)
+                    self.assertEqual((fault['driver'], fault['motor'], fault['expectedPwm']),
+                                     (3, 5, 0) if mode == 'idle' else (1, 1, 10))
+            self.assertIsNone(self.v2_case('driver-expiry', binary)[0]['driverDiagnostics']['firstFault'])
+
+    def test_v2_stop_register_mismatch_keeps_first_terminal_record(self):
+        for mode in ('sequence-readback', 'off-route', 'off-stuck', 'off-settling', 'running-route',
+                     'sequence-first-expiry', 'sequence-last-expiry', 'sequence-stop-race'):
             with self.subTest(mode=mode):
                 self.assertEqual(self.v2_case(mode), [])
+
+    def test_v2_ui_lease_and_sequence_ownership(self):
+        for mode in ('manual', 'manual-conflict', 'route-failure'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode), [])
+
+    def test_v2_renewed_manual_open_ramp(self):
+        # 축, 부호 있는 입력 백분율, 최대 PWM 크기, 첫 출력부터 목표 도달까지 걸린 ms
+        self.assertEqual(self.v2_case('manual-grip'), [
+            [1, 80, 204, 625], [1, 50, 127, 425], [1, 100, 255, 750],
+            [1, 1, 2, 0], [1, 10, 25, 100],
+            [1, -80, 204, 1000], [1, -100, 255, 1250], [2, 80, 204, 1000],
+        ])
+        self.assertEqual(self.v2_case('manual-grip-stop'), [])
 
     def test_v2_grasp_reserved_close_and_verified_release(self):
         rows = self.v2_case('grasp-cycle')
@@ -227,7 +299,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         (_, rec, log), = self.v2_case('m4-reentry')
         self.assertEqual((rec['state'], rec['reason'], rec['targetReached']),
                          ('completed', 'planned_stop', False))
-        self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (218.5, 75, 1500))
+        self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (218.5, 60, 1500))
         entries = [e for e in log['entries'] if e['actionOrdinal']]
         self.assertTrue(any(e['pwm'] for e in entries))
         self.assertTrue(all(-153 <= e['pwm'] <= 0 for e in entries))
@@ -236,7 +308,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
     def test_v2_reentry_one_sensor_step_before_first_pwm(self):
         from learning.action_execution import check_v2_shoulder
 
-        targets = {'step': 218.5, 'low': 218.5, 'depth': 217.5,
+        targets = {'step': 218.5, 'low': 218.5, 'target': 218.625, 'speed': 218.5, 'duration': 218.5, 'depth': 217.5,
                    'depth-first': 216.875, 'depth-next': 216.125}
         for case, target in targets.items():  # 첫 표본만 한 단계 하락
             with self.subTest(case=case):
@@ -260,10 +332,10 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             with self.subTest(target=target):
                 (status, rec, log), = self.v2_case(f'm4-reentry-grid-{eighths}-{start:.8f}')
                 self.assertFalse(status['sequenceLocked'])
-                self.assertTrue(rec['commandId'].startswith('auto-m4-204-d3e970a1'))
+                self.assertTrue(rec['commandId'].startswith('auto-m4-255-d3e970a1'))
                 self.assertEqual(status['depthDescentGrid'], 'd3e970a1')
                 self.assertEqual(status['depthDescentMinEighths'], 1684)
-                self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 75, 1500))
+                self.assertEqual((rec['targetDegrees'], rec['percent'], rec['durationMs']), (target, 60, 1500))
                 self.assertEqual((rec['reason'], rec['elapsedMs'], rec['targetReached']),
                                  ('planned_stop', 502, False))
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
@@ -297,9 +369,8 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             self.assertTrue(status['sequenceLocked'])
             self.assertEqual((rec['state'], rec['reason'], rec['outputOff']), ('failed', 'start_failed', True))
             self.assertFalse(any(e['pwm'] for e in log['entries']))
-        # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다. 재진입 조건 중
-        # 하나라도 달라지면 기존 선행량과 무출력 잠금을 그대로 확인한다.
-        for case in ('threshold', 'depth-threshold', 'long', 'target', 'speed', 'duration'):
+        # 첫 표본이 이미 정지 창 안이면 PWM을 강제하지 않는다.
+        for case in ('threshold', 'depth-threshold', 'long'):
             with self.subTest(case=case):
                 (status, rec, log), = self.v2_case('m4-reentry-' + case)
                 entries = [e for e in log['entries'] if e['actionOrdinal']]
@@ -348,7 +419,7 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                     first += len(rows) == 2
                     both += len(rows) == 2 and rows[1][-1] == '1'
                 totals.append((first, both))
-            self.assertEqual(totals, [(24, 0), (20, 0), (16, 4),
+            self.assertEqual(totals, [(24, 10), (20, 0), (16, 4),
                                       (10, 0) if mode == 'table' else (14, 1)])
 
     def test_speed_binding_at_admission_without_replaying_existing_ids(self):

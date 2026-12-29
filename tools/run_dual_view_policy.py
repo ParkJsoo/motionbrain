@@ -15,7 +15,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from learning.action_execution import BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2, finite
+from learning.action_execution import (BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2,
+                                       V2_M4_DESCENT_PERCENT, finite, v2_m4_scale_matches)
 from learning.action_lookup_worker import ActionLookupWorker
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -26,6 +27,7 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
+from learning.instruction_guard import instruction_hold
 from learning.joint_timing import BRAKING_PROFILES, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
@@ -48,6 +50,9 @@ def live_catalog(plan, profiles, *, policy=None):
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
     if profile not in ('dual_view_timer_v1', SEQUENCE_PROFILE, SEQUENCE_V2):
         raise ValueError('unsupported_controller_profile')
+    if profile != SEQUENCE_V2 and any(
+            cmd['motor'] == 4 and cmd['percent'] < 75 for cmd, _, _ in catalog.profiles.values()):
+        raise ValueError('legacy_shoulder_percent_unavailable')
     if profile in (SEQUENCE_PROFILE, SEQUENCE_V2):
         if (plan.get('poseAwareCandidates') is not True or 'responsePolicy' not in plan
                 or plan.get('asyncActionLookup') is not True or 'developmentPick' in plan
@@ -62,7 +67,8 @@ def live_catalog(plan, profiles, *, policy=None):
                     or plan.get('recoverCancelledReads', False) is not False
                     or not finite(plan.get('minDispatchVisualReserve')) or plan['minDispatchVisualReserve'] < .4
                     or any(not finite(plan.get(k)) or not 0 < plan[k] <= .69 for k in ('maxAge', 'maxSkew'))
-                    or any(v[0]['motor'] == 4 for v in catalog.profiles.values()) and catalog.default_speed != 204):
+                    or any(v[0]['motor'] == 4 for v in catalog.profiles.values())
+                    and catalog.default_speed not in V2_M4_DESCENT_PERCENT):
                 raise ValueError('invalid_v2_approach_plan')
             if plan.get('jointTiming') in BRAKING_PROFILES:
                 policy = policy or load_policy(plan)
@@ -219,6 +225,8 @@ def main(argv=None):
     parser.add_argument('--live-observation', action='store_true',
                         help='observe from validated memory while archiving both views asynchronously')
     modes.add_argument('--observe', action='store_true')
+    parser.add_argument('--yolo-observer', type=Path,
+                        help='compare external detections with --observe decisions in a separate process')
     modes.add_argument('--execute', action='store_true')
     modes.add_argument('--replay-approach', action='store_true',
                        help='compare stationary approach votes in decisions.jsonl next to the saved plan, offline')
@@ -241,6 +249,8 @@ def main(argv=None):
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
     parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
+    if args.yolo_observer and (not args.observe or args.live_observation):
+        parser.error('--yolo-observer requires --observe with the disk recorder')
     if args.live_observation and (not args.observe or args.rerun_url or args.rviz_trace):
         parser.error('--live-observation requires --observe without file-based viewers')
     if args.replay_exclude is not None and not args.replay_approach:
@@ -254,6 +264,12 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if p.get('controllerProfile') == SEQUENCE_V2:
+        reason = instruction_hold(p.get('taskInstruction'), p.get('profiles'))
+        if reason:
+            print(json.dumps(dict(planSha256=digest, action='hold', reason=reason, commissioned=[],
+                                  controlEligible=False)), flush=True)
+            return 1
     if args.replay_approach or args.replay_commands:
         from learning.approach_replay import replay_approach, replay_commands, observed_changes
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
@@ -410,12 +426,22 @@ def main(argv=None):
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
                          or not os.environ.get('MOTIONBRAIN_HTTP_TOKEN')):
         raise ValueError('execution_requires_confirmed_plan_profiles_and_token')
-    with capture_parent(p) as parent:
+    with capture_parent(p) as parent, ExitStack() as observers:
         session = uuid.uuid4().hex
         root = parent/session
         root.mkdir(mode=0o700)
         (root/'plan.json').write_bytes(raw)
         print(root, flush=True)
+        finish_observer = None
+        advice_buffer = None
+        if args.yolo_observer:
+            from tools.observe_policy_yolo import observer
+            from learning.yolo_advice import AdviceBuffer, SequenceApproachPolicy
+            if type(policy) is SequenceApproachPolicy:
+                advice_buffer = AdviceBuffer(ctx)
+            finish_observer = observers.enter_context(observer(
+                ctx, root, args.yolo_observer, ready=_CaptureStop(ctx), finished=_CaptureStop(ctx),
+                advice_buffer=advice_buffer))
         stop = _CaptureStop(ctx)
         use_response = 'responsePolicy' in p
         close_context = ctx.Array('c', 8192) if use_response else None
@@ -444,7 +470,7 @@ def main(argv=None):
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
                                     'short_measurement':short_joint, 'live_observation':args.live_observation,
-                                    'side_ready':side_ready})
+                                    'side_ready':side_ready, 'advice_buffer':advice_buffer})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
@@ -468,6 +494,8 @@ def main(argv=None):
                 # A mixed plan must not move another axis first on an incompatible controller.
                 if capability.get('shoulderSpeedBinding') is not True:
                     raise ValueError('shoulder_speed_binding_unavailable')
+                if controller_profile == SEQUENCE_V2 and not v2_m4_scale_matches(capability, catalog.default_speed):
+                    raise ValueError('shoulder_scale_unavailable')
                 with port._deadline():
                     speed = port.reader.status().get('shoulderAngle', {}).get('motorDefaultSpeed')
                 if type(speed) is not int or speed != catalog.default_speed:
@@ -575,8 +603,12 @@ def main(argv=None):
                     if p['external']['viewConfigurationId'] == 'wide-side-manual-20261121':
                         from learning.wide_side_stop import WideSideStop
                         side_stop = WideSideStop(root, p['external'], p['maxAge'])
+                    def record_pre_lift(verdict):
+                        with (root/'pre-lift.json').open('x') as evidence:
+                            json.dump(verdict, evidence, allow_nan=False)
                     outcome = run_actions(control, catalog, executor, p['controllerBootId'], pose, p['maxActions'],
                                           record, on_active=on_active, sync_dispatch=sync_dispatch,
+                                          record_pre_lift=record_pre_lift,
                                           gripper_gate=gripper_gate, side_stop=side_stop,
                                           finish_after=('shoulder/up' if terminal_pick else
                                                         'elbow/up' if 'developmentPick' in p else None),
@@ -608,6 +640,8 @@ def main(argv=None):
             outcome = 'observation_failed'
         elif capture_failure is not None:
             outcome = capture_failure
+        elif outcome == 'observation_finished' and finish_observer and not finish_observer():
+            outcome = 'yolo_observer_failed'
         print(outcome, flush=True)
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')

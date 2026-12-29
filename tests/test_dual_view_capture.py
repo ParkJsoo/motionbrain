@@ -18,7 +18,7 @@ class DemonstrationBindingTest(unittest.TestCase):
         from learning.dual_view_capture import publish_candidates
         from tests.test_v2_execution import PLAN
 
-        for mode in ('ready', 'stop', 'wrong_boot', 'timeout'):
+        for mode in ('ready', 'stop', 'wrong_boot', 'timeout', 'advice'):
             run = self.root/mode
             run.mkdir()
             helper = run/'helper'
@@ -37,6 +37,18 @@ class DemonstrationBindingTest(unittest.TestCase):
             near = Mock(count=0, max_captures=100, _bindings={'g':{'folder':'1'}})
             near.store.root = run
             after = None
+            sample_times = []
+            buffer = None
+            if mode == 'advice':
+                from tests.test_sequence_approach import policy as make_policy, scene
+                from learning.yolo_advice import AdviceBuffer
+                buffer = AdviceBuffer(ctx)
+                snapshot = buffer.snapshot
+
+                def sample(frame):
+                    sample_times.append(time.monotonic())
+                    return snapshot(frame)
+                buffer.snapshot = sample
 
             def wait(_):
                 nonlocal after
@@ -52,7 +64,13 @@ class DemonstrationBindingTest(unittest.TestCase):
                 else:
                     now = time.monotonic()
                     cam.frames.append(dict(frameId='new', frameIndex=1, sourceEarliest=now,
-                                           sourceLatest=now, stdoutReadAt=now))
+                                           sourceLatest=now, stdoutReadAt=now, pixelSha256='pixels'))
+                    if buffer:
+                        buffer.publish(cam.frames[-1], dict(frameId='new', index=1, mode='follow',
+                            status='processed', controlEligible=False, sourceEarliest=now, stdoutReadAt=now,
+                            readToDetectionMs=0., boxes=[dict(label='pink_pillar', x=228, y=368, w=40, h=120),
+                                                         dict(label='gripper', x=240, y=255, w=125, h=105)]),
+                            time.time()-time.monotonic())
                 return False
 
             def take(*, deadline):
@@ -66,22 +84,32 @@ class DemonstrationBindingTest(unittest.TestCase):
             def predict(*_, **kw):
                 self.assertEqual(kw['eligible'], ['wrist/up'])
                 stop.set()
-                return dict(action='wrist/up', reason='clear_before_descent', features={})
+                return dict(action='wrist/up', reason='clear_before_descent', features=scene() if buffer else {})
 
             near.capture.side_effect = take
-            policy = Mock()
-            policy.predict.side_effect = predict
+            policy = make_policy() if buffer else Mock()
+            policy.predict = Mock(side_effect=predict)
+            if buffer:
+                policy.decide = Mock(return_value=dict(action='hold', reason='no_visual_direction_gain'))
             stop.wait = wait
             with self.subTest(mode=mode), ExitStack() as stack:
                 for name, obj in [('ActionRecorder', cam), ('GripperObservationSource', near), ('load_policy', policy)]:
                     stack.enter_context(patch('learning.dual_view_capture.'+name, return_value=obj))
                 error = {'wrong_boot':'control_epoch_changed', 'timeout':'request_deadline'}.get(mode)
                 with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
-                    capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu)
-                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout')))
+                    capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu,
+                            advice_buffer=buffer)
+                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout', 'advice')))
                 self.assertTrue(json.loads(mailbox.value)['fault'])
-                if mode == 'ready':
+                if mode in ('ready', 'advice'):
                     vote = json.loads((run/'decisions.jsonl').read_text())
+                    if buffer:
+                        self.assertEqual(vote['action'], 'wrist/up')
+                        self.assertEqual(vote['yoloAdvice']['status'], 'disagree')
+                        self.assertEqual(len(sample_times), 1)
+                        self.assertLessEqual(vote['decidedAt'], sample_times[0])
+                    else:
+                        self.assertNotIn('yoloAdvice', vote)
                     self.assertEqual(vote['candidateVerifiedOffAt'], after)
                     self.assertEqual(vote['frameId'], 'new')
                     self.assertGreater(min(vote[k]['sourceEarliest'] for k in ('extClock','nearClock')), after)

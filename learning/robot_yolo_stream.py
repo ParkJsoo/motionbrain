@@ -126,8 +126,10 @@ class Recorder:
 
 def crop_frame(raw):
     x, y, right, bottom = data.CROP
-    crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right, :3]
-    return cv2.resize(crop, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
+    crop = np.frombuffer(raw, np.uint8).reshape(1080, 1920, 4)[y:bottom, x:right]
+    # A :3 slice leaves a four-byte pixel stride and forces an implicit NumPy copy.
+    bgr = cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
+    return cv2.resize(bgr, (data.SIZE, data.SIZE), interpolation=cv2.INTER_AREA)
 
 
 class MemoryReader:
@@ -280,7 +282,8 @@ def arrivals(reader, follow, timeout, clock):
         pending = (f, due)
 
 
-def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5, clock=time):
+def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5, clock=time,
+            advice_buffer=None):
     if not (math.isfinite(max_age_ms) and max_age_ms > 0 and math.isfinite(timeout) and timeout > 0):
         raise ValueError('positive finite limits required')
     memory = isinstance(reader, MemoryReader)
@@ -303,6 +306,8 @@ def consume(reader, detector, stream, *, follow=False, max_age_ms=500, timeout=5
                    mode=mode, sourceEarliest=f['sourceEarliest'],
                    controlEligible=False, qualityFlags=f['qualityFlags'],
                    stdoutReadAt=f['stdoutReadAt'], pts=f['convertedHostPtsSeconds'], **details)
+        if advice_buffer is not None and mode == 'follow' and status == 'processed':
+            advice_buffer.publish(f, row, wall_offset)
         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
 
     def process(f, due, age):

@@ -17,7 +17,7 @@ static int roundTrip(int argc, char** argv) {
   constexpr double offset = -24.35;
   const double origin = raw * step + offset;
   double position = origin, velocity = 0;
-  assert(motorControl.init() && motorControl.getDefaultSpeed() == 100);
+  assert(motorControl.init() && motorControl.getDefaultSpeed() == motor_pwm::BOOT_SCALE);
   systemState.state = SystemState::ARMED;
   shoulderAngleSensor.angle = origin;
   shoulderAngleSensor.sampleAt = nowMs;
@@ -35,14 +35,18 @@ static int roundTrip(int argc, char** argv) {
     bounded::Request request;
     std::strcpy(request.bootId, BoundedActions::executor()->bootId());
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-    std::snprintf(request.commandId, sizeof(request.commandId), "auto-m4-204-%032x", leg);
+    std::snprintf(request.commandId, sizeof(request.commandId), "auto-m4-255-%032x", leg);
 #else
     std::snprintf(request.commandId, sizeof(request.commandId), "%s%d",
                   empty ? "cal-m4-test-" : "table-test-", leg);
 #endif
     request.kind = bounded::Kind::Shoulder;
     request.motor = 4;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    request.percent = sign < 0 ? 60 : 80;  // 기존 실험의 PWM 153과 204를 유지
+#else
     request.percent = sign < 0 ? 75 : 100;
+#endif
     request.targetDegrees = targets[leg];
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     request.durationMs = leg || named(argv[2], "table-1500") ? 1500 : 1150;

@@ -9,7 +9,7 @@ import copy
 import math
 import uuid
 
-from learning.action_execution import canonical_request
+from learning.action_execution import canonical_request, simulated_m4_pwm
 from learning.dual_view_capture import effective_vote, response_vote
 
 JOINTS = {
@@ -112,7 +112,7 @@ class GazeboActionPort:
         if request['kind'] == 'shoulder':
             direction = 1 if request['targetDegrees'] > self.shoulder_angle() else -1
             direction *= 1 if self.coefficients[4] > 0 else -1
-            pwm = direction * round(255 * request['percent'] / 100)
+            pwm = direction * simulated_m4_pwm(request)
         self._write(request, pwm, started, 'driver_write')
         return dict(accepted=True, code='accepted', record=copy.deepcopy(record))
 

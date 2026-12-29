@@ -1,15 +1,25 @@
 // 실제 수동 갱신 토큰과 PWM 경로를 연결하고 HTTP 디스패치만 모의한다.
-static int manualV2(const bounded::Request& action, bool conflict) {
+static int manualV2(const bounded::Request& action, const char* mode) {
   using namespace BoundedActions;
   struct WebPort : manual_control::Port {
     bool joint = true, shoulder = false;
+    uint8_t axis = 0, percent = 0;
+    bool positive = false;
     bool armDeadline(uint8_t motor, uint32_t at, bool start) override {
       return motorControl.armManualDeadline(motor, at, start);
     }
     uint32_t now() const override { return millis(); }
     uint64_t controlEpoch(uint8_t motor) const override { return motorControl.controlEpoch(motor); }
-    void expired(uint8_t motor) override { motorControl.hardStop(motor); }
+    std::vector<uint8_t> expiredAxes;
+    void expired(uint8_t motor) override {
+      expiredAxes.push_back(motor);
+      motorControl.hardStop(motor);
+    }
     bool dispatch() override {
+      if (axis) {
+        return beforeLegacyCommand(CommandType::MOTOR_RUN, true) &&
+               (positive ? motorControl.forward(axis, percent) : motorControl.reverse(axis, percent));
+      }
       return beforeLegacyCommand(joint ? CommandType::JOINT_RUN : CommandType::MOTOR_RUN, true) &&
              (shoulder ? robotArm.shoulderUp(100) : joint ? robotArm.baseRight(100) : motorControl.reverse(5, 100));
     }
@@ -35,7 +45,176 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     BoundedActions::tick();
     motorControl.update();
   };
-  if (conflict) {
+  if (!std::strncmp(mode, "driver-", 7)) {
+    auto report = []() {
+      String json("{");
+      appendDriverDiagnostics(json, motorControl);
+      json += "}";
+      puts(json.c_str());
+    };
+    report();
+    if (named(mode, "driver-expiry")) {
+      port.axis = gesture.motor = 1;
+      port.positive = gesture.forward = true;
+      port.percent = gesture.percent = 80;
+      assert(press());
+      directionDelayMs = 1;
+      step(749);
+      step(5);
+      assert(!motorControl.driverBlocked() && !motorControl.hasPendingOutput());
+      assert(!duty[0] && !pins[16] && !pins[17]);
+      GPIO.func_out_sel_cfg[18].inv_sel = true;
+      step(3);
+      assert(motorControl.driverBlocked());
+      return 0;
+    }
+    if (named(mode, "driver-idle")) {
+      systemState.state = SystemState::IDLE;
+      duty[4] = 1;
+    } else {
+      port.axis = gesture.motor = 1;
+      port.positive = gesture.forward = true;
+      port.percent = gesture.percent = 80;
+      assert(press());
+      step(0);
+      assert(duty[0] == 10);
+      GPIO_PIN_MUX_REG[16] = GPIO_PIN_MUX_REG[17] = FUN_IE;
+      GPIO.in = 1u << 16;
+      duty[0] = 0; // 직전 PWM 주기의 값
+      step(1);
+      assert(!motorControl.driverBlocked() && !motorControl.checkedDriveMask());
+      duty[0] = 10;
+      step(1);
+      assert(!motorControl.driverBlocked() && motorControl.checkedDriveMask() == 1);
+      if (named(mode, "driver-pin")) GPIO.in = 0;
+      else if (named(mode, "driver-latch")) GPIO.out = 0;
+      else if (named(mode, "driver-route")) GPIO.func_out_sel_cfg[18].inv_sel = true;
+      else if (named(mode, "driver-duty")) duty[0] = 1;
+      else assert(false);
+    }
+    step(2);
+    assert(systemState.state == SystemState::FAULT && motorControl.driverBlocked());
+    assert(!leases.anyActive() && !motorControl.hasPendingOutput());
+    String status;
+    appendStatusJson(status);
+#if MOTIONBRAIN_MANUAL_ONLY
+    assert(std::strstr(status.c_str(), "\"manualReady\":false"));
+#else
+    assert(std::strstr(status.c_str(), "\"sequenceLocked\":true"));
+#endif
+    for (uint8_t i = 0; i < 5; ++i) assert(!duty[i]);
+    report();
+    const size_t stopped = writes.size();
+    // 신호가 복구되고 FAULT를 해제해도 첫 기록과 재구동 차단을 유지한다.
+    GPIO.in = 0;
+    GPIO.func_out_sel_cfg[18].inv_sel = false;
+    systemState.state = SystemState::IDLE;
+    assert(!beforeLegacyCommand(CommandType::ARM));
+    systemState.state = SystemState::ARMED;
+    assert(!press() && !motorControl.reverse(2, 50) && !motorControl.forward(5));
+    assert(submit(action).code == bounded::SubmitCode::SafetyBlocked);
+    step(900);
+    assert(writes.size() == stopped);
+    assert(beforeLegacyCommand(CommandType::STOP));
+    motorControl.hardStopAll();
+    assert(writes.size() == stopped + 5 && !motorControl.init());
+    report();
+    return 0;
+  }
+  if (named(mode, "manual-grip") || named(mode, "manual-grip-stop")) {
+    auto start = [&](uint8_t axis, bool forward, uint8_t percent) {
+      port.axis = gesture.motor = axis;
+      port.positive = gesture.forward = forward;
+      port.percent = gesture.percent = percent;
+      assert(press());
+      auto hold = gesture;
+      hold.start = false;
+      std::strcpy(hold.leaseId, leases.state(axis)->leaseId);
+      step(0);
+      return hold;
+    };
+    auto stop = [&]() {
+      leases.invalidate(port.axis, port);
+      assert(motorControl.stop(port.axis));
+      step(0);
+      assert(!duty[port.axis-1] && !motorControl.hasPendingOutput());
+    };
+    if (named(mode, "manual-grip")) {
+      // 1ms 가상 루프에서 같은 버튼을 250ms마다 갱신한다. 첫 구간은 millis 순환을 지난다.
+      auto measure = [&](uint8_t axis, int percent) {
+        auto hold = start(axis, percent > 0, std::abs(percent));
+        const int target = std::abs(percent) * 255 / 100;
+        int reached = -1, previous = 0;
+        for (int t = 0; t <= 1300; ++t) {
+          if (t) step(1);
+          if (t && t % 250 == 0) {
+            ++hold.sequence;
+            assert(leases.execute(hold, port, sent, reason));
+          }
+          const int value = duty[axis-1];
+          assert(value >= previous && value <= previous + 10 && value <= target);
+          assert(motorControl.getSpeed(axis) == (percent > 0 ? value : -value));
+          if (value == target && reached < 0) reached = t;
+          previous = value;
+        }
+        std::printf("[%d,%d,%d,%d]\n", axis, percent, previous, reached);
+        stop();
+      };
+      for (int percent : {80, 50, 100, 1, 10, -80, -100}) measure(1, percent);
+      measure(2, 80);
+      return 0;
+    }
+    // 시작 응답만 전달된 채 갱신이 사라지면 기존 속도와 만료 시각을 지킨다.
+    start(1, true, 100);
+    for (int t = 1; t < 750; ++t) {
+      step(1);
+      assert(duty[0] == 10u * (1 + t / 50));
+    }
+    step(1);
+    assert(!duty[0] && !motorControl.hasPendingOutput());
+    auto hold = start(1, true, 80);
+    assert(duty[0] == 10);
+    auto wrong = hold;
+    wrong.sequence = 1;
+    wrong.forward = false;
+    assert(!leases.execute(wrong, port, sent, reason));
+    step(49);
+    assert(duty[0] == 10);
+    step(1);
+    assert(duty[0] == 20);
+    step(130); // 중간 단계 몰아쓰기 금지
+    assert(duty[0] == 30);
+    gripWriteDelayMs = 30;
+    step(50);
+    gripWriteDelayMs = 0;
+    assert(duty[0] == 40);
+    ++hold.sequence;
+    assert(leases.execute(hold, port, sent, reason));
+    step(24);
+    assert(duty[0] == 40);
+    step(1);
+    assert(duty[0] == 50);
+    stop();
+    ++hold.sequence;
+    assert(!leases.execute(hold, port, sent, reason));
+    hold = start(1, true, 100);
+    step(25);
+    assert(duty[0] == 10);
+    step(25);
+    assert(duty[0] == 20);
+    ++hold.sequence;
+    assert(leases.execute(hold, port, sent, reason));
+    step(749);
+    assert(duty[0] == 30);
+    ++nowMs;
+    timer.callback(nullptr);
+    assert(!duty[0]);
+    step(0);
+    ++hold.sequence;
+    assert(!leases.execute(hold, port, sent, reason) && !motorControl.hasPendingOutput());
+    return 0;
+  }
+  if (named(mode, "manual-conflict")) {
     auto result = submit(action);
     assert(result.code == bounded::SubmitCode::Accepted);
     step(60);
@@ -44,12 +223,62 @@ static int manualV2(const bounded::Request& action, bool conflict) {
     assert(!press() && !leases.anyActive());
     return 0;
   }
+  // 수동 갱신 중 실제 드라이버의 다섯 축·양방향 출력을 검사한다.
+  for (int motor = 1; motor <= 5; ++motor) {
+    for (bool positive : {false, true}) {
+      port.axis = gesture.motor = motor;
+      port.positive = gesture.forward = positive;
+      port.percent = gesture.percent = 100;
+      shoulderAngleSensor.sampleAt = nowMs;
+      assert(press());
+      auto hold = gesture;
+      hold.start = false;
+      std::strcpy(hold.leaseId, leases.state(motor)->leaseId);
+      for (int i = 1; i <= 27; ++i) {
+        shoulderAngleSensor.sampleAt = nowMs;
+        if (i % 10 == 0) {
+          ++hold.sequence;
+          assert(leases.execute(hold, port, sent, reason));
+        }
+        step(50);
+        if (motor != 4) shoulderAngleController.update();
+        if (motor == 4) {
+          shoulderAngleSensor.sampleAt = nowMs;
+          shoulderAngleSensor.angle = positive && i > 12 ? 221.f : 220.f;
+          shoulderAngleController.update();
+          shoulderAngleController.update(); // 같은 측정값을 두 번 세지 않는다.
+        }
+      }
+      assert(duty[motor-1] == 255 && motorControl.getSpeed(motor) == (positive ? 255 : -255));
+      const auto regs = motorControl.outputRegisters(motor);
+      assert(regs.pwmRouted && regs.dutyRaw == 256 && regs.directionBits == (positive ? 1 : 2));
+      leases.invalidate(motor, port);
+      assert(motorControl.stop(motor));
+      step(1);
+      assert(!duty[motor-1] && !motorControl.hasPendingOutput());
+      if (motor == 4) {
+        shoulderAngleController.update();
+        assert(eventLog.entries.back().code == "M4_MANUAL_FEEDBACK");
+        assert(eventLog.entries.back().detail == (positive ?
+               "peak=255 n=26 first=220.00 last=221.00" : "peak=-255 n=26 first=220.00 last=220.00"));
+      }
+      const auto stopped = motorControl.outputRegisters(motor);
+      assert(stopped.pwmRouted && !stopped.dutyRaw && !stopped.directionBits);
+    }
+  }
+  port.axis = 0;
+  gesture.forward = false;
+  gesture.motor = 5;
   assert(!beforeLegacyCommand(CommandType::JOINT_RUN));
   assert(press());
   assert(!manualOutputAllowed(4, false) && !manualOutputAllowed(5, true));
   step(50);
   assert(duty[4] == 10 && !pins[4] && pins[13]);
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(submit(action).code == bounded::SubmitCode::SafetyBlocked && !executor());
+#else
   assert(submit(action).code == bounded::SubmitCode::Busy && !executor()->registry().count());
+#endif
   auto renew = gesture;
   renew.start = false;
   renew.sequence = 1;
@@ -66,11 +295,37 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   step(0);
   assert(!duty[4] && !motorControl.hasPendingOutput());
   leases.tick(port);
+  assert(port.expiredAxes == std::vector<uint8_t>{5});
   ++renew.sequence;
   assert(!leases.execute(renew, port, sent, reason));
   port.shoulder = true;
   gesture.motor = 4;
   gesture.forward = RobotArm::SHOULDER_UP_IS_FORWARD;
+  // 첫 샘플 이전 STOP, 독립 타이머 OFF 이후의 새 표본 모두 구동 표본에서 제외.
+  for (bool timedOut : {false, true}) {
+    shoulderAngleSensor.angle = 220.f;
+    shoulderAngleSensor.sampleAt = nowMs;
+    assert(press());
+    step(50);
+    assert(duty[3]);
+    if (timedOut) {
+      nowMs += 700;
+      timer.callback(nullptr);
+      assert(!duty[3] && motorControl.getSpeed(4));
+    } else {
+      leases.invalidate(4, port);
+      assert(motorControl.hardStop(4));
+    }
+    shoulderAngleSensor.sampleAt = ++nowMs;
+    const auto priorEvents = eventLog.entries.size();
+    shoulderAngleController.update();
+    assert(eventLog.entries.size() == priorEvents + 1);
+    assert(eventLog.entries.back().code == "M4_MANUAL_FEEDBACK");
+    assert(eventLog.entries.back().detail.find(" n=0") != std::string::npos);
+    step(0);
+    assert(!motorControl.hasPendingOutput());
+  }
+  assert((port.expiredAxes == std::vector<uint8_t>{5, 4}));
   for (bool ready : {false, true}) {
     shoulderAngleSensor.ready = true;
     shoulderAngleSensor.angle = 220.f;
@@ -105,6 +360,9 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   assert(beforeLegacyCommand(CommandType::ARM));
   systemState.state = SystemState::ARMED;
   auto result = submit(action);
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(result.code == bounded::SubmitCode::SafetyBlocked && !result.record);
+#else
   assert(result.code == bounded::SubmitCode::Accepted && result.record->ordinal == 1);
   step(60);
   assert(stopTarget(*result.record) && !press() && !duty[4]);
@@ -112,6 +370,7 @@ static int manualV2(const bounded::Request& action, bool conflict) {
   systemState.state = SystemState::IDLE;
   assert(beforeLegacyCommand(CommandType::ARM));
   systemState.state = SystemState::ARMED;
+#endif
   assert(press());
   step(60);
   assert(duty[4]);
@@ -137,7 +396,7 @@ static void rejectDepthVariants(const bounded::Request& request) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   auto wrongSpeed = request;
-  wrongSpeed.commandId[10] = '5';
+  wrongSpeed.commandId[10] = '4';
   assert(BoundedActions::submit(wrongSpeed).code == SubmitCode::SafetyBlocked);
   assert(!BoundedActions::executor()->registry().count() && writes.size() == 5);
 }
@@ -167,7 +426,48 @@ static int sequenceV2(const char* mode) {
   if (is("base-gap")) baseWriteDelayMs = 24;
   if (is("grasp-ramp-delay")) gripWriteDelayMs = 24;
   nowMs = UINT32_MAX - 300;
+  if (is("route-failure")) {
+    GPIO.func_out_sel_cfg[18].inv_sel = true;
+    assert(!motorControl.init() && writes.size() == 5);
+    assert(motorControl.driverBlocked() && motorControl.firstDriverFault().motor == 1);
+    for (const auto& w : writes) assert(!w.pwm);
+    return 0;
+  }
   assert(motorControl.init());
+#if !MOTIONBRAIN_MANUAL_ONLY
+  if (is("gripper-pins")) {
+    GPIO.enable = 0xffffffff;
+    GPIO.in = 0xfffdffff;
+    GPIO.func_out_sel_cfg[16].val = GPIO.func_out_sel_cfg[17].val = 256;
+    for (int i = 16; i <= 18; ++i) GPIO_PIN_MUX_REG[i] = (2 << MCU_SEL_S) | FUN_IE;
+    LEDC.channel_group[0].channel[0].conf0.val = 4;
+    LEDC.timer_group[0].timer[0].conf.val = 8 | (80000u << 5);
+    const auto first = motorControl.gripperPins();
+    assert(first.gpioEnable == 7 && first.inputEnable == 7 && first.inputHigh == 5);
+    assert(!first.openDrain && first.channel == 4 && first.timer == (8 | (80000u << 5)));
+    assert(first.route[0] == 256 && first.route[1] == 256 && first.route[2] == 71);
+    for (auto m : first.mux) assert(m == 2);
+    // 방향 래치와 PWM 경로가 바뀌지 않아도 다른 GPIO 설정 이상은 드러나야 한다.
+    GPIO.enable &= ~(1u << 17);
+    GPIO.func_out_sel_cfg[17].val = 0xf0000c22;
+    GPIO.pin[16].pad_driver = true;
+    GPIO_PIN_MUX_REG[18] = 1 << MCU_SEL_S;
+    LEDC.channel_group[0].channel[0].conf0.val = 0x80000002;
+    LEDC.timer_group[0].timer[2].conf.val = 0x80800008;
+    const auto old = motorControl.outputRegisters(1);
+    assert(old.pwmRouted && !old.directionBits && !old.dutyRaw);
+    const auto changed = motorControl.gripperPins();
+    assert(changed.gpioEnable == 5 && changed.inputEnable == 3 && changed.inputHigh == 1);
+    assert(changed.openDrain == 1 && changed.mux[2] == 1 && changed.route[1] == 0xc22);
+    assert(changed.channel == 2 && changed.timer == 0x800008);
+    String json("{");
+    appendGripperPins(json, motorControl);
+    json += "\"speed\":0}";
+    puts(json.c_str());
+    assert(writes.size() == 5 && GPIO.enable == 0xfffdffff && GPIO.out == 0);
+    return 0;
+  }
+#endif
   systemState.state = SystemState::IDLE;
   const bool stepCase = !std::strncmp(mode, "m4-reentry-", 11);
   const bool depthStep = !std::strncmp(mode, "m4-reentry-depth", 16);
@@ -192,19 +492,35 @@ static int sequenceV2(const char* mode) {
   systemState.state = SystemState::ARMED;
   assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_RUN));
   assert(!BoundedActions::beforeLegacyCommand(CommandType::MOTOR_SET_DEFAULT_SPEED));
-  assert(motorControl.getDefaultSpeed() == 204);
+  assert(motorControl.getDefaultSpeed() == 255);
   const auto* executor = BoundedActions::executor();
   Request r;
-  std::strcpy(r.bootId, executor->bootId());
+  std::strcpy(r.bootId, BoundedActions::outputBootId());
   std::strcpy(r.commandId, "seq-v2-00000000000000000000000000000001");
   r.motor = 3;
   r.pwm = -178;
   r.durationMs = 1200;
+#if MOTIONBRAIN_MANUAL_ONLY
+  assert(!executor && !BoundedActions::enabled() && !BoundedActions::active());
+  assert(std::strlen(r.bootId) == 32);
+  assert(BoundedActions::submit(r).code == SubmitCode::SafetyBlocked);
+  assert(!BoundedActions::beforeLegacyCommand(CommandType::SEQUENCE_RUN));
+  assert(writes.size() == 5);
+  if (is("identity")) {
+    String status, outputs;
+    BoundedActions::appendStatusJson(status);
+    BoundedActions::appendOutputJson(outputs);
+    puts(status.c_str());
+    puts(outputs.c_str());
+    return 0;
+  }
+  return manualV2(r, mode);
+#endif
   for (int i = 0; i < 8; ++i) {
     auto bad = r;
     if (i == 0) bad.motor = 1; // 닫기
     if (i == 1) bad.motor = 4;
-    if (i == 2) bad.pwm = 152;
+    if (i == 2) bad.pwm = 0;
     if (i == 3) bad.pwm = -256;
     if (i == 4) bad.durationMs = 999;
     if (i == 5) bad.durationMs = 1501;
@@ -213,7 +529,105 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   assert(writes.size() == 5);
-  if (is("manual") || is("manual-conflict")) return manualV2(r, is("manual-conflict"));
+  if (is("sequence-last-expiry")) {
+    r.pwm = -255;
+    r.durationMs = 1000;
+    const auto a = BoundedActions::submit(r);
+    assert(a.code == SubmitCode::Accepted);
+    for (unsigned ms = 1; ms <= 850; ++ms) {
+      ++nowMs;
+      timer.callback(nullptr);
+      BoundedActions::tick();
+      motorControl.update();
+    }
+    assert(duty[2] == 170);
+    nowMs += sequenceCutoff(r) - 850;
+    timer.callback(nullptr);
+    motorControl.update(); // 만료 뒤 지연된 램프가 먼저 실행되는 경우
+    BoundedActions::tick();
+    assert(!motorControl.driverBlocked() && a.record->state == State::Completed);
+    assert(a.record->outputOff && !executor->sequenceLocked() && !duty[2]);
+    return 0;
+  }
+  if (is("sequence-first-expiry") || is("sequence-stop-race")) {
+    const auto result = BoundedActions::submit(r);
+    assert(result.code == SubmitCode::Accepted);
+    if (is("sequence-first-expiry")) {
+      nowMs += 151;
+      timer.callback(nullptr);
+      motorControl.update();
+      assert(!pins[23] && !pins[25] && !duty[2]);
+      nowMs += 3;
+      BoundedActions::tick();
+      assert(!motorControl.driverBlocked() && result.record->state == State::Cancelled);
+    } else {
+      motorControl.update();
+      assert(duty[2] == 10);
+      nowMs += 5;
+      stuckDuty = true;
+      teleopAdapter.held = true;
+      const size_t count = writes.size();
+      BoundedActions::tick();
+      assert(result.record->state == State::OutcomeUnknown && !result.record->outputOff);
+      assert(motorControl.driverBlocked() && writes.size() == count + 5);
+    }
+    return 0;
+  }
+  if (is("sequence-readback")) {
+    const auto result = BoundedActions::submit(r);
+    assert(result.code == SubmitCode::Accepted);
+    motorControl.update();
+    assert(duty[2] == 10);
+    nowMs += 5;
+    duty[2] = 0;
+    BoundedActions::tick();
+    assert(motorControl.driverBlocked() && motorControl.firstDriverFault().driver == 2);
+    assert(result.record->state == State::Cancelled && result.record->outputOff);
+    assert(!motorControl.hasPendingOutput() && executor->sequenceLocked());
+    return 0;
+  }
+  if (is("off-route") || is("off-stuck") || is("off-settling") || is("running-route")) {
+    const auto a = BoundedActions::submit(r);
+    assert(a.code == SubmitCode::Accepted);
+    const unsigned cutoff = sequenceCutoff(r);
+    for (unsigned ms = 1; ms < cutoff; ++ms) {
+      ++nowMs;
+      timer.callback(nullptr);
+      BoundedActions::tick();
+      motorControl.update();
+    }
+    assert(duty[2] && !motorControl.driverBlocked());
+    if (is("off-route") || is("running-route")) GPIO.func_out_sel_cfg[26].inv_sel = true;
+    stuckDuty = is("off-stuck");
+    staleDuty = is("off-settling");
+    if (!is("running-route")) {
+      ++nowMs;
+      timer.callback(nullptr);
+    }
+    BoundedActions::tick();
+    if (staleDuty) {
+      assert(!motorControl.driverBlocked() && a.record->state == State::Completed && a.record->outputOff);
+      return 0;
+    }
+    assert(motorControl.driverBlocked() && systemState.state == SystemState::FAULT);
+    assert(a.record->state == State::OutcomeUnknown && !a.record->outputOff);
+    assert(a.record->reason == Reason::OutputUnconfirmed);
+    const auto at = a.record->endedAtMs;
+    const auto count = writes.size();
+    for (int i = 0; i < 100; ++i) {
+      ++nowMs;
+      timer.callback(nullptr);
+      BoundedActions::tick();
+      motorControl.update();
+    }
+    assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
+    assert(BoundedActions::beforeLegacyCommand(CommandType::STOP));
+    assert(writes.size() == count && a.record->endedAtMs == at && !a.record->outputOff);
+    return 0;
+  }
+  if (is("manual") || is("manual-conflict") || is("manual-grip") || is("manual-grip-stop") ||
+      !std::strncmp(mode, "driver-", 7))
+    return manualV2(r, mode);
   const bool m4 = !std::strncmp(mode, "m4-", 3);
   const bool grasp = !std::strncmp(mode, "grasp-", 6);
   const bool ramp = !std::strncmp(mode, "grasp-ramp", 10);
@@ -226,19 +640,28 @@ static int sequenceV2(const char* mode) {
       r.kind = Kind::Shoulder;
       r.motor = 4;
       r.targetDegrees = stepCase || is("m4-reentry") ? 218.5f : (i ? 220.f : 216.f);
-      r.percent = 75;
+      r.percent = 60;
       r.pwm = 0;
       r.durationMs = is("m4-timeout") ? 1000 : 1500;
+      if (is("m4-full")) {
+        r.targetDegrees = 236.f;
+        r.percent = 100;
+      }
+      if (is("m4-general-angle")) {
+        shoulderAngleSensor.angle = 212.f;
+        r.targetDegrees = 217.5f;  // 구형 실험과 같은 숫자여도 일반 상승 허용
+      }
       if (is("m4-reentry-target")) r.targetDegrees = 218.625f;
       if (depthStep) r.targetDegrees = 217.5f;
       if (is("m4-reentry-depth-first")) r.targetDegrees = 216.875f;
       if (is("m4-reentry-depth-next")) r.targetDegrees = 216.125f;
       if (is("m4-reentry-speed")) r.percent = 76;
       if (is("m4-reentry-duration")) r.durationMs = 1400;
-      std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-%032x", i);
+      std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-%032x", i);
+      if (depthStep) std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-d3e970a1%024x", i);
       if (grid) {
         r.targetDegrees = eighths / 8.f;
-        std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-204-d3e970a1%024x", i);
+        std::snprintf(r.commandId, sizeof(r.commandId), "auto-m4-255-d3e970a1%024x", i);
         rejectDepthVariants(r);
       }
     } else {
@@ -251,6 +674,11 @@ static int sequenceV2(const char* mode) {
         r.motor = 5;
         r.pwm = is("base-left") ? 204 : -204;
         r.durationMs = is("base-extended") ? 1500 : 1420;
+      }
+      if (is("close-full") || is("open-full") || is("pulse-low")) {
+        r.motor = 1;
+        r.pwm = is("close-full") ? -255 : is("open-full") ? 255 : 1;
+        if (r.pwm < 0) std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e0ff%024x", i);
       }
       if (grasp && (i == 0 || i == 6)) {
         std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e001%024x", i);
@@ -328,10 +756,16 @@ static int sequenceV2(const char* mode) {
           assert(BoundedActions::submit(other).code == SubmitCode::Busy);
         }
         if (ms == 500 && i) shoulderAngleSensor.angle = 220.f;
-        if (ms == 700 && !i && !stepCase && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
-        if (!i && ms >= 650) assert(!duty[3]);
+        if (is("m4-full") || is("m4-general-angle")) {
+          if (ms == 600) shoulderAngleSensor.angle += 1.f;
+        } else {
+          if (ms == 700 && !i && !stepCase && !is("m4-miss")) shoulderAngleSensor.angle = 216.f;
+          if (!i && ms >= 650) assert(!duty[3]);
+        }
       }
       if (is("stall") && ms < 151) continue;
+      if ((is("m4-full") || is("m4-general-angle")) && ms == 1390)
+        assert(BoundedActions::stopTarget(*a.record));
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
         if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel"))
           assert(BoundedActions::cancelTarget(*a.record));
@@ -358,6 +792,11 @@ static int sequenceV2(const char* mode) {
     assert(executor->find(first->request.bootId, first->request.commandId).record == first);
     assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
     assert(applied == (planned && (!stepCase || a.record->state == State::Completed)));
+    if (is("close-full")) {
+      auto repeat = r;
+      repeat.commandId[38] = 'f';
+      assert(BoundedActions::submit(repeat).code == SubmitCode::SafetyBlocked);
+    }
     if (grasp && (i != 5 || partialOpen)) {
       // 다른 관절, 계획 정지된 열기, 출력·시간이 다른 열기는 해제 근거가 아니다.
       // 지정된 정상 타이머 열기(i == 5)에서 실제 +153에 도달해야 다음 닫기가 허용된다.

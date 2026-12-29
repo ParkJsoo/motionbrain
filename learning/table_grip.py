@@ -3,12 +3,16 @@ import numpy as np
 
 from learning.action_execution import SEQUENCE_V2, V2_CLOSE_IDS, V2_CLOSE_PREFIX, V2_PREFIX, finite
 from learning.autonomous_output import LiveApproachCatalog, output_check
-from learning.dual_view_policy import Catalog, PoseRejected
-from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_table_side
+from learning.dual_view_policy import Catalog, PoseRejected, usable
+from learning.near_gripper_tip_observer import MOUNT_SCHEMA, NearGripperTipObserver, needs_extended_tip_window
+from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip, observe_table_side
+from learning.pink_prism_height import pink_prism_box
 from learning.relative_response_policy import closed_by_controller, normalized
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _same_scene,
                                         alignment_stable)
-from learning.stationary_pick_policy import _marked_jaw_projection, _near_evidence, UNRESOLVED_PX
+from learning.stationary_pick_policy import (_marked_jaw_projection, _near_evidence, stationary_pick_evidence,
+                                             UNRESOLVED_PX)
 
 CLOSE, OPEN = 'gripper/close', 'gripper/open'
 REGRIP = 'release_align_close'
@@ -120,6 +124,17 @@ def _wrist_view(f):
 
 
 def stable(a, b, reason='table_close_trial'):
+    if a and b and a.get('closedObserver') != b.get('closedObserver'):
+        return False
+    if a and b and ('rawNear' in a or 'rawNear' in b):
+        if 'rawNear' not in a or 'rawNear' not in b:
+            return False
+        # 원본에서 불안정한 관측을 배율 변환으로 통과시키지 않는다.
+        first, second = dict(a), dict(b)
+        first.update(first.pop('rawNear'))
+        second.update(second.pop('rawNear'))
+        if not stable(first, second, reason):
+            return False
     if reason == 'realign_with_wrist' and a and b and ('pinkBottom' in a or 'pinkBottom' in b):
         if 'pinkBottom' not in a or 'pinkBottom' not in b:
             return False
@@ -154,7 +169,8 @@ def _table_geometry(anchor, f, *, withdrawal=None):
 
 
 def table_scene(anchor, f):
-    return _table_geometry(anchor, f) and abs(f['nx']) <= 8
+    return (_table_geometry(anchor, f) and abs(f['nx']) <= 8
+            and abs(f.get('rawNear', f)['nx']) <= 8)
 
 
 def stationary_object(start, f):
@@ -181,11 +197,35 @@ def opening_scene(anchor, start, f, *, withdrawal=None):
             and all(b >= a-JITTER for a,b in zip(start['contourDistances'], f['contourDistances'])))
 
 
+def _closed_side(rgb, view_id, anchor):
+    # 닫힌 턱이 가린 부분은 원본의 위·아래 분홍 성분과 등록 높이로만 판독한다.
+    if view_id != LEGACY_SIDE_VIEW:
+        raise ValueError('unregistered_side_view')
+    tip, mode = observe_side_tip(rgb, view_id=view_id)
+    box = pink_prism_box(rgb, anchor[3])
+    if mode != 'paired_markers' or box is None or box[3] < 2*box[2]:
+        raise ValueError('closed_prism_unverified')
+    x, y, w, _ = box
+    return dict(box=list(box), sideOffsetPx=[tip[0]-x-w/2, tip[1]-y],
+                trackingMode=mode, toolPoint=list(tip))
+
+
 class TableGripPolicy(SequenceApproachPolicy):
-    def observe(self, side, near):
+    def _observe_vote(self, side, near, close_receipt, active_action):
+        # 구동 중과 전송 직전에는 기존 접근 관측기만 사용한다.
+        if (active_action is None and close_receipt is not None and closed_by_controller(close_receipt)
+                and close_receipt['action']['record']['state'] == 'completed'
+                and close_receipt['action']['request']['bootId'] == self.boot):
+            return self.observe(side, near, postclose=True)
+        return self.observe(side, near)
+
+    def observe(self, side, near, *, postclose=False):
         rgb = np.asarray(side.convert('RGB'))
-        observed = observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox'])
-        return dict(self._features_from_side(rgb, near, observed), sideTracking=observed['trackingMode'])
+        observed = (_closed_side(rgb, self.view_id, self.anchor['sideBox']) if postclose else
+                    observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox']))
+        tips = NearGripperTipObserver(policy_version=6) if postclose else None
+        return dict(self._features_from_side(rgb, near, observed, tip_observer=tips),
+                    sideTracking=observed['trackingMode'])
 
     def configure(self, plan):
         c = grip_contract(plan)
@@ -203,12 +243,21 @@ class TableGripPolicy(SequenceApproachPolicy):
             raise ValueError('invalid_table_grip_reference')
 
     def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
-        evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
-        if not evidence or not _near_evidence(evidence, encoded, near).get('nearContourDistancesPx'):
+        if near.get('schemaVersion') == MOUNT_SCHEMA:
+            f['closedObserver'] = near['observationContractSha256']
+            evidence = stationary_pick_evidence(rgb, encoded, f['sideBox'], near, view_id=self.view_id,
+                                                extended_tips=needs_extended_tip_window(near))
+            if evidence['sideJawComponentVerified'] is not True:
+                raise ValueError('postclose_side_overlap_unverified')
+        else:
+            evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
+            if evidence:
+                _near_evidence(evidence, encoded, near)
+        if not evidence or not evidence.get('nearContourDistancesPx'):
             raise ValueError('unverified_jaw_contours')
         f.update(contourDistances=evidence['nearContourDistancesPx'], nearBox=near['object']['bbox'],
                  bothVisible=near['nearClosingVisibilityGate']['passed'],
-                 edgeOverlapDepth=evidence['edgeOverlapDepthPx'],
+                 edgeOverlapDepth=evidence.get('edgeOverlapDepthPx'),
                  sideOverlapDepth=evidence['sideOverlapDepthPx'])
         if ('pinkBottom' in getattr(self, 'recovery_reference', {}) and f['bothVisible']
                 and near.get('objectFragments', {}).get('mode') == 'single_visible_component'):
@@ -233,6 +282,11 @@ class TableGripPolicy(SequenceApproachPolicy):
                 or receipt['action']['request']['bootId'] != self.boot
                 or not receipt['commandId'].startswith(prefix)):
             return self.result('hold', 'grip_context_changed', f)
+        if 'closedObserver' in f:
+            ax, ay, aw, ah = self.anchor['sideBox']
+            x, y, w, h = f['sideBox']
+            if max(abs(x-ax), abs(x+w-ax-aw), abs(y-ay), abs(y+h-ay-ah)) > 4:
+                return self.result('hold', 'table_or_alignment_lost', f)
         return self.result('hold', 'grasp_candidate' if self._held(f) else 'grasp_unverified',
                            f, forceVerified=False, retentionVerified=False)
 
@@ -266,7 +320,9 @@ class TableGripPolicy(SequenceApproachPolicy):
         label = label or self.label
         closing = label == CLOSE
         sign = -1 if closing else 1
-        progress = sign*(f['gap']-start['gap'])
+        if ('rawNear' in start) != ('rawNear' in f):
+            return self.result('hold', 'grip_motion_unverified', f)
+        progress = sign*(f.get('rawNear', f)['gap']-start.get('rawNear', start)['gap'])
         if (not _same_scene(start, f) or progress < self.progress-JITTER
                 or not closing and not opening_scene(self.anchor, start, f)
                 or closing and (not f['bothVisible'] or not overlap(f['edgeOverlapDepth'], f['height'])
@@ -294,10 +350,14 @@ class TableGripPolicy(SequenceApproachPolicy):
         return self.result(label, 'visual_continue', f, motionDecision='continue')
 
 
+def balanced_contours(f):
+    left, right = f['contourDistances']
+    return abs(left-right) <= 10
+
+
 def centered(f):
     # 성공 시연의 최대 중심 편차 4.25px와 양쪽 실제 윤곽 거리의 차이를 함께 본다.
-    left, right = f['contourDistances']
-    return abs(f['nx']) <= 4.25 and abs(left-right) <= 10
+    return abs(f['nx']) <= 4.25 and balanced_contours(f)
 
 
 def after_grip(prior, pairs, catalog):
@@ -309,7 +369,9 @@ def after_grip(prior, pairs, catalog):
         return 'release_unverified'
     for pair in pairs:
         f = pair['features']
-        if not table_scene(catalog.contract['openReference'], f) or not _same_scene(start, f):
+        anchor = (catalog.route.anchor if 'calibration' in catalog.contract.get('depthRoute', {})
+                  else catalog.contract['openReference'])
+        if not table_scene(anchor, f) or not _same_scene(start, f):
             return 'table_or_alignment_lost'
         if prior['label'] == CLOSE:
             if (pair.get('closeCommandId') != prior['commandId'] or pair['action'] != 'hold'
@@ -322,3 +384,55 @@ def after_grip(prior, pairs, catalog):
     if prior['label'] == CLOSE:
         return 'grasp_candidate'
     return 'table_released' if prior['releaseOutputVerified'] else 'table_released_close_locked'
+
+
+def _table_object(f):
+    x, y, w, h = f['sideBox']
+    if (not all(finite(v) for v in (x, y, w, h)) or not 0 <= x < x+w <= 1920
+            or not 0 <= y < y+h <= 1080 or h < 2*w):
+        raise ValueError('invalid_table_object')
+    return dict(center=[x+w/2, y+h/2], bottom=y+h, bbox=f['sideBox'], upright=True)
+
+
+def pre_lift_check(step, prior, reason):
+    """V2 닫기 종단. 같은 출력 순번에서 얻은 두 쌍만 심사하고 다음 명령은 만들지 않는다."""
+    pairs = step.close_pairs or ()
+    out = dict(state='hold', controlEligible=False, commandId=prior['commandId'],
+               cursor=prior['last'], reason=reason or 'grasp_unverified',
+               frames=[[p['frameId'], p['nearFrameId']] for p in pairs])
+    if reason != 'grasp_candidate':
+        return out
+    if len(pairs) != 2 or any(p.get('preLiftDissent') is not False for p in pairs):
+        return dict(out, reason='grip_not_continuous')
+    first, last = pairs
+    features = [p['features'] for p in pairs]
+    if not stationary_object(*features):
+        return dict(out, reason='unstable_grasp')
+    control = step.control
+    if (not all(finite(p.get('decidedAt')) and usable(p, step.boundary, p['decidedAt'],
+                                                      control.age, control.skew) for p in pairs)
+            or not first['decidedAt'] < last['decidedAt'] <= control.clock()
+            or any(first[k]['sourceLatest'] >= last[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))):
+        return dict(out, reason='invalid_grasp_clock')
+    try:
+        raw = [f.get('rawNear', f) for f in features]
+        metrics = stability(_table_object(prior['start']), [_table_object(f) for f in features],
+                            [[f['nx'], f['ny'], f['gap']] for f in raw])
+    except (ValueError, KeyError, TypeError):
+        return dict(out, reason='unstable_grasp')
+    angle, at = step.off_pose()
+    latest = control.latest()
+    now = control.clock()
+    if (getattr(step.off_pose, 'cursor', prior['last']) != prior['last']
+            or not finite(at) or not last['decidedAt'] <= at <= now
+            or not all(usable(p, step.boundary, now, control.age, control.skew) for p in pairs)):
+        return dict(out, reason='expired_or_changed_grasp_epoch')
+    if (not finite(angle) or not finite(step.starting_angle)
+            or round(abs(angle-step.starting_angle), 10) > MAX_STOP_DRIFT_DEG):
+        return dict(out, reason='post_stop_drift')
+    if (not latest or latest.get('fault') or latest.get('preLiftDissent') is not False
+            or latest.get('closeCommandId') != prior['commandId']
+            or latest.get('candidateVerifiedOffAt') != step.boundary):
+        return dict(out, reason='grip_not_continuous')
+    return dict(out, state='lift_candidate', offAt=[step.boundary, at],
+                stoppedDegrees=[step.starting_angle, angle], **metrics)

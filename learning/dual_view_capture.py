@@ -80,12 +80,19 @@ def policy_example(episode_file, episode, index, plan):
         if len(matches) != 1:
             raise ValueError('demonstration_pair_missing')
         selected[view] = matches[0]
-        start, end = matches[0]['sourceHostBounds']
-        available = matches[0]['availableHostTime']
-        at = press['hostBounds'][0]
-        if not all(finite(t) for t in (start, end, available, at)) or not 0 <= start <= end <= available < at:
+    at = press['hostBounds'][0]
+    side, folder, binding = manual_pair_sources(episode_file, episode, selected['external'], selected['gripper'],
+                                                at, plan)
+    return label, thumbnail(side), thumbnail(gripper_image(folder, binding))
+
+
+def manual_pair_sources(episode_file, episode, side, near, at, plan):
+    """외부 영상과 집게 원본의 경로·연결 기록을 반환한다. JPEG 읽기 시 해시를 대조한다."""
+    for row in (side, near):
+        lo, hi = row['sourceHostBounds']
+        received = row['availableHostTime']
+        if not all(finite(t) for t in (lo, hi, received, at)) or not 0 <= lo <= hi <= received < at:
             raise ValueError('demonstration_not_precommand')
-    side, near = selected['external'], selected['gripper']
     if not re.fullmatch(r'external-stream/frame-[0-9]{4}\.bgra\.lzbitmap', side['file']) or not re.fullmatch(
             r'gripper(?:-[0-9]{2})?/capture-[0-9]{4}/esp32-frame\.jpg', near['file']):
         raise ValueError('demonstration_frame_path_invalid')
@@ -109,8 +116,7 @@ def policy_example(episode_file, episode, index, plan):
             or record['persistedAt'] != metadata['persistedAt'] or record['persistedAt'] >= at
             or any(record['context'].get(k) != v for k, v in plan['scene'].items())):
         raise ValueError('demonstration_receipt_mismatch')
-    return (label, thumbnail(side_image(side_path.parent, frame, plan['external'])),
-            thumbnail(gripper_image(near_path.parent, binding)))
+    return side_image(side_path.parent, frame, plan['external']), near_path.parent, binding
 
 
 def load_policy(plan):
@@ -223,6 +229,22 @@ def effective_vote(vote, last_dissent, max_age, max_skew, *, stops=None, sequenc
             if vote.get('activeCommandId') and vote['action'] == 'hold' and not intentional:
                 stops['unsafeMotion'] = vote['activeCommandId']
             vote['unsafeMotionCommandId'] = stops.get('unsafeMotion')
+            cid = vote.get('closeCommandId')
+            boundary = vote.get('candidateVerifiedOffAt')
+            if cid and not vote.get('activeCommandId') and finite(boundary) and earliest > boundary:
+                # 제어기가 OFF 확인 중 건너뛴 영상도 직전 쌍과 첫 후보에서 벗어나면 보류한다.
+                from learning.table_grip import stable, stationary_object
+                key = cid, boundary
+                f = vote.get('features')
+                if stops.get('graspEpoch') != key:
+                    stops.update(graspEpoch=key, firstGrasp=f, lastGrasp=f)
+                if (vote.get('reason') != 'grasp_candidate' or vote['modelAction'] != 'hold'
+                        or not usable(vote, boundary, vote['decidedAt'], max_age, max_skew)
+                        or not all(stable(ref, f, 'grasp_candidate') and stationary_object(ref, f)
+                                   for ref in (stops['firstGrasp'], stops['lastGrasp']))):
+                    stops['preLiftDissent'] = key
+                stops['lastGrasp'] = f
+                vote['preLiftDissent'] = stops.get('preLiftDissent') == key
 
 
 def _send_context(mailbox, value):
@@ -544,7 +566,7 @@ def _initial_candidates(camera, ready, candidates, session, boot, stopping, unti
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None, side_ready=None):
+            sample_idle_after=None, side_ready=None, advice_buffer=None):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -601,6 +623,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+    if advice_buffer is not None:
+        if (not sequence_v2 or gripper_gate is not None or live_observation or measure_m3
+                or 'tableGrip' in plan or 'responsePolicy' not in plan):
+            raise ValueError('yolo_advice_requires_stationary_observation')
+        from learning.yolo_advice import advise
     root = Path(root)
     faulted = False
     tracking_failure = None
@@ -841,6 +868,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     if sequence_v2:
                         previous_pair.update(features=vote.get('features'), reason=vote.get('reason'),
                                              profile=vote.get('profile'))
+                        if vote['closeCommandId']:
+                            previous_pair.update(decidedAt=vote['decidedAt'],
+                                                 preLiftDissent=vote.get('preLiftDissent'))
                     for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
                         if key in vote:
                             previous_pair[key] = vote[key]
@@ -851,7 +881,12 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     with camera.lock:
                         camera.check()
                         publish(vote)
-                log.write(json.dumps(vote, allow_nan=False)+'\n')
+                logged = vote
+                if advice_buffer is not None:
+                    # Keep decidedAt and the control mailbox independent of the advisory pass.
+                    detection = advice_buffer.snapshot(frame)
+                    logged = dict(vote, yoloAdvice=advise(policy, vote, frame, detection, side, plan))
+                log.write(json.dumps(logged, allow_nan=False)+'\n')
                 log.flush()
                 if not live_observation:
                     publish(vote)

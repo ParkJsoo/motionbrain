@@ -1,6 +1,8 @@
 """두 영상과 V2 출력 증거를 분리해서 탁상 지지 파지 한 번을 검증한다."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from learning.action_execution import V2_CLOSE_PREFIX
 from learning.dual_view_capture import effective_vote, verified_close_receipt
@@ -9,6 +11,7 @@ from learning.table_grip import CLOSE, OPEN, TableGripPolicy, grip_profile, stab
 from tests import test_v2_execution as v2
 from tests.test_action_execution import FakeClock, LookupWorkerFixture
 from tests.test_dual_view_policy import pair
+from tests.test_closed_gripper_perception import near_image, side_image
 from tests.test_relative_response_policy import artifact
 from tests.test_sequence_approach import scene
 from tools.run_dual_view_policy import live_catalog
@@ -115,16 +118,28 @@ class TableGripTest(unittest.TestCase):
         self.assertEqual(vote(gap=81)['motionDecision'], 'planned_stop')
         self.assertEqual(p.decide(held(), close_receipt={})['reason'], 'grip_context_changed')
 
-    def cycle(self, label, end, *, unsafe=False, missing=False):
+    def cycle(self, label, end, *, unsafe=False, missing=False, final=None):
         self.clock = FakeClock()
         self.frames, self.stops, self.rows, self.dissent = [], {}, [], {}
         self.label, self.end = label, end
         self.unsafe, self.missing = unsafe, missing
         p = plan(label, V2_CLOSE_PREFIX+'1'*24 if label == OPEN else None)
         self.policy = policy(p)
-        control = VisualControl(lambda: self.frames[-1], .69, .69, clock=self.clock.monotonic)
-        outcome = run_actions(control, menu(p), self, v2.BOOT, lambda: (214.5, self.clock.now), 1,
-                              self.rows.append, sleep=self.clock.sleep, on_off_pose=self.after, on_active=lambda *a: None)
+        self.latest_delay = 0.
+
+        def latest():
+            self.clock.sleep(self.latest_delay)
+            return self.frames[-1]
+        control = VisualControl(latest, .69, .69, clock=self.clock.monotonic)
+        self.checks = []
+
+        def pose():
+            if final and self.rows and self.frames[-1].get('closeCommandId'):
+                return final()
+            return 214.5, self.clock.now
+
+        outcome = run_actions(control, menu(p), self, v2.BOOT, pose, 1, self.rows.append, sleep=self.clock.sleep,
+                              on_off_pose=self.after, on_active=lambda *a: None, record_pre_lift=self.checks.append)
         self.assertEqual(len(self.rows), 1)
         return outcome
 
@@ -178,6 +193,91 @@ class TableGripTest(unittest.TestCase):
                       outputSequenceBounds=dict(first=6, last=11))
         return dict(commandId=cid, executionState='known_terminal', action=action,
                     plannedStopAttempted=True, plannedStopConfirmed=True)
+
+    def test_close_checks_two_stationary_views_and_same_off_epoch(self):
+        self.assertEqual(self.cycle(CLOSE, held()), 'grasp_candidate')
+        verdict, = self.checks
+        self.assertEqual(verdict['state'], 'lift_candidate')
+        self.assertEqual(verdict['commandId'], self.rows[0]['commandId'])
+        self.assertEqual(verdict['cursor'], 11)
+        self.assertEqual(len(verdict['frames']), 2)
+        self.assertFalse(verdict['controlEligible'])
+        self.assertEqual(self.cycle(CLOSE, [held(), dict(held(), nearBox=[127,99,48,70])]), 'grip_not_continuous')
+        self.assertEqual(self.cycle(CLOSE, held(), final=lambda: (214.69, self.clock.now)), 'post_stop_drift')
+
+        def late():
+            self.clock.sleep(.6)
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=late), 'expired_or_changed_grasp_epoch')
+
+        def lock_wait():
+            self.clock.sleep(.58)
+            self.latest_delay = .019
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=lock_wait), 'expired_or_changed_grasp_epoch')
+
+        def lost():
+            self.publish(opened())
+            self.publish(held())
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=lost), 'grip_not_continuous')
+        self.assertEqual(self.checks[0]['state'], 'hold')
+
+        def moved():
+            self.publish(dict(held(), sideBox=[763, 640, 60, 180]))
+            self.assertEqual(self.frames[-1]['reason'], 'grasp_candidate')
+            self.publish(held())
+            return 214.5, self.clock.now
+        self.assertEqual(self.cycle(CLOSE, held(), final=moved), 'grip_not_continuous')
+        self.cycle(OPEN, opened())
+        self.assertFalse(self.checks)
+
+    def test_dissent_stays_with_close_and_off_boundary(self):
+        stops = {}
+
+        def vote(reason, boundary=2., cid='a'):
+            v = dict(pair('hold', 3., 1), closeCommandId=cid, candidateVerifiedOffAt=boundary,
+                     decidedAt=3.01, reason=reason, features=held())
+            effective_vote(v, {}, .69, .69, stops=stops, sequence_v2=True)
+            return v['preLiftDissent']
+        self.assertTrue(vote('grasp_unverified'))
+        self.assertTrue(vote('grasp_candidate'))
+        self.assertFalse(vote('grasp_candidate', 2.1))
+        self.assertFalse(vote('grasp_candidate', cid='b'))
+
+    def test_extended_tips_only_after_verified_close_never_start_motion(self):
+        self.cycle(CLOSE, held())
+        receipt = verified_close_receipt(v2.BOOT, self.rows[0])
+        policy = self.policy
+        policy.anchor = dict(policy.anchor, sideBox=[900, 650, 54, 180])
+        side = Image.fromarray(side_image(offset=10))
+        img = near_image()
+        img[8:33, 130:190] = (10, 165, 210)
+        img[47:60, 150:163] = 30
+        near = Image.fromarray(img[:, :, ::-1])
+        observed = dict(box=policy.anchor['sideBox'], sideOffsetPx=[0, 65],
+                        toolPoint=[890, 718], trackingMode='paired_markers')
+        with patch('learning.table_grip.observe_table_side', return_value=observed):
+            def read(**kw):
+                result = policy.predict(side, near, eligible=[CLOSE], **kw)
+                self.assertEqual(result['action'], 'hold')
+                return result
+            self.assertEqual(read()['detail'], 'near_tip_missing_or_ambiguous')
+            features = read(close_receipt=receipt)['features']
+            self.assertEqual(features['sideOverlapDepth'], [86]*3)
+            self.assertEqual(features['contourDistances'], [2., 2.])
+            self.assertEqual(features['gap'], 58.)
+            self.assertIn('closedObserver', features)
+            shifted = dict(features, sideBox=[905, 650, 54, 180])
+            self.assertEqual(policy._post_close(shifted, receipt, V2_CLOSE_PREFIX)['reason'],
+                             'table_or_alignment_lost')
+            self.assertFalse(stable(features, dict(features, closedObserver='other'), 'grasp_candidate'))
+            for kw in ({}, dict(close_receipt={}), dict(close_receipt=receipt, active_action={'label': CLOSE})):
+                self.assertEqual(read(**kw)['detail'], 'near_tip_missing_or_ambiguous')
+            with patch('learning.table_grip.pink_prism_box', return_value=None):
+                self.assertEqual(read(close_receipt=receipt)['detail'], 'closed_prism_unverified')
+            side = Image.fromarray(side_image(offset=10, mark=False))
+            self.assertEqual(read(close_receipt=receipt)['detail'], 'postclose_side_overlap_unverified')
 
     def test_no_lift_no_retry_and_no_contact_claim(self):
         self.assertEqual(self.cycle(CLOSE, held()), 'grasp_candidate')

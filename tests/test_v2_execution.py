@@ -74,6 +74,7 @@ class SequenceTest(unittest.TestCase):
             db.insert(row['commandId'], row['fingerprint'], row['request'], row['expiresAt'], {})
             db.save(row['commandId'], row['phase'], row['result'])
         data = evidence()
+        data['initialCapability']['fullScalePwm'] = data['capability']['fullScalePwm'] = 255
         reader = Mock()
         reader.capability.side_effect = [data['initialCapability'], data['capability']]
         reader.output_status.side_effect = [data['initialStatus'], data['outputStatus']]
@@ -89,6 +90,58 @@ class SequenceTest(unittest.TestCase):
         args = dict(dispatch_guard=lambda _: None, lookup_worker=LookupWorkerFixture(None),
                     motion_feedback=lambda *_: decision, feedback_deadline=lambda: 101.)
         return self.core.confirm(cid, confirmed_request=request, **dict(args, **options))
+
+    def test_wrong_shoulder_scale_consumes_only_the_unsent_id(self):
+        label = 'shoulder/down'
+        menu = live_catalog(PLAN, {label: profile(label, 204, 1500)})
+        self.core.limits = menu
+        cid = menu.command_id(label, 'e'*32)
+        req = menu.request(label, 200., BOOT, cid)
+        self.core.propose(req)
+        result = self.core.confirm(cid, confirmed_request=req, dispatch_guard=lambda _: None,
+                                   lookup_worker=LookupWorkerFixture(None), motion_feedback=lambda *_: 'planned_stop',
+                                   feedback_deadline=lambda: 101.)
+        self.assertEqual((result['executionState'], result['dispatchAttempted']), ('not_sent', False))
+        self.assertFalse(self.port.posts)
+        check_entry(self.core.journal, BOOT, 5)
+        self.core.limits = self.menu
+        self.assertTrue(self.step(1)['plannedStopConfirmed'])
+
+    def test_full_scale_shoulder_stop_replays_with_its_own_multiplier(self):
+        label = 'shoulder/down'
+        menu = live_catalog(PLAN, {label: profile(label, 255, 1500)})
+        self.core.limits = menu
+        cid = menu.command_id(label, 'f'*32)
+        req = menu.request(label, 200., BOOT, cid)
+        self.assertEqual((cid, req['percent']), ('auto-m4-255-' + 'f'*32, 100))
+        self.port.m4_preflight_evidence = dict(
+            request=req, verified=True, schemaVersion='motionbrain.m4_preflight.v1',
+            fullStatusReceipt=dict(status=200, json=dict(shoulderAngle=dict(motorDefaultSpeed=255, angleDeg=200.))))
+        original = self.port.outputs
+
+        def outputs():
+            log = original()
+            rows = log['entries']
+            rows.insert(-5, dict(rows[-5], motor=4))
+            for index, row in enumerate(rows, 1):
+                row['sequence'] = index
+            return log
+
+        self.core.propose(req)
+        with patch.object(self.port, 'outputs', outputs):
+            result = self.core.confirm(cid, confirmed_request=req, dispatch_guard=lambda _: None,
+                                       lookup_worker=LookupWorkerFixture(None), motion_feedback=lambda *_: 'planned_stop',
+                                       feedback_deadline=lambda: 101.)
+        self.assertEqual(self.port.posts, [req])
+        self.assertTrue(result['plannedStopConfirmed'])
+        check_entry(self.core.journal, BOOT, 12)
+        row = self.core.journal.records()[-1]
+        _progress([row], BOOT)  # 정상 종료 뒤 다른 부팅의 정비에서 같은 원행을 검증할 수 있다.
+        with self.assertRaisesRegex(ValueError, 'v2_pwm_contract_changed'):
+            _progress([row], BOOT, initial=evidence())  # 과거 204 전용 부팅과 섞지 않는다.
+        row['result']['m4PreflightEvidence']['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed'] = 204
+        with self.assertRaisesRegex(ValueError, 'v2_speed_changed'):
+            _progress([row], BOOT)
 
     def test_two_new_ids_and_late_five_off(self):
         first = self.step(1)
@@ -302,6 +355,6 @@ class PlanTest(unittest.TestCase):
                 port.preflight(req)
             with self.assertRaises(DeviceReadError):
                 port.planned_stop(req)
-        for changes in (dict(pwm=152), dict(durationMs=1510), dict(motor=1, pwm=-178)):
+        for changes in (dict(pwm=0), dict(durationMs=1510), dict(motor=1, pwm=-178)):
             with self.assertRaises(ValueError):
                 canonical_request(dict(req, **changes))

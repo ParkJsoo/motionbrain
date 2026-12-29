@@ -14,8 +14,9 @@ static std::vector<RawWrite> writes;
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t pin, uint8_t mode) { assert(pin < 40 && mode == OUTPUT); }
 void digitalWrite(uint8_t pin, uint8_t value) { assert(pin < 40 && value <= 1); }
-void ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
+uint32_t ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
   assert(channel < 5 && frequency == 1000 && resolution == 8);
+  return frequency;
 }
 void ledcAttachPin(uint8_t pin, uint8_t channel) { assert(pin < 40 && channel < 5); }
 void ledcWrite(uint8_t channel, uint32_t duty) {

@@ -73,6 +73,8 @@ void buildFallbackApCredentials(char* ssid, size_t ssidSize, char* password, siz
   snprintf(password, passwordSize, "mb%012llX", static_cast<unsigned long long>(mac));
 }
 
+bool motorReady = false;
+
 const SensorSnapshot& getActiveSafetySnapshot() {
   if (stm32Bridge.isSimulationEnabled() || stm32Bridge.isConnected()) {
     return stm32Bridge.getSnapshot();
@@ -117,6 +119,8 @@ void setup() {
     systemState.transitionTo(SystemState::FAULT);
     return;  // 더 이상 진행하지 않음
   }
+
+  motorReady = true;
 
   // M4 shoulder AS5600 feedback (temporary I2C pins) and VP analog diagnostic.
   shoulderAngleSensor.init();
@@ -217,6 +221,11 @@ void setup() {
  * - 웹 서버 HTTP 요청 처리
  */
 void loop() {
+  if (!motorReady) {
+    // Arduino는 setup()이 중간에 끝나도 loop()를 호출한다.
+    delay(100);
+    return;
+  }
   WRIST_STAGE(Input);
   M4Diagnostics::trace().loopStarted(M4Diagnostics::nowUs());
   // 상태 머신 업데이트 (타임아웃 체크)

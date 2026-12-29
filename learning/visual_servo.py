@@ -31,7 +31,8 @@ def _margin(f):
 def descent_cost(a, b):
     """측면 기울기와 한 동작 중 소진된 정렬·턱 여유. 이동 거리의 예측값이 아니다."""
     if (not _near(a) or not _near(b) or not observed_progress(a, b, DOWN)
-            or _gain(a, b) <= JITTER or b['ny'] < a['ny'] - JITTER):
+            or _gain(a, b) <= JITTER or b['ny'] < a['ny'] - JITTER
+            or b.get('rawNear', b)['ny'] < a.get('rawNear', a)['ny'] - JITTER):
         raise ValueError('unverified_descent_response')
     return (max(0., b['sx']-a['sx'], float(_jaw(b)[0]-_jaw(a)[0])) / _gain(a, b),
             abs(b['nx']-a['nx']), max(0., _margin(a)-_margin(b)))

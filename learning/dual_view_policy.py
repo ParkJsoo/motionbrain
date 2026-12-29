@@ -7,7 +7,8 @@ from typing import Callable, Optional
 import numpy as np
 from PIL import Image
 
-from learning.action_execution import FIELDS, SCHEMA as ACTION_RESULT_SCHEMA, canonical_request, finite
+from learning.action_execution import (AUTO_M4_PREFIX, FIELDS, SCHEMA as ACTION_RESULT_SCHEMA,
+                                       canonical_request, finite, simulated_m4_pwm)
 from learning.supervised_transport import JOINTS
 from learning.whole_arm_release import fresh_pair_after
 
@@ -352,7 +353,7 @@ class VisualControl:
             self.require_dispatch_reserve(current, now)
         return first,current
 
-    def _quiet_shoulder_pair(self, start, sample, acknowledged, now, available_by):
+    def _quiet_shoulder_pair(self, start, sample, acknowledged, now, available_by, *, table=False):
         """같은 M4 명령의 독립된 두 쌍이 시작 장면과 모두 일치할 때만 추가 관찰한다."""
         from learning.sequence_approach import alignment_stable
         first = sample.get('previousPair')
@@ -370,8 +371,14 @@ class VisualControl:
                 or any(first[k]['sourceEarliest'] >= sample[k]['sourceEarliest']
                        for k in ('extClock', 'nearClock'))):
             return False
-        return all(alignment_stable(a.get('features'), b.get('features'))
-                   for a, b in ((start, first), (start, sample), (first, sample)))
+        pairs = ((start, first), (start, sample), (first, sample))
+        if table:
+            from learning.table_onset import still
+            return (all((p.get('features') or {}).get('rawNear') and not p.get('unsafeMotionCommandId')
+                        for p in (start, first, sample))
+                    and all(still(a.get('features'), b.get('features'))
+                            for a, b in pairs))
+        return all(alignment_stable(a.get('features'), b.get('features')) for a, b in pairs)
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
                  near_review_ms=None, shoulder_timing=None):
@@ -419,7 +426,8 @@ class VisualControl:
                              if extend_until is not None else None)
                     if (limit is not None and now < limit
                             and self._quiet_shoulder_pair(last, sample, acknowledged, now,
-                                                          now if extended else review_at)):
+                                                          now if extended else review_at,
+                                                          table=shoulder_timing.get('tableOnset', False))):
                         extended = True
                         reason = 'shoulder_onset_review'
                         wake = limit
@@ -496,6 +504,8 @@ def shoulder_drive_limit(request, evidence):
         receipt = evidence['fullStatusReceipt']
         speed = receipt['json']['shoulderAngle']['motorDefaultSpeed']
         if (receipt['status'] == 200 and type(speed) is int and 1 <= speed <= 255
+                and (not request['commandId'].startswith(AUTO_M4_PREFIX)
+                     or request['commandId'].startswith(f'{AUTO_M4_PREFIX}{speed:03d}-'))
                 and speed * request['percent'] >= 100):
             return speed * request['percent'] // 100
     except (KeyError, TypeError):
@@ -521,7 +531,7 @@ def transition_output(result, label, request, cursor, previous):
     limit = abs(request['pwm'])
     if motor == 4:
         limit = (shoulder_drive_limit(request, result.get('m4PreflightEvidence')) if cursor is not None
-                 else round(255 * request['percent'] / 100))
+                 else simulated_m4_pwm(request))
     driven = [e for e in writes if e['pwm']]
     if (not driven or any(e['motor'] != motor or not 0 < sign * e['pwm'] <= limit
                           or (e['atMs'] - rec['startedAtMs']) % 2**32 >= request['durationMs'] for e in driven)
@@ -577,6 +587,7 @@ class _VisualStep:
     trace: list = field(default_factory=list, init=False)
     published: bool = field(default=False, init=False)
     menu: Optional[list] = field(default=None, init=False)
+    close_pairs: Optional[tuple] = field(default=None, init=False)
 
     @property
     def sequence_v2(self):
@@ -706,6 +717,22 @@ class _VisualStep:
             self.sleep(max(0., after-self.control.clock()))
         self.starting_angle, boundary = self.off_pose()
         if not self._shoulder_after(self.starting_angle):
+            if (getattr(self.catalog, 'timings', {}).get('shoulder/down', {}).get('tableOnset')
+                    and finite(boundary) and boundary >= after):
+                # 진전 미확인은 항상 종단이다. 후보를 비우고 정지 근거만 더 수집한다.
+                self.on_off_pose([], boundary)
+                from learning.table_onset import still
+                deadline = self.control.clock() + 3
+                while self.control.clock() < deadline:
+                    sample = self.control.latest()
+                    if sample and sample.get('fault'):
+                        break
+                    pairs = self.control.admission(sample, boundary, candidate_boundary=boundary)
+                    if (pairs and all(p.get('action') == 'hold' and not p.get('closeCommandId')
+                                      and p.get('candidateVerifiedOffAt') == boundary for p in pairs)
+                            and still(*(p.get('features') for p in pairs))):
+                        break
+                    self.sleep(.02)
             return 'shoulder_progress_unverified'
         if previous and (not finite(boundary) or boundary < after):
             return 'stale_off_confirmation'
@@ -723,7 +750,12 @@ class _VisualStep:
                 label = sample['action']
                 if self.sequence_v2:
                     pairs = control.admission(sample, boundary)
+                    after_close = grip and previous and previous['label'] == 'gripper/close'
+                    if after_close:
+                        self.close_pairs = pairs
                     if not pairs or not self._stable_pair(*pairs):
+                        if after_close and pairs:
+                            return 'unstable_grasp'
                         self.sleep(.02)
                         continue
                     if grip and previous and not self.catalog.regrip:
@@ -1150,7 +1182,7 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
                 lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
-                recover_cancel_reads=False, overlap_pose_with_capture=False):
+                recover_cancel_reads=False, overlap_pose_with_capture=False, record_pre_lift=None):
     """One owner at a time. Only confirmed transitions carry over to the next step."""
     close_id = None
     lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
@@ -1170,6 +1202,13 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             overlap_pose_with_capture=overlap_pose_with_capture, refresh_expired_dispatch=refresh_expired_dispatch,
             terminal_pick=terminal_pick, close_id=close_id)
         reason = step.select(previous, cancelled, lift)
+        if (sequence_v2 and getattr(catalog, 'table_grip', False) is True
+                and previous and previous['label'] == 'gripper/close'):
+            from learning.table_grip import pre_lift_check
+            verdict = pre_lift_check(step, previous, reason)
+            if record_pre_lift is not None:
+                record_pre_lift(dict(verdict, bootId=boot))
+            return verdict['reason']
         if reason is not None:
             return reason
         if index == max_actions:

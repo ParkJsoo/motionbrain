@@ -3,27 +3,26 @@ import re
 
 from learning.action_execution import checked_record, finite
 from learning.action_journal import digest
-from learning.autonomous_output import SERVO_PREFIX
+from learning.autonomous_output import descent_profile
 from learning.dual_view_policy import transition_output
 from learning.postclose_cycle import M4_MIN_DELTA
 from learning.artifacts import _decode_json
 from learning.regrip_path import UP, DOWN, SIDE_EXCURSION, adjustment_progress, route_scene
 from learning.sequence_approach import JITTER, _jaw, _same_scene, observed_progress
-from learning.table_grip import CLOSE, after_grip, centered, stable, stationary_object
+from learning.table_grip import CLOSE, after_grip, balanced_contours, centered, stable, stationary_object
 from learning.visual_servo import _near, fit_limits, reserves, updated_limits
 
 SHOULDER = 'shoulder/down'
 FLOOR = 210.5
 
 
-def depth_profile():
-    return dict(motorDefaultSpeed=204, command=dict(kind='shoulder', motor=4, pwm=0,
-                percent=75, targetDegrees=FLOOR, durationMs=1500))
+def depth_profile(*, speed=255):
+    return descent_profile(FLOOR, speed)
 
 
-def check_route(c, boot):
+def check_route(c, boot, servo_prefix):
     r = c['depthRoute']
-    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
+    if (not isinstance(r, dict) or set(r)-{'settledDescent', 'sideRecovery', 'recoveryRestart', 'calibration', 'settledOnset'} != {'releaseBoot', 'releaseCursor', 'maintenanceSha256', 'samples'}
             or not re.fullmatch('[a-f0-9]{32}', r['releaseBoot']) or r['releaseBoot'] in (boot, c['priorBoot'])
             or not re.fullmatch('[a-f0-9]{64}', r['maintenanceSha256'])
             or type(r['releaseCursor']) is not int or r['releaseCursor'] <= 5
@@ -33,7 +32,7 @@ def check_route(c, boot):
     if 'settledDescent' in r:
         step = r['settledDescent']
         if (not isinstance(step, dict) or set(step) != {'source', 'before', 'after'}
-                or not re.fullmatch(SERVO_PREFIX+'[a-f0-9]{24}', step['source'])):
+                or not re.fullmatch(servo_prefix+'[a-f0-9]{24}', step['source'])):
             raise ValueError('invalid_settled_descent')
     if 'sideRecovery' in r:
         path = r['sideRecovery']
@@ -44,6 +43,21 @@ def check_route(c, boot):
                        for x in path)
                 or [x['label'] for x in path] != [UP]*(len(path)-1)+[DOWN]):
             raise ValueError('invalid_side_recovery')
+    if 'settledOnset' in r:
+        from learning.table_onset import check_contract
+        check_contract(r, servo_prefix)
+    if 'calibration' in r and 'recoveryRestart' not in r:
+        raise ValueError('calibration_requires_restart')
+    if 'recoveryRestart' in r:
+        step = r['recoveryRestart']
+        if ('sideRecovery' not in r or not isinstance(step, dict)
+                or set(step) != {'priorBoot', 'priorCursor', 'maintenanceSha256'}
+                or not isinstance(step['priorBoot'], str) or not re.fullmatch('[a-f0-9]{32}', step['priorBoot'])
+                or step['priorBoot'] in (boot, r['releaseBoot'], c['priorBoot'])
+                or type(step['priorCursor']) is not int or step['priorCursor'] <= 5
+                or not isinstance(step['maintenanceSha256'], str)
+                or not re.fullmatch('[a-f0-9]{64}', step['maintenanceSha256'])):
+            raise ValueError('invalid_recovery_restart')
 
 
 def recovery_pose(policy, route):
@@ -105,7 +119,7 @@ def resume_descent(catalog, rows, records):
     return rows[:-1], records[i+1:]
 
 
-def restart(route, rows, records, boot, cursor):
+def _restart_proof(route, rows, records, boot, cursor):
     if cursor != 5 or not records or records[0][:2] != (boot, route['maintenanceSha256']):
         raise ValueError('depth_restart_changed')
     proof = _decode_json(records[0][2].encode())
@@ -115,6 +129,23 @@ def restart(route, rows, records, boot, cursor):
         raise ValueError('depth_restart_history_changed')
     from learning.m3_sequence_maintenance import verify_setup
     verify_setup(proof, boot)
+    return proof
+
+
+def recovery_restart(step, rows, records, boot, cursor, angle):
+    """새 부팅은 미전송까지 포함한 전체 원장에 결속한다. 출력은 직전 부팅에서만 찾는다."""
+    from learning.m3_sequence_maintenance import POWERED_IDLE
+    proof = _restart_proof(step, rows, records, boot, cursor)
+    if (proof['schemaVersion'] != POWERED_IDLE or len(records) < 2 or records[1][0] != step['priorBoot']
+            or any(abs(group[k]['shoulderAngle']['angleDeg']-angle) > .4
+                   for group in (proof['initialIdle'], proof['after'])
+                   for k in ('initialStatus', 'outputStatus'))):
+        raise ValueError('recovery_restart_changed')
+    return step['priorBoot'], step['priorCursor'], records[1:]
+
+
+def restart(route, rows, records, boot, cursor):
+    _restart_proof(route, rows, records, boot, cursor)
     # check_entry가 새 부팅을 확인했다. 그 바로 앞 부팅의 열기와 모든 보정을 별도로 대조한다.
     return route['releaseBoot'], route['releaseCursor']
 
@@ -169,6 +200,8 @@ def depth_menu(catalog, prior, angle):
         return []
     menu = catalog.eligible_at(angle)
     if not prior:
+        if 'calibration' in catalog.depth:
+            return [SHOULDER] if SHOULDER in menu else []
         if 'sideRecovery' in catalog.depth:
             return [UP] if UP in menu and SHOULDER in menu else []
         return [SHOULDER, UP] if SHOULDER in menu else []
@@ -176,6 +209,12 @@ def depth_menu(catalog, prior, angle):
     if SHOULDER in menu and (labels.count(SHOULDER) >= 4 or prior.get('lastTarget') is not None
             and catalog._command_at(SHOULDER, angle)['targetDegrees'] >= prior['lastTarget']):
         menu.remove(SHOULDER)
+    if 'calibration' in catalog.depth:
+        if 'settledOnset' in catalog.depth:
+            return [CLOSE] if labels == [SHOULDER] and CLOSE in menu else []
+        if not labels or any(k != SHOULDER for k in labels):
+            return []
+        return [k for k in menu if k in (SHOULDER, CLOSE)]
     if 'sideRecovery' in catalog.depth:
         # 한 번의 이격 구간 뒤에는 M4·닫기만 허용한다. M3 재하강 금지.
         if not labels or labels[0] != UP:
@@ -215,7 +254,8 @@ def _during(policy, a, f, limits):
     if (not isinstance(limits, (tuple, list)) or len(limits) != 3
             or not all(low <= x < float('inf') for x, low in zip(limits, policy.descent_limits))
             or not _near(a) or not centered(a) or min(reserves(a, limits)) < 0 or not _same_scene(a, f)
-            or min(f['sy']-a['sy'], _jaw(f)[1]-_jaw(a)[1], f['ny']-a['ny']) < -JITTER
+            or min(f['sy']-a['sy'], _jaw(f)[1]-_jaw(a)[1], f['ny']-a['ny'],
+                   f.get('rawNear', f)['ny']-a.get('rawNear', a)['ny']) < -JITTER
             or all(y-x < -JITTER for x, y in zip(a['distalDepth'], f['distalDepth']))):
         return policy.result('hold', 'depth_motion_unverified', f)
     if (not centered(f) or min(reserves(f, limits)) < 0 or max(f['distalDepth']) >= 70
@@ -224,11 +264,29 @@ def _during(policy, a, f, limits):
     return policy.result(SHOULDER, 'visual_continue', f, motionDecision='continue')
 
 
+def _withdrawal_start(policy, f):
+    if (not stable(policy.recovery_reference, f, 'realign_with_wrist')
+            or f['sx'] < f['width']/2-JITTER or f['nx'] >= 0 or f['ny'] <= 8):
+        return False
+    if centered(f):
+        return True
+    # 첫 이격에만 모델의 정렬 범위를 쓴다. 분홍 하단과 두 턱이 마지막 정지
+    # 두 쌍 모두와 일치해야 한다. 접근·닫기에는 보정하지 않은 중심을 다시 쓴다.
+    settled = policy.contract['depthRoute']['sideRecovery'][-1]['after']
+    return ('pinkBottom' in f and abs(f['nx']) <= policy.center_band and balanced_contours(f)
+            and stable(settled[0], f, 'realign_with_wrist'))
+
+
 def choose(policy, f, eligible, active, history):
     from learning.table_regrip import clear
     ref = policy.contract['completedRelease']['settled']
     if not route_scene(policy.anchor, ref, f) or not clear(f) or not _near(f):
         return policy.result('hold', 'depth_scene_unverified', f)
+    registered = 'calibration' in policy.contract['depthRoute']
+    if registered:
+        from learning.table_calibration import open_gap
+        if not open_gap(policy, f) or active and active['label'] != SHOULDER:
+            return policy.result('hold', 'calibrated_scene_unverified', f)
     if active:
         if active['label'] == SHOULDER:
             return _during(policy, active['startFeatures'], f, active.get('descentLimits'))
@@ -238,9 +296,20 @@ def choose(policy, f, eligible, active, history):
     eligible = eligible or []
     moves = (history if history is not None else policy.history)[policy.depth_steps:]
     recovery = 'sideRecovery' in policy.contract['depthRoute']
-    if recovery and not moves:
-        if (eligible == [UP] and stable(policy.recovery_reference, f, 'realign_with_wrist')
-                and centered(f) and f['sx'] >= f['width']/2-JITTER and f['nx'] < 0 and f['ny'] > 8):
+    if registered:
+        eligible = [k for k in eligible if k == SHOULDER or moves and k == CLOSE]
+        if 'settledOnset' in policy.contract['depthRoute']:
+            from learning.table_onset import room as onset_room, still
+            if moves:
+                eligible = [k for k in eligible if k == CLOSE]
+            elif not all(still(a, f) for a in policy.start_pair):
+                return policy.result('hold', 'depth_start_changed', f)
+            elif not onset_room(policy, f):
+                return policy.result('hold', 'depth_clearance_exhausted', f)
+        elif not moves and not all(stable(a, f, 'realign_with_wrist') for a in policy.start_pair):
+            return policy.result('hold', 'depth_start_changed', f)
+    elif recovery and not moves:
+        if eligible == [UP] and _withdrawal_start(policy, f):
             return policy.result(UP, 'realign_with_wrist', f, alignmentEdge=True)
         return policy.result('hold', 'recovery_start_changed', f)
     if CLOSE in eligible and centered(f) and policy._ready(f):

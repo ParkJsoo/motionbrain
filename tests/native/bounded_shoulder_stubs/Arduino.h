@@ -2,6 +2,7 @@
 #include "../stubs/Arduino.h"
 #include <cstdio>
 #include <string>
+void delayMicroseconds(uint32_t us);
 
 // Arduino formatting only; the shoulder, bounded service and driver are real.
 class String {
@@ -16,6 +17,7 @@ public:
     value = buffer;
   }
   String& operator+=(const char* s) { value += s; return *this; }
+  String& operator+=(char* s) { value += s; return *this; }
   String& operator+=(const String& s) { value += s.value; return *this; }
   String& operator+=(char s) { value += s; return *this; }
   template<class Number> String& operator+=(Number v) { value += std::to_string(v); return *this; }

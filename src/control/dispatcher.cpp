@@ -267,6 +267,11 @@ bool Dispatcher::execute(const Command& command, CommandResult& result) {
   webLease = command.source == CommandSource::WEB_INPUT && command.manualLeaseDispatch;
 #endif
   if (!BoundedActions::beforeLegacyCommand(command.type, webLease)) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (motorControl_ && motorControl_->driverBlocked())
+      setResult(result, command.id, false, "Controller output mismatch. Check driverDiagnostics");
+    else
+#endif
     setResult(result, command.id, false, "Bounded output stop unconfirmed");
     recordCommandResult(command, result);
     return false;

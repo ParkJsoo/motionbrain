@@ -26,9 +26,10 @@ class ShoulderDynamicsNativeTest(unittest.TestCase):
                                  capture_output=True, text=True, timeout=30).stdout.strip()
             flags = ['-isysroot', sdk]
         cls.binaries = []
-        for policy in (0, 1):
-            binary = Path(cls.temp.name) / f'shoulder-{policy}'
+        for policy, legacy in ((0, 1), (1, 1), (0, 0)):
+            binary = Path(cls.temp.name) / f'shoulder-{policy}-{legacy}'
             args = [compiler, '-std=c++11', '-Wall', '-Wextra', '-Werror', *flags,
+                    f'-DMOTIONBRAIN_LEGACY_PWM_SCALE={legacy}',
                     f'-DMOTIONBRAIN_ENABLE_BOUNDED_SHOULDER_DOWN_CORRECTION={policy}',
                     '-I', str(ROOT/'tests/native/shoulder_stubs'),
                     '-I', str(ROOT/'tests/native/stubs'), '-I', str(ROOT/'src'),
@@ -39,7 +40,15 @@ class ShoulderDynamicsNativeTest(unittest.TestCase):
             result = subprocess.run(args, capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise AssertionError(result.stdout+result.stderr)
-            cls.binaries.append(binary)
+            if legacy:
+                cls.binaries.append(binary)
+            else:
+                cls.full_scale = binary
+
+    def test_low_speed_correction_respects_user_request(self):
+        for case in ('full-low', 'faults', 'no_motion'):
+            result = subprocess.run([str(self.full_scale), case], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
 
     def run_case(self, case):
         for binary in self.binaries:

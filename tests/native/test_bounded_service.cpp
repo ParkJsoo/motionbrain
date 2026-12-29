@@ -89,7 +89,7 @@ void digitalWrite(uint8_t pin, uint8_t level) {
 #else
 void digitalWrite(uint8_t, uint8_t) {}
 #endif
-void ledcSetup(uint8_t, uint32_t, uint8_t) {}
+uint32_t ledcSetup(uint8_t, uint32_t, uint8_t) { return 1000; }
 void ledcAttachPin(uint8_t, uint8_t) {}
 void ledcWrite(uint8_t channel, uint32_t duty) {
   (void)channel;

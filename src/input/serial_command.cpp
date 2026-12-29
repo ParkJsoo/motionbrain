@@ -6,6 +6,7 @@
 #include "control/bounded_action_service.h"
 #include "control/command.h"
 #include "control/command_bus.h"
+#include "control/numeric_validation.h"
 #include "control/dispatcher.h"
 #include "control/guarded_routine.h"
 #include "control/guarded_routine_executor.h"
@@ -30,17 +31,6 @@ extern ShoulderAngleController shoulderAngleController;
 namespace {
 
 constexpr size_t COMMAND_TOKEN_MAX_LEN = 64;
-
-bool isSensitiveSerialCommand(const char* command) {
-  if (command == nullptr) {
-    return false;
-  }
-
-  while (*command == ' ' || *command == '\t') {
-    command++;
-  }
-  return strncasecmp(command, "wifi token", 10) == 0;
-}
 
 const char* commandTypeToString(CommandType type) {
   switch (type) {
@@ -167,7 +157,7 @@ void SerialCommand::update() {
       processCommand(cmdName, args);
     } else {
       // 파싱 실패
-      DebugLog::warn("Failed to parse command: %s", fullCommand);
+      DebugLog::warn("Failed to parse command");
     }
     
     // 명령어 처리 완료
@@ -249,6 +239,7 @@ bool SerialCommand::parseCommand(const char* command, char* cmdName, char* args)
       command++;
       i++;
     }
+    if (*command) return false;
     args[i] = '\0';  // 문자열 종료
   } else {
     // 인자가 없으면 빈 문자열
@@ -320,11 +311,7 @@ void SerialCommand::processSerialInput() {
         commandReady_ = true;
         bufferIndex_ = 0;  // 다음 명령어를 위해 인덱스 리셋
 
-        if (isSensitiveSerialCommand(commandBuffer_)) {
-          DebugLog::debug("Command received: wifi token [redacted]");
-        } else {
-          DebugLog::debug("Command received: %s", commandBuffer_);
-        }
+        DebugLog::debug("Command received");
         return;
       }
     }
@@ -333,7 +320,7 @@ void SerialCommand::processSerialInput() {
       // no-op: discard
     }
     // 일반 문자면 버퍼에 추가
-    else if (bufferIndex_ < BUFFER_SIZE - 1) {
+    else if (c != '\0' && bufferIndex_ < BUFFER_SIZE - 1) {
       commandBuffer_[bufferIndex_] = c;
       bufferIndex_++;
     }
@@ -485,14 +472,18 @@ void SerialCommand::handleHelp() {
   DebugLog::info("  motor stop <id>               - Stop specific motor");
   DebugLog::info("  motor stop all               - Stop all motors (stay ARMED)");
   DebugLog::info("  motor status                 - Show all motor status");
-  DebugLog::info("  motor default <speed>        - Set default speed (0-255)");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
+  DebugLog::info("  motor default <speed>        - Set default speed (1-255)");
+#endif
   DebugLog::info("");
   DebugLog::info("Examples:");
   DebugLog::info("  motor forward 1        - M1 forward at default speed");
   DebugLog::info("  motor forward 1 50     - M1 forward at 50%% speed");
   DebugLog::info("  motor reverse 5        - M5 reverse at default speed");
   DebugLog::info("  motor stop 2           - Stop M2");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
   DebugLog::info("  motor default 150      - Set default speed to 150");
+#endif
   DebugLog::info("");
   DebugLog::info("=== Joint Control Commands (Phase 2-A) ===");
   DebugLog::info("  joint gripper open [%%]  - Open gripper (M1)");
@@ -992,7 +983,9 @@ void SerialCommand::handleMotor(const char* args) {
     DebugLog::info("  motor stop <id>");
     DebugLog::info("  motor stop all");
     DebugLog::info("  motor status");
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
     DebugLog::info("  motor default <speed>");
+#endif
     return;
   }
   
@@ -1025,91 +1018,21 @@ void SerialCommand::handleMotor(const char* args) {
   }
   
   // action에 따라 처리
-  if (strcasecmp(action, "forward") == 0) {
-    // motor forward <id> [percent]
-    int motorId = 0;
-    int percent = 100;  // 기본값
-    
-    // motorId 파싱
-    if (sscanf(rest, "%d", &motorId) < 1) {
-      DebugLog::error("Invalid motor ID");
+  if (strcasecmp(action, "forward") == 0 || strcasecmp(action, "reverse") == 0) {
+    const char* values[2];
+    const size_t count = NumericValidation::fields(rest, values);
+    long motorId, percent = 100;
+    if (!count || !NumericValidation::integer(values[0], 1, MotorControl::NUM_MOTORS, motorId) ||
+        (count == 2 && !NumericValidation::integer(values[1], 1, 100, percent))) {
+      DebugLog::error("Expected motor ID and optional percentage (1-100)");
       return;
     }
-    
-    // percent 파싱 (옵셔널)
-    char* percentStr = strchr(rest, ' ');
-    if (percentStr != nullptr) {
-      percentStr++;  // 공백 건너뛰기
-      if (sscanf(percentStr, "%d", &percent) < 1) {
-        percent = 100;  // 파싱 실패 시 기본값
-      }
-    }
-    
-    if (motorId < 1 || motorId > MotorControl::NUM_MOTORS) {
-      DebugLog::error("Invalid motor ID: %d (valid range: 1-5)", motorId);
-      return;
-    }
-
-    if (percent < 0 || percent > 100) {
-      DebugLog::error("Invalid percent: %d (valid range: 0-100)", percent);
-      return;
-    }
-    if (percent == 0) {
-      DebugLog::error("Use 'motor stop %d' for 0%% speed", motorId);
-      return;
-    }
-
     Command command;
     command.source = CommandSource::SERIAL_INPUT;
     command.type = CommandType::MOTOR_RUN;
-    command.motorId = (uint8_t)motorId;
-    command.forward = true;
-    command.percent = (uint8_t)percent;
-
-    CommandResult result;
-    submitCommand(command, result);
-    logCommandResult(result);
-  }
-  else if (strcasecmp(action, "reverse") == 0) {
-    // motor reverse <id> [percent]
-    int motorId = 0;
-    int percent = 100;  // 기본값
-    
-    // motorId 파싱
-    if (sscanf(rest, "%d", &motorId) < 1) {
-      DebugLog::error("Invalid motor ID");
-      return;
-    }
-    
-    // percent 파싱 (옵셔널)
-    char* percentStr = strchr(rest, ' ');
-    if (percentStr != nullptr) {
-      percentStr++;  // 공백 건너뛰기
-      if (sscanf(percentStr, "%d", &percent) < 1) {
-        percent = 100;  // 파싱 실패 시 기본값
-      }
-    }
-    
-    if (motorId < 1 || motorId > MotorControl::NUM_MOTORS) {
-      DebugLog::error("Invalid motor ID: %d (valid range: 1-5)", motorId);
-      return;
-    }
-
-    if (percent < 0 || percent > 100) {
-      DebugLog::error("Invalid percent: %d (valid range: 0-100)", percent);
-      return;
-    }
-    if (percent == 0) {
-      DebugLog::error("Use 'motor stop %d' for 0%% speed", motorId);
-      return;
-    }
-
-    Command command;
-    command.source = CommandSource::SERIAL_INPUT;
-    command.type = CommandType::MOTOR_RUN;
-    command.motorId = (uint8_t)motorId;
-    command.forward = false;
-    command.percent = (uint8_t)percent;
+    command.motorId = static_cast<uint8_t>(motorId);
+    command.forward = strcasecmp(action, "forward") == 0;
+    command.percent = static_cast<uint8_t>(percent);
 
     CommandResult result;
     submitCommand(command, result);
@@ -1188,7 +1111,11 @@ void SerialCommand::handleMotor(const char* args) {
   }
   else {
     DebugLog::warn("Unknown motor action: %s", action);
+#if MOTIONBRAIN_LEGACY_PWM_SCALE
     DebugLog::info("Available actions: forward, reverse, stop, status, default");
+#else
+    DebugLog::info("Available actions: forward, reverse, stop, status");
+#endif
   }
 }
 
@@ -1257,14 +1184,14 @@ void SerialCommand::handleJoint(const char* args) {
   action[i] = '\0';
 
   // percent 파싱 (옵셔널)
-  uint8_t percent = RobotArm::DEFAULT_SPEED;
+  long percent = RobotArm::DEFAULT_SPEED;
   while (rest[i] == ' ' || rest[i] == '\t') i++;
-  if (rest[i] != '\0') {
-    int p = 0;
-    if (sscanf(&rest[i], "%d", &p) == 1 && p >= 0 && p <= 100) {
-      percent = (uint8_t)p;
-    } else {
-      DebugLog::warn("Invalid percent value — using default (%d%%)", percent);
+  if (rest[i] && strcasecmp(action, "stop") != 0) {
+    const char* values[1];
+    if (!NumericValidation::fields(rest+i, values) ||
+        !NumericValidation::integer(values[0], 1, 100, percent)) {
+      DebugLog::warn("Invalid joint percentage");
+      return;
     }
   }
 
@@ -1364,16 +1291,17 @@ void SerialCommand::handleBase(const char* args) {
     return;
   }
 
-  char directionStr[CMD_NAME_SIZE];
-  float degrees = 0.0f;
-  int percent = AngleController::DEFAULT_SPEED;
-
-  int parsed = sscanf(rest, "%31s %f %d", directionStr, &degrees, &percent);
-  if (parsed < 2) {
+  const char* values[3];
+  const size_t count = NumericValidation::fields(rest, values);
+  float degrees;
+  long percent = AngleController::DEFAULT_SPEED;
+  if (count < 2 || !NumericValidation::real(values[1], AngleController::MIN_TARGET_DEGREES,
+                                           AngleController::MAX_TARGET_DEGREES, degrees) ||
+      (count == 3 && !NumericValidation::integer(values[2], 1, 100, percent))) {
     DebugLog::warn("base angle: needs <left|right> <degrees> [percent]");
-    DebugLog::info("  Example: base angle left 45 40");
     return;
   }
+  const char* directionStr = values[0];
 
   MotionDirection direction;
   if (strcasecmp(directionStr, "left") == 0) {
@@ -1382,19 +1310,6 @@ void SerialCommand::handleBase(const char* args) {
     direction = MotionDirection::RIGHT;
   } else {
     DebugLog::warn("base angle: direction must be left or right");
-    return;
-  }
-
-  if (degrees < AngleController::MIN_TARGET_DEGREES ||
-      degrees > AngleController::MAX_TARGET_DEGREES) {
-    DebugLog::warn("base angle: degrees must be %.0f-%.0f",
-                   AngleController::MIN_TARGET_DEGREES,
-                   AngleController::MAX_TARGET_DEGREES);
-    return;
-  }
-
-  if (percent < 1 || percent > 100) {
-    DebugLog::warn("base angle: percent must be 1-100");
     return;
   }
 
@@ -1478,23 +1393,17 @@ void SerialCommand::handleShoulder(const char* args) {
     return;
   }
 
-  float targetDegrees = 0.0f;
-  int percent = ShoulderAngleController::DEFAULT_PERCENT;
-  const int parsed = sscanf(rest, "%f %d", &targetDegrees, &percent);
-  if (parsed < 1) {
-    DebugLog::warn("shoulder angle: needs <absolute-degrees> [percent]");
-    return;
-  }
-  if (targetDegrees < ShoulderAngleController::SOFT_MIN_DEGREES ||
-      targetDegrees > ShoulderAngleController::SOFT_MAX_DEGREES) {
-    DebugLog::warn("shoulder angle: target must be %.1f-%.1f deg",
-                   ShoulderAngleController::SOFT_MIN_DEGREES,
-                   ShoulderAngleController::SOFT_MAX_DEGREES);
-    return;
-  }
-  if (percent < ShoulderAngleController::MIN_DRIVE_PERCENT || percent > 100) {
-    DebugLog::warn("shoulder angle: percent must be %u-100",
-                   ShoulderAngleController::MIN_DRIVE_PERCENT);
+  char arguments[ARGS_SIZE];
+  strcpy(arguments, rest);  // 부분 문자열, parseCommand에서 길이 검사
+  const char* values[2];
+  const size_t count = NumericValidation::fields(arguments, values);
+  float targetDegrees;
+  long percent = ShoulderAngleController::DEFAULT_PERCENT;
+  if (!count || !NumericValidation::real(values[0], ShoulderAngleController::SOFT_MIN_DEGREES,
+                                          ShoulderAngleController::SOFT_MAX_DEGREES, targetDegrees) ||
+      (count == 2 && !NumericValidation::integer(values[1], ShoulderAngleController::MIN_DRIVE_PERCENT,
+                                                  100, percent))) {
+    DebugLog::warn("shoulder angle: invalid target or percent");
     return;
   }
 
@@ -1585,19 +1494,21 @@ void SerialCommand::handleSequence(const char* args) {
 
   if (strcasecmp(action, "add") == 0) {
     // "add <joint> <direction> <speed> <durationMs|angle=deg>"
-    char jointStr[CMD_NAME_SIZE];
-    char dirStr[CMD_NAME_SIZE];
-    int  speed    = 0;
-    char valueStr[ARGS_SIZE];
-
-    int parsed = sscanf(rest, "%31s %31s %d %47s", jointStr, dirStr, &speed, valueStr);
-    if (parsed < 4) {
+    char arguments[ARGS_SIZE];
+    strcpy(arguments, rest);  // parseCommand에서 길이 검사
+    const char* values[4];
+    long speed;
+    if (NumericValidation::fields(arguments, values) != 4 ||
+        !NumericValidation::integer(values[2], 1, 100, speed)) {
       DebugLog::warn("sequence add: needs <joint> <direction> <speed%%> <durationMs|angle=deg>");
       DebugLog::info("  Example: sequence add shoulder up 50 2000");
       DebugLog::info("  Example: sequence add base left 40 angle=45");
       return;
     }
 
+    const char* jointStr = values[0];
+    const char* dirStr = values[1];
+    const char* valueStr = values[3];
     MotionJoint     joint;
     MotionDirection direction;
     uint32_t        durationMs = 0;
@@ -1611,25 +1522,18 @@ void SerialCommand::handleSequence(const char* args) {
       DebugLog::warn("sequence add: invalid direction '%s' for joint '%s'", dirStr, jointStr);
       return;
     }
-    if (speed < 1 || speed > 100) {
-      DebugLog::warn("sequence add: speed must be 1-100 (got %d)", speed);
-      return;
-    }
 
     if (joint == MotionJoint::BASE && strncasecmp(valueStr, "angle=", 6) == 0) {
-      char* endPtr = nullptr;
-      targetDegrees = strtof(valueStr + 6, &endPtr);
-      if (endPtr == valueStr + 6 || targetDegrees < AngleController::MIN_TARGET_DEGREES ||
-          targetDegrees > AngleController::MAX_TARGET_DEGREES) {
+      if (!NumericValidation::real(valueStr+6, AngleController::MIN_TARGET_DEGREES,
+                                   AngleController::MAX_TARGET_DEGREES, targetDegrees)) {
         DebugLog::warn("sequence add: base angle must be %.0f-%.0f deg",
                        AngleController::MIN_TARGET_DEGREES,
                        AngleController::MAX_TARGET_DEGREES);
         return;
       }
     } else {
-      char* endPtr = nullptr;
-      long duration = strtol(valueStr, &endPtr, 10);
-      if (endPtr == valueStr || duration <= 0) {
+      long duration;
+      if (!NumericValidation::integer(valueStr, 1, INT32_MAX, duration)) {
         DebugLog::warn("sequence add: durationMs must be > 0 (got %s)", valueStr);
         return;
       }

@@ -17,8 +17,10 @@ static const uint8_t reversePins[5] = {17, 21, 25, 32, 13};
 uint32_t millis() { return nowMs; }
 void pinMode(uint8_t pin, uint8_t mode) { assert(pin < 40 && mode == OUTPUT); }
 void digitalWrite(uint8_t pin, uint8_t value) { assert(pin < 40); pins[pin] = value; }
-void ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
+static int failedChannel = -1;
+uint32_t ledcSetup(uint8_t channel, uint32_t frequency, uint8_t resolution) {
   assert(channel < 5 && frequency == 1000 && resolution == 8);
+  return channel == failedChannel ? 0 : frequency;
 }
 void ledcAttachPin(uint8_t pin, uint8_t channel) { assert(pin < 40 && channel < 5); }
 void ledcWrite(uint8_t channel, uint32_t duty) {
@@ -44,6 +46,27 @@ static void assertMatches(const MotorControl& driver) {
   assert(log.at(log.count()) == nullptr);
 }
 static void advance(MotorControl& driver, uint32_t ms) { nowMs += ms; driver.update(); }
+
+static void fullScale() {
+  MotorControl driver;
+  assert(driver.init() && driver.getDefaultSpeed() == 255);
+  assert(!driver.setDefaultSpeed(204));
+  systemState.state = SystemState::ARMED;
+  for (uint8_t motor = 1; motor <= 5; ++motor) {
+    for (int percent = 1; percent <= 100; ++percent) {
+      for (int sign : {-1, 1}) {
+        assert(sign > 0 ? driver.forward(motor, percent) : driver.reverse(motor, percent));
+        for (int i = 0; i < 26; ++i) advance(driver, 50);
+        const int expected = sign * (255 * percent / 100);
+        assert(driver.getSpeed(motor) == expected && writes.back().signedPwm == expected);
+        driver.hardStop(motor);
+      }
+    }
+  }
+  assert(!driver.forward(1, 101) && !driver.reverse(4, 0));
+  assert(!driver.hasPendingOutput());
+  assertMatches(driver);
+}
 
 static void ramp() {
   MotorControl driver;
@@ -146,7 +169,16 @@ static void overflowAndWrap() {
 
 int main(int argc, char** argv) {
   assert(argc == 2);
-  if (!strcmp(argv[1], "ramp")) ramp();
+  if (!strcmp(argv[1], "setup-failure")) {
+    for (failedChannel = 0; failedChannel < 5; ++failedChannel) {
+      MotorControl driver;
+      memset(pins, HIGH, sizeof(pins));
+      assert(!driver.init() && writes.empty() && !driver.hasPendingOutput());
+      for (int i=0; i<5; ++i) assert(!pins[forwardPins[i]] && !pins[reversePins[i]]);
+    }
+  }
+  else if (!strcmp(argv[1], "full")) fullScale();
+  else if (!strcmp(argv[1], "ramp")) ramp();
   else if (!strcmp(argv[1], "force")) forceOff();
   else if (!strcmp(argv[1], "overflow")) overflowAndWrap();
   else return 2;

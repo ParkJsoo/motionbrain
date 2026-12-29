@@ -34,7 +34,7 @@ constexpr float WRIST_BLEND_START           = 0.30f;
 constexpr float WRIST_BLEND_MAX             = 0.25f;
 constexpr float TWIST_TO_BASE_WEIGHT        = 1.25f;
 constexpr uint8_t LIFT_OUTPUT_CAP_PERCENT   = 100;
-constexpr uint8_t BASE_OUTPUT_CAP_PERCENT   = 50;
+constexpr uint8_t BASE_OUTPUT_CAP_PERCENT   = MOTIONBRAIN_LEGACY_PWM_SCALE ? 50 : 100;
 
 // 실제 기구 방향은 실기에서 맞춘다. 지금은 teleop 골격용 기본 부호다.
 constexpr float REACH_TO_ELBOW_SIGN         = 1.0f;

@@ -1,6 +1,13 @@
 #include "control/whole_arm_service.h"
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 #include "control/bounded_action_service.h"
+#include "motion/robot_arm.h"
+#include <soc/gpio_struct.h>
+#include <soc/gpio_sig_map.h>
+#include <soc/gpio_periph.h>
+#if !MOTIONBRAIN_MANUAL_ONLY
+#include <soc/ledc_struct.h>
+#endif
 #endif
 #include "control/m4_goal_guard.h"
 #include "motor_driver.h"
@@ -17,6 +24,83 @@ extern SafetyMonitor safetyMonitor;
 const uint8_t MotorControl::PWM_CHANNELS[MotorControl::NUM_MOTORS] = {
   PWM_CHANNEL_M1, PWM_CHANNEL_M2, PWM_CHANNEL_M3, PWM_CHANNEL_M4, PWM_CHANNEL_M5
 };
+
+const uint8_t MotorControl::PWM_PINS[MotorControl::NUM_MOTORS] = {
+  PIN_PWMA_1, PIN_PWMB_1, PIN_PWMA_2, PIN_PWMB_2, PIN_PWMA_3
+};
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+MotorControl::OutputRegisters MotorControl::outputRegisters(uint8_t motorId) const {
+  if (!motorId || motorId > NUM_MOTORS) return {};
+  const uint8_t dir1[] = {PIN_AIN1_1, PIN_BIN1_1, PIN_AIN1_2, PIN_BIN1_2, PIN_AIN1_3};
+  const uint8_t dir2[] = {PIN_AIN2_1, PIN_BIN2_1, PIN_AIN2_2, PIN_BIN2_2, PIN_AIN2_3};
+  const uint8_t i = motorId - 1;
+  const uint8_t channel = PWM_CHANNELS[i];
+  const auto& route = GPIO.func_out_sel_cfg[PWM_PINS[i]];
+  const bool routed = channel < 8 && route.func_sel == LEDC_HS_SIG_OUT0_IDX + channel && !route.inv_sel;
+  const uint64_t levels = GPIO.out | (static_cast<uint64_t>(GPIO.out1.val) << 32);
+  const auto bits = static_cast<uint8_t>(((levels >> dir1[i]) & 1) | (((levels >> dir2[i]) & 1) << 1));
+  uint8_t mask = 0, high = 0;
+  if (motorId == MOTOR_1) {
+    // 입력이 켜진 방향 핀만 읽고 핀 모드나 PWM 신호는 건드리지 않는다.
+    if (REG_READ(IO_MUX_GPIO16_REG) & FUN_IE) mask |= 1;
+    if (REG_READ(IO_MUX_GPIO17_REG) & FUN_IE) mask |= 2;
+    high = (GPIO.in >> PIN_AIN1_1) & mask;
+  }
+  return {ledcRead(channel), routed, bits, mask, high};
+}
+
+void MotorControl::latchDriverError(uint8_t motor, int16_t expected,
+                                    OutputRegisters observed, const char* reason) {
+  const uint8_t driver = getDriverId(motor);
+  driverError_[driver] = true;
+  if (!driverBlocked())
+    firstFault_ = {millis(), uint8_t(driver + 1), motor, expected, observed, reason};
+}
+
+// 5축 정지 쓰기와 타이머 해제 후 호출한다. LEDC가 직전 주기를 가리킬
+// 때만 한 주기 뒤 다시 읽는다. 기다리는 동안 타이머 잠금을 잡지 않는다.
+bool MotorControl::confirmDriverOff() {
+  bool waited = false;
+  for (uint8_t motor = 1; motor <= NUM_MOTORS; ++motor) {
+    auto sample = outputRegisters(motor);
+    if (!waited && sample.dutyRaw && sample.pwmRouted && !sample.directionBits && !sample.inputHigh) {
+      delayMicroseconds(1100);
+      waited = true;
+      sample = outputRegisters(motor);
+    }
+    if (const auto reason = output_readback::mismatch(0, sample)) {
+      latchDriverError(motor, 0, sample, reason);
+      systemState.transitionTo(SystemState::FAULT);
+      return false;
+    }
+  }
+  return true;
+}
+
+#if !MOTIONBRAIN_MANUAL_ONLY
+MotorControl::GripperPins MotorControl::gripperPins() const {
+  static_assert(PIN_AIN1_1 == 16 && PIN_AIN2_1 == 17 && PIN_PWMA_1 == 18 &&
+                PWM_CHANNEL_M1 == 0, "M1 diagnostic mapping changed");
+  GripperPins pins{};
+  const uint32_t muxes[] = {REG_READ(IO_MUX_GPIO16_REG), REG_READ(IO_MUX_GPIO17_REG),
+                            REG_READ(IO_MUX_GPIO18_REG)};
+  pins.gpioEnable = (GPIO.enable >> PIN_AIN1_1) & 7;
+  for (unsigned i = 0; i < 3; ++i) {
+    const unsigned pin = PIN_AIN1_1 + i;
+    const uint32_t mux = muxes[i];
+    pins.mux[i] = (mux >> MCU_SEL_S) & MCU_SEL_V;
+    if (mux & FUN_IE) pins.inputEnable |= 1u << i;
+    if (GPIO.pin[pin].pad_driver) pins.openDrain |= 1u << i;
+    pins.route[i] = GPIO.func_out_sel_cfg[pin].val & 0xfff;
+  }
+  pins.inputHigh = (GPIO.in >> PIN_AIN1_1) & pins.inputEnable;
+  pins.channel = LEDC.channel_group[0].channel[PWM_CHANNEL_M1].conf0.val & 0xf;
+  pins.timer = LEDC.timer_group[0].timer[pins.channel & 3].conf.val & 0x3ffffff;
+  return pins;
+}
+#endif
+#endif
 
 /**
  * MotorControl 생성자
@@ -36,14 +120,16 @@ MotorControl::MotorControl() {
     driverError_[i] = false;
   }
   
-  // 기본 속도 초기화 (기본값: 100)
-  defaultSpeed_ = 100;
+  defaultSpeed_ = motor_pwm::BOOT_SCALE;
 }
 
 /**
  * 모터 제어 모듈 초기화
  */
 bool MotorControl::init() {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (driverBlocked()) return false;
+#endif
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
   if (finiteLease_ != 0) {
     sealFiniteProfileAndStop();
@@ -75,39 +161,7 @@ bool MotorControl::init() {
   
   DebugLog::debug("GPIO pins configured");
   
-  // 2. PWM 채널 설정 (5개 모터만 사용)
-  // ESP32의 ledcSetup은 항상 성공하므로 별도 체크 불필요
-  // 하지만 로그는 남기고 진행
-  ledcSetup(PWM_CHANNEL_M1, PWM_FREQUENCY, PWM_RESOLUTION);  // M1: 그리퍼
-  ledcSetup(PWM_CHANNEL_M2, PWM_FREQUENCY, PWM_RESOLUTION);  // M2: 손목
-  ledcSetup(PWM_CHANNEL_M3, PWM_FREQUENCY, PWM_RESOLUTION);  // M3: 팔꿈치
-  ledcSetup(PWM_CHANNEL_M4, PWM_FREQUENCY, PWM_RESOLUTION);  // M4: 어깨
-  ledcSetup(PWM_CHANNEL_M5, PWM_FREQUENCY, PWM_RESOLUTION);  // M5: 베이스
-  
-  // PWM 핀 연결
-  // ESP32의 ledcAttachPin은 항상 성공하므로 별도 체크 불필요
-  ledcAttachPin(PIN_PWMA_1, PWM_CHANNEL_M1);  // M1: 그리퍼
-  ledcAttachPin(PIN_PWMB_1, PWM_CHANNEL_M2);  // M2: 손목
-  ledcAttachPin(PIN_PWMA_2, PWM_CHANNEL_M3);  // M3: 팔꿈치
-  ledcAttachPin(PIN_PWMB_2, PWM_CHANNEL_M4);  // M4: 어깨
-  ledcAttachPin(PIN_PWMA_3, PWM_CHANNEL_M5);  // M5: 베이스
-  
-  DebugLog::debug("PWM channels configured (freq: %d Hz, resolution: %d-bit)", 
-                  PWM_FREQUENCY, PWM_RESOLUTION);
-  
-  // 3. 모든 PWM 출력을 0으로 설정 (5개 모터만)
-  ledcWrite(PWM_CHANNEL_M1, 0);  // M1: 그리퍼
-  recordActualWrite(MOTOR_1, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M2, 0);  // M2: 손목
-  recordActualWrite(MOTOR_2, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M3, 0);  // M3: 팔꿈치
-  recordActualWrite(MOTOR_3, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M4, 0);  // M4: 어깨
-  recordActualWrite(MOTOR_4, 0, bounded::OutputReason::ForcedOff, 0);
-  ledcWrite(PWM_CHANNEL_M5, 0);  // M5: 베이스
-  recordActualWrite(MOTOR_5, 0, bounded::OutputReason::ForcedOff, 0);
-  
-  // 5. 모든 방향 핀을 LOW로 설정
+  // PWM 설정이 실패해도 모든 방향을 LOW로 유지한다.
   digitalWrite(PIN_AIN1_1, LOW);
   digitalWrite(PIN_AIN2_1, LOW);
   digitalWrite(PIN_BIN1_1, LOW);
@@ -118,7 +172,34 @@ bool MotorControl::init() {
   digitalWrite(PIN_BIN2_2, LOW);
   digitalWrite(PIN_AIN1_3, LOW);
   digitalWrite(PIN_AIN2_3, LOW);
-  
+
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    if (!ledcSetup(PWM_CHANNELS[i], PWM_FREQUENCY, PWM_RESOLUTION)) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+      latchDriverError(i + 1, 0, {}, "pwm_setup");
+#else
+      driverError_[getDriverId(i + 1)] = true;
+#endif
+      DebugLog::error("M%u LEDC setup failed", i+1);
+      return false;
+    }
+  }
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    ledcAttachPin(PWM_PINS[i], PWM_CHANNELS[i]);
+    ledcWrite(PWM_CHANNELS[i], 0);
+    recordActualWrite(i+1, 0, bounded::OutputReason::ForcedOff, 0);
+  }
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  for (uint8_t i = 1; i <= NUM_MOTORS; ++i) {
+    const auto output = outputRegisters(i);
+    if (const char* reason = output_readback::mismatch(0, output)) {
+      latchDriverError(i, 0, output, reason);
+      DebugLog::error("M%u LEDC or direction initialization failed", i);
+      return false;
+    }
+  }
+#endif
+
   DebugLog::motor("INIT", "TB6612FNG initialized - all motors stopped (PWM=0, direction pins=LOW)");
   DebugLog::info("Motor control ready (Phase 1-5: Step 1 - Power connection only)");
 
@@ -134,6 +215,7 @@ bool MotorControl::init() {
  */
 bool MotorControl::setDefaultSpeed(uint8_t speed) {
   if (m4GoalOwned_) return false;
+  if (!MOTIONBRAIN_LEGACY_PWM_SCALE && speed != motor_pwm::FULL_SCALE) return false;
   // 속도 범위 검증 (1-255만 유효, 0은 모터가 움직이지 않으므로 기본 속도로는 무의미)
   if (speed == 0) {
     DebugLog::error("Default speed cannot be 0 - motors will not move. Valid range: 1-255");
@@ -188,8 +270,8 @@ bool MotorControl::forward(uint8_t motorId, uint8_t percent) {
     return false;
   }
 
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
+  // 잘못된 입력을 최대 출력 명령으로 바꾸지 않는다.
+  if (percent > 100) return false;
 
   // 속도 비율을 실제 속도로 변환
   uint8_t speed = percentToSpeed(percent);
@@ -241,8 +323,8 @@ bool MotorControl::reverse(uint8_t motorId, uint8_t percent) {
     return false;
   }
 
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
+  // 잘못된 입력을 최대 출력 명령으로 바꾸지 않는다.
+  if (percent > 100) return false;
 
   // 속도 비율을 실제 속도로 변환 (음수로)
   uint8_t speed = percentToSpeed(percent);
@@ -727,12 +809,15 @@ void MotorControl::update() {
     uint32_t elapsed = currentTime - lastUpdateTime_[i];
     uint32_t interval = RAMP_INTERVAL_MS;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-    // V2 베이스와 별도 등록한 집게 닫기만 간격을 줄인다. 지연된 단계는 몰아서 쓰지 않는다.
+    // 수동 열기는 첫 유지 요청이 승인된 뒤에만 가속한다. 지연된 단계는 몰아서 쓰지 않는다.
+    const bool manualGripOpen = !actionOrdinal_ && i == MOTOR_1 - 1 && targetSpeed_[i] != 0 &&
+                                (targetSpeed_[i] > 0) == RobotArm::GRIPPER_OPEN_IS_FORWARD;
     const auto* grip = actionOrdinal_ && i == MOTOR_1 - 1 && targetSpeed_[i] < 0
                      ? BoundedActions::executor() : nullptr;
     const bool graspRamp = grip && grip->graspRampActive(actionOrdinal_);
     if (graspRamp) interval = 35;
-    if (actionOrdinal_ && i == MOTOR_5 - 1 && targetSpeed_[i] != 0)
+    if ((manualGripOpen && manualGripRenewed_) ||
+        (actionOrdinal_ && i == MOTOR_5 - 1 && targetSpeed_[i] != 0))
       interval = RAMP_INTERVAL_MS / 2;
 #endif
     if (elapsed < interval) {
@@ -771,7 +856,7 @@ void MotorControl::update() {
     setMotorSpeedInternal(motorId, newSpeed);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
     // 락 대기나 선점으로 늦어진 쓰기 이후에도 다음 단계까지 간격을 보장한다.
-    if (actionOrdinal_ && (motorId == MOTOR_5 || graspRamp) && newSpeed) {
+    if (newSpeed && (manualGripOpen || (actionOrdinal_ && (motorId == MOTOR_5 || graspRamp)))) {
       lastUpdateTime_[i] = millis();
       continue;
     }
@@ -791,6 +876,9 @@ void MotorControl::update() {
  * @return 안전 여부 (ARMED 상태면 true, 그 외 false)
  */
 bool MotorControl::checkSafety(const char* action) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (driverBlocked()) return false;
+#endif
   // 현재 시스템 상태 확인
   SystemState currentState = systemState.getState();
   
@@ -869,7 +957,7 @@ bool MotorControl::setMotorSpeedInternal(uint8_t motorId, int16_t speed) {
   uint8_t motorIndex = getMotorIndexInDriver(motorId);
   
   // 드라이버 오류 상태 확인
-  if (driverError_[driverId]) {
+  if (speed && driverError_[driverId]) {
     DebugLog::warn("Motor M%d: driver #%d has error - motor control disabled", motorId, driverId);
     return false;
   }
@@ -918,7 +1006,14 @@ bool MotorControl::setMotorSpeedInternal(uint8_t motorId, int16_t speed) {
 
   // PWM 출력 — PWM_CHANNELS[] 배열 사용 (산술 의존 없음, emergencyStop/update와 동일 패턴)
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
-  if (!writeBoundedPwm(motorId, speed, bounded::OutputReason::DriverWrite)) return false;
+  if (!writeBoundedPwm(motorId, speed, bounded::OutputReason::DriverWrite)) {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    // 첫 PWM 승인 전에 만료된 축에는 방향을 남기지 않는다. 이미 구동된
+    // 자율 축은 독립 타이머의 차단 기록을 보존하고 종료 경로에서 정리한다.
+    if (!actionOrdinal_ || !currentSpeed_[index]) forceMotorOutputOff(motorId);
+#endif
+    return false;
+  }
 #else
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY
   if (!WholeArmService::writePwm(motorId,PWM_CHANNELS[index],speed)) return false;
@@ -959,6 +1054,9 @@ void MotorControl::forceMotorOutputOff(uint8_t motorId) {
   currentSpeed_[index] = 0;
   enabled_[index] = false;
   lastUpdateTime_[index] = 0;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  if (motorId == MOTOR_1) manualGripRenewed_ = false;
+#endif
 
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
   writeBoundedPwm(motorId, 0, bounded::OutputReason::ForcedOff);
@@ -1025,18 +1123,7 @@ SystemState MotorControl::getCurrentState() const {
  * 속도 비율을 실제 속도로 변환
  */
 uint8_t MotorControl::percentToSpeed(uint8_t percent) const {
-  // 속도 비율 범위 제한
-  if (percent > 100) percent = 100;
-  
-  // 기본 속도의 퍼센트 계산
-  // 예: 기본 속도 100, 비율 50% -> 50
-  // 예: 기본 속도 200, 비율 50% -> 100
-  uint16_t speed = (uint16_t)defaultSpeed_ * percent / 100;
-  
-  // 최대값 제한
-  if (speed > 255) speed = 255;
-  
-  return (uint8_t)speed;
+  return motor_pwm::fromPercent(percent > 100 ? 100 : percent, defaultSpeed_);
 }
 
 bool MotorControl::beginM4Goal(int16_t pwm) {

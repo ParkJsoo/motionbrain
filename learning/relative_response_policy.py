@@ -16,12 +16,12 @@ APPROACH = ('wrist/up', 'wrist/down', 'elbow/up', 'elbow/down', 'shoulder/down')
 OPEN_START_ACTIONS = (*APPROACH, 'base/left', 'base/right')
 
 
-def distal_depth(rgb, box):
+def distal_depth(rgb, box, *, left_margin=25):
     """Measure the distal dark region relative to the object's upper boundary."""
     x, y, _, _ = box
-    if y < 60 or x < 25 or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]:
+    if y < 60 or x < left_margin or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]:
         return None
-    patch = rgb[y-60:y+135, x-25:x+130].max(axis=2)
+    patch = rgb[y-60:y+135, x-left_margin:x+130].max(axis=2)
     depths = []
     for threshold in (65, 80, 95):
         _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
@@ -143,14 +143,15 @@ class RelativeResponsePolicy:
             observed = observe_open_start_side(rgb)
         return self._features_from_side(rgb, near, observed)
 
-    def _features_from_side(self, rgb, near, observed):
+    def _features_from_side(self, rgb, near, observed, *, tip_observer=None):
         image = cv2.cvtColor(np.asarray(near.convert('RGB')), cv2.COLOR_RGB2BGR)
         ok, encoded = cv2.imencode('.png', image)
         if not ok:
             raise ValueError('gripper_image_conversion')
         fallback = False
         try:
-            g = self.near.observe(encoded.tobytes())
+            observer = self.near if tip_observer is None else tip_observer
+            g = observer.observe(encoded.tobytes())
         except ValueError as exc:
             if (not self.open_start_approach or self.view_id != LEGACY_SIDE_VIEW
                     or str(exc) != 'near_tip_missing_or_ambiguous'
@@ -177,9 +178,12 @@ class RelativeResponsePolicy:
                 features['shallowColorCoreHeight'] = height
         return features
 
+    def _observe_vote(self, side, near, close_receipt, active_action):
+        return self.observe(side, near)
+
     def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None, alignment_history=None):
         try:
-            features = self.observe(side, near)
+            features = self._observe_vote(side, near, close_receipt, active_action)
         except (ValueError, cv2.error) as exc:
             return self.result('hold', 'two_view_landmarks_unavailable', None, detail=str(exc))
         extra = {} if alignment_history is None else dict(alignment_history=alignment_history)

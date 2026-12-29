@@ -268,6 +268,12 @@ class RegripTest(unittest.TestCase):
                 target = dict(start, sx=start['sx']-5, sy=start['sy']-7, ny=start['ny']-4,
                               distalDepth=[d-7 for d in start['distalDepth']])
             self.publish(target,active,cid,ack)
+            if label == 'shoulder/down' and self.menu.timings[label].get('tableOnset') and target == start:
+                self.assertEqual(motion_feedback(req,ack),'continue')
+                self.publish(target,active,cid,ack)
+                self.clock.sleep(.156)
+                self.assertEqual(motion_feedback(req,ack),'continue')
+                self.clock.sleep(.075)
             self.assertEqual(motion_feedback(req,ack),'planned_stop')
         start_ms = 2000*index
         elapsed = 1397 if timer else 100
@@ -483,6 +489,23 @@ class RegripTest(unittest.TestCase):
         self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
         return a
 
+    def test_legacy_and_full_scale_depth_plans_do_not_share_command_ids(self):
+        from learning.table_depth import depth_profile
+        from tools.run_dual_view_policy import live_catalog
+        self.resume_descent()
+        label = 'shoulder/down'
+        step = self.p['tableGrip']['depthRoute']['settledDescent']
+        for speed, percent, wrong in [(255, 60, 204), (204, 75, 255)]:
+            self.p['profiles'][label] = depth_profile(speed=speed)
+            step['source'] = f'auto-m4-{speed}-d3e970a1' + 'a'*24
+            catalog = live_catalog(self.p, self.p['profiles'], policy=self.policy)
+            req = catalog.request(label, 214.45, self.boot, step['source'])
+            self.assertEqual(req['percent'], percent)
+            self.assertEqual(catalog.review()[label]['plannedPwmMagnitude'], 153)
+            step['source'] = f'auto-m4-{wrong}-d3e970a1' + 'a'*24
+            with self.assertRaisesRegex(ValueError, 'invalid_settled_descent'):
+                live_catalog(self.p, self.p['profiles'], policy=self.policy)
+
     def test_settled_descent_recovers_center_before_descending_and_closing(self):
         a = self.resume_descent()
         self.assertAlmostEqual(self.menu.descent_limits[1], .9)
@@ -515,8 +538,301 @@ class RegripTest(unittest.TestCase):
         self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
         return c
 
+    def calibrated_start(self):
+        from tools.run_dual_view_policy import live_catalog
+        old = self.side_recovery()
+        route = self.p['tableGrip']['depthRoute']
+        route['recoveryRestart'] = dict(priorBoot='6'*32, priorCursor=69, maintenanceSha256='4'*64)
+        raw = dict(old, sideBox=[759,649,60,180], gap=147.7, sx=18, nx=-2.4, ny=15)
+        route['calibration'] = dict(boot=self.boot, samples=[
+            dict(source=str(i)*64, scales=[1.044,1.032], features=dict(raw)) for i in (1,2)])
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return raw
+
+    def onset_start(self):
+        from learning.autonomous_output import SERVO_PREFIX
+        from learning.table_calibration import calibrated
+        from tools.run_dual_view_policy import live_catalog
+        raw = self.calibrated_start()
+        f = calibrated(self.policy,raw)
+        self.enterContext(patch('learning.table_onset.load_anchors', return_value=[]))
+        def observation(t, i):
+            return dict(pair('shoulder/down',t,i),decidedAt=t+.05,features=dict(f),
+                        candidateVerifiedOffAt=.1 if i<=2 else 2.8)
+        self.menu.depth['settledOnset'] = dict(commandId=SERVO_PREFIX+'a'*24,
+            startDeg=212.95,settledDeg=212.87,images={},before=[observation(.6,1),observation(.8,2)],
+            after=[observation(3.,3),observation(3.2,4)])
+        self.p['maxActions'] = 2
+        self.policy = controller(self.p)
+        self.menu = live_catalog(self.p,self.p['profiles'],policy=self.policy)
+        return f
+
+    def test_onset_checks_finger_registration_before_dispatch_only(self):
+        from PIL import Image
+        import numpy as np
+        f = self.onset_start()
+        label = 'shoulder/down'
+        image = np.random.default_rng(38).integers(0,256,(240,320),dtype=np.uint8)
+        self.policy.onset_anchors = [image, image.copy()]
+        near = Image.fromarray(image)
+        shifted = Image.fromarray(np.roll(image,1,axis=1))
+        with patch.object(self.policy,'observe',return_value=f):
+            self.assertEqual(self.policy.predict(None,near,eligible=[label])['action'],label)
+            vote = self.policy.predict(None,shifted,eligible=[label])
+            self.assertEqual((vote['action'],vote['reason']),('hold','onset_finger_mismatch'))
+            active = dict(label=label,startFeatures=f,descentLimits=self.policy.descent_limits)
+            self.assertEqual(self.policy.predict(None,shifted,active_action=active)['reason'],'visual_continue')
+
+    def test_onset_requires_settled_evidence_and_only_one_new_descent(self):
+        f = self.onset_start()
+        step = self.menu.depth['settledOnset']
+        self.assertEqual(self.menu.menu(None,212.87),['shoulder/down'])
+        prior = dict(label='shoulder/down',lastTarget=212.125,
+                     alignmentHistory=self.menu.history+[('shoulder/down',f)])
+        self.assertEqual(self.menu.menu(prior,212.1),[CLOSE])
+        self.assertEqual(self.policy.decide(f,eligible=list(self.p['profiles']),
+                                            alignment_history=prior['alignmentHistory'])['action'],'hold')
+        for obj,change in [(step,dict(settledDeg=211.5)),(step,dict(before=step['before']*2)),
+                           (step['after'][1],dict(nearFrameId=step['after'][0]['nearFrameId'])),
+                           (step['before'][0],dict(activeCommandId='other')),
+                           (step['after'][1],dict(frameId=step['before'][0]['frameId'])),
+                           (step['after'][0],dict(nearFrameId=step['before'][1]['nearFrameId'])),
+                           (step['after'][1]['features'],dict(sy=41,distalDepth=[65]*3)),
+                           (step['before'][0]['features'],dict(nx=-2.1)),
+                           (self.p,dict(maxActions=7))]:
+            with self.subTest(change=list(change)), patch.dict(obj,change), self.assertRaises(ValueError):
+                controller(self.p)
+
+    def test_onset_does_not_mask_height_changes_with_wrist_landmark(self):
+        from learning.table_onset import still
+        f = self.onset_start()
+        first = dict(f,pinkBottom=168)
+        last = dict(first,nearBox=[124,99,48,66],objectHeight=66/1.044,
+                    rawNear=dict(f['rawNear'],objectHeight=66))
+        self.assertTrue(stable(first,last,'realign_with_wrist'))
+        self.assertFalse(still(first,last))
+
+    def test_onset_requires_angle_and_visual_gain_before_closing(self):
+        from learning.table_calibration import calibrated
+        f = self.onset_start()
+        goal = calibrated(self.policy,dict(opened(),sideBox=f['sideBox'],gap=147.7,nx=-2.9))
+        end = calibrated(self.policy,dict(held(),sideBox=f['sideBox'],gap=62.5))
+        self.angles = [212.95,212.12,212.12]
+        self.assertEqual(self.run_path([f,goal,end]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',CLOSE])
+
+    def test_onset_no_angle_progress_still_collects_two_off_pairs(self):
+        f = self.onset_start()
+        self.angles = [212.95,212.87]
+        self.assertEqual(self.run_path([f,f]),'shoulder_progress_unverified')
+        self.assertEqual(len(self.rows),1)
+        self.assertEqual(self.labels,[])
+        self.assertTrue(all(x['action']=='hold' and x['candidateVerifiedOffAt']==self.boundary
+                            for x in self.frames[-2:]))
+
+    def test_onset_checks_confirmed_parent_and_post_settle_times(self):
+        from learning.table_onset import verified_parent
+        self.onset_start()
+        cid = self.menu.depth['settledOnset']['commandId']
+        req = self.menu.request('shoulder/down',212.95,self.boot,cid)
+        rec = dict(req,ordinal=1,startedAtMs=1000,endedAtMs=1441,elapsedMs=441,overrunMs=0,
+                   state='completed',targetReached=False,outputOff=True,reason='planned_stop')
+        rec['requestedPwm'] = rec.pop('pwm')
+        writes = [dict(atMs=1050,motor=4,pwm=-10,sequence=6,reason='driver_write')]
+        writes += [dict(atMs=1441,motor=m,pwm=0,sequence=6+m,reason='forced_off') for m in range(1,6)]
+        action = dict(request=req,record=rec,outputLog=dict(entries=writes),
+                      startHostBounds=dict(clockId='clock',earliest=1.,latest=1.1),
+                      outputOffHostBounds=dict(clockId='clock',latest=1.6),
+                      outputSequenceBounds=dict(first=6,last=11))
+        receipt = dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=255,angleDeg=212.95)))
+        evidence = dict(verified=True,schemaVersion='motionbrain.m4_preflight.v1',request=req,
+                        fullStatusReceipt=receipt,collectionStatusReceipt=receipt)
+        result = dict(action=action,commandId=cid,executionState='known_terminal',plannedStopConfirmed=True,
+                      plannedStopAttempted=True,automaticRetry=False,m4PreflightEvidence=evidence)
+        row = dict(commandId=cid,phase='known_terminal',request=dict(action=req),result=result)
+        def check(cursor=11):
+            return verified_parent(self.menu,[row],self.boot,cursor)
+        self.assertEqual(check(),([],5))
+        with patch.dict(receipt['json']['shoulderAngle'], motorDefaultSpeed=204), self.assertRaises(ValueError):
+            check()
+        with self.assertRaises(ValueError):
+            check(12)
+        for obj,change in [(result,dict(cancelAttempted=True)),(rec,dict(targetReached=True)),
+                           (row,dict(phase='not_sent')),(result,dict(plannedStopConfirmed=False)),
+                           (self.menu.depth['settledOnset']['before'][1],dict(decidedAt=1.05)),
+                           (action['outputOffHostBounds'],dict(latest=1.81)),(writes[-1],dict(pwm=10))]:
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(ValueError):
+                check()
+
+    def test_onset_review_requires_two_quiet_pairs_by_350ms_and_stop_reserve(self):
+        f = self.onset_start()
+        label = 'shoulder/down'
+        timing = self.menu.timings[label]
+        self.assertEqual((timing['nearReviewMs'],timing['quietReviewMs']),(350,430))
+        start = dict(pair(label,99.8,1),features=f)
+        def live(t,i):
+            return dict(pair(label,t,i),modelAction=label,reason='visual_continue',features=f,
+                        motionDecision='continue',activeCommandId='id',activeAcknowledgedAt=100.,
+                        lastUnsafeHold=0.,decidedAt=t+.04)
+        for delay,late,changed,expected in ((97,False,False,430),(130,False,False,400),
+                                           (97,True,False,350),(97,False,True,350)):
+            first = live(100.02,2)
+            sample = dict(live(100.25,3),previousPair=first,decidedAt=100.351 if late else 100.344)
+            if changed:
+                first['features'] = dict(f,nearBox=[131,99,48,70])
+            self.clock.now = 100-delay/1000
+            trace = []
+            control = VisualControl(lambda:sample,.69,.69,clock=self.clock.monotonic)
+            check = control.feedback(label,99.,trace,admitted_pair=start,sequence_v2=True,
+                                     near_review_ms=350,shoulder_timing=timing)
+            self.clock.now = 100.356
+            request = dict(commandId='id')
+            if expected>350:
+                self.assertEqual(check(request,100.),'continue')
+                self.assertAlmostEqual(trace[-1]['shoulderReviewBy'],100+expected/1000)
+                self.clock.now = 100+expected/1000+.001
+            self.assertEqual(check(request,100.),'planned_stop')
+
+    def test_recalibration_requires_two_consistent_views_on_verified_restart(self):
+        self.calibrated_start()
+        route = self.menu.depth
+        cal = route['calibration']
+        a,b = cal['samples']
+        for record, change in [(cal,dict(boot='0'*32)), (b,dict(source=a['source'])),
+                               (a,dict(scales=[1.02,1.05])), (b,dict(scales=[1.051]*2)),
+                               (b['features'],dict(sideBox=[759,652,60,180])),
+                               (a['features'],dict(nx=-4.3)), (a['features'],dict(gap=149)),
+                               (b['features'],dict(bothVisible=False))]:
+            with self.subTest(change=change), patch.dict(record,change), self.assertRaises(ValueError):
+                controller(self.p)
+        del route['recoveryRestart']
+        with self.assertRaisesRegex(ValueError,'calibration_requires_restart'):
+            controller(self.p)
+
+    def test_recalibration_keeps_clearance_and_fixed_scale(self):
+        raw = self.calibrated_start()
+        from learning.table_calibration import calibrated
+        with patch('learning.table_grip.TableGripPolicy.observe',return_value=raw):
+            start = self.policy.observe(None,None)
+        self.assertAlmostEqual(start['gap'],147.7/1.044)
+        self.assertEqual(start['rawNear']['gap'],147.7)
+        self.assertEqual(self.menu.menu(None,212.95), ['shoulder/down'])
+        self.assertEqual(self.menu.depth['sideRecovery'][-1]['after'][-1]['sx'],30)
+        for change in (dict(nx=-4.3),dict(leftMargin=12),dict(gap=149),dict(sideBox=[760,640,60,180]),
+                       dict(sx=21),dict(contourDistances=[32,42.3])):
+            f = calibrated(self.policy,dict(raw,**change))
+            vote = self.policy.decide(f,eligible=list(self.p['profiles']))
+            self.assertEqual(vote['action'],'hold')
+        active = dict(label='shoulder/down',startFeatures=start,descentLimits=self.policy.descent_limits)
+        self.assertEqual(self.policy.decide(start,active_action=active)['motionDecision'],'continue')
+        self.assertEqual(self.policy.decide(calibrated(self.policy,dict(raw,gap=149)),
+                                           active_action=active)['action'],'hold')
+
+    def test_recalibration_cannot_mask_reverse_motion_or_ambiguous_grip(self):
+        from learning.table_calibration import calibrated
+        from learning.visual_servo import descent_cost
+        raw = self.calibrated_start()
+        a = calibrated(self.policy,raw)
+        b = calibrated(self.policy,dict(raw,ny=12.92))
+        self.assertFalse(stable(a,b,'realign_with_wrist'))
+        active = dict(label='shoulder/down',startFeatures=a,descentLimits=self.policy.descent_limits)
+        self.assertEqual(self.policy.decide(b,active_action=active)['reason'],'depth_motion_unverified')
+        with self.assertRaisesRegex(ValueError,'unverified_descent_response'):
+            descent_cost(a,dict(b,sy=45,distalDepth=[69]*3))
+        for changes in (dict(gap=67.5),dict(gap=62,contourDistances=[4.16,2])):
+            self.assertFalse(self.policy._held(calibrated(self.policy,dict(held(),**changes))))
+
+    def test_recalibrated_close_checks_raw_gap_reversal(self):
+        from learning.table_calibration import calibrated
+        raw = self.calibrated_start()
+        f = dict(opened(),sideBox=raw['sideBox'],gap=147.7,nx=-2.9)
+        start = calibrated(self.policy,f)
+        for gap,reason in [(130,'visual_continue'),(132.08,'grip_motion_unverified')]:
+            observed = calibrated(self.policy,dict(f,gap=gap))
+            self.assertEqual(self.policy._moving(start,observed,label=CLOSE)['reason'],reason)
+
+    def test_recalibration_runs_descent_then_checks_close_in_new_scene(self):
+        from learning.table_calibration import calibrated
+        raw = self.calibrated_start()
+        goal = dict(opened(),sideBox=raw['sideBox'],gap=147.7,nx=-2.9)
+        end = dict(held(),sideBox=raw['sideBox'],gap=62.5)
+        self.angles = [212.95,212.12,212.12]
+        self.assertEqual(self.run_path([calibrated(self.policy,x) for x in (raw,goal,end)]),'grasp_candidate')
+        self.assertEqual([r['actionLabel'] for r in self.rows],['shoulder/down',CLOSE])
+
+    def test_finger_registration_refines_translation_at_fixed_scale(self):
+        import cv2
+        import numpy as np
+        from learning.table_calibration import _peak_offset, _registered_score, finger_scales
+        self.assertEqual(_peak_offset([1.,1.,0.],1),0.)
+        self.assertEqual(_peak_offset([2.,1.,0.],0),0.)
+        self.assertAlmostEqual(_peak_offset([0.,3.,2.],1),.25)
+        rng = np.random.default_rng(37)
+        reference = cv2.GaussianBlur(rng.integers(0,256,(240,320),dtype=np.uint8),(7,7),1.2)
+        def translate(dx,dy):
+            matrix = np.array([[1.,0.,dx],[0.,1.,dy]])
+            return cv2.warpAffine(reference,matrix,(320,240),borderMode=cv2.BORDER_REPLICATE)
+
+        moved = translate(.33,1.25)
+        area, patch = moved[:140,12:127], reference[:120,32:107]
+        score = cv2.minMaxLoc(cv2.matchTemplate(area,patch,cv2.TM_CCOEFF_NORMED))[1]
+        self.assertLess(score,.98)
+        self.assertGreaterEqual(_registered_score(area,patch,1.,20,1),.98)
+        self.assertTrue(all(abs(s-1) <= .01 for s in finger_scales(reference,moved)))
+        for other in (translate(12.,1.),translate(0.,7.),translate(10.4,1.),translate(0.,5.4)):
+            with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+                finger_scales(reference,other)
+        moved[25:60,210:270] = 0
+        with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+            finger_scales(reference,moved)
+
+    def test_registered_fingers_are_fixed_to_both_verified_raw_sources(self):
+        import hashlib
+        import cv2
+        import numpy as np
+        from learning.table_calibration import verify_registered_fingers
+        ref = np.random.default_rng(37).integers(0,256,(240,320),dtype=np.uint8)
+        def source(img):
+            data = cv2.imencode('.png',img)[1].tobytes()
+            return dict(source=hashlib.sha256(data).hexdigest(),scales=[1.,1.]), data
+
+        second = ref.copy()
+        second[150:] = 0
+        a, b = source(ref), source(second)
+        def check(x,y,frame):
+            return verify_registered_fingers(ref,[x[0],y[0]],[x[1],y[1]],frame)
+
+        self.assertGreaterEqual(check(a,b,second),.999)
+        with self.assertRaisesRegex(ValueError,'invalid_finger_sources'):
+            check(a,a,ref)
+        with self.assertRaisesRegex(ValueError,'finger_source_changed'):
+            check(a,(b[0],a[1]),ref)
+        with self.assertRaisesRegex(ValueError,'finger_scale_changed'):
+            check(a,(dict(b[0],scales=[1.,1.02]),b[1]),ref)
+        for x in (32,205):
+            shifted = second.copy()
+            shifted[:120,x:x+75] ^= 8
+            with self.assertRaisesRegex(ValueError,'registered_finger_moved'):
+                check(a,source(shifted),ref)
+            with self.assertRaises(ValueError):
+                check(a,b,shifted)
+
+    def test_finger_scale_is_independent_of_object(self):
+        import numpy as np
+        from learning.table_calibration import finger_scales
+        frame = np.random.default_rng(37).integers(0,256,(240,320),dtype=np.uint8)
+        shifted = frame.copy()
+        shifted[:,115:200] = 0
+        self.assertEqual(finger_scales(frame,shifted),[1.,1.])
+        shifted[:120,:110] = 0
+        with self.assertRaisesRegex(ValueError,'finger_match_unverified'):
+            finger_scales(frame,shifted)
+
     def test_recovery_withdraws_then_descends_without_another_elbow(self):
-        a = self.side_recovery()
+        ref = self.side_recovery()
+        ref['pinkBottom'] = 168
+        a = dict(ref,nx=-4.45)
         self.assertEqual(self.menu.menu(None,212.95), [UP])
         b = dict(a,sx=23,sy=24,ny=15,nx=-3.1,distalDepth=[48]*3)
         c = dict(b,sx=24,sy=36,ny=19,nx=-3.4,distalDepth=[60]*3)
@@ -524,6 +840,42 @@ class RegripTest(unittest.TestCase):
         self.angles = [212.95,212.95,212.12,211.35,211.35]
         self.assertEqual(self.run_path([a,b,c,goal,held()]),'grasp_candidate')
         self.assertEqual([r['actionLabel'] for r in self.rows],[UP,'shoulder/down','shoulder/down',CLOSE])
+
+    def test_first_withdrawal_uses_both_settled_edges_without_relaxing_close(self):
+        ref = self.side_recovery()
+        ref.update(pinkBottom=168, contourDistances=[35,43])
+        first = dict(ref, nx=-4.22)
+        last = dict(ref, nx=-4.45)
+        votes = [self.policy.decide(f, eligible=[UP]) for f in (first,last)]
+        self.assertEqual([v['action'] for v in votes], [UP,UP])
+        self.assertIsNone(self.menu.transition(None, votes))
+        self.assertEqual(votes[-1]['features']['nx'], -4.45)
+        for change in (dict(nx=-5.5), dict(pinkBottom=171), dict(leftMargin=11),
+                       dict(bothVisible=False), dict(contourDistances=[33,44]),
+                       dict(distalDepth=[64]*3), dict(nearBox=[127,99,48,70])):
+            with self.subTest(change=change):
+                self.assertEqual(self.policy.decide(dict(last,**change),eligible=[UP])['action'],'hold')
+        settled = self.menu.depth['sideRecovery'][-1]['after']
+        settled[0] = dict(ref, nx=-2.4)
+        self.assertEqual(self.policy.decide(last,eligible=[UP])['action'],'hold')
+        settled[0] = ref
+        with patch.object(self.policy, 'center_band', 4.4):
+            self.assertEqual(self.policy.decide(last,eligible=[UP])['action'],'hold')
+        history = self.menu.history+[(UP,last)]
+        for f in (dict(last,sx=20,sy=24,ny=15,distalDepth=[48]*3),
+                  dict(opened(),sx=25,nx=-4.45,gap=142,pinkBottom=168)):
+            vote = self.policy.decide(f,eligible=['shoulder/down',CLOSE],alignment_history=history)
+            self.assertEqual(vote['action'],'hold')
+        del ref['pinkBottom']
+        self.assertEqual(self.policy.decide(dict(ref,nx=-4.45),eligible=[UP])['action'],'hold')
+
+    def test_recovery_rechecks_progress_after_off_center_withdrawal(self):
+        ref = self.side_recovery()
+        ref['pinkBottom'] = 168
+        a = dict(ref,nx=-4.45)
+        self.angles = [212.95]*2
+        self.assertEqual(self.run_path([a,a]),'adjustment_progress_unverified')
+        self.assertEqual([r['actionLabel'] for r in self.rows],[UP])
 
     def test_observation_matches_first_regrip_menu_and_alignment_samples(self):
         from tools.run_dual_view_policy import publish_observation_pose
@@ -600,6 +952,70 @@ class RegripTest(unittest.TestCase):
         moved = self.policy.decide(measure(60,165),eligible=[UP])
         self.assertEqual(moved['action'],'hold')
         self.assertIsNotNone(self.menu.transition(None,[votes[0],moved]))
+
+    def test_recovery_restart_binds_unsent_to_previous_boot_and_full_new_proof(self):
+        import hashlib
+        from learning.action_execution import BoundedActionExecutor
+        from learning.m3_sequence_maintenance import POWERED_IDLE
+        from tests.test_m3_sequence_maintenance import evidence, proposal
+        self.side_recovery()
+        old, boot = '3'*32, self.menu.boot
+        rows = [dict(phase='known_terminal') for _ in range(20)]
+        for i in (7,8):
+            request = proposal(i,bootId=old,motor=2,pwm=178)
+            cid = request['action']['commandId']
+            rows.append(dict(phase='not_sent',commandId=cid,request=request,
+                             result=BoundedActionExecutor._result(cid,'not_sent','ValueError'),
+                             fingerprint=hashlib.sha256(json.dumps(request['action'],sort_keys=True).encode()).hexdigest()))
+        initial, after = evidence(boot), evidence(boot)
+        for group in (initial,after):
+            for key in ('initialStatus','outputStatus'):
+                group[key]['shoulderAngle']['angleDeg'] = 212.87
+                if group is after:
+                    group[key]['uptimeMs'] += 200
+        owners = dict(leases=dict(schemaVersion='motionbrain.manual_control_leases.v1',bootId=boot,
+                                  motors=[dict(motor=i,active=False) for i in range(1,6)]),
+                      sequence=dict(messageType='sequence_status',state='IDLE',faultLatched=False,
+                                    sensorBlocked=False,baseAngleActive=False,
+                                    sequence=dict(state='IDLE',totalCount=0,remainingMs=0)))
+        proof = dict(schemaVersion=POWERED_IDLE,commandCount=len(rows),snapshotSha256=digest(rows),
+                     executionAuthorized=False,motorDisconnected=False,devicesConnected=True,
+                     originalOutcomeChanged=False,trainingEligible=False,expectedBoot=boot,attended=True,
+                     initialIdle=initial,after=after,owners=owners,inspectionSeconds=.8)
+        step = dict(priorBoot=old,priorCursor=69,maintenanceSha256=digest(proof))
+        self.menu.depth['recoveryRestart'] = step
+        self.menu.contract['historySha256'] = digest(rows)
+        controller(self.p)
+        journal = Mock(lock=threading.RLock())
+        journal.records.return_value = rows
+        db = journal.connection.execute.return_value
+        db.fetchone.return_value = None
+        records = [(boot,digest(proof),json.dumps(proof)),(old,self.menu.depth['maintenanceSha256'],'{}')]
+        db.fetchall.return_value = records
+        self.enterContext(patch('learning.table_regrip._manual_history',return_value=[]))
+        trace = self.enterContext(patch('learning.table_regrip.check_outputs',side_effect=StopIteration))
+        with self.assertRaises(StopIteration):
+            self.menu.check_parent(journal,boot,5)
+        self.assertEqual(trace.call_args.args[1],rows[:-2])
+        self.assertEqual(trace.call_args.args[3:],(old,69))
+        with self.assertRaisesRegex(ValueError,'depth_restart_changed'):
+            self.menu.check_parent(journal,boot,69)
+        with patch.dict(step,priorBoot=boot), self.assertRaisesRegex(ValueError,'invalid_recovery_restart'):
+            controller(self.p)
+        with patch.dict(self.menu.contract,shoulderDeg=213.5), self.assertRaisesRegex(ValueError,'recovery_restart_changed'):
+            self.menu.check_parent(journal,boot,5)
+        db.fetchone.return_value = (1,)
+        with self.assertRaisesRegex(ValueError,'recovery_setup_withdrawn'):
+            self.menu.check_parent(journal,boot,5)
+        db.fetchone.return_value = None
+        db.fetchall.return_value = records[:1]
+        with self.assertRaisesRegex(ValueError,'recovery_restart_changed'):
+            self.menu.check_parent(journal,boot,5)
+        rows.pop()
+        self.menu.contract['historySha256'] = digest(rows)
+        with self.assertRaisesRegex(ValueError,'depth_restart_history_changed'):
+            self.menu.check_parent(journal,boot,5)
+        trace.assert_called_once()
 
     def test_pink_bottom_needs_a_shared_visible_edge(self):
         from PIL import Image
@@ -697,7 +1113,7 @@ class RegripTest(unittest.TestCase):
                       outputOffHostBounds=dict(clockId='clock',latest=1.7),
                       outputSequenceBounds=dict(first=6,last=11))
         evidence = dict(verified=True,schemaVersion='motionbrain.m4_preflight.v1',request=req,
-                        fullStatusReceipt=dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=204))))
+                        fullStatusReceipt=dict(status=200,json=dict(shoulderAngle=dict(motorDefaultSpeed=255))))
         row['result'] = dict(action=action,commandId=cid,plannedStopConfirmed=True,
                              plannedStopAttempted=True,automaticRetry=False,m4PreflightEvidence=evidence)
         def saved(boot,angle,rows):
