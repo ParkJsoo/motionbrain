@@ -117,6 +117,15 @@ def change(db, actor, job, body, key, digest):
                                       AND kind IN ('check','start'))""",
                                (body.stage_id, jid, attempt, state, jid, attempt)).fetchone()
             require(stage, 'wrong_stage')
+        if isinstance(body, Command) and body.frames:
+            for camera, event_id in body.frames.model_dump().items():
+                frame = db.execute('''SELECT 1 FROM events
+                    WHERE id=%s AND job_id=%s AND attempt=%s AND kind='observation'
+                      AND payload->>'camera'=%s AND payload->>'stage_id'=%s
+                      AND CASE WHEN pg_input_is_valid(payload->>'observed_at', 'timestamptz')
+                               THEN (payload->>'observed_at')::timestamptz END <= %s''',
+                    (event_id, jid, attempt, camera, str(body.stage_id), body.observed_at)).fetchone()
+                require(frame, 'frame_mismatch')
         if isinstance(body, (Command, Output)):
             require(state == 'running', 'not_running')
     job = db.execute("""UPDATE jobs SET version=version+1,updated_at=clock_timestamp(),
@@ -130,7 +139,8 @@ def change(db, actor, job, body, key, digest):
             WHERE c.command_id=%s AND c.job_id=%s AND c.evidence=e.id AND c.output_event IS NULL
               AND e.attempt=%s AND (e.payload->>'stage_id')::bigint=%s
               AND e.payload->>'phase' <> 'not_sent'
-              AND (e.payload->>'observed_at')::timestamptz <= %s""",
+              AND CASE WHEN pg_input_is_valid(e.payload->>'observed_at', 'timestamptz')
+                       THEN (e.payload->>'observed_at')::timestamptz END <= %s""",
             (event['id'], body.command_id, jid, attempt, body.stage_id, body.observed_at))
         require(updated.rowcount == 1, 'output_mismatch')
     if isinstance(body, Transition):

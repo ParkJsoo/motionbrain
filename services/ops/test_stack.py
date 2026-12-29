@@ -346,3 +346,84 @@ class Stack(unittest.TestCase):
         self.assertEqual([r['actor'] for r in trace(key)['reviews']], ['operator','operator','admin'])
         review(lost, 'acknowledged')
         emit(lost, 1, 'applied', status=409)
+
+    def test_analysis(self):
+        self.assertEqual(self.client.get('/v1/analysis').status_code, 401)
+        self.assertEqual(self.client.get('/v1/analysis?job_id=' + uid(),
+                                         headers=self.auth('viewer')).status_code, 404)
+        device = uid()
+        self.post('devices', dict(id=device, label='검증 장치', source='recording'), role='admin')
+        job = self.advance(self.new_job(device), 'assign', 'check', 'hold', 'check', 'start')
+        path = 'jobs/' + job['job_id'] + '/events'
+        def record(**body):
+            nonlocal job
+            job = self.post(path, dict(body, version=job['version']))
+            return job['id']
+        stage = record(kind='stage', name='grasp', decision='집기')
+        def frame(camera, name, at, model=None):
+            data = dict(kind='observation', stage_id=stage, observed_at=at, camera=camera,
+                        frame_id=name, image_sha256='a'*64)
+            if model:
+                data['detection'] = dict(sourceFrameId=name, detectionSourceFrameId=name,
+                    modelSha256=model, imageSha256='a'*64, controlEligible=False, pillarSource='test')
+            return record(**data)
+        side = frame('side','s1','2026-12-29T10:00:00.123456+09:00','b'*64)
+        near = frame('near','n1','2026-12-29T01:00:00.210Z')
+        future = frame('near','n2','2026-12-29T01:00:03Z')
+        frame('side','s2','2026-12-29T01:00:00.205Z','b'*64)
+        self.post(path, dict(kind='observation', stage_id=stage, camera='near', frame_id='bad',
+                             version=job['version'], image_sha256='a'*64,
+                             observed_at='2026-12-30T10:00:00+16:00'), status=422)
+        # Older clients could submit a timezone that PostgreSQL cannot cast.
+        self.compose('exec', '-T', 'db', 'psql', '-U', 'postgres', '-d', 'motionbrain', '-c',
+                     "UPDATE ops.events SET payload=jsonb_set(payload,'{observed_at}',"
+                     f"to_jsonb('2026-12-30T10:00:00+16:00'::text)) WHERE id={future}")
+        future2 = frame('near','n3','2026-12-29T01:00:03Z')
+        command = dict(kind='command', phase='known_terminal', command_id=uid(),
+                       stage_id=stage, observed_at='2026-12-29T01:00:00.250Z')
+        for ids in [dict(side=near, near=side), dict(side=side, near=future), dict(side=side, near=future2)]:
+            self.post(path, dict(command, frames=ids, version=job['version']), status=409)
+        record(**command, frames=dict(side=side, near=near))
+        record(kind='output', command_id=command['command_id'], stage_id=stage,
+               observed_at='2026-12-29T01:00:00.390Z', response_received=True,
+               five_axes_off=True, mechanical_stop=None, scene_stable=False)
+        last = record(**dict(command, command_id=uid(), phase='not_sent'))
+        record(kind='fail', reason='개입 후 종료', intervention=True)
+        job = self.advance(job, 'retry', 'assign', 'skip')
+        result = self.get('analysis?job_id=' + job['job_id'])
+        older, linked = result['rows']
+        self.assertEqual(older['ambiguous'], ['side'])
+        self.assertIsNone(older['side'])
+        self.assertIsNone(older['output'])
+        self.assertEqual(older['near']['frame_id'], 'n1')
+        self.assertTrue(linked['explicit'])
+        self.assertEqual(linked['attempt'], 1)
+        self.assertEqual(linked['side']['offset_ms'], -126.544)
+        self.assertEqual(linked['near']['offset_ms'], -40)
+        self.assertEqual(linked['output_ms'], 140)
+        self.assertIsNone(linked['output']['mechanical_stop'])
+        self.assertEqual(self.get('analysis?job_id=' + job['job_id'] + '&before=' + str(last))['rows'], [linked])
+        stats = next(s for s in result['statistics'] if s['device'] == device)
+        self.assertEqual([stats[k] for k in ('attempts','failed','not_started','had_hold','interventions',
+                                              'commands','observations')], [2,1,1,1,1,2,5])
+        bucket = next(s for s in result['statistics'] if s['model'] == 'b'*64 and s['source']=='recording')
+        self.assertEqual(bucket['attempts'], 1)
+        self.assertEqual(bucket['failed'], 1)
+        job = self.advance(job, 'retry', 'assign', 'check', 'start')
+        stage = record(kind='stage', name='retry', decision='재시도')
+        frame('side', 's3', '2026-12-29T01:10:00Z', 'b'*64)
+        frame('side', 's4', '2026-12-29T01:10:01Z', 'c'*64)
+        self.post(path, dict(command, stage_id=stage, observed_at='2026-12-29T01:10:02Z',
+                             command_id=uid(), frames=dict(side=side, near=near),
+                             version=job['version']), status=409)
+        job = self.step(job, 'interrupt')
+        stats = self.get('analysis')['statistics']
+        mixed = next(s for s in stats if s['model'] == 'multiple' and s['source']=='recording')
+        self.assertEqual((mixed['attempts'], mixed['unresolved']), (1, 1))
+        self.step(job, 'recover', role='admin')
+        stats = self.get('analysis')['statistics']
+        group = next(s for s in stats if s['device']==device)
+        self.assertEqual((group['attempts'],group['had_unknown'],group['aborted']), (3,1,1))
+        for group in stats:
+            self.assertEqual(group['attempts'], sum(group[k] for k in (
+                'succeeded','failed','aborted','not_started','held','unresolved','ongoing')))

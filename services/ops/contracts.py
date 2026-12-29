@@ -31,6 +31,7 @@ class Change(Input):
 
 
 class Transition(Change):
+    intervention: bool | None = Field(default=None, strict=True, exclude_if=lambda value: value is None)
     kind: Literal['assign', 'check', 'hold', 'start', 'succeed', 'fail', 'abort',
                   'skip', 'interrupt', 'recover', 'retry']
     reason: Text
@@ -45,6 +46,12 @@ class Stage(Change):
 class Evidence(Change):
     stage_id: int = Field(strict=True, gt=0, le=9223372036854775807)
     observed_at: AwareDatetime
+
+    @model_validator(mode='after')
+    def postgres_offset(self):
+        if abs(self.observed_at.utcoffset().total_seconds()) >= 16 * 3600:
+            raise ValueError('unsupported timestamp offset')
+        return self
 
 
 class Detection(Input):
@@ -72,7 +79,13 @@ class Observation(Evidence):
         return self
 
 
+class Frames(Input):
+    side: int = Field(strict=True, gt=0, le=9223372036854775807)
+    near: int = Field(strict=True, gt=0, le=9223372036854775807)
+
+
 class Command(Evidence):
+    frames: Frames | None = Field(default=None, exclude_if=lambda value: value is None)
     kind: Literal['command']
     command_id: CommandId
     phase: Literal['pending', 'validating', 'dispatching', 'not_sent', 'known_terminal', 'outcome_unknown']

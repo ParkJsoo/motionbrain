@@ -3,6 +3,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt && pip check
-COPY api.py history.py store.py contracts.py ./services/ops/
+COPY api.py analysis.py history.py store.py contracts.py ./services/ops/
 USER 10001:10001
 CMD ["uvicorn", "services.ops.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers", "--workers", "1"]

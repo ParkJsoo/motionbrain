@@ -14,7 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import history, store
+from . import analysis, history, store
 from .contracts import Device, Event, Identifier, Job, SimulationRequest
 
 SECRETS = Path('/run/secrets')
@@ -239,6 +239,8 @@ def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = N
                 ) AS item ORDER BY item.version DESC""", (list(by_id),)):
             if 'stage_id' in event['payload']:
                 event['payload']['stage_id'] = str(event['payload']['stage_id'])
+                if event['payload'].get('frames'):
+                    event['payload']['frames'] = {k: str(v) for k, v in event['payload']['frames'].items()}
             by_id[event.pop('job_id')]['events'].append(event)
         return dict(cursor=cursor, totals=totals, jobs=jobs)
 
@@ -298,3 +300,9 @@ def incident_review(target: UUID, actor: Actor, key: Key, body: history.Review):
     with database() as db:
         store.current(db, app.state.instance, write=True)
         return history.review(db, actor, key, target, body)
+
+
+@app.get('/v1/analysis')
+def analysis_report(actor: Actor, job_id: UUID | None = None, before: After | None = None):
+    with snapshot() as db:
+        return analysis.report(db, job_id, before)
