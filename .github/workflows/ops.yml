@@ -56,7 +56,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r services/ops/requirements-test.txt
-      - run: python -m unittest -v services.ops.test_deploy services.ops.test_monitor
+      - run: python -m unittest -v services.ops.test_deploy services.ops.test_monitor services.ops.test_soak
+      - name: 모의 운전 경로 단기 검사
+        run: python -m services.ops.soak --seconds 60
 
   vision:
     name: 추론 API와 관측 기록
