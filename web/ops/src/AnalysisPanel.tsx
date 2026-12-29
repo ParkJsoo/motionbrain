@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BarChart3, Camera, Clock3, FileUp, RefreshCw, X } from 'lucide-react'
+import type { Job } from './protocol'
 import { matchedPair, reportSchema, type CommandRow, type Report, type Stat } from './analysis'
 import { maxBytes, parseObservations, reasons, type Observation } from './observations'
 import './analysis.css'
@@ -119,6 +120,26 @@ function Trace({ row }: { row: CommandRow }) {
   </>
 }
 
+const stopName = { hold: '보류', interrupt: '미결', skip: '미시작', abort: '중단', fail: '실패' }
+
+function Stops({ report }: { report: Report }) {
+  if (!report.stops.length) return null
+  return <div className="traceStops">
+    <h3>작업 중단 이력</h3>
+    <small>작업 전체 기준 · 직전 단계와 카메라별 마지막 등록 관측입니다. 실제 원인과 입력은 별도 확인이 필요합니다.</small>
+    {report.stops.map((item, i) => <article key={item.event_id}>
+      <b>{i ? '최근' : '최초'} {stopName[item.kind]} · {item.attempt}회차 · #{item.event_id}</b>
+      <small>DB 기록 {item.recorded_at}</small>
+      <p>{item.reason === 'service_restart' ? '운영 서버 재시작' : item.reason}</p>
+      {item.stage ? <small>단계 #{item.stage_id} · {item.stage} · {item.decision}</small>
+        : <small>직전 단계 기록 없음</small>}
+      {item.observations.map(o => <small key={o.event_id}>
+        {o.camera === 'side' ? '외부 카메라' : '집게 위 카메라'} #{o.event_id} · {o.frame_id} · 원시각 {o.observed_at}
+      </small>)}
+    </article>)}
+  </div>
+}
+
 function Timeline({ rows, focus }: { rows: CommandRow[], focus?: string }) {
   const [selected,setSelected] = useState(focus)
   const [pairs,setPairs] = useState<Observation[]>([])
@@ -166,7 +187,12 @@ function Timeline({ rows, focus }: { rows: CommandRow[], focus?: string }) {
   </div>
 }
 
-export type AnalysisView = { mode: 'stats' | 'timeline', job?: string, focus?: string }
+export type AnalysisView = {
+  mode: 'stats' | 'timeline'
+  job?: string
+  context?: Pick<Job, 'device_id' | 'title' | 'source'>
+  focus?: string
+}
 
 export function Analysis({ view, close }: { view: AnalysisView, close: () => void }) {
   const [before, setBefore] = useState<string>()
@@ -174,6 +200,11 @@ export function Analysis({ view, close }: { view: AnalysisView, close: () => voi
   const [report,setReport] = useState<Report>()
   const [failed,setFailed] = useState(false)
   const stats = view.mode === 'stats'
+  const panel = useRef<HTMLElement>(null)
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true })
+    panel.current?.scrollIntoView({ block: 'start' })
+  }, [])
   useEffect(() => {
     const controller = new AbortController()
     const params = new URLSearchParams()
@@ -192,17 +223,23 @@ export function Analysis({ view, close }: { view: AnalysisView, close: () => voi
       }).catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
   }, [view,before,refresh])
-  return <section className="analysisPanel">
+  return <section ref={panel} tabIndex={-1} className="analysisPanel" aria-label={stats ? '운영 통계' : '명령 시간축'}
+    onKeyDown={event => { if (event.key === 'Escape') close() }}>
     <div className="analysisLine analysisPad">
-      <h3>{stats ? <BarChart3 size={18}/> : <Clock3 size={18}/>}{stats ? '운영 통계' : view.job ? '선택 작업 시간축' : '명령 시간축'}</h3>
+      <h3>{stats ? <BarChart3 size={18}/> : <Clock3 size={18}/>}{stats ? '운영 통계' : view.job ? '작업별 시간축' : '명령 시간축'}</h3>
       <div className="analysisTools">
         <button className="outline" aria-label="분석 새로고침" onClick={() => setRefresh(r => r+1)}><RefreshCw size={16}/></button>
         <button className="outline" aria-label="분석 닫기" onClick={close}><X size={16}/></button>
       </div>
     </div>
+    {view.job && <small className="analysisHint">
+      {view.context && <>{sourceName[view.context.source]} · {view.context.device_id} · {view.context.title} · </>}
+      작업 {view.job} · 목록 선택과 별도로 유지됩니다.
+    </small>}
     {report ? <>
       <small className="analysisHint">조회 시점 {local(report.as_of)} · 수동 새로고침</small>
       {stats ? <Statistics report={report}/> : <>
+        {!view.focus && <Stops report={report}/>}
         <Timeline rows={report.rows} focus={view.focus}/>
         <div className="analysisLine analysisPad">
           <small>명령 등록 최신순 · {report.rows.length}건</small>

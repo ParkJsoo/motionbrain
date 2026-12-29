@@ -47,6 +47,30 @@ def statistics(db):
         """).fetchall()
 
 
+def stop_context(db, job_id):
+    """First and latest stop, even if no command exists. Context is not causal evidence."""
+    return db.execute("""
+        WITH boundaries AS (
+            SELECT min(id) AS first, max(id) AS last FROM events
+            WHERE job_id=%s AND kind IN ('hold','interrupt','skip','abort','fail'))
+        SELECT e.id::text AS event_id, e.attempt, e.kind, e.payload->>'reason' AS reason,
+               e.recorded_at, s.id::text AS stage_id, s.payload->>'name' AS stage,
+               s.payload->>'decision' AS decision,
+               ARRAY(SELECT DISTINCT ON (o.payload->>'camera') jsonb_build_object(
+                     'camera',o.payload->>'camera','event_id',o.id::text,
+                     'frame_id',o.payload->>'frame_id','observed_at',o.payload->>'observed_at')
+                     FROM events o WHERE o.job_id=e.job_id AND o.attempt=e.attempt
+                     AND o.kind='observation' AND o.id<e.id AND o.payload->>'stage_id'=s.id::text
+                     ORDER BY o.payload->>'camera',o.id DESC) AS observations
+        FROM boundaries b JOIN events e ON e.id IN (b.first,b.last)
+        LEFT JOIN LATERAL (
+            SELECT id,payload FROM events WHERE job_id=e.job_id AND attempt=e.attempt
+              AND id<e.id AND kind IN ('check','start','stage') ORDER BY id DESC LIMIT 1
+        ) s ON s.payload->>'kind'='stage'
+        ORDER BY e.id
+    """, (job_id,)).fetchall()
+
+
 def report(db, job_id, before):
     if job_id:
         require(db.execute('SELECT 1 FROM jobs WHERE id=%s', (job_id,)).fetchone(), 'job_missing', 404)
@@ -71,7 +95,8 @@ def report(db, job_id, before):
         attach_frames(db, rows)
     queued = db.execute("SELECT count(*) AS n FROM jobs WHERE state='queued'").fetchone()['n']
     return dict(as_of=db.execute('SELECT transaction_timestamp() AS t').fetchone()['t'],
-                job_id=job_id, statistics=statistics(db), queued=queued, rows=rows, more=len(page)>20)
+                job_id=job_id, stops=stop_context(db, job_id) if job_id else [],
+                statistics=statistics(db), queued=queued, rows=rows, more=len(page)>20)
 
 
 def attach_frames(db, rows):

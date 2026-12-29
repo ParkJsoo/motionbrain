@@ -38,7 +38,16 @@ const command = z.object({
 }).refine(c => (!c.explicit || (c.side && c.near)) && c.ambiguous.every(k => !c[k]) &&
   !!c.output === !!c.output_recorded_at && (c.output || c.output_ms === null))
 
+const stop = z.object({
+  event_id: id, attempt: count.positive(), kind: z.enum(['hold','interrupt','skip','abort','fail']),
+  reason: text, recorded_at: at, stage_id: id.nullable(), stage: text.nullable(), decision: text.nullable(),
+  observations: z.array(z.object({
+    camera: z.enum(['side','near']), event_id: id, frame_id: text, observed_at: at,
+  })).max(2),
+})
+
 export const reportSchema = z.object({
+  stops: z.array(stop).max(2),
   job_id: z.uuid().nullable(), as_of: at, queued: count, more: z.boolean(),
   rows: z.array(command).max(20), statistics: z.array(group),
 }).refine(r => (!r.more || r.rows.length === 20) && r.rows.every((c,i) =>

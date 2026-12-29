@@ -81,6 +81,12 @@ export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, 
       return
     }
     const path = req.url.split('?')[0]
+    if (path === '/capabilities') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin' })
+      res.end(JSON.stringify({ live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
+      return
+    }
     if (path === '/analysis') return void report(req, res)
     if (!publicFiles.has(path) && !/^\/assets\/index-[A-Za-z0-9_-]+\.(js|css)$/.test(path)) {
       res.writeHead(404).end()
@@ -195,16 +201,18 @@ export function gateway({ token, gatewayKey, apiPort = 18475, simulate = false, 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const audited = process.argv.includes('--audited')
+  const integrated = process.argv.includes('--console')
+  const audited = integrated || process.argv.includes('--audited')
   const simulate = audited || process.argv.includes('--simulation')
-  const port = portNumber(Number(simulate ? process.env.SIM_PORT ?? (audited ? 18478 : 18477) : process.env.LIVE_PORT ?? 18476))
+  const port = portNumber(Number(integrated ? process.env.CONSOLE_PORT ?? 18479 :
+    simulate ? process.env.SIM_PORT ?? (audited ? 18478 : 18477) : process.env.LIVE_PORT ?? 18476))
   const relay = gateway({
     simulate, audited,
     gatewayKey: audited ? recorder(process.env.OPS_SECRETS) : undefined,
-    token: simulate ? undefined : viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
+    token: simulate && !integrated ? undefined : viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
     apiPort: simulate && !audited ? undefined : Number(process.env.OPS_PORT ?? 18475),
   })
-  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (audited ? '/#authorized' : simulate ? '/#simulation' : '/#live')))
+  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
   process.once('SIGTERM', relay.close)
   process.once('SIGINT', relay.close)
 }

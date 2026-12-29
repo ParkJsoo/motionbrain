@@ -14,7 +14,7 @@ export function Simulation({ audited }: { audited: boolean }) {
   if (audited && (!view || !history)) return <section className="sim">
     <div className="panelTitle"><h3><LockKeyhole size={18}/>모의 조작 로그인</h3></div>
     <div className="copy">
-      <p>신뢰하는 이 컴퓨터에서 직접 시작한 npm run sim:ops 서버의 주소를 확인한 뒤 개인별 운영 토큰을 입력하세요.</p>
+      <p>신뢰하는 이 컴퓨터에서 직접 시작한 npm run console 또는 npm run sim:ops 서버의 주소를 확인한 뒤 개인별 운영 토큰을 입력하세요.</p>
       <form className="simLogin" autoComplete="off" onSubmit={event => {
         event.preventDefault()
         const field = event.currentTarget.querySelector('input')!

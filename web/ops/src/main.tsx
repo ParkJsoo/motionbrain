@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
@@ -16,8 +16,28 @@ import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
 
-// Remember the launcher across in-app navigation without saving credentials.
-const simulationLink = location.hash === '#authorized' ? '#authorized' : '#simulation'
+type Services = { live: boolean, control: 'authorized' | 'simulation' | null }
+const offline: Services = { live: false, control: null }
+const ServicesContext = createContext<Services>(offline)
+
+async function capabilities(): Promise<Services> {
+  if (location.protocol !== 'http:' || location.hostname !== '127.0.0.1') return offline
+  try {
+    const response = await fetch('/capabilities', { redirect: 'error', signal: AbortSignal.timeout(3000) })
+    if (!response.ok) return offline
+    const { live, control } = await response.json()
+    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control }
+  } catch { /* Static record viewers have no gateway. */ }
+  return offline
+}
+
+function ServiceGuide() {
+  return <section className="copy">
+    <h3>현재 서버에서 지원하지 않는 화면입니다.</h3>
+    <p>운영 백엔드를 준비하고 web/ops에서 <code>npm run console</code>을 실행한 뒤 터미널에 표시된 주소를 여세요.</p>
+    <a className="outline" href="#overview">시험 기록 보기</a>
+  </section>
+}
 const pages = [
   { id: 'live', title: '실시간 관제', Icon: Radio },
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
@@ -25,7 +45,7 @@ const pages = [
   { id: 'control', title: '조작 콘솔', Icon: Joystick },
   { id: 'missions', title: '작업 관리', Icon: ListChecks },
   { id: 'vision', title: '영상 분석', Icon: ScanEye },
-  { id: 'incidents', title: '장애 분석', Icon: TriangleAlert },
+  { id: 'incidents', title: '시험 장애', Icon: TriangleAlert },
 ]
 
 function currentPage() {
@@ -36,6 +56,7 @@ function currentPage() {
 
 function App() {
   const [page, setPage] = useState(currentPage)
+  const services = useContext(ServicesContext)
   const sim = page.id === 'simulation' || page.id === 'authorized'
   const [collapsed, setCollapsed] = useState(false)
   const [position, setPosition] = useState(16)
@@ -54,8 +75,8 @@ function App() {
     <aside>
       <a className="brand" href="#overview" aria-label="MotionBrain 홈"><Orbit size={30}/><span>MotionBrain</span></a>
       <nav aria-label="관제 메뉴">
-        {pages.map(({ id, title, Icon }) =>
-          <a href={'#' + id} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
+        {pages.filter(item => item.id !== 'live' || services.live).map(({ id, title, Icon }) =>
+          <a href={'#' + (id === 'control' && services.control ? services.control : id)} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
             <Icon size={19}/><span>{title}</span>
           </a>)}
       </nav>
@@ -76,7 +97,8 @@ function App() {
         <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : '읽기 전용'}</span>
       </header>
       <main>
-        {sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
+        {(sim && page.id !== services.control) || (page.id === 'live' && !services.live) ? <ServiceGuide/> :
+          sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
             <div>
               <div className="eyebrow">전체 팔 개발 시험 <ChevronRight size={14}/> 5회차
@@ -241,11 +263,13 @@ function Incident({ seek, disabled }: { seek: (t: number) => void, disabled: boo
 }
 
 function Control() {
+  const { control } = useContext(ServicesContext)
   return <section>
     <div className="panelTitle"><h3><Joystick size={19}/>축별 제어</h3><small>조작 잠금</small></div>
     <div className="copy">
       <p>기록 모드에서는 조작할 수 없습니다. 출력은 시험 종료 시점의 기록입니다.</p>
-      <a className="outline" href={simulationLink}><Joystick size={16}/>모의 조작 열기<ArrowRight size={14}/></a>
+      {control ? <a className="outline" href={'#' + control}><Joystick size={16}/>모의 조작 열기<ArrowRight size={14}/></a>
+        : <p>모의 조작은 <code>npm run console</code>으로 시작한 통합 서버에서 열 수 있습니다.</p>}
       {axes.map((name, i) =>
         <div className="axis" key={name}><span>M{i + 1}　{name}</span><b>OFF</b>
           <button disabled aria-label={name + ' 음의 방향'}>−</button><button disabled aria-label={name + ' 양의 방향'}>+</button></div>)}
@@ -288,4 +312,7 @@ function Missions({ onView }: { onView: () => void }) {
   </>
 }
 
-createRoot(document.getElementById('root')!).render(<App/>)
+void capabilities().then(services => {
+  createRoot(document.getElementById('root')!).render(
+    <ServicesContext.Provider value={services}><App/></ServicesContext.Provider>)
+})

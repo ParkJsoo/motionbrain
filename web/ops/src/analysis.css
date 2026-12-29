@@ -16,6 +16,11 @@
 .statLegend { row-gap:5px; font-size:13px; margin-bottom:10px }
 .statLegend span { gap:5px }
 .statLegend i { width:7px; height:7px; border-radius:50% }
+.traceStops { padding:16px 20px; border-top:1px solid var(--line) }
+.traceStops article { border-left:2px solid var(--amber); margin-top:14px; padding:3px 12px }
+.traceStops b { color:var(--amber) }
+.traceStops p { margin:6px 0; font-size:14px }
+.traceStops small { margin-top:5px }
 .timelineGrid { display:grid; grid-template-columns:minmax(245px,1fr) minmax(0,2.5fr); border-block:1px solid var(--line) }
 .traceList { padding:8px; overflow:auto; max-height:610px; border-right:1px solid var(--line) }
 .traceList button { width:100%; padding:14px; border-radius:7px; text-align:left; display:grid; gap:4px }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Activity, Bot, CircleAlert, ClipboardList, History, ListFilter, Radio, RefreshCw,
   Timer, TriangleAlert, Unplug } from 'lucide-react'
 import { boardSchema, type Board, type Entry, type Job } from './protocol'
@@ -134,7 +134,7 @@ function Detail({ job, open }: { job: Job, open: (view: AnalysisView) => void })
         {job.manual === null ? ' 개입 미기재' : job.manual ? ' 개입 있음 명시' : ' 개입 없음 기재'}
         {' · '}{job.has_output ? '출력 기록 있음' : '출력 기록 없음'}</small>}
       {job.state === 'succeeded' && <small>운영자가 기록한 성공 · 실물 성공 검증 별도</small>}
-      <button className="link traceJump" onClick={() => open({ mode: 'timeline', job: job.id })}>이 작업 시간축</button>
+      <button className="link traceJump" onClick={() => open({ mode: 'timeline', job: job.id, context: job })}>이 작업 시간축</button>
       {job.incident && <div className="alarm"><TriangleAlert size={18}/><div>
         <b>열린 장애 #{job.incident}</b><div>{reason(job.reason!)}</div></div></div>}
     </div>
@@ -148,7 +148,7 @@ function Detail({ job, open }: { job: Job, open: (view: AnalysisView) => void })
           </small></div>
           <Evidence entry={e}/>
           {e.kind === 'command' && <button className="link traceJump" onClick={() =>
-            open({ mode: 'timeline', job: job.id, focus: e.event_id })}>명령 시점 보기</button>}</div>
+            open({ mode: 'timeline', job: job.id, context: job, focus: e.event_id })}>명령 시점 보기</button>}</div>
       </li>)}
     </ol>
   </section>
@@ -159,9 +159,16 @@ function Dashboard({ board }: { board: Board }) {
   const [filter, setFilter] = useState('전체')
   const [pin, setPin] = useState<string>()
   const [analysis, setAnalysis] = useState<(AnalysisView & { revision: number })>()
+  const origin = useRef<HTMLElement | null>(null)
   function open(view: AnalysisView) {
+    origin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setAnalysis(previous => ({ ...view, revision: (previous?.revision ?? 0) + 1 }))
-    document.querySelector('.analysisNav')?.scrollIntoView({ block: 'start' })
+  }
+  function close() {
+    setAnalysis(undefined)
+    const target = origin.current
+    if (target?.isConnected) target.focus()
+    else document.querySelector<HTMLButtonElement>('.analysisNav button')?.focus()
   }
   const { totals, jobs } = board
   const list = jobs.filter(j => filter === '전체' || (filter === '실행 중' ? j.state === 'running' : j.incident))
@@ -183,7 +190,7 @@ function Dashboard({ board }: { board: Board }) {
       </button>)}</div>
     </section>}
     <AnalysisButtons open={open}/>
-    {analysis && <Analysis key={analysis.revision} view={analysis} close={() => setAnalysis(undefined)}/>}
+    {analysis && <Analysis key={analysis.revision} view={analysis} close={close}/>}
     <div className="liveGrid">
       <section>
         <div className="panelTitle"><h3><ClipboardList size={18}/>작업 현황</h3>
@@ -202,7 +209,7 @@ function Dashboard({ board }: { board: Board }) {
         </div>
         {!list.length && <p className="liveEmpty">{jobs.length ? '표시할 작업이 없습니다.' : '등록된 작업이 없습니다.'}</p>}
       </section>
-      {selected ? <Detail job={selected} open={open}/> : <section className="liveEmpty">
+      {selected ? <Detail key={selected.id} job={selected} open={open}/> : <section className="liveEmpty">
         <ClipboardList size={28}/>{pin ? '선택한 작업이 현재 목록을 벗어났습니다.' : '작업을 선택하면 단계별 이력이 표시됩니다.'}
         {pin && <button className="outline" onClick={() => { setFilter('전체'); setPin(undefined) }}>전체 목록으로</button>}
       </section>}

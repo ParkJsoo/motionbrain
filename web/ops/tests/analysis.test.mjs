@@ -25,7 +25,7 @@ test('시도 결과의 합과 분모 불일치, 이력 중복 집계를 거부�
     attempts: 1, succeeded: 0, failed: 0, aborted: 0, not_started: 0, held: 0,
     unresolved: 1, ongoing: 0, had_hold: 1, had_unknown: 1, interventions: 0, intervention_unreported: 1, success_without_output: 0, observations: 4, commands: 1 }
   const valid = changes => reportSchema.safeParse({ job_id: null, as_of: new Date().toISOString(),
-    rows: [], more: false, queued: 2, statistics: [{ ...total, ...changes }] }).success
+    stops: [], rows: [], more: false, queued: 2, statistics: [{ ...total, ...changes }] }).success
   assert.ok(valid({}))
   assert.ok(valid({ device: 'arm', label: '팔'.repeat(319) + '🤖' }))
   assert.ok(!valid({ device: 'arm', label: '팔'.repeat(320) + '🤖' }))

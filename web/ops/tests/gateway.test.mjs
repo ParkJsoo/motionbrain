@@ -103,7 +103,7 @@ test('잘못된 작업 상태나 누락된 목록을 빈 상태로 표시하지 
 
 test('분석 조회는 같은 출처와 허용된 검색 조건만 전달하고 응답을 검증한다', async t => {
   const requests = []
-  const data = { job_id: null, as_of: new Date().toISOString(), queued: 0, more: false, rows: [], statistics: [] }
+  const data = { job_id: null, as_of: new Date().toISOString(), queued: 0, more: false, stops: [], rows: [], statistics: [] }
   const { origin } = await setup(t, (req, res) => {
     requests.push([req.method, req.url, req.headers.authorization === 'Bearer ' + token])
     res.end(JSON.stringify({ ...data, token }))

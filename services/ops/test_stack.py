@@ -414,6 +414,29 @@ class Stack(unittest.TestCase):
         self.assertEqual([group[k] for k in ('attempts','interventions','intervention_unreported',
                                             'succeeded','success_without_output')], [2,1,1,1,1])
 
+    def test_stop_context_without_command_and_recheck(self):
+        job = self.advance(self.new_job(), 'assign', 'check')
+        path = 'jobs/' + job['job_id'] + '/events'
+        stage = self.post(path, dict(version=job['version'], kind='stage', name='observe', decision='확인'))
+        job = stage
+        for i in range(12):
+            job = self.post(path, dict(kind='observation', version=job['version'], camera=('side','near')[i%2],
+                                       stage_id=stage['id'], observed_at='2026-12-29T09:00:00Z',
+                                       frame_id='frame-'+str(i), image_sha256='a'*64))
+        job = self.step(job, 'hold')
+        detail = 'analysis?job_id=' + job['job_id']
+        report = self.get(detail)
+        self.assertEqual(report['rows'], [])
+        first, = report['stops']
+        self.assertEqual(first['stage_id'], str(stage['id']))
+        self.assertEqual({o['camera']: o['frame_id'] for o in first['observations']},
+                         {'near': 'frame-11', 'side': 'frame-10'})
+        job = self.advance(job, 'check', 'hold', 'skip', 'retry', 'assign', 'skip')
+        old, latest = self.get(detail)['stops']
+        self.assertEqual(old, first)
+        self.assertEqual((latest['attempt'], latest['stage_id'], latest['observations']), (2, None, []))
+        self.assertEqual(self.get('analysis')['stops'], [])
+
     def test_analysis(self):
         self.assertEqual(self.client.get('/v1/analysis').status_code, 401)
         self.assertEqual(self.client.get('/v1/analysis?job_id=' + uid(),
