@@ -36,7 +36,7 @@ export const receipt = z.object({
 export type Simulation = z.infer<typeof state>
 
 export function interrupts(action: Action) {
-  return ['stop', 'disarm', 'intervene'].includes(action.kind)
+  return ['stop', 'disarm', 'intervene', 'release'].includes(action.kind)
 }
 
 export function ticketFor(view: Simulation, action: Action) {

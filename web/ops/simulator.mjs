@@ -109,7 +109,10 @@ export class Bench {
     if (interrupts(a)) {
       if (!this.owner || packet.ticket !== this.stopTicket) return reject('조작권 변경')
       if (a.kind === 'intervene' && this.mode !== 'automatic') return reject('자율 모드가 아님')
-      if (a.kind === 'disarm') {
+      if (a.kind === 'release') {
+        if (peer !== this.owner) return reject('조작권 없음')
+        this.disarm('조작권 반납 · DISARM', true)
+      } else if (a.kind === 'disarm') {
         this.disarm('DISARM · 5축 OFF')
       } else {
         this.motion = null
@@ -130,9 +133,7 @@ export class Bench {
       this.mark('콘솔 ' + peer.id + ' · 조작권 획득')
     } else {
       if (peer !== this.owner) return reject('조작권 없음')
-      if (a.kind === 'release') {
-        this.disarm('조작권 반납 · DISARM', true)
-      } else if (this.stopped) {
+      if (this.stopped) {
         return reject('STOP 잠금 · DISARM 필요')
       } else if (a.kind === 'arm') {
         if (this.armed) return reject('이미 ARM 상태')

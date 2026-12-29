@@ -176,6 +176,28 @@ test('지연된 중단은 같은 점유 구간에만 적용된다', () => {
   }
 })
 
+test('자율 단계 전환 직전에 보낸 반납은 같은 소유자의 같은 점유에만 적용된다', () => {
+  const { bench, a, b, arm, pulse, send, advance, packet } = fixture()
+  arm('automatic')
+  pulse(a, send(a, 'cycle').confirm)
+  advance(490)
+  assert.equal(send(b, 'release').ok, false)
+  const release = packet(a, { kind: 'release' })
+  const delayed = packet(a, { kind: 'release' })
+  advance(11)
+  assert.equal(bench.motion.phase, 'gap')
+  assert.ok(bench.receive(a, release).ok)
+  advance(310)
+  pulse(a)
+  assert.equal(bench.owner, null)
+  assert.equal(bench.armed, false)
+  assert.equal(bench.outputs, 1)
+  arm('automatic')
+  assert.equal(bench.receive(a, { ...delayed, seq: 100 }).ok, false)
+  assert.equal(bench.owner, a)
+  assert.equal(bench.armed, true)
+})
+
 test('모의 자율 주기는 매 단계 신호를 확인하며 3회 출력 후 종료한다', () => {
   const { bench, a, arm, pulse, send, advance } = fixture()
   arm('automatic')
