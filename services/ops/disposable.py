@@ -14,15 +14,19 @@ from .bootstrap import generate
 
 
 class Project:
-    def __init__(self, directory):
+    def __init__(self, directory, recovery):
         self.name = 'mbops-drill-' + uuid4().hex
         self.directory = directory
-        generate(directory)
-        self.users = json.loads((directory / 'actors.json').read_text())
+        if not recovery:
+            generate(directory)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = str(sock.getsockname()[1])
         self.env = dict(os.environ, OPS_SECRETS=str(directory), OPS_PORT='0', CONSOLE_PORT=self.port)
+
+    @property
+    def users(self):
+        return json.loads((self.directory / 'actors.json').read_text())
 
     def compose(self, *args):
         return subprocess.run(['docker', 'compose', '-p', self.name,
@@ -50,9 +54,9 @@ class Project:
 
 
 @contextmanager
-def disposable():
+def disposable(*, recovery=False):
     with tempfile.TemporaryDirectory() as temp, httpx.Client(trust_env=False, timeout=10) as client:
-        project = Project(Path(temp).resolve() / 'secrets')
+        project = Project(Path(temp).resolve() / 'secrets', recovery)
         project.client = client
         try:
             yield project

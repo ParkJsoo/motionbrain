@@ -1,0 +1,5 @@
+# Only recovery.py uses this overlay, on an unused Compose project.
+services:
+  db:
+    environment:
+      OPS_RESTORE: "1"

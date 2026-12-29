@@ -27,3 +27,32 @@ curl -fsS "http://127.0.0.1:$CONSOLE_PORT/readyz"
 - DB가 준비되면 일회성 마이그레이션이 끝난 뒤 API와 콘솔이 기동한다. `migrate`의 종료 코드 0은 정상이다. API의 `/healthz`는 프로세스 응답, `/readyz`는 DB와 필수 기록 권한, 콘솔의 `/readyz`는 조회·기록 계정까지 포함한 준비 상태를 나타낸다.
 - 준비 검사 실패 시 새 작업을 중단하고 `ops ps -a`와 해당 서비스의 제한된 로그에서 DB, 마이그레이션, 계정 일치를 확인한다. 상태 검사 실패만으로 컨테이너가 자동 재시작되지는 않는다. 원인 해소 후 `ops up -d --wait`로 확인한다. 단순 재시작은 `ops restart api console` 후 두 준비 검사를 반복한다.
 - API 재기동 시 검사 중인 작업은 보류되고 실행 중인 작업은 미해결로 바뀐다. 출력 확인과 종료 근거가 없는 명령을 재전송하지 않는다. 장애 이력을 검토하고 기존 복구 절차를 따른다. 종료는 `ops down`으로 한다. 볼륨은 보존한다.
+
+## 운영 DB 백업과 복원 훈련
+
+업데이트 전과 정기 백업 시 전용 디렉터리에서 실행한다. 아래 백업은 PostgreSQL 16의 `ops` 스키마, 데이터와 권한을 하나의 스냅샷으로 저장한다. 사용자 비밀 파일, PostgreSQL 서버 설정, 모니터링 시계열은 별도 관리한다. 새 파일만 생성하며 아카이브를 끝까지 읽어 확인한 뒤 SHA-256을 출력한다.
+
+```sh
+install -d -m 700 "$HOME/.local/share/mbops-backups"
+archive="$HOME/.local/share/mbops-backups/$(date -u +%Y%m%dT%H%M%SZ).dump"
+python3.12 -m services.ops.recovery backup "$archive"
+```
+
+파일과 해당 소스 커밋을 암호화한 별도 저장소에 보관하고 검증값도 신뢰할 수 있는 경로에 따로 보관한다. 백업 이후 변경은 포함되지 않는다. 체크섬으로 출처를 인증할 수 없으며 복원 과정에서 SQL이 실행된다. 신뢰한 자체 백업만 사용한다.
+
+다른 셸에서 동일한 소스 버전과 `ops` 함수를 준비한다. `archive`는 복사한 백업의 경로, `digest`는 따로 보관한 검증값으로 지정한다. 아직 존재하지 않는 비밀 경로와 미사용 포트를 선택한다. 복원 도구가 자격 증명을 새로 생성하며 기존 경로는 거부한다.
+
+```sh
+export OPS_SECRETS="$HOME/.config/motionbrain/drill-$(date -u +%Y%m%dT%H%M%SZ)"
+export OPS_PORT=18575 CONSOLE_PORT=18579
+python3.12 -m services.ops.recovery restore "$archive" "$digest"
+```
+
+성공한 경우에만 출력된 `COMPOSE_PROJECT_NAME=mbops-recovery-…`을 복사해 `export`로 설정한다. 도구는 대상 이름을 새로 발급하며 기존 DB를 지우지 않는다. 실패한 대상은 사용하지 않는다. 복원은 새 DB 계정으로 진행하며 원본 인증 토큰을 재사용하지 않는다.
+
+```sh
+ops up -d --build --wait --wait-timeout 120
+curl -fsS "http://127.0.0.1:$CONSOLE_PORT/readyz"
+```
+
+콘솔에서 마지막 작업과 감사 이력, 미해결 명령을 백업 시점과 대조한다. 실제 전환 전에는 원본에 대한 신규 입력을 동결하고 최종 백업 시점부터 누락된 기록을 확인한다. 복원 소요 시간과 누락 구간을 기록하고 단일 설치에만 입력을 허용한다. 문제가 있으면 새 설치를 종료하고 기존 볼륨과 기존 소스 버전으로 돌아간다. 두 DB의 변경을 자동 병합하지 않는다.

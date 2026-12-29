@@ -1,10 +1,5 @@
 -- Installed once by the database owner on a fresh, dedicated PostgreSQL volume.
-\getenv app_password OPS_APP_PASSWORD
-CREATE ROLE ops_writer LOGIN PASSWORD :'app_password';
-REVOKE ALL ON DATABASE motionbrain FROM PUBLIC;
-GRANT CONNECT ON DATABASE motionbrain TO ops_writer;
 CREATE SCHEMA ops;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA ops TO ops_writer;
 SET search_path TO ops;
 
