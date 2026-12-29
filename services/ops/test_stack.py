@@ -275,3 +275,74 @@ class Stack(unittest.TestCase):
                               '-Atc', "SELECT has_table_privilege('ops_writer', "
                               "'ops.simulation_decisions', 'DELETE,UPDATE,TRUNCATE')")
         self.assertEqual(rights.strip(), 'f')
+
+    def test_command_history(self):
+        base = '/v1/simulation/'
+        gateway = {'X-Simulation-Gateway': self.users['gateway']['token']}
+        self.assertEqual(self.client.get('/v1/me', headers=self.auth('gateway')).status_code, 401)
+        def command(kind, role='operator'):
+            key = uid()
+            response = self.client.post(base + 'decisions',
+                headers=gateway | self.auth(role) | {'Idempotency-Key': key},
+                json=dict(console_id=uid(), action=dict(kind=kind)))
+            self.assertEqual(response.status_code, 403 if role == 'viewer' else 200)
+            return key
+
+        def trace(key):
+            return self.get('simulation/commands?target=' + key)[0]
+
+        def emit(key, pos, phase, elapsed=10, status=200, headers=gateway, **extra):
+            result = self.client.post(base + 'commands/' + key + '/events', headers=headers,
+                json=dict(position=pos, phase=phase, elapsed_ms=elapsed, detail='시험', **extra))
+            self.assertEqual(result.status_code, status, result.text[:160])
+
+        raw = self.post('simulation/decisions', dict(console_id=uid(), action=dict(kind='arm')))
+        emit(raw['request_key'], 1, 'applied', status=404)
+        denied = command('arm', 'viewer')
+        self.assertEqual(trace(denied)['outcome'], 'denied')
+        emit(denied, 1, 'applied', status=404)
+        cycle = command('cycle')
+        self.assertEqual(trace(cycle)['outcome'], 'waiting')
+        emit(cycle, 1, 'pending', status=403, headers=self.auth('admin'))
+        emit(cycle, 1, 'applied', status=409)
+        emit(cycle, 1, 'pending')
+        emit(cycle, 1, 'pending', status=409)
+        emit(cycle, 3, 'active', status=409)
+        emit(cycle, 2, 'active', elapsed=5, status=409)
+        emit(cycle, 2, 'active')
+        emit(cycle, 3, 'completed', status=409)
+        for i, phase in enumerate(('gap','active','gap','active','completed'), 3):
+            emit(cycle, i, phase)
+        self.assertEqual([e['step'] for e in trace(cycle)['events']], [0,1,1,2,2,3,3])
+        emit(cycle, 8, 'interrupted', status=409)
+        key, stop = command('cycle'), command('stop', 'admin')
+        emit(key, 1, 'pending')
+        emit(key, 2, 'interrupted', cause_key=stop)
+        self.assertIsNone(trace(key)['events'][-1]['cause_actor'])
+        emit(stop, 1, 'applied')
+        self.assertEqual(trace(key)['events'][-1]['cause_actor'], 'admin')
+        self.assertEqual(self.get('simulation/commands?limit=1&before=' + str(trace(stop)['id'])), [trace(key)])
+        rejected, other = command('stop'), command('cycle')
+        emit(rejected, 1, 'rejected')
+        emit(other, 1, 'pending')
+        emit(other, 2, 'interrupted', cause_key=rejected)
+        self.assertIsNone(trace(other)['events'][-1]['cause_actor'])
+        lost = command('arm')
+        self.compose('exec','-T','db','psql','-U','postgres','-d','motionbrain','-c',
+                     "UPDATE ops.simulation_decisions SET recorded_at=now()-interval '20 seconds' "
+                     f"WHERE request_key='{lost}'")
+        self.assertEqual(trace(lost)['outcome'], 'unknown')
+        def review(target, stage, **kwargs):
+            return self.post('simulation/commands/' + target + '/reviews',
+                             dict(stage=stage, note='시험 조치'), **kwargs)
+        review(cycle, 'acknowledged', status=409)
+        review(key, 'acknowledged', role='viewer', status=403)
+        review(key, 'resolved', status=409)
+        review(key, 'acknowledged')
+        review(key, 'acknowledged', status=409)
+        review(key, 'action')
+        review(key, 'resolved', role='admin')
+        self.assertEqual(trace(key)['outcome'], 'interrupted')
+        self.assertEqual([r['actor'] for r in trace(key)['reviews']], ['operator','operator','admin'])
+        review(lost, 'acknowledged')
+        emit(lost, 1, 'applied', status=409)

@@ -14,7 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import store
+from . import history, store
 from .contracts import Device, Event, Identifier, Job, SimulationRequest
 
 SECRETS = Path('/run/secrets')
@@ -28,13 +28,18 @@ def credentials():
     for actor, account in users.items():
         token, role = account['token'], account['role']
         if (not re.fullmatch('[A-Za-z0-9_-]{1,64}', actor) or actor == 'system'
-                or role not in ('admin', 'operator', 'viewer') or token in identities
+                or role not in ('admin', 'operator', 'viewer', 'gateway') or token in identities
                 or not re.fullmatch('[0-9a-f]{64}', token)):
             raise ValueError('invalid operator configuration')
         identities[token] = (actor, role)
     if not any(role == 'admin' for _, role in identities.values()):
         raise ValueError('missing administrator')
-    return identities
+    gateways = [key for key, (_, role) in identities.items() if role == 'gateway']
+    if len(gateways) > 1:
+        raise ValueError('multiple simulation gateways')
+    for key in gateways:
+        del identities[key]
+    return identities, next(iter(gateways), None)
 
 
 @contextmanager
@@ -54,7 +59,7 @@ def database():
 
 @asynccontextmanager
 async def lifespan(app):
-    app.state.users = credentials()
+    app.state.users, app.state.gateway = credentials()
     app.state.instance = uuid4()
     with database() as db:
         store.takeover(db, app.state.instance)
@@ -238,9 +243,19 @@ def monitor(actor: Actor, since: Annotated[str | None, Query(max_length=64)] = N
         return dict(cursor=cursor, totals=totals, jobs=jobs)
 
 
+def trusted_gateway(request: Request):
+    keys = request.headers.getlist('x-simulation-gateway')
+    expected = request.app.state.gateway
+    store.require(expected and len(keys) == 1 and keys[0].isascii()
+                  and hmac.compare_digest(keys[0], expected), 'gateway_required', 403)
+
+
 @app.post('/v1/simulation/decisions')
-def decide(actor: Actor, key: Key, body: SimulationRequest, response: Response):
+def decide(request: Request, actor: Actor, key: Key, body: SimulationRequest, response: Response):
     # The transaction must commit even for a denied request. Never replay a grant.
+    tracked = 'x-simulation-gateway' in request.headers
+    if tracked:
+        trusted_gateway(request)
     allowed = actor[1] in ('operator', 'admin')
     with database() as db:
         store.current(db, app.state.instance, write=True)
@@ -249,6 +264,8 @@ def decide(actor: Actor, key: Key, body: SimulationRequest, response: Response):
             VALUES (%s,%s,%s,%s,%s,%s)
             RETURNING id,recorded_at,request_key,console_id,actor,actor_role,action,allowed''',
                          (key, body.console_id, *actor, Jsonb(body.action.model_dump()), allowed)).fetchone()
+        if tracked:
+            db.execute('INSERT INTO simulation_commands(decision_id) VALUES (%s)', (row['id'],))
     if not allowed:
         response.status_code = 403
     return row
@@ -260,3 +277,24 @@ def decisions(actor: Actor, before: After | None = None, limit: Limit = 20):
         return db.execute('''SELECT id,recorded_at,request_key,console_id,actor,actor_role,action,allowed
             FROM simulation_decisions WHERE (%s::bigint IS NULL OR id < %s)
             ORDER BY id DESC LIMIT %s''', (before, before, limit)).fetchall()
+
+
+@app.post('/v1/simulation/commands/{target}/events', dependencies=[Depends(trusted_gateway)])
+def execution(target: UUID, body: history.Execution):
+    with database() as db:
+        store.current(db, app.state.instance, write=True)
+        return history.append(db, target, body)
+
+
+@app.get('/v1/simulation/commands')
+def execution_history(actor: Actor, before: After | None = None, limit: Limit = 20, target: UUID | None = None):
+    with snapshot() as db:
+        return history.commands(db, before, limit, target)
+
+
+@app.post('/v1/simulation/commands/{target}/reviews')
+def incident_review(target: UUID, actor: Actor, key: Key, body: history.Review):
+    store.require(actor[1] in ('operator', 'admin'), 'forbidden', 403)
+    with database() as db:
+        store.current(db, app.state.instance, write=True)
+        return history.review(db, actor, key, target, body)

@@ -9,7 +9,7 @@ def generate(directory: Path):
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     for name in ('db_password', 'app_password'):
         (directory / name).write_text(token_hex(32))
-    users = {role: dict(role=role, token=token_hex(32)) for role in ('viewer', 'operator', 'admin')}
+    users = {role: dict(role=role, token=token_hex(32)) for role in ('viewer', 'operator', 'admin', 'gateway')}
     (directory / 'actors.json').write_text(json.dumps(users))
 
 

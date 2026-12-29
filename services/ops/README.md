@@ -21,7 +21,7 @@ DB는 내부 네트워크에서만 접근한다. API는 전용 DB 계정으로 �
 
 ## API 사용
 
-`/healthz`는 프로세스 응답, `/readyz`는 현재 쓰기 인스턴스와 DB 연결, `/openapi.json`은 요청 규격을 제공한다. `/v1` 경로에는 `Authorization: Bearer <토큰>`이 필요하다. 토큰을 명령 인수나 로그에 넣지 않는다. `actors.json`은 사용자 이름별로 `role`과 서로 다른 64자리 16진수 `token`을 저장한다. 기본 예제 계정은 역할당 한 개이며 운영자를 구분하려면 개인별 항목을 사용한다. 변경한 설정은 API 재생성 시 반영된다.
+`/healthz`는 프로세스 응답, `/readyz`는 현재 쓰기 인스턴스와 DB 연결, `/openapi.json`은 요청 규격을 제공한다. 사용자용 `/v1` 경로에는 `Authorization: Bearer <토큰>`이 필요하다. 토큰을 명령 인수나 로그에 넣지 않는다. `actors.json`은 사용자 이름별로 `role`과 서로 다른 64자리 16진수 `token`을 저장한다. 기본 예제는 사용자 역할별 한 계정과 전용 중계 계정 gateway를 생성하며 운영자를 구분하려면 개인별 항목을 사용한다. 변경한 설정은 API 재생성 시 반영된다.
 
 | 역할 | 범위 |
 |---|---|
@@ -52,7 +52,7 @@ with httpx.Client(base_url='http://127.0.0.1:' + os.environ['OPS_PORT'], trust_e
 PY
 ```
 
-- 모든 POST는 UUID 형식의 `Idempotency-Key`와 최대 16 KiB의 JSON 본문을 요구한다.
+- 사용자 계정의 POST는 UUID 형식의 `Idempotency-Key`와 최대 16 KiB의 JSON 본문을 요구한다.
 - 장치·작업 API에서는 키를 요청과 함께 보관한다. 응답 유실 후 동일한 사용자·경로·본문·키를 보내면 최초 영수증을 반환한다. 현재 상태는 작업 상세에서 다시 읽는다. 같은 키를 다른 요청에 쓰거나 오래된 버전으로 갱신하면 409다.
 - `GET /v1/me`, `/v1/devices`, `/v1/jobs?device_id=sim-arm`, `/v1/jobs/{job_id}`에서 역할·점유·작업·시도별 결과를 조회한다.
 - `POST /v1/jobs/{job_id}/events`는 작업의 현재 `version`과 `kind`를 받는다. 일반 상태 변경에는 `reason`도 필요하다. 상태별 허용 동작은 아래 표와 같다.
@@ -116,3 +116,13 @@ python -m unittest services.ops.test_reconcile
 docker compose -f services/ops/compose.yaml exec -T db psql -U postgres -d motionbrain -v ON_ERROR_STOP=1 -1 < services/ops/decisions.sql
 docker compose -f services/ops/compose.yaml up --build -d --wait
 ```
+
+## 모의 명령 실행 이력과 장애 처리
+
+새 환경에서는 위의 초기화를 사용한다. 기존 환경은 백업 후 위의 `decisions.sql` 설치 명령을 다시 실행한다. 기존 `actors.json`에는 보안 난수로 생성한 별도 64자리 소문자 16진수 토큰과 `role` 값이 `gateway`인 `gateway` 항목 하나를 추가하고 API를 다시 생성한다. 기존 사용자 토큰을 재사용하지 않는다. 이 계정은 Node 모의 중계 전용이다. 사용자 로그인이나 브라우저 입력에 사용하지 않는다. 중계 계정이 없는 경우 기존 조회·작업 API는 계속 동작한다.
+
+- 중계 서버가 사용자 인증과 `X-Simulation-Gateway` 헤더를 함께 제출한 권한 판정만 명령 이력에 등록한다. 별도 API 호출이나 과거 권한 이력에 실행을 추정해 붙이지 않는다.
+- 중계 전용 `POST /v1/simulation/commands/{request_key}/events`는 같은 헤더로 증거를 추가한다. 명령 키와 1부터 증가하는 position을 조합해 순서를 검사한다. 중복·누락·시간 역행·종료 후 변경을 거부한다. 사용자 토큰만으로는 기록할 수 없다.
+- 사용자 `GET /v1/simulation/commands`는 최신 20건을 반환한다. `limit`은 최대 200이며 `before`에 마지막 id를 넣어 이전 페이지를 읽는다. `target`에는 명령 키를 지정한다. 요청 권한 거부, 모의 서버 거부, 설정 적용, 출력 대기·시작·단계 사이 OFF·완료와 중단을 구분한다. 경과 시간은 중계가 요청을 받은 시점 기준이다. DB 기록 시각과 다르며 중단이 먼저 적용되면 권한 기록 순서와도 다를 수 있다.
+- 마지막 기록 이후 10초 동안 종료 근거가 없으면 조회 시 결과 미확인으로 분류한다. 실행을 재개하거나 실패로 단정하지 않는다. 원인 요청의 적용 기록이 없거나 거부된 경우 중단 요청자도 미확인으로 남는다.
+- 운영자와 관리자는 거부·중단·결과 미확인 건에 `POST /v1/simulation/commands/{request_key}/reviews`로 `stage`와 `note`(1~320자)를 보낸다. 확인(`acknowledged`), 조치(`action`), 해결(`resolved`) 순으로 한 번씩만 기록한다. 새로고침 후 기록을 확인하고 개인 정보·비밀은 입력하지 않는다. 확인이 시작되면 실행 근거를 고정한다. 해결은 장애 처리 상태만 바꾸며 원래 모의 결과와 별개다.
