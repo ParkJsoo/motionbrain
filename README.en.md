@@ -33,7 +33,7 @@ Only the shoulder on the OWI-535 has direct angle feedback. I used that sensor t
 
 ## Checks without hardware
 
-Run the [multi-robot simulation (Korean)](docs/fleet-simulation.md#8a-office-실행과-기록-검증) from the repository root with `bash tools/fleet_sim/run.sh`. Inside Docker, Open-RMF dispatches a delivery followed by a patrol to a fleet of two mobile robots in Gazebo Office. In one run with the final configuration, both tasks completed and all ten child processes exited cleanly. The test excludes concurrent dispatch, the web console and arm handoff.
+Run the [multi-robot simulation (Korean)](docs/fleet-simulation.md#8a-office-실행과-기록-검증) from the repository root with `bash tools/fleet_sim/run.sh`. Inside Docker, Open-RMF dispatches a delivery followed by a patrol to a fleet of two mobile robots in Gazebo Office. In one run with the final configuration, both tasks completed and all ten child processes exited cleanly. The [read-only fleet console (Korean)](web/ops/README.md#다중-로봇-기록-재생) replays completed runs. Live dispatch control, concurrent movement and arm handoff are outside this test.
 
 Follow the [build guide](OPERATIONS.en.md#builds) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. If you created the virtual environment in that guide, run `. .local/venv/bin/activate` from the repository root. Run the checks below in the same terminal from that directory.
 

@@ -1,8 +1,26 @@
 # MotionBrain 관제 화면
 
-**실시간 관제**는 [운영 백엔드](../../services/ops/README.md)에 등록된 모의 작업과 과거 기록을 구독한다. **모의 조작**은 로컬 중계 서버에서 가상 로봇팔 한 대를 공유한다. 나머지 화면은 설치된 공개 자료 또는 브라우저에서 선택한 관측을 조회한다. 어느 화면에서도 장치로 명령을 보내지 않는다.
+**실시간 관제**는 [운영 백엔드](../../services/ops/README.md)에 등록된 모의 작업과 과거 기록을 구독한다. **모의 조작**은 로컬 중계 서버에서 가상 로봇팔 한 대를 공유한다. **다중 로봇**은 로컬 Office 기록을 재생한다. 나머지 화면은 설치된 공개 자료 또는 브라우저에서 선택한 관측을 조회한다. 어느 화면에서도 장치로 명령을 보내지 않는다.
 
-[다중 로봇 관제 설계](../../docs/fleet-simulation.md)에서 가상 이동로봇의 지도·경로와 고정 팔 인계를 함께 추적할 화면을 제안한다.
+## 다중 로봇 기록 재생
+
+[Office 실행과 검증](../../docs/fleet-simulation.md#8a-office-실행과-기록-검증)을 마친 로컬 디렉터리 한 곳을 선택한다. 재생에는 Docker·ROS·운영 DB나 운영 계정이 필요 없다. macOS 또는 Linux, Python 3.12 이상, Node.js 22.13 이상에서 저장소 루트를 기준으로 실행한다. 아래 `office.XXXXXXXX`를 실제 실행 경로로 바꾼다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt
+export FLEET_RECORDING="$PWD/.local/fleet-sim/office.XXXXXXXX"
+(cd web/ops && npm ci && npm run build && npm run fleet -- "$FLEET_RECORDING")
+```
+
+[다중 로봇 화면](http://127.0.0.1:18482/#fleet)을 연다. 포트가 사용 중이면 시작 전에 `FLEET_PORT`를 다르게 지정한다. Ctrl+C로 웹과 [기록 조회 API](../../services/ops/README.md#office-기록-조회)를 함께 종료한다. 전용 서버는 루프백에서만 접속할 수 있다. 사용자 인증이 없는 로컬 조회용이므로 신뢰하는 단일 사용자 환경에서만 사용한다. 웹 공개 디렉터리에 원본 기록을 넣지 않는다.
+
+- 기체 목록에서 로봇을 선택하면 지도에서 해당 궤적이 강조된다. 실선은 관측, 점선은 마지막으로 수신한 계획의 남은 구간이다. 화살표가 진행 방향을 나타낸다. 관측이 모의 2초를 넘기면 마지막 위치에 만료가 표시된다.
+- 타임라인에서 ‘배송 · 배차 요청’, ‘배송 · 접수’, ‘장비실 문 · 열림’을 순서대로 선택한다. 선택한 사건까지의 배정, 위치와 문 세션을 읽을 수 있다. 뒤의 사건은 탐색용으로 표시된다. 다시 공유 시계를 선택하면 다른 탭과 같은 시점으로 돌아온다.
+- 기존 관제와 모의 조작 서버에서는 다중 로봇 메뉴가 꺼져 있다. 전용 재생 서버는 `/fleet` 구독만 지원하며 화면에서 보낸 소켓 메시지는 연결을 종료한다.
+
+같은 가상환경과 `FLEET_RECORDING`을 유지한 채 별도 터미널 또는 서버 종료 후 `(cd web/ops && npm test && npm run test:fleet)`으로 웹 검사와 실제 기록 재생을 확인한다. 통합 시험에는 로컬 Chrome이 필요하다.
 
 ## 실시간 관제 실행
 
