@@ -1,10 +1,10 @@
-# MotionBrain | Five-axis robot control and visual action prediction
+# MotionBrain | Robot control, vision and operations
 
 [한국어](PORTFOLIO.md) · [Project and setup](README.en.md) · [Technical notes (Korean)](docs/README.md)
 
-**Independent project** · C/C++ · Python · STM32 · ESP32 · Raspberry Pi · ROS 2 · OpenCV
+**Independent project** · I built the firmware, the two-camera prediction pipeline and the web console for a five-axis OWI-535 arm. The shoulder is the only joint with an angle sensor. To understand a failed pick, I need to know what the cameras saw, which command ran and where the arm stopped.
 
-Only the shoulder on my five-axis OWI-535 DC arm has an angle sensor. I built the controller and observation software to answer three questions. When should the motor cut out? Where did the arm settle? Did the gripper release the object?
+[Motor control](#1-stopping-a-shoulder-that-keeps-moving-after-cutoff) · [Learning](#3-do-images-help-predict-the-outcome-of-the-same-command) · [Vision](#vision-and-inference) · [Physical trials](#4-what-actually-drove-the-arm) · [Operations](#5-tracing-a-command-through-the-web-console) · [Recorded sequences and simulated sorting](#separate-development-experiments)
 
 [![Two views of the arm lifting a pink block, setting it down, opening the jaws and retreating](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-en.mp4?raw=true)
 
@@ -69,28 +69,24 @@ In a separate elbow experiment, I compared ridge regression with two baselines o
 
 **Imitation learning** predicted the joint and direction at button press. I held out one demonstration at a time in a development evaluation. Of 22 actions, 19 had usable inputs. Behavior cloning matched 10 and the most frequent action matched eight. The model proposed closing three times when the operator chose something else. The baseline did so zero times. I have yet to test the behavior cloning model on independent demonstrations. The physical whole-arm trial used a demonstration-pose policy. [Evaluation scope (Korean)](docs/visual-action-learning.md)
 
-<details>
-<summary>Detection across camera setups and interpretation of recorded footage</summary>
+### Vision and inference
 
-- The wide view initially lost both upper arm and forearm. I used rail edges and markers to recover the boundaries. Across seven demonstration frames, the overlay covered 0→18 of 28 reference points on the upper arm and 0→24 of 28 on the forearm. Gaps remain at raised poses. [Part checks (Korean)](docs/live-observation.md#광각-부품-표시-검증)
-- I varied the YOLOv5s detection interval and used OpenCV optical flow between detections. On two MOT15 pedestrian sequences, running detection every eighth frame instead of every frame raised CPU throughput from 4.2 to 29.0 fps. The share of 1,515 annotated boxes matched at IoU ≥ 0.50 fell from 85.1% to 76.9%. With simulated 25 fps arrivals and sequential processing, 190 of 250 frames missed the 40 ms deadline. [Tracking and latency evaluation (Korean)](docs/evidence/2026-12-28-yolo-tracking.md)
-- I ran YOLOv5s on Core ML and optimized candidate filtering on an M3 Pro. With detection on all 250 frames of the same MOT15 sequences, median processing time fell from 236.2 to 9.4 ms per frame. Both runs matched 1,289 of 1,515 annotated boxes. Timing excludes capture and transport. [Engine comparison (Korean)](docs/evidence/2026-12-28-yolo-tracking.md#프레임을-생략하지-않고-yolo-추론-시간을-줄인-결과)
-- I trained YOLOv5s detection layers on 120 frames of the arm, expanded the set to 240 and marked the gripper camera as background, then added partial occlusion of the pillar during training. On the same 48 held-out frames, the three models located both targets without extra detections in 19, 31 and 40 frames respectively. All 16 December frames came from one session. On the standard November view, performance fell from 9/16 to 8/16. [Three-model comparison and continuous replay (Korean)](docs/evidence/2026-12-28-robot-yolo.md#구도와-가림을-보강한-뒤의-비교)
-- On one 455-frame development sequence, I combined YOLO with OpenCV color refinement and up to 0.5 seconds of tracking. Frames with no pillar output fell from 20 to 8, and frames with multiple pillar boxes fell from 21 to 0. Searching for the color near the last position gave identical results without optical flow. [Continuous replay comparison (Korean)](docs/evidence/2026-12-28-robot-yolo.md#연속-455장에서-검출-누락과-중복-줄이기)
-- Across five other recordings, the highest-scoring YOLO box matched the pink pillar in all 700 frames where it was visible. The combined OpenCV method matched 693, with a gap of up to 0.67 seconds near a hand. Full occlusion and exits were simulated using the recordings. [Occlusion and false tracking tests (Korean)](docs/evidence/2026-12-28-robot-yolo.md#다른-영상에서-확인한-끊김과-잘못된-추적)
-- When fingers merged with the pink silhouette, I gave priority to high-confidence YOLO boxes with sufficient pink pixels inside. On the same development footage, pillar matches stayed at 447/455 and rose from 693/700 to 700/700. Median IoU on the latter 700 frames fell from 0.972 to 0.874. [Box selection and limitations (Korean)](docs/evidence/2026-12-28-robot-yolo.md#신뢰도가-높은-기둥-상자-우선-사용)
-- I added synthetic fingertips during training. At a 0.65 cutoff, frames with both objects correctly detected and no extra boxes rose from 40 to 44 on the same 48 images. With tracking, clean matches fell from 447 to 441 on the 455-frame sequence. [Synthetic occlusion comparison (Korean)](docs/evidence/2026-12-28-robot-yolo.md#손가락-모양을-합성한-학습)
-- When a class had no detection scoring at least 0.65, I checked lower-scoring candidates against recent positions and, for the pillar, current color. Both models matched both objects in 455/455 development frames and the pillar in 700/700 other visible frames. Neither produced a false pillar in 219 empty frames. Tracking failed on all three deliberately removed detections during simulated fast motion. [Conditional recovery and failure cases (Korean)](docs/evidence/2026-12-28-robot-yolo.md#검출이-비었을-때만-낮은-점수-후보-확인)
-- I checked gripper proposals using HOG features and a linear SVM. It removed four false detections on the wrist and camera in 318 development frames. The 13 missed grippers remained. Across seven new clips, all 595 gripper positions matched, but the pillar was missed in 22 frames. None of the new clips contained a real wrist. [Gripper verification (Korean)](docs/evidence/2026-12-28-robot-yolo.md#손목과-카메라를-집게로-잘못-인식한-사례)
-- Comparing candidate positions with a second pass at 90% scale recovered the 22 missed pillars and 13 missed grippers on the same development clips. The extra pass ran on 107 of 1,969 original frames. Paper obscuring the jaws made the full gripper position uncertain. [Additional inference and limitations (Korean)](docs/evidence/2026-12-28-robot-yolo.md#같은-프레임을-축소해-누락-재검사)
-- I refined gripper boxes using color markings, contours and SIFT matches. Across two separate recordings, mean center error fell from 6.51 to 4.68 px on 30 frames with detections in both runs. With 60% of the gripper width synthetically covered, only 9/32 boxes matched, including none of the six fast-motion frames. [Localization and occlusion tests (Korean)](docs/evidence/2026-12-28-robot-yolo.md#가림과-빠른-이동에서-위치-보정)
-- I optimized score validation and color processing and requested faster Core ML prediction. On 2,001 saved frames, throughput rose from 72.6 to 77.1 fps with serial OpenCV and from 74.7 to 95.2 fps in a separate comparison enabling parallel OpenCV. Box coordinates and scores were identical. Timing excludes capture and transport. [Speed and detection results (Korean)](docs/evidence/2026-12-28-robot-yolo.md#검출-속도와-위치-일치-비교)
-- On the same 1,766 annotated development frames, the original OpenCV detector localized the pillar in 1,417 frames, YOLO alone in 1,617, and the combined method in 1,759. On the 1,330 frames where all three returned a single box, OpenCV had the lowest median center error at 0.79 px. [Position and latency comparison (Korean)](docs/evidence/2026-12-28-robot-yolo.md#같은-외부-영상에서-기존-opencv와-yolo-비교)
-- I added a detector that follows the external camera recorder and discards stale results. Replaying four saved clips at their original arrival intervals produced results for 882 of 885 frames. Median time from scheduled arrival to detection was 49.0 ms. [Latency and skipped frames (Korean)](docs/evidence/2026-12-28-robot-yolo.md#외부-카메라-수신-기록을-따라가는-검출-파이프라인)
-- I ran the external camera and detector together for 90 seconds. The detector skipped 35 frames at startup and then processed 640 consecutive frames. Latency from the frame presentation timestamp to detection was 136.8 ms at the median and 146.0 ms at the 95th percentile. This was a single run without motor commands. [Live measurements (Korean)](docs/evidence/2026-12-28-robot-yolo.md#외부-카메라와-검출기를-함께-실행한-90초)
-- I preloaded the model and read decoded pixels directly from memory. In two 30-second runs at the highest input setting, startup skips fell from 106 of 609 frames to 0 of 593. Median latency from frame presentation to detection fell from 122.8 ms to 116.0 ms. Both paths sustained about 20 fps after startup. [Live comparison (Korean)](docs/evidence/2026-12-28-robot-yolo.md#사전-로딩과-메모리-전달-전후의-실시간-성능)
-- Faster R-CNN MobileNetV3 scored 0/4 each on paired object and gripper detection, relative position and direction in the four target images of a new six-image session. After retraining, all three scored 8/8 on the eight target images among 12 training images. One false positive object detection remained. Independent evaluation of the update remains open. [Detection study (Korean)](docs/evidence/2026-10-30-cv-development.md)
-- I split 55 image pairs from one recorded demonstration into eight segments for vision-language model (VLM) assessment. I compared the final reading of an upright object after release with the on-site observation. [Assessment scope (Korean)](docs/visual-action-learning.md)
+**Which detections can reach the policy in time?** On 1,766 annotated development frames, the block position matched in 1,417 frames with OpenCV, 1,617 with YOLO and 1,759 with the combined detector. On the 1,330 frames all three detected, OpenCV had the lowest median center error at 0.79 px. I kept the YOLO result as a parallel check. [Position and coverage (Korean)](docs/evidence/2026-12-28-robot-yolo.md#같은-외부-영상에서-기존-opencv와-yolo-비교)
+
+I compared the same 48 saved frames on an Apple M3 Pro. Each row measures a different part of the system.
+
+| Measurement | Median time | Check on the same inputs |
+| --- | --- | --- |
+| [FastAPI round trip (Korean)](services/vision/README.md#저장-프레임-비교-결과) | Docker CPU 189.0 ms, native Core ML 28.3 ms | Box and block selections agreed on 48/48 frames. Both missed the gripper once |
+| [Model call only (Korean)](services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) | Reference 5.70 ms, FP16 CPU+GPU 4.99 ms, FP16 CPU+Neural Engine 2.87 ms | Boxes matched on 48/48 frames with GPU enabled and 42/48 with Neural Engine enabled. The latter missed one more gripper |
+
+I kept the service defaults. In a [separate live test (Korean)](docs/evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률), faster input preparation still left three results late in each session. All 24 on-time results out of 27 after the change agreed with the original choice. The arm stayed still and every choice was elbow down. The detector sent no commands.
+
+**Did a vision-language model use the image?** I asked Qwen2.5-VL 3B and 7B to describe the jaw gaps and block height, then classified the observations with fixed rules. With the measurement descriptions held constant, removing the images left both models' observations and decisions unchanged on all six development pairs. OpenCV rules alone also gave four correct decisions and two abstentions. This comparison provides no evidence for adding the VLM to motor control. [Input comparison (Korean)](docs/visual-action-learning.md#관찰과-상태-판단을-분리한-비교)
+
+<details>
+<summary>Earlier comparisons on recorded demonstrations</summary>
+
 - I ran Qwen2.5-VL 3B locally on six image pairs from two other demonstrations. Median request times were 9.68 seconds for full panels and 1.65 seconds for gripper details. Both settings predicted an upright, released object every time, matching just 1/6 labels. [Recorded image comparison (Korean)](docs/visual-action-learning.md#로컬-vlm으로-저장-영상-판독하기)
 - I added OpenCV measurements of both jaw clearances and the block’s height relative to a reference. On the same six pairs, the base prompt went from one match to two but missed all four suspended blocks. A simple rule matched four and abstained twice. [Paired comparison (Korean)](docs/visual-action-learning.md#같은-영상을-주고-opencv-측정값만-추가하면-달라지는가)
 - On the same six image pairs, Qwen2.5-VL 7B identified three of four suspended blocks when given OpenCV measurements with descriptions of what they meant. It matched four labels overall and missed two. The 3B model abstained on all six under this condition. Across prompts, the median first request per pair after loading took 1.64 seconds for 3B and 2.81 seconds for 7B. [Model comparison (Korean)](docs/visual-action-learning.md#같은-조건에서-3b와-7b-비교)
@@ -113,9 +109,25 @@ In a separate elbow experiment, I compared ridge regression with two baselines o
 
 **Completion criterion** · The policy chose to end retreat at 214.98°, which was 1.67° short of the required 216.65°. The trial failed its preset criterion. Object stability over the next three seconds went unobserved. Two of the five trials stopped before motor start and three ran motors. Policy and firmware changes between trials leave the fixed-policy success rate unknown.
 
-In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-approach.md), the policy stopped after moving the wrist. In the first trial, it could not measure the width of the object outline in the side view. In the second, no candidate predicted further progress. For the next evaluation I plan to fix the starting conditions and policy, then track each attempt from approach through release, clearance and three seconds of upright stability after stopping.
+In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-approach.md), the policy stopped after moving the wrist. In the first trial, it could not measure the width of the object outline in the side view. In the second, no candidate predicted further progress.
 
-## 5. Checking coordinates and reviewing experiments
+In a [separate tabletop replay (Korean)](docs/table-perception-replay.md#개발-영상의-판단-결과), the object was centered in 78/78 pairs, but only 32 showed enough overlap and none fell within the demonstrated closing range. The [V2 audit](learning/table_cycle_audit.py) checks observations and motor output through the decision to lift. A lift candidate does not establish that the jaws carried the load.
+
+I [replayed ten V2 development records (Korean)](docs/table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) and verified 12 output records across them. The audit stopped during approach in nine cases. In one it confirmed that closing output ended but lacked the evidence needed to assess a lift.
+
+For the ten-trial physical evaluation, I will freeze the policy, starting conditions and success criteria. I will report how many trials started the motors and how many completed the entire cycle out of ten, including clearance and three seconds of upright stability after stopping. Skipped starts, interventions and inconclusive outcomes stay in the count. The target is **7/10**. This evaluation is pending.
+
+## 5. Tracing a command through the web console
+
+[![Read-only replay of trial 5 with the lift selected and the retreat threshold visible](docs/assets/ops-replay.png)](README.en.md#replay-the-trials)
+
+Trial 5 ended with all outputs off, yet the retreat failed. The [React console (Korean)](web/ops/README.md#명령-시간축과-운영-통계) separates command acknowledgement, all five outputs off, mechanical stop and scene stability. In live monitoring, Node.js relays snapshots over WebSocket. After a disconnect the last snapshot is marked as historical until a fresh one arrives.
+
+I used [FastAPI and PostgreSQL (Korean)](services/ops/README.md#일관성과-복구) to commit job changes, attempts, incidents and audit events together. After a restart the service holds jobs under review and flags running attempts as unresolved. It never reissues a command to fill an evidence gap. [Docker deployment, backup, Prometheus and Grafana (Korean)](services/ops/DEPLOY.md)
+
+In a [simulation run (Korean)](services/ops/DEPLOY.md#8시간-모의-운전) with one device and one WebSocket client, all 472 jobs finished and 472 commands had output records. The run stopped on request after about 3 h 55 min. The planned eight hours, browser rendering latency and physical operation remain unverified.
+
+## 6. Checking coordinates and reviewing experiments
 
 | Joint axes in RViz | Geometry in Gazebo | Tool coordinates in MuJoCo |
 | --- | --- | --- |
@@ -124,3 +136,11 @@ In [two separate approach trials (Korean)](docs/evidence/2026-12-02-stationary-a
 I built a [shared geometry model](ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/arm_geometry.json) from measurements and assembly drawings and checked forward and inverse kinematics against URDF coordinates. I distinguished the moving jaw tips from the fixed `tool0` frame. I used Rerun to replay images and observations and W&B to compare predictions with baselines.
 
 [Kinematics and video (Korean)](docs/arm-calibration.md) · [Visualization and comparisons (Korean)](docs/robot-visualization.md) · [Research background (Korean)](docs/research/visual-action-learning.md) · [Checks without hardware](README.en.md#checks-without-hardware)
+
+## Separate development experiments
+
+The links below point to the versions reviewed on December 30, 2026. These experiments use recorded demonstrations or simulated arms. Neither contributes to the physical trial count.
+
+- **[Reading a sequence from two cameras (Korean)](https://github.com/ParkJsoo/motionbrain/blob/bad47853bbb247f1d4d7e21815292ef075653aaf/docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가)** · Checking horizontal jaw clearance and comparing several brightness thresholds where the jaws blended into the background improved recognition of lift, lowering and opening from **4/8 to 6/8** manual demonstrations. In the other two the camera timestamps differed by more than 150 ms. The same footage informed development. Load transfer remains unmeasured.
+- **[Two arms sharing one inspection station (Korean)](https://github.com/ParkJsoo/motionbrain/blob/1d90c5d6cbcf0c00216ec7bb60717822106a84cf/docs/fleet-simulation.md#8d-고정-팔-작업장-실행)** · In one Gazebo run both arms returned in sequence. In one fault test, dropping observations of arm A prevented an inspection command to arm B. ROS 2 joint observations governed access to a logical resource.
+- **[Sorting in MuJoCo (Korean)](https://github.com/ParkJsoo/motionbrain/blob/1d90c5d6cbcf0c00216ec7bb60717822106a84cf/docs/fleet-simulation.md#고정-조건-비교-결과)** · Across ten matched layouts, a color rule initiated seven completed sorts and held three times. The frozen policy withheld all ten closures because it could not identify a single upright block. Only the initial decision varied. The rest of the trajectory was scripted. In [two separate Gazebo runs (Korean)](https://github.com/ParkJsoo/motionbrain/blob/1d90c5d6cbcf0c00216ec7bb60717822106a84cf/docs/fleet-simulation.md#gazebo-ros-2-접촉-대조), missing contact samples during release left both outcomes inconclusive.

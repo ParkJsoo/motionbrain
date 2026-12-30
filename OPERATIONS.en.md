@@ -4,6 +4,15 @@
 
 These are general repository reproduction steps. Device addresses, credentials and joint calibration belong to each installation. Passing builds/tests does not upload firmware or actuate motors.
 
+## Running without the arm
+
+| Goal | Requirements and scope |
+| --- | --- |
+| [Replay public trials](README.en.md#replay-the-trials) | Node.js 22.13+, npm and an H.264 browser. The static preview includes the trial video and verdicts. |
+| [Run live monitoring (Korean)](web/ops/README.md#실시간-관제-실행) | Add Python 3.12 and Docker Compose v2. The relay reads simulations and historical records. [Deployment and recovery (Korean)](services/ops/DEPLOY.md) |
+| [Compare inference engines (Korean)](services/vision/README.md) | Supply a matched ONNX model and training metadata. This local, unauthenticated API processes one image at a time and cannot command hardware. |
+| [Run host tests or build firmware](#builds) | Use the Python and C++ setup below. [More entry points](#choose-an-entry-point) |
+
 ## Starting, holding and releasing a manual control
 
 Build the manual-only firmware with `pio run -e esp32dev_manual_only`. On `GET /actions`, `profile=manual_only_v1` and `enabled=false` indicate that the autonomous executor is absent. `manualReady=true` indicates initialization of the manual timer and PWM scale. Motion still requires ARM and a valid manual lease. This build retains the V2 renewal deadline of 750 ms, five-axis stop checks and output history. It omits detailed M1 pin diagnostics. Serial M4 samples and `/m4_diagnostics` are unavailable. Read the M4 angle from `/status`. Autonomous operation requires installing the V2 firmware and verifying the new boot.
