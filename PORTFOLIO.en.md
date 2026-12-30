@@ -38,6 +38,8 @@ I combined YOLO detections with OpenCV color and contour checks and compared Cor
 
 To check whether detections arrived in time, I ran both cameras and the detector with the motors off. I compared only results available before the existing policy made its decision. Faster image preparation left the number of late results unchanged.
 
+I used OpenCV to check gaps at the jaw tips and distinguish both jaws from a dark background. This improved recognition of the [lift, lowering and opening sequence (Korean)](docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가) from four to six of eight manual demonstrations. On [separate approach images (Korean)](docs/visual-action-learning.md#별도-접근-영상에서-opencv와-vlm의-판독-비교), OpenCV identified gaps on both sides in 24 of 32 pairs and abstained on eight. Given images alone, Qwen2.5-VL 3B and 7B missed all eight. With a height description, 3B matched five pairs before magnification and five after. Only two matched in both views.
+
 [Detection and acceleration (Korean)](services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [Live timing with motors off (Korean)](docs/evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) · [Removing images from VLM inputs (Korean)](docs/visual-action-learning.md#관찰과-상태-판단을-분리한-비교)
 
 ## Operations | Recovering without repeating a command
