@@ -122,6 +122,25 @@ class PanelTest(unittest.TestCase):
         im[20:104, 205:211] = im[20:100, 211:225] = 30
         self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
 
+    def test_profile_handles_large_fingers_and_an_isolated_mount_pin(self):
+        im = finger_panel(0, 1, tip=205, height=102)
+        im[45:61, 150:165] = 30
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (0, 1))
+        im[205:220, 120:140] = 30
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
+    def test_profile_rejects_a_gap_only_between_upper_links(self):
+        im = finger_panel(15, 15, tip=145)
+        im[100:144, 140:180] = 230
+        im[45:96, 140:180] = (235, 38, 110)
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
+    def test_profile_traces_each_finger_above_the_mount_cut(self):
+        im = finger_panel(12, 12)
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (12, 12))
+        im[52:58, :140] = 230
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
     def test_lower_fragment_cannot_turn_occlusion_into_a_lift(self):
         im = panel(0, 0, 0)
         im[445:455, 120:160] = 30

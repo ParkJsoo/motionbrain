@@ -41,7 +41,7 @@ def component(image, *, top, profile=False):
         # The side view can be split by a dark jaw. Use only the long lower patch.
         if not (24 <= w <= 65 and area >= 0.55 * w * h):
             continue
-        if (top and 24 <= h <= (90 if profile else 60)) or (not top and 70 <= h <= 150):
+        if (top and 24 <= h <= (110 if profile else 60)) or (not top and 70 <= h <= 150):
             candidates.append((i, x, y, w, h))
     if len(candidates) != 1:
         return None
@@ -64,32 +64,42 @@ def _gap_class(left, right):
 
 
 def _profile_band(top, pink, y, height):
-    """Anchor each finger at the top of its ROI before using distal rows."""
-    policy = observer_policy(version=3)
-    # Keep the panel's dark threshold, not the live observer's calibration.
+    """Require root continuity, but only measure the distal halves below the mount."""
+    policy = observer_policy(version=5)
+    # Use local panel calibration only. The fixed QVGA mount and pin can
+    # occupy the first 64 rows, while large fingers extend below row 204.
     policy['blackMaximumValue'] = 100
+    below_mount, limit = 65, 216
     hsv = cv2.cvtColor(top, cv2.COLOR_RGB2HSV)
     hsv[pink, 2] = 255
-    try:
-        left, right = (_tip(hsv, policy[side+'Roi'], policy) for side in ('left', 'right'))
-    except ValueError:
-        return None
-    if abs(left['point'][1] - right['point'][1]) > policy['maximumTipYDifferencePx']:
-        return None
-    # A loose spot can sit inside a finger box without belonging to the
-    # finger. Match the actual component rather than accepting the box.
+    dark = np.uint8(hsv[:, :, 2] < policy['blackMaximumValue'])
     roots = np.zeros(pink.shape, np.uint8)
     start, end = y, y + height
-    for side, tip in enumerate((left, right), start=1):
+    tip_rows = []
+    for side, key in enumerate(('leftRoi', 'rightRoi'), start=1):
+        left, root, right, _ = policy[key]
+        try:
+            tip = _tip(hsv, [left, below_mount, right, limit], policy)
+        except ValueError:
+            return None
+        tip_rows.append(tip['point'][1])
         x, top_y, w, h = tip['bbox']
-        start, end = max(start, top_y), min(end, top_y + h)
+        start, end = max(start, top_y + h // 2), min(end, top_y + h)
+        # A loose spot can sit inside the box without belonging to the jaw.
         roi = np.s_[top_y:top_y+h, x:x+w]
-        mask = np.uint8(hsv[roi][:, :, 2] < policy['blackMaximumValue'])
-        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(dark[roi])
         matches = [i for i, row in enumerate(stats.tolist()) if i and row == [0, 0, w, h, tip['area']]]
         if len(matches) != 1:
             return None
-        roots[roi][labels == matches[0]] = side
+        finger = labels == matches[0]
+        # Cropping out the mount must not turn a floating strip into a finger.
+        _, full = cv2.connectedComponents(dark[root:limit, left:right])
+        connected = full[top_y-root:top_y-root+h, x-left:x-left+w][finger]
+        if connected[0] not in full[:policy['maximumRootOffsetPx'] + 1]:
+            return None
+        roots[roi][finger] = side
+    if abs(tip_rows[0] - tip_rows[1]) > policy['maximumTipYDifferencePx']:
+        return None
     return range(start, end), roots
 
 
