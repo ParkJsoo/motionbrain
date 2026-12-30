@@ -7,6 +7,8 @@ on:
       - '.github/workflows/ops.yml'
       - 'services/ops/**'
       - 'tools/fleet_sim/**'
+      - 'tools/arm_cell/**'
+      - 'tests/test_arm_cell.py'
       - 'tests/test_fleet_simulation.py'
       - 'ros2_ws/src/motionbrain_fleet_sim/**'
       - 'services/vision/**'
@@ -20,6 +22,8 @@ on:
       - '.github/workflows/ops.yml'
       - 'services/ops/**'
       - 'tools/fleet_sim/**'
+      - 'tools/arm_cell/**'
+      - 'tests/test_arm_cell.py'
       - 'tests/test_fleet_simulation.py'
       - 'ros2_ws/src/motionbrain_fleet_sim/**'
       - 'services/vision/**'
@@ -47,10 +51,10 @@ jobs:
           python-version: '3.12'
       - name: 테스트 의존성 설치
         run: python -m pip install -r services/ops/requirements-test.txt
-      - name: Office 기록 검증과 모의 배차 원장 검사
+      - name: Office 기록·배차 원장과 고정 팔 공정 검사
         run: |
           python -m pip install -r services/ops/requirements-fleet.txt
-          python -m unittest -v tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_office_worker.Stream
+          python -m unittest -v tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_office_worker.Stream
       - name: 이전 DB 업그레이드와 감사·장애 복구 검증
         run: python -m unittest -v services.ops.test_reconcile services.ops.test_stack
 
