@@ -55,10 +55,19 @@ const accepted = receipt.extend({
 
 export class ControllerError extends Error {}
 export class ReadTimeout extends ControllerError {}
+export class NotSent extends ControllerError {}
 
-const deadlineMs = 300
+// Passive reads share one cycle deadline. A missing policy always selects
+// the control limit, including every POST and every output/stop check.
+const controlMs = 300
+const overview = { name: '운영 현황', requestMs: 650, cycleMs: 1000 }
+const standby = { name: '조작 대기', requestMs: 500, cycleMs: 750 }
+function budget(policy) {
+  return { ...policy, until: performance.now() + policy.cycleMs }
+}
+
 // One request, one socket. The ESP32 closes each response. Never replay a POST.
-function exchange(host, path, fields, token) {
+function exchange(host, path, fields, token, limits, cancel) {
   const body = fields && new URLSearchParams(fields).toString()
   const method = body ? 'POST' : 'GET'
   const headers = { Connection:'close' }
@@ -67,16 +76,21 @@ function exchange(host, path, fields, token) {
     'Content-Length':Buffer.byteLength(body), 'X-MotionBrain':'1', 'X-MotionBrain-Token':token,
   })
   const start = performance.now()
+  const remaining = limits ? Math.floor(limits.until - start) : controlMs
+  const deadlineMs = Math.min(limits?.requestMs ?? controlMs, remaining)
+  const purpose = limits ? limits.name + (remaining < limits.requestMs ? ' 전체 ' + limits.cycleMs + 'ms' : '') : '조작·출력 확인'
+  if (deadlineMs <= 0) throw new ReadTimeout('제어기 응답 시간 초과 · ' + purpose + ' · ' + path + ' 미요청')
   let connected, head, bytes=0
   function timeout() {
     const phase = connected == null ? 'TCP 연결 대기' : head == null ?
       '헤더 대기 · 연결 ' + connected + 'ms' : '본문 수신 · 헤더 ' + head + 'ms · ' + bytes + 'B'
     const Failure = body ? ControllerError : ReadTimeout
-    return new Failure('제어기 응답 시간 초과 · ' + method + ' ' + path + ' · ' + deadlineMs + 'ms · ' + phase)
+    return new Failure('제어기 응답 시간 초과 · ' + method + ' ' + path + ' · ' + deadlineMs + 'ms · ' + phase + ' · ' + purpose)
   }
   return new Promise((resolve,reject)=>{
-    const signal = AbortSignal.timeout(deadlineMs)
-    const fail = error => reject(signal.aborted ? timeout() : error)
+    const deadline = AbortSignal.timeout(deadlineMs)
+    const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline
+    const fail = error => reject(deadline.aborted ? timeout() : error)
     const req = httpRequest('http://'+host+path, { method, headers, signal, agent:false }, res=>{
       head = Math.round(performance.now()-start)
       res.once('error', fail)
@@ -139,7 +153,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
   }
   function permit(valid, action, request) {
     if (!valid) {
-      const error = new ControllerError('전송 조건 만료 · 미전송')
+      const error = new NotSent('전송 조건 만료 · 미전송')
       record('fault', action, error.message, { request })
       recorded.add(error)
       throw error
@@ -150,7 +164,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     const resultInfo = () => ({ request: requestId, duration: Math.round(performance.now() - start) })
     record('sent', action, '전송 요청', { request: requestId })
     try {
-      const result = schema.parse(await request(path, body))
+      const result = schema.parse(await exchange(host, path, body, token))
       verify?.(result)
       record('accepted', action, '응답 #' + result.commandId, resultInfo())
     } catch (error) {
@@ -159,17 +173,20 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       throw error
     }
   }
-  const request = (path, body) => exchange(host, path, body, token)
+  // Each owner has its own read channel. STOP and release never wait for a
+  // superseded GET, and cancellation cannot touch a command or its receipt.
+  let reads = new AbortController()
+  const request = (path, limits) => exchange(host, path, null, null, limits, reads.signal)
 
-  async function leases() {
-    const current = snapshot.parse(await request('/manual_leases'))
+  async function leases(limits) {
+    const current = snapshot.parse(await request('/manual_leases', limits))
     check(current.bootId === bootId, '제어기 부팅 ID 변경')
     check(current.motors.every((m, i) => m.motor === i + 1), '축 순서 불일치')
     return current
   }
 
-  async function read(armed, moving = 0) {
-    const data = status.parse(await request('/status'))
+  async function read(armed, moving = 0, limits) {
+    const data = status.parse(await request('/status', limits))
     check(data.state === (armed ? 'ARMED' : 'IDLE'), '제어기 상태 불일치 · ' + data.state)
     const motors = Object.values(data.motors)
     const off = m => !m.enabled && !m.speed && !m.directionBits && !m.pwmDutyRaw
@@ -183,33 +200,41 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     }
   }
 
-  async function idle(armed, valid) {
+  async function idle(armed, valid, limits) {
     if (valid) check(valid(), '이전 상태 조회 종료')
-    const state = await read(armed)
+    const state = await read(armed, 0, limits)
     // A newer stop or owner supersedes this observation. Do not start its next GET.
     if (valid) check(valid(), '이전 상태 조회 종료')
-    const current = await leases()
+    const current = await leases(limits)
     check(current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every(m => !m.active))
     return { state, current }
   }
 
+  async function ready(valid, limits) {
+    const data = capability.parse(await request('/actions', limits))
+    check(data.bootId === bootId, '제어기 부팅 ID 변경')
+    return (await idle(false, valid, limits)).state
+  }
+
   return {
     history, record,
+    cancelReads() {
+      reads.abort()
+      reads = new AbortController()
+    },
     fault(action, error) {
       if (!recorded.has(error)) record('fault', action, failureReason(error))
     },
     scoped: observer => controller(settings, shared, observer),
-    async ready(valid) {
-      const data = capability.parse(await request('/actions'))
-      check(data.bootId === bootId, '제어기 부팅 ID 변경')
-      if (valid) check(valid(), '이전 상태 조회 종료')
-      return (await idle(false, valid)).state
-    },
+    monitor: valid => ready(valid, budget(overview)),
+    standby: valid => ready(valid, budget(standby)),
+    ready: valid => ready(valid),
     async connect(valid) {
       // After a lost DISARM an authenticated operator can still issue STOP.
-      if ((await leases()).opsArmed) return null
+      const limits = budget(overview)
+      if ((await leases(limits)).opsArmed) return null
       check(valid(), '종료된 연결의 상태 조회 중단')
-      return this.ready(valid)
+      return ready(valid, limits)
     },
     async arm(begin, valid) {
       const { current } = await idle(false, valid)

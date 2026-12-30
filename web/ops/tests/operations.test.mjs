@@ -139,3 +139,16 @@ test('연속된 조회 시간 초과는 한 장애로 기록하고 정상 수신
   await exchange(null,p=>p.type==='monitor' && p.health.issue.includes('/status'))
   assert.equal((await exchange({...all,filter:'fault'})).result.items.length,2)
 })
+
+test('현황 전용 조회는 550ms를 수용하고 한 주기가 1초를 넘으면 이전 관측을 지운다', {timeout:7500},async t=>{
+  const data=await setup(t)
+  data.readDelay={'/status':550}
+  const {first,exchange}=await subscribe(t,data)
+  assert.ok(first.health.sample?.reading.off)
+  assert.ok(first.health.sample.elapsed>=550)
+  data.readDelay={'/actions':390,'/status':390,'/manual_leases':390}
+  const result=await exchange(null,p=>p.type==='monitor' && p.health.issue)
+  assert.match(result.health.issue,/운영 현황 전체 1000ms/)
+  assert.equal(result.health.sample,null)
+  assert.deepEqual(data.calls,[])
+})

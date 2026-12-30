@@ -481,3 +481,31 @@ test('해제 확인 지연 시 두 영상은 유지하고 DISARM 후 조작자�
   await page.getByText('방향 입력 대기').waitFor()
   assert.equal(data.calls.at(-1).cmd,'arm')
 })
+
+test('ARM 전 조회가 지연돼도 같은 조작 창과 영상을 유지하며 새 입력을 기다린다', {timeout:15000},async t=>{
+  const data=await setup(t,{browser:true})
+  const browser=await chromium.launch({channel:'chrome',headless:true})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  page.setDefaultTimeout(5000)
+  const sockets=[]
+  page.on('websocket',ws=>{if(ws.url()===data.url) sockets.push(ws)})
+  await page.goto(data.origin)
+  await enter(page)
+  const button=name=>page.getByRole('button',{name,exact:true})
+  await button('제어기·카메라 연결').click()
+  await page.getByText('영상 수신 중').waitFor()
+  data.readDelay={'/status':390}
+  await button('ARM').click()
+  await page.getByText('제어기 확인 중',{exact:true}).waitFor()
+  assert.ok(await button('ARM').isDisabled())
+  await page.locator('.manualSession').getByText(/명령 미전송/).waitFor()
+  assert.ok(await button('ARM').isEnabled())
+  assert.equal(await page.locator('canvas:visible').count(),2)
+  assert.equal(sockets.length,1)
+  assert.deepEqual(data.calls,[])
+  data.readDelay=null
+  await button('ARM').click()
+  await page.getByText('방향 입력 대기').waitFor()
+  assert.deepEqual(data.calls.map(p=>p.cmd),['arm'])
+})

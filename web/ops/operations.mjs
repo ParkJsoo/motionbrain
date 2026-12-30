@@ -86,7 +86,7 @@ export function operations(base, controller, path) {
     const epoch = generation
     const start = performance.now()
     try {
-      const reading = await controller.ready(()=>!current && !closed && epoch===generation)
+      const reading = await controller.monitor(()=>!current && !closed && epoch===generation)
       if (!current && !closed && epoch === generation) observe(reading, start)
     } catch (error) {
       if (current || closed || epoch !== generation) return
@@ -142,6 +142,7 @@ export function operations(base, controller, path) {
       subscribers.delete(client)
       if (!subscribers.size && !current) {
         generation++
+        controller.cancelReads()
         sample = null
       }
     })
@@ -224,16 +225,17 @@ export function operations(base, controller, path) {
     claim(actor, feeds) {
       const source = { actor, feeds, id: randomUUID(), phase: null }
       generation++
+      controller.cancelReads()
       current = source
       sample = null
       append({ kind: 'session', action: '조작권 획득', detail: '제어기 확인 시작' }, source)
       return {
         device: controller.scoped(event => append(event, source)),
         phase(value) { source.phase = value },
-        unavailable(reason) {
+        unavailable(reason, timeout) {
           if (current!==source) return
           issue = reason
-          timedOut = true
+          timedOut = timeout
           sample = null
         },
         sample(reading, start) { if (current === source) observe(reading, start) },
@@ -247,6 +249,7 @@ export function operations(base, controller, path) {
     },
     close() {
       closed = true
+      controller.cancelReads()
       clearInterval(timer)
       for (const ws of sockets.clients) ws.terminate()
       sockets.close()

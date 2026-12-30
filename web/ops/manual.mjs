@@ -4,7 +4,7 @@ import { operations } from './operations.mjs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { authenticate } from './access.mjs'
-import { controller, manualSettings, failureReason, ReadTimeout } from './controller.mjs'
+import { controller, manualSettings, failureReason, ReadTimeout, NotSent } from './controller.mjs'
 import { cameraSession, startPreview } from './preview.mjs'
 import { joints, manualInput } from './src/manualProtocol.ts'
 
@@ -26,12 +26,14 @@ export function manualChannel(base, controller, preview, path) {
     let channel, device
     function relinquish() {
       if (owner !== ws) return
+      device.cancelReads()
       channel.release()
       owner = null
       if (closing) ops.close()
     }
     let account, verifying = false, authenticating = false, closed = false
     let phase, reading, gesture, session, pending, timer, endingCommand, lastMove
+    let readinessRequired = false
     let generation = 0, lastPulse = 0, lastCheck = 0, verified = 0
     const tickets = new Map()
     const mediaKey = randomUUID()
@@ -66,6 +68,7 @@ export function manualChannel(base, controller, preview, path) {
 
     function transition(next, state = null) {
       generation++
+      device.cancelReads()
       pending = null
       phase = next
       channel.phase(next)
@@ -95,7 +98,8 @@ export function manualChannel(base, controller, preview, path) {
       }
       try { await lastMove?.receipt } catch { fault = true; readFailure = '' }
       if (generation !== current) return
-      if (state) channel.sample(state, start)
+      // STOP can verify outputs while the complete readiness check is still missing.
+      if (state && !readinessRequired) channel.sample(state, start)
       if (state?.off) device.record('verified', cmd.toUpperCase() + ' 종료 확인', 'IDLE · 5축 OFF')
       lastMove = null
       if (closed) {
@@ -109,6 +113,8 @@ export function manualChannel(base, controller, preview, path) {
       } else if (fault) {
         transition('failed', state)
         disconnect(1011)
+      } else if (readinessRequired) {
+        transition('checking')
       } else {
         transition('idle', state)
       }
@@ -148,12 +154,15 @@ export function manualChannel(base, controller, preview, path) {
         if (ws.readyState !== WebSocket.OPEN) return disconnect()
         const stage = { arming: 'ARM', pressing: '구동 시작', running: '유지', releasing: '해제 확인' }
         const action = stage[phase] ?? '상태 조회'
-        if (error instanceof ReadTimeout) {
+        const beforeArm = phase==='arming' && !session
+        if (error instanceof ReadTimeout || (beforeArm && error instanceof NotSent)) {
           const reason = failureReason(error)
           if (phase!=='checking') device.fault(action, error)
-          channel.unavailable(reason)
-          if (phase==='idle' || phase==='checking') {
+          readinessRequired = true
+          channel.unavailable(reason, error instanceof ReadTimeout)
+          if (phase==='idle' || phase==='checking' || beforeArm) {
             if (phase==='idle') holdReason = ''
+            if (beforeArm) holdReason = 'ARM 조건 미확인 · 명령 미전송 · 다시 ARM 필요'
             transition('checking')
             return
           }
@@ -267,9 +276,11 @@ export function manualChannel(base, controller, preview, path) {
       }
       if (pending === null && now() - lastCheck >= 550 && ['armed','idle','checking'].includes(phase)) {
         lastCheck = now()
-        void perform(phase === 'armed' ? device.checkArmed : device.ready, state => {
-          if (phase==='checking') transition('idle',state)
-          else reading = state
+        void perform(phase === 'armed' ? device.checkArmed : device.standby, state => {
+          if (phase==='checking') {
+            readinessRequired = false
+            transition('idle',state)
+          } else reading = state
         })
       }
       publish()

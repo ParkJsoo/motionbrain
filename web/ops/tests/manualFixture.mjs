@@ -21,7 +21,7 @@ async function listen(t, server) {
 }
 
 export async function setup(t, { browser = false, path = ':memory:' } = {}) {
-  const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
+  const data = { calls: [], reads: [], cancelled: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
   t.after(async () => {
     for (const peer of data.peers) {
       peer.ws.terminate()
@@ -41,11 +41,13 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
     const send = value => res.end(JSON.stringify(value))
     if (req.method === 'GET') {
       data.reads.push(req.url)
+      res.once('close',()=>{ if (!res.writableEnded) data.cancelled.push(req.url) })
+      if (data.readDelay?.[req.url]) await delay(data.readDelay[req.url])
       if (req.url==='/actions' && data.actionGate) await data.actionGate
       if (data.slowRead===req.url || data.stall===req.url) {
         data.slowRead=null
         if (data.slowBody) res.flushHeaders()
-        await delay(420)
+        await delay(data.slowMs ?? 820)
       }
       if (req.url === '/actions') return send({
         schemaVersion: 'motionbrain.bounded_action.v1', profile: 'dual_view_sequence_v2',
