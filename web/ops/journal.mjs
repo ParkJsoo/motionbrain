@@ -14,6 +14,7 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS by_kind ON events(kind,id);
   CREATE INDEX IF NOT EXISTS by_request ON events(request) WHERE request IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS by_incident ON events(incident,id) WHERE incident IS NOT NULL;
   CREATE INDEX IF NOT EXISTS by_time ON events(at);
   CREATE TABLE IF NOT EXISTS incidents(
     event INTEGER PRIMARY KEY REFERENCES events(id), state TEXT NOT NULL DEFAULT 'open'
@@ -22,7 +23,9 @@ db.exec(`
 `)
 const insert = db.prepare(`INSERT INTO events(at,actor,session,kind,action,detail,request,duration,context,incident)
   VALUES (?,?,?,?,?,?,?,?,?,?)`)
-const select = 'SELECT e.*, i.state FROM events e LEFT JOIN incidents i ON i.event=e.id '
+const select = `SELECT e.*, i.state, a.actor AS assignee, a.at AS assignedAt
+  FROM events e LEFT JOIN incidents i ON i.event=e.id
+  LEFT JOIN events a ON a.id=(SELECT min(id) FROM events WHERE incident=i.event AND kind='review') `
 function append({ at, actor, session, kind, action, detail, request, duration, context, incident }) {
   const id = insert.run(at, actor, session ?? null, kind, action, detail,
     request ?? null, duration ?? null, context ? JSON.stringify(context) : null, incident ?? null).lastInsertRowid
@@ -60,14 +63,17 @@ function query({ filter, text, before, since, until }) {
   const conditions = ['e.id < ?', 'e.at >= ?', 'e.at <= ?']
   const params = [before || Number.MAX_SAFE_INTEGER, since, until || Number.MAX_SAFE_INTEGER]
   if (filter === 'active') conditions.push("i.state != 'resolved'")
-  else if (filter === 'resolved') conditions.push("i.state = 'resolved'")
+  else if (['open','ack','resolved'].includes(filter)) {
+    conditions.push('i.state=?')
+    params.push(filter)
+  }
   else if (filter === 'commands') conditions.push("e.kind IN ('intent','sent','accepted','verified') OR e.request IS NOT NULL")
   else if (filter !== 'all') {
     conditions.push('e.kind=?')
     params.push(filter)
   }
   if (text) {
-    conditions.push("instr(lower(e.actor || ' ' || e.action || ' ' || e.detail), lower(?)) > 0")
+    conditions.push("instr(lower(e.actor || ' ' || coalesce(a.actor,'') || ' ' || e.action || ' ' || e.detail), lower(?)) > 0")
     params.push(text)
   }
   const items = rows('WHERE (' + conditions.join(') AND (') + ') ORDER BY e.id DESC LIMIT 41', ...params)
@@ -101,7 +107,8 @@ function execute(message) {
       const result = db.prepare('UPDATE incidents SET state=? WHERE event=? AND state=?').run(state, id, expected)
       if (!result.changes) return { conflict: true }
       append({ at: Date.now(), kind: 'review', actor, incident: id,
-        action: '장애 #' + id + (state === 'ack' ? ' 접수' : ' 처리 완료'), detail: note })
+        action: '장애 #' + id + (state === 'ack' ? ' 담당 시작' : ' 처리 완료'),
+        detail: note || '담당자 지정 · ' + actor })
       return { conflict: false }
     })
   }

@@ -176,3 +176,15 @@ nav svg,.station svg,.topbar svg,.primary svg,.signin svg,.intro svg,.panelTitle
   .digest button { padding-block:7px }
   .digest { max-height:310px; overflow:auto }
 }
+
+.incidentTabs { display:flex; gap:3px; padding:3px; background:#09131e; border-radius:8px; flex-wrap:wrap }
+.incidentTabs button { padding:7px 11px; font-size:13px; color:#b8cadb; border-radius:6px }
+.incidentTabs button[aria-pressed=true] { color:var(--accent); background:#17383e }
+.handling { display:grid; gap:14px; background:#142434; padding:16px; border-radius:9px }
+.handling small { margin-top:4px }
+.handling p { white-space:pre-wrap; margin-bottom:6px }
+.handling .primary { width:100% }
+@media (max-width:680px) {
+  .incidentTabs { width:100% }
+  .incidentTabs button { flex:auto; padding:7px 4px; font-size:12px }
+}

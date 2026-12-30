@@ -4,7 +4,7 @@ import { joints, cameraLimitMs, cameraNames } from './manualProtocol'
 import type { EventRow, Monitor, Sample } from './opsProtocol'
 
 export const labels = { intent: '준비', sent: '전송', accepted: '응답', verified: '출력 확인', session: '연결', fault: '장애', review: '조치' }
-export const stages = { open: '미접수', ack: '처리 중', resolved: '처리 완료' }
+export const stages = { open: '신규', ack: '처리 중', resolved: '처리 완료' }
 export function stamp(at: number, full = false) {
   const date = new Date(at)
   return (full ? date.toLocaleDateString('sv-SE') + ' ' : '') + date.toTimeString().slice(0,8) +
@@ -119,7 +119,7 @@ export function Overview({ data: packet, go, inspect }: Props) {
       <section><h3><Radio/>제어기</h3><strong className={read?'ok':''}>{read?.state || (transition?'전환 중':'미확인')}</strong><small>{owner?'조작자 '+owner:data?'조작권 미점유':'인증 대기'}</small></section>
       <section><h3><Activity/>모터 출력</h3><strong>{read? read.off?'5축 OFF':'출력 감지':'—'}</strong><small>M4 어깨　{read?.angle==null?'미확인':read.angle.toFixed(2)+'°'}</small></section>
       <section><h3><Timer/>명령 응답 · 24시간</h3><strong>{stats?.accepted ?? '—'} <em>건　전송 {stats?.sent ?? '—'}건</em></strong><small>평균 응답　{stats?.latency == null?'—':stats.latency+' ms'}</small></section>
-      <section><h3><TriangleAlert/>미처리 장애</h3><strong className={stats?.active?'fail':''}>{stats?.active ?? '—'} <em>건</em></strong><small>최근 24시간 발생　{stats?.faults ?? '—'}건</small></section>
+      <section><h3><TriangleAlert/>미해결 장애</h3><strong className={stats?.active?'fail':''}>{stats?.active ?? '—'} <em>건</em></strong><small>최근 24시간 발생　{stats?.faults ?? '—'}건</small></section>
     </div>
     <div className="overviewGrid">
       <div>
@@ -129,7 +129,7 @@ export function Overview({ data: packet, go, inspect }: Props) {
       <div>
         <section>
           <div className="panelTitle"><h3><TriangleAlert/>대응 필요</h3><button disabled={!data} onClick={()=>go('incidents')}>장애 관리 <ArrowRight/></button></div>
-          <List rows={stats?.issues} empty="미처리 장애가 없습니다." inspect={inspect}/>
+          <List rows={stats?.issues} empty="미해결 장애가 없습니다." inspect={inspect}/>
         </section>
         <section>
           <div className="panelTitle"><h3><Activity/>최근 활동</h3><button disabled={!data} onClick={()=>go('events')}>전체 이력 <ArrowRight/></button></div>

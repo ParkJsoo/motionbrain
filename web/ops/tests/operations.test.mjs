@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
+import { report } from '../src/opsProtocol.ts'
 import { journal } from '../operations.mjs'
 import { setup, token } from './manualFixture.mjs'
 
@@ -64,10 +65,17 @@ test('장애 접수와 처리 완료는 순서대로 한 번만 기록하고 재
   assert.equal(page.more,true)
   assert.equal((await exchange({ ...all, before:page.items.at(-1).id })).result.items.length,3)
   assert.equal((await exchange({ ...all, text:'외부', since:at, until:at })).result.items[0].id,id)
-  const review = state => exchange({ type:'review', id, state, note:'배선 확인' }).then(r=>r.result.conflict)
+  const review = state => exchange({ type:'review', id, state, ...(state==='ack'?{}:{ note:'배선 확인' }) }).then(r=>r.result.conflict)
+  assert.equal(report.safeParse({type:'review',id,state:'resolved',note:'  '}).success,false)
+  const pending = (await exchange({...all,filter:'open'})).result.items
+  assert.equal(pending[0].assignee,null)
   assert.equal(await review('resolved'),true)
   assert.equal(await review('ack'),false)
   assert.equal(await review('ack'),true)
+  const assigned = (await exchange({...all,filter:'ack',text:'local'})).result.items
+  assert.equal(assigned[0].assignee,'local')
+  assert.ok(assigned[0].assignedAt>=at)
+  assert.equal((await exchange({...all,filter:'open'})).result.items.length,0)
   assert.equal(await review('resolved'),false)
   const detail = (await exchange({ type:'inspect',id })).result
   assert.equal(detail.event.state,'resolved')
