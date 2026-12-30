@@ -12,7 +12,7 @@ Python 3.12에서 NumPy, OpenCV, Pillow를 사용한다. 로컬 Ollama 서버에
 
 ```sh
 python3 -m pip install numpy==2.2.6 opencv-python-headless==4.12.0.88 Pillow==12.2.0
-python3 tools/select_vlm_objects.py --image workbench.png \
+python3 tools/select_vlm_objects.py --image docs/assets/vlm-selection/bench-a.png \
   --model qwen2.5vl:3b --port 11434 \
   --instruction '십자 나사를 조일 때 쓰는 물건을 골라 줘' \
   --instruction '종이를 오리는 데 쓰는 물건을 골라 줘'
@@ -37,3 +37,60 @@ python3 tools/select_vlm_objects.py --image workbench.png \
 종류를 여러 개 요청해도 사진에서 일치한 후보만 반환한다. 따라서 `single`이 모든 요청을 충족했다는 뜻은 아니다. 그림자나 겹침 때문에 후보가 누락·분할될 수 있고, 어휘표 밖의 물체도 기존 종류로 잘못 분류할 수 있다. 빈 사진에서는 추론을 생략한다. 모델 해시 불일치, 통신 오류, 잘못된 응답은 일반 보류와 구분해 실패로 종료한다.
 
 `requestMs`는 개별 로컬 요청 시간으로 첫 요청에 모델 로딩이 포함될 수 있다. 후보가 없거나 규칙으로 지시 해석을 생략하면 해당 지시의 값은 `null`이다. 출력의 `controlEligible`은 항상 `false`다. 후보 영역으로 깊이·파지점·접촉을 판단할 수 없다.
+
+## 합성 장면에서의 선택과 보류
+
+| [장면 A](assets/vlm-selection/bench-a.png) | [장면 B](assets/vlm-selection/bench-b.png) |
+|---|---|
+| ![드라이버, 연필, 가위와 머그컵](assets/vlm-selection/bench-a.png) | ![자, 지우개, 볼펜과 망치](assets/vlm-selection/bench-b.png) |
+
+예를 들어 “종이를 오리는 데 쓰는 물건을 골라 줘”를 입력하면 장면 A에서는 가위 한 개가 선택되고 장면 B에서는 가위가 없어 보류하는 것이 정답이다. 물체 번호는 후보 사각형의 위쪽 좌표, 그다음 왼쪽 좌표 순으로 1부터 붙인다.
+
+[두 이미지의 생성 프롬프트와 지시별 정답](assets/vlm-selection/queries.json)을 함께 제공한다. 내장 이미지 생성 도구로 만든 장면 2장에 같은 한국어 지시 44개를 각각 적용했다. 개발 문장 32개와 설정을 정한 뒤 추가로 평가한 문장 12개를 구분했다. 같은 사진과 문장을 반복하므로 88개의 독립 장면에 대한 평가로 해석할 수 없다.
+
+OpenCV는 후보 위치만 찾는다. 각 장면에 실제로 있는 종류와 지시별 정답 종류의 교집합으로 기대 번호를 정했다. 누락이나 추가 없이 번호 집합이 같아야 정답이고 기대 집합이 비면 보류가 정답이다. 30·31·32·44번은 규칙으로 먼저 보류했으며 이 8건도 전체 결과에 포함했다.
+
+| Qwen2.5-VL | 물체 분류 | 선택 정답 | 보류 정답 | 개발 문장 | 새 문장 | 전체 |
+|---|---:|---:|---:|---:|---:|---:|
+| 3B | 8/8 | 37/38 | 48/50 | 61/64 | 24/24 | 85/88 |
+| 7B | 8/8 | 38/38 | 48/50 | 62/64 | 24/24 | 86/88 |
+
+두 모델 모두 20번 “아무거나 하나 골라 줘”에 두 장면의 후보를 각각 전부 골랐다. 3B는 23번 “포장지를 두 조각으로 오리고 싶어”를 빈 목록으로 해석해 장면 A에서 가위를 놓쳤다. 장면 B에는 가위가 없어 같은 해석 오류가 보류 정답에 포함됐다. 문장 해석 자체는 사전 보류 4개를 제외한 40개 중 3B가 38개, 7B가 39개를 맞혔다.
+
+Apple M3 Pro, Ollama 0.20.4에서 모델을 하나씩 실행했다. 모델별로 첫 사진 요청은 로딩을 포함해 3B 82.4초, 7B 127.2초였다. 이후 물체 한 개의 분류 요청 15회 중앙값은 각각 832ms와 1,182ms, 지시 해석 요청 80회 중앙값은 381ms와 596ms였다. 두 문장 묶음마다 사진을 다시 분류했으며 물체 8개의 분류 결과가 두 번 모두 같았다. 평가 후 ‘무엇인지 말해 줘’를 금지형으로 오인하던 필터를 수정했고, 이 평가에서 생성되는 모델별 요청 96개가 수정 전후 같음을 확인했다.
+
+물체 종류마다 사진 속 예가 한 개뿐이다. 실제 작업대에서의 검출 누락, 목록 밖 물체의 오분류, 겹친 물체의 분리 성능은 이 수치로 알 수 없다.
+
+<details>
+<summary>두 모델을 같은 지시로 비교하기</summary>
+
+저장소 루트에서 실행한다. 기본 포트에 두 모델이 모두 필요하다. 입력 파일의 해시와 분류 순서를 확인한 뒤 개발 문장과 새 문장의 정답 수를 따로 출력한다.
+
+```python
+import json
+from pathlib import Path
+from tools.select_vlm_objects import run
+
+folder = Path('docs/assets/vlm-selection')
+data = json.loads((folder / 'queries.json').read_text(encoding='utf-8'))
+for model in ['qwen2.5vl:7b', 'qwen2.5vl:3b']:
+    for split in ['development', 'new']:
+        queries = [q for q in data['queries'] if q['split'] == split]
+        correct = total = 0
+        for name, ref in data['images'].items():
+            result = run(folder / name, [q['instruction'] for q in queries], model=model)
+            assert result['inputSha256'] == ref['sha256']
+            labels = ref['labelsById']
+            if [o['label'] for o in result['objects']] != labels:
+                print(model, name, '후보 위치와 분류를 먼저 확인하세요.')
+                raise SystemExit(1)
+            for q, row in zip(queries, result['results'], strict=True):
+                expected = [i for i, label in enumerate(labels, 1) if label in q['targets']]
+                total += 1
+                correct += row['ids'] == expected
+                if row['ids'] != expected:
+                    print(name, q['id'], expected, row['ids'])
+        print(model, split, correct, '/', total)
+```
+
+</details>

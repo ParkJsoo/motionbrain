@@ -10,7 +10,7 @@
 | 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
 | 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
 | 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
-| 자연어 물체 선택 | [저장 사진에서 물체 분류와 한국어 지시 대조](vlm-object-selection.md) | [선택과 보류의 범위](vlm-object-selection.md#결과-읽기) |
+| 자연어 물체 선택 | [저장 사진에서 물체 분류와 한국어 지시 대조](vlm-object-selection.md) | [합성 장면에서의 선택과 보류](vlm-object-selection.md#합성-장면에서의-선택과-보류) |
 | 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
 | 웹 관제 | [화면과 명령 시간축](../web/ops/README.md#명령-시간축과-운영-통계) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) | [모의 운전 기록](../services/ops/DEPLOY.md#8시간-모의-운전) · [재시작 시 미결 처리](../services/ops/README.md#일관성과-복구) |
 

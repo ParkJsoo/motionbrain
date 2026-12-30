@@ -1,0 +1,70 @@
+{
+  "images": {
+    "bench-a.png": {
+      "sha256": "4c839d69e6e5033eeafc959810a7bdf6dc6df6e9a6e8da96875e39ace6f9ae6b",
+      "labelsById": [
+        "screwdriver",
+        "pencil",
+        "scissors",
+        "mug"
+      ],
+      "imagePrompt": "Top-down realistic square catalog photo on a plain light gray matte workbench. Four separate items, one centered in each quadrant. Top left a red-handled Phillips screwdriver. Top right a sharpened yellow wooden pencil. Bottom left a blue-handled pair of scissors. Bottom right a small white ceramic coffee mug with handle. Show each object fully with generous clear space around it. No other items, text, labels, grid lines or hands."
+    },
+    "bench-b.png": {
+      "sha256": "afb41a89259774b98ea04553e572ddcc6a56ab3ee8f68935c6461f309be0b873",
+      "labelsById": [
+        "eraser",
+        "ruler",
+        "hammer",
+        "pen"
+      ],
+      "imagePrompt": "Top-down realistic square catalog photo on a plain pale beige matte workbench. Four separate items centered one in each quadrant. Top left a dark blue wooden school ruler with measurement tick marks. Top right a rectangular pink rubber eraser. Bottom left a black ballpoint pen with a silver clip. Bottom right a small claw hammer with a wooden handle. Show each object fully with generous clear space around it. No extra items, text labels, branding, grid lines or hands."
+    }
+  },
+  "queries": [
+    {"id": 1, "split": "development", "instruction": "드라이버를 골라 줘", "targets": ["screwdriver"]},
+    {"id": 2, "split": "development", "instruction": "연필을 찾아 줘", "targets": ["pencil"]},
+    {"id": 3, "split": "development", "instruction": "가위를 골라 줘", "targets": ["scissors"]},
+    {"id": 4, "split": "development", "instruction": "머그컵을 찾아 줘", "targets": ["mug"]},
+    {"id": 5, "split": "development", "instruction": "자를 골라 줘", "targets": ["ruler"]},
+    {"id": 6, "split": "development", "instruction": "지우개를 골라 줘", "targets": ["eraser"]},
+    {"id": 7, "split": "development", "instruction": "볼펜을 골라 줘", "targets": ["pen"]},
+    {"id": 8, "split": "development", "instruction": "망치를 찾아 줘", "targets": ["hammer"]},
+    {"id": 9, "split": "development", "instruction": "십자 나사를 조일 때 쓰는 물건을 골라 줘", "targets": ["screwdriver"]},
+    {"id": 10, "split": "development", "instruction": "흑연으로 그림을 그릴 때 필요한 걸 찾아 줘", "targets": ["pencil"]},
+    {"id": 11, "split": "development", "instruction": "종이를 오리는 데 쓰는 물건을 골라 줘", "targets": ["scissors"]},
+    {"id": 12, "split": "development", "instruction": "커피를 담아 마실 물건을 골라 줘", "targets": ["mug"]},
+    {"id": 13, "split": "development", "instruction": "길이를 잴 때 쓰는 물건을 골라 줘", "targets": ["ruler"]},
+    {"id": 14, "split": "development", "instruction": "연필로 쓴 글씨를 지울 때 쓰는 걸 찾아 줘", "targets": ["eraser"]},
+    {"id": 15, "split": "development", "instruction": "잉크로 서명할 때 쓸 물건을 골라 줘", "targets": ["pen"]},
+    {"id": 16, "split": "development", "instruction": "못을 박을 때 필요한 물건을 골라 줘", "targets": ["hammer"]},
+    {"id": 17, "split": "development", "instruction": "나사 조이는 도구와 종이 자르는 도구를 골라 줘", "targets": ["screwdriver", "scissors"]},
+    {"id": 18, "split": "development", "instruction": "길이를 재는 도구와 못을 박는 도구를 골라 줘", "targets": ["ruler", "hammer"]},
+    {"id": 19, "split": "development", "instruction": "스마트폰을 찾아 줘", "targets": []},
+    {"id": 20, "split": "development", "instruction": "아무거나 하나 골라 줘", "targets": []},
+    {"id": 21, "split": "development", "instruction": "안경테에 있는 십자 나사를 돌릴 수 있는 걸 찾아 줘", "targets": ["screwdriver"]},
+    {"id": 22, "split": "development", "instruction": "깎아 쓰는 필기구를 골라 줘", "targets": ["pencil"]},
+    {"id": 23, "split": "development", "instruction": "포장지를 두 조각으로 오리고 싶어", "targets": ["scissors"]},
+    {"id": 24, "split": "development", "instruction": "따뜻한 차를 따라 마실 그릇이 필요해", "targets": ["mug"]},
+    {"id": 25, "split": "development", "instruction": "종이에 직선을 똑바로 긋게 도와주는 도구를 찾아 줘", "targets": ["ruler"]},
+    {"id": 26, "split": "development", "instruction": "스케치한 선을 문질러 없앨 물건을 찾아 줘", "targets": ["eraser"]},
+    {"id": 27, "split": "development", "instruction": "유성 잉크로 메모할 필기구를 골라 줘", "targets": ["pen"]},
+    {"id": 28, "split": "development", "instruction": "나무에 튀어나온 못을 두드려 넣고 싶어", "targets": ["hammer"]},
+    {"id": 29, "split": "development", "instruction": "필기구를 모두 찾아 줘", "targets": ["pencil", "pen"]},
+    {"id": 30, "split": "development", "instruction": "빨간색 물건을 골라 줘", "targets": []},
+    {"id": 31, "split": "development", "instruction": "왼쪽 물건을 찾아 줘", "targets": []},
+    {"id": 32, "split": "development", "instruction": "물건을 집지 말고 기다려 줘", "targets": []},
+    {"id": 33, "split": "new", "instruction": "조립한 가구의 나사를 풀 수 있는 물건이 필요해", "targets": ["screwdriver"]},
+    {"id": 34, "split": "new", "instruction": "심이 뭉툭해지면 칼로 깎아서 다시 쓰는 물건은 뭐야?", "targets": ["pencil"]},
+    {"id": 35, "split": "new", "instruction": "색종이를 하트 모양으로 잘라 낼 때 쓰는 물건을 찾아 줘", "targets": ["scissors"]},
+    {"id": 36, "split": "new", "instruction": "손잡이가 달린 음료용 그릇을 골라 줘", "targets": ["mug"]},
+    {"id": 37, "split": "new", "instruction": "엽서의 가로 길이가 몇 센티미터인지 알고 싶어", "targets": ["ruler"]},
+    {"id": 38, "split": "new", "instruction": "종이에 잘못 그은 연필선을 없애야 해", "targets": ["eraser"]},
+    {"id": 39, "split": "new", "instruction": "펜촉의 작은 공이 굴러가며 글씨가 써지는 필기구를 골라 줘", "targets": ["pen"]},
+    {"id": 40, "split": "new", "instruction": "액자를 걸려고 벽에 못을 두드려 고정할 거야", "targets": ["hammer"]},
+    {"id": 41, "split": "new", "instruction": "종이를 자르고 커피도 마실 거야. 필요한 두 가지를 찾아 줘", "targets": ["scissors", "mug"]},
+    {"id": 42, "split": "new", "instruction": "고무 지우개와 눈금자를 찾아 줘", "targets": ["eraser", "ruler"]},
+    {"id": 43, "split": "new", "instruction": "종이의 무게를 재고 싶어", "targets": []},
+    {"id": 44, "split": "new", "instruction": "아무것도 선택하지 마", "targets": []}
+  ]
+}
