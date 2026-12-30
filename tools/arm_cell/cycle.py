@@ -25,7 +25,23 @@ NEXT = {
 
 
 class Cycle:
-    def __init__(self):
+    def __init__(self, selected=None):
+        self.targets, self.transitions = TARGETS, NEXT
+        self.selected = selected
+        if selected is not None:
+            if selected not in ARMS:
+                raise ValueError("unknown_arm")
+            def pose(yaw):
+                return (yaw, 0.) if selected == "arm_a" else (0., -yaw)
+
+            self.targets = {"ready": pose(0.), "prepare": pose(.28),
+                            "inspect": pose(.68), "return": pose(0.)}
+            self.transitions = {
+                "ready": ("prepare", selected, (selected,)),
+                "prepare": ("inspect", selected, (selected,)),
+                "inspect": ("return", selected, (selected,)),
+                "return": ("complete", None, ()),
+            }
         self.phase = "ready"
         self.owner = self.reason = self.since = self.stable = None
         self.last = self.previous = None
@@ -34,6 +50,30 @@ class Cycle:
     def hold(self, reason):
         self.phase, self.reason = "held", reason
         return {}
+
+    def check_wait_sample(self, before, arm, sample):
+        # Check every callback. A later return must not mask an excursion during a grant.
+        prev = self.previous[arm]
+        target = self.targets[before][ARMS.index(arm)]
+        stamp, q = sample["stamp"], sample["q"]
+        if (not 0 <= stamp - prev["stamp"] <= 120
+                or (stamp == prev["stamp"] and q != prev["q"]) or len(q) != 5
+                or not all(abs(v - u) < .002 and abs(v - goal) <= .012
+                           for v, u, goal in zip(q, prev["q"], (target, *REST)))):
+            raise ValueError("pose_changed_" + arm)
+
+    def can_publish(self, before, at, samples):
+        """Recheck the original settled pose after the external grant delay."""
+        if not 0 <= at - self.last <= 120:
+            return False
+        for arm in ARMS:
+            if not -20 <= at - samples[arm]["stamp"] <= 120:
+                return False
+            try:
+                self.check_wait_sample(before, arm, samples[arm])
+            except ValueError:
+                return False
+        return True
 
     def step(self, at, samples):
         """Consume one sampled ROS clock and two independent stamped JointState readings (ms)."""
@@ -62,7 +102,7 @@ class Cycle:
             return self.hold("stale_" + (stale[0] if len(stale) == 1 else "both"))
         self.last = at
         previous, self.previous = self.previous, samples
-        targets = TARGETS[self.phase]
+        targets = self.targets[self.phase]
         settled = True
         parallel = (self.phase == "prepare" and previous is not None
                     and min(s["stamp"] for s in previous.values()) >= self.since
@@ -90,11 +130,11 @@ class Cycle:
             self.stable = max(s["stamp"] for s in samples.values())
         if now - self.stable < 120:
             return {}
-        if self.phase == "prepare" and not self.overlap:
+        if self.selected is None and self.phase == "prepare" and not self.overlap:
             return self.hold("no_overlap")
         self.stable, self.since = None, at
-        self.phase, self.owner, changed = NEXT[self.phase]
-        return {arm: TARGETS[self.phase][ARMS.index(arm)] for arm in changed}
+        self.phase, self.owner, changed = self.transitions[self.phase]
+        return {arm: self.targets[self.phase][ARMS.index(arm)] for arm in changed}
 
 
 def check_outcome(mode, cycle, frames, dropped):

@@ -190,3 +190,7 @@ FLEET_TEST_IMAGE="$(cat .local/office-test.id)" python -m unittest -v services.o
 - `operator`와 `admin`이 등록·다음 공정 시작·취소를 요청한다. 시작은 화면에서 확인한 순번과 추천 주문을 대조하고 취소는 주문 버전을 대조한다. 거래 하나에서 팔과 공용 검사 설비를 함께 확보한다. 발행권을 소진한 뒤의 취소와 실행 결과 유실은 미결로 남긴다. 관리자 중단 종결은 실행 종료를 확인할 수 있는 경우에만 허용한다. 미결을 완료로 바꾸거나 자동 재시도하지 않는다.
 
 앞의 Office 기록 조회 가상환경에서 `python -m unittest -v services.ops.test_production services.ops.test_dispatch`로 두 원장을 검증한다. 시험 전용 DB에서 요청 경합, 중복, 취소, 세대 교체와 DB 중단·복구를 재현한다.
+
+[실행 감독기](production_worker.py)는 공정 하나마다 별도의 Gazebo 월드를 시작한다. 두 팔의 초기 자세를 관측한 뒤 배정한 팔에만 준비·검사·복귀 목표를 보낸다. 각 단계의 허가 기록을 먼저 커밋하고 작업 ID·점유 세대·취소 여부를 다시 대조한다. 허가 기록만으로 ROS 발행이나 기계적 정지를 확정하지 않는다. 프로세스가 정상 종료된 뒤 관절 기록과 결과 파일을 대조해 공정 전이를 다시 계산한다. 각 공정의 모의 시계는 독립적이다.
+
+[기존 Gazebo 이미지](../../docs/fleet-simulation.md#8d-고정-팔-작업장-실행)가 있으면 저장소 루트에서 `CELL_GAZEBO_TEST=1 python -m unittest -v services.ops.test_production_worker`로 가상 팔 연속 검사와 취소 경합을 시험할 수 있다. 원본은 시험별 비공개 디렉터리에 남으며 시험 DB 볼륨만 정리한다.

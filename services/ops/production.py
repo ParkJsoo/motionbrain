@@ -98,7 +98,7 @@ class Production(LocalLedger):
                 db.execute("UPDATE production_steps SET released_at=clock_timestamp() WHERE job_id=%s", (job,))
             version = db.execute("""UPDATE jobs SET state=%s,version=version+1,updated_at=clock_timestamp()
                 WHERE id=%s RETURNING version""", (state, job)).fetchone()["version"]
-            if status == "running":
+            if reason == "dispatch_consumed":
                 db.execute("UPDATE attempts SET started_at=clock_timestamp() WHERE job_id=%s", (job,))
             if final:
                 db.execute("""UPDATE attempts SET ended_at=clock_timestamp(),outcome=%s,reason=%s

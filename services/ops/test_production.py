@@ -2,13 +2,21 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from threading import Timer
+import time
 import unittest
+from unittest.mock import patch
+
+import psycopg
 from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from .production_worker import Worker
 from .production import Production, ProductionDB, production_app
 
 
@@ -57,6 +65,27 @@ class Orders(unittest.TestCase):
                 self.ok("cancel", order["code"], version=order["version"])
             if order["status"] == "unresolved":
                 self.ok("abort", order["code"], role="admin", version=order["version"])
+
+    def test_partial_child_line_does_not_block_shutdown(self):
+        self.ok(code="PARTIAL")
+        self.ok("start", "PARTIAL")
+        ticket = self.ledger.take()
+        worker = Worker(self.ledger)
+        spawn = subprocess.Popen
+
+        def partial(_args, **options):
+            return spawn([sys.executable, "-c", "import os,time; os.write(1,b'PER'); time.sleep(4)"], **options)
+
+        timer = Timer(.4, worker.stop.set)
+        start = time.monotonic()
+        timer.start()
+        with patch("subprocess.Popen", partial):
+            worker.execute(ticket)
+        timer.cancel()
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertIsNone(self.ledger.take())
+        self.assertTrue(any(o["code"] == "PARTIAL" and o["status"] == "unresolved"
+                            for o in self.ledger.snapshot()["orders"]))
 
     def test_authority(self):
         self.assertEqual(self.api.get("/v1/production").status_code, 401)
@@ -168,6 +197,32 @@ class Orders(unittest.TestCase):
         self.assertEqual(receipt["status"], "unresolved")
         self.assertEqual(self.post("start", "POST").status_code, 409)
         self.assertEqual(self.post("abort", "POST", version=3, role="admin").status_code, 409)
+
+    def test_lost_commit_replies_do_not_reissue_or_retire_supervisor(self):
+        for name, expected in [("take", "unresolved"), ("finish", "completed")]:
+            for i in range(3):
+                code = f"ACK-{name.upper()}-{i}"
+                self.ok(code=code)
+                self.ok("start", code)
+                worker = Worker(self.ledger)
+                original = getattr(self.ledger, name)
+
+                def lost(*args):
+                    original(*args)
+                    raise psycopg.OperationalError("lost commit response")
+
+                with patch.object(self.ledger, name, side_effect=lost), \
+                        patch.object(worker, "run_child", side_effect=evidence) as child, \
+                        patch.object(worker.stop, "wait", side_effect=[False, True]) as wait:
+                    # Stop after the second pass (reconciliation followed by a normal poll).
+                    with patch.object(worker.stop, "is_set", side_effect=lambda: wait.call_count >= 2):
+                        worker.supervise()
+                    self.assertEqual(wait.call_count, 2)
+                    self.assertEqual(child.call_count, int(name == "finish"))
+                order = next(o for o in self.ledger.snapshot()["orders"] if o["code"] == code)
+                self.assertEqual(order["status"], expected)
+                if expected == "unresolved":
+                    self.ok("abort", code, role="admin", version=order["version"])
 
     def test_database_outage(self):
         for i in range(3):

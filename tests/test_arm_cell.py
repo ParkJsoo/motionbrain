@@ -32,6 +32,26 @@ class ArmCell(unittest.TestCase):
         self.assertEqual(self.dwell(.28, -.28), dict(arm_a=.68))
         self.assertEqual(self.c.owner, "arm_a")
 
+    def test_excursion_before_grant_interrupts_even_if_peer_returns(self):
+        self.c = Cycle("arm_a")
+        self.dwell()
+        self.dwell(.28)
+        self.assertEqual(self.c.phase, "inspect")
+        with self.assertRaisesRegex(ValueError, "pose_changed_arm_b"):
+            for dt, yaw in ((20, .04), (60, 0.)):
+                self.c.check_wait_sample("prepare", "arm_b", pair(self.at + dt, .28, yaw)["arm_b"])
+
+    def test_delayed_grant_requires_fresh_settled_pair(self):
+        self.c = Cycle("arm_a")
+        self.assertEqual(self.dwell(), {"arm_a": .28})
+        now = self.at + 20
+        self.assertTrue(self.c.can_publish("ready", now, pair(now)))
+        self.assertFalse(self.c.can_publish("ready", now, pair(now, 0., .005)))
+        self.assertFalse(self.c.can_publish("ready", now, pair(now, float("nan"))))
+        self.assertFalse(self.c.can_publish("ready", now + 110, pair(now)))
+        self.c.previous["arm_b"]["stamp"] -= 110
+        self.assertFalse(self.c.can_publish("ready", now, self.c.previous))
+
     def test_exclusive_inspection_and_observed_returns(self):
         self.inspect()
         self.assertEqual(self.dwell(.68, -.28), dict(arm_a=0))
@@ -127,6 +147,24 @@ class ArmCell(unittest.TestCase):
         self.c.step(self.at + 120, readings)
         self.assertEqual(self.c.phase, "prepare")
         self.assertFalse(self.c.overlap)
+
+    def test_assignment_moves_only_the_selected_base(self):
+        with self.assertRaises(ValueError):
+            Cycle("unknown")
+        for arm, sign in [("arm_a", 1), ("arm_b", -1)]:
+            cycle = Cycle(arm)
+            commands = []
+            at = 0
+            for angle in (0., .28, .68, 0.):
+                for _ in range(8):
+                    at += 20
+                    values = (angle, 0.) if arm == "arm_a" else (0., -angle)
+                    sent = cycle.step(at, pair(at, *values))
+                    if sent:
+                        commands.append(sent)
+                        self.assertEqual(cycle.owner, arm)
+            self.assertEqual(cycle.phase, "complete")
+            self.assertEqual(commands, [{arm: sign*x} for x in (.28, .68, 0.)])
 
     def test_stream_errors(self):
         for issue in ("clock_gap", "invalid_arm_b", "sequence_arm_a"):

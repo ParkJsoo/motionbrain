@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-case "${1:-normal}" in normal|drop-a) ;; *) echo '사용법: bash tools/arm_cell/run.sh [normal|drop-a]' >&2; exit 2 ;; esac
+mode=${1:-normal}
+extra=()
+case "$mode" in
+  normal|drop-a)
+    mkdir -p .local/arm-cell
+    out=$(mktemp -d "$PWD/.local/arm-cell/run.XXXXXXXX")
+    echo "$out" ;;
+  assigned)
+    [[ $# == 5 && $2 =~ ^[0-9a-f]{32}$ && $3 =~ ^arm_[ab]$ && $4 =~ ^[1-9][0-9]*$ ]]
+    out=$5
+    [[ "$out" == /*/operation-"$2" ]]
+    mkdir -m 700 "$out"
+    extra=(-i --name "mb-cell-$2" -e "CELL_JOB=$2" -e "CELL_ARM=$3" -e "CELL_GENERATION=$4") ;;
+  *) echo '사용법: bash tools/arm_cell/run.sh [normal|drop-a]' >&2; exit 2 ;;
+esac
 image=$(docker image inspect --format '{{.Id}}' motionbrain-visual-tools:jazzy)
-mkdir -p .local/arm-cell
-out=$(mktemp -d "$PWD/.local/arm-cell/run.XXXXXXXX")
-echo "$out"
 echo "$image" > "$out/image.id"
-exec docker run --rm --init --pull never --network none --read-only --tmpfs /tmp:rw,exec \
+exec docker run ${extra[@]+"${extra[@]}"} --rm --init --pull never --network none --read-only --tmpfs /tmp:rw,exec \
   --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e GZ_IP=127.0.0.1 -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
   -e PYTHONPATH=/work -e PYTHONDONTWRITEBYTECODE=1 \

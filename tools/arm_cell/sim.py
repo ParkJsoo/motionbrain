@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -84,8 +85,9 @@ def ms(stamp):
 
 
 def execute(node, mode, services):
-    cycle = Cycle()
-    clock = last = None
+    selected = os.environ["CELL_ARM"] if mode == "assigned" else None
+    cycle = Cycle(selected)
+    clock = last = waiting = None
     samples, outputs = {}, {}
     frames = []
     dropped = 0
@@ -109,6 +111,8 @@ def execute(node, mode, services):
             if sample["stamp"] > cycle.since:
                 dropped += 1
             return
+        if waiting is not None:
+            cycle.check_wait_sample(waiting, arm, sample)
         samples[arm] = sample
 
     node.create_subscription(Clock, "/clock", tick, qos_profile_sensor_data)
@@ -117,6 +121,12 @@ def execute(node, mode, services):
         outputs[arm] = node.create_publisher(Float64, prefix + "/" + JOINTS[0], 1)
         node.create_subscription(JointState, prefix + "/joint_states",
                                  lambda msg, a=arm: receive(a, msg), qos_profile_sensor_data)
+
+    def connected():
+        return node.count_publishers("/clock") == 1 and all(
+            p.get_subscription_count() == 1 and node.count_publishers("/factory/" + a + "/joint_states") == 1
+            for a, p in outputs.items())
+
     start = progress = time.monotonic()
     with (OUT / "frames.jsonl").open("x") as log:
         while cycle.phase not in ("complete", "held"):
@@ -128,9 +138,7 @@ def execute(node, mode, services):
                 raise RuntimeError("service_exited")
             if clock is None or len(samples) != 2 or (last is not None and clock - last < 20):
                 continue
-            if (node.count_publishers("/clock") != 1 or any(
-                    p.get_subscription_count() != 1 or node.count_publishers("/factory/" + a + "/joint_states") != 1
-                    for a, p in outputs.items())):
+            if not connected():
                 if frames:
                     raise RuntimeError("topology_changed")
                 continue
@@ -144,15 +152,35 @@ def execute(node, mode, services):
             frames.append(row)
             if before != cycle.phase:
                 print(clock, cycle.phase, cycle.reason or "", commands)
+            if selected and commands:
+                # Each transition needs a live, one-shot permit. Never reuse a previous reply.
+                waiting = before
+                nonce = uuid4().hex
+                print("PERMIT", cycle.phase, nonce, flush=True)
+                while not select.select([sys.stdin], [], [], 0)[0]:
+                    if time.monotonic() - progress > .12:
+                        raise TimeoutError("permit_timeout")
+                    rclpy.spin_once(node, timeout_sec=.001)
+                for _ in range(8):
+                    rclpy.spin_once(node, timeout_sec=0.)
+                if (sys.stdin.readline(64).strip() != nonce or not connected()
+                        or not cycle.can_publish(before, clock, samples)
+                        or time.monotonic() - progress > .12):
+                    raise RuntimeError("permit_denied_or_late")
+                waiting = None
             for arm, target in commands.items():
                 outputs[arm].publish(Float64(data=target))
-    check_outcome(mode, cycle, frames, dropped)
+    if selected:
+        if cycle.phase != "complete":
+            raise ValueError(cycle.reason)
+    else:
+        check_outcome(mode, cycle, frames, dropped)
     return frames, cycle.reason, dropped
 
 
 def main(mode):
     active = {p.name for p in Path("/sys/class/net").iterdir() if p.is_dir() and int((p / "flags").read_text(), 16) & 1}
-    if mode not in ("normal", "drop-a") or active != {"lo"}:
+    if mode not in ("normal", "drop-a", "assigned") or active != {"lo"}:
         raise RuntimeError("isolated_simulation_only")
     run = uuid4().hex
     os.environ.update(GZ_PARTITION="factory_" + run, ROS_DOMAIN_ID=str(1 + int(run[:4], 16) % 100))
@@ -169,6 +197,9 @@ def main(mode):
         rclpy.try_shutdown()
     report = dict(schema="motionbrain.cell.v1", simulation=True, run=run, mode=mode, reason=reason, dropped=dropped,
                   model=hashlib.sha256(URDF.read_bytes()).hexdigest(), frames=frames)
+    if mode == "assigned":
+        report.update(schema="motionbrain.operation.v1", job=os.environ["CELL_JOB"],
+                      arm=os.environ["CELL_ARM"], generation=int(os.environ["CELL_GENERATION"]))
     (OUT / "report.json").write_text(json.dumps(report, allow_nan=False, separators=(",", ":")))
 
 
