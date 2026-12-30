@@ -32,6 +32,8 @@ The [M4 device goal guard (Korean)](docs/m4-device-goal-guard.md) is disabled by
 
 **Console access** requires the V2-based `esp32dev_ops_manual` firmware and the [gateway on the Mac (Korean)](web/ops/README.md#현장-설정). This firmware returns HTTP 410 for the controller’s own control page. Configure `OPS_CAMERAS` and [start the gateway (Korean)](web/ops/README.md#실행과-종료). Open [http://motionbrain.localhost:18479/](http://motionbrain.localhost:18479/) in Chrome on the same Mac.
 
+PostgreSQL and the authentication API start with Docker unless manually stopped. Start the gateway separately on the Mac. Docker startup does not connect the cameras or arm the controller.
+
 1. Check controller state and the current operator in **Operations overview**. Viewing the dashboard does not acquire control.
 2. As an operator or administrator, open **Manual control** and connect the controller and cameras. The connection persists across menu changes while idle. You can switch the light on and off in IDLE or ARMED with all five outputs confirmed off. The panel displays the controller’s reported setting.
 3. To monitor while operating, open the **read-only overview window** before ARM. Return focus to the control window and check both feeds. Only one axis can move at a time, and both frames must be less than 690 ms old. While armed, the gateway requests DISARM if the control window loses focus or either feed loses confirmation.
