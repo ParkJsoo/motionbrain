@@ -12,7 +12,7 @@ A person prepared the starting pose. The arm followed a preset sequence, compari
 
 I **checked release and retreat separately**. The external view showed the block back at table height. The gripper view showed a gap on both sides. But when the policy decided to end the retreat, the shoulder angle was 1.67° short of the required threshold. The recording ended too soon to establish whether the block stayed upright.
 
-I kept the original verdict. For the next evaluation, I separated the difference from the demonstration angle from the requirement that the block remain stable after the gripper moves clear. The console lets a reviewer select a stage and revisit the footage behind the verdict.
+I built a replay view that shows **the shoulder angle at the retreat decision alongside the final reading**. A reviewer can watch the retreat and see why the trial failed even though the last frame looks convincing.
 
 [Trial record (Korean)](docs/whole-arm-cycle.md) · [Release logic](learning/whole_arm_release.py) · [Try the console](README.en.md#replay-the-trials)
 
@@ -49,7 +49,3 @@ The console replays physical trials. I tested command dispatch and recovery on v
 In a separate Gazebo workcell, two virtual arms shared one inspection station. When I cut the feed of joint observations from the first arm, the station stayed reserved and the second arm received no inspection command. This test verified how the supervisor handled dispatch.
 
 [Command timeline (Korean)](web/ops/README.md#명령-시간축과-운영-통계) · [Recovery design (Korean)](services/ops/README.md#일관성과-복구) · [Deployment and monitoring (Korean)](services/ops/DEPLOY.md) · [Workcell experiments (Korean)](docs/README.md#별도-버전의-영상-분석과-가상-작업장)
-
-## Next evaluation
-
-The policy and firmware changed between development trials. The next step is to evaluate a fixed policy from approach through release and clearance without human intervention, then verify that the block stays upright after the arm stops in the same trial. [Evaluation criteria (Korean)](docs/visual-action-learning.md#탁상-집기-고정-정책-평가-기준)

@@ -163,7 +163,7 @@ python3 tools/train_supervised_prediction.py \
 
 색인은 `motionbrain.local_supervised_endpoint_index.v1` 형식으로 계약, 단일 `captureGroups`, `split: development`, 개수·방향별 개수, `independentTestSetAvailable: false`, `legacyCommandPlus4SecondsDataIncluded: false`를 명시한다. `sources`에는 색인 기준 상대 경로 `path`·`sha256`·`configHash`를, `entries`에는 `measurementSource`와 해당 측정 파일의 적격 `row` 전체를 담는다. 선택한 측정 파일의 적격 행을 누락하거나 중복하면 거부한다. 지원 범위는 M2의 영상상 상대 방향이다.
 
-새 출력 디렉터리에 `development-evaluation.json`과 무결성 영수증 `result.json`을 저장하며 기존 실행 결과는 덮어쓰지 않는다. 입력·코드 해시, 실행환경, 묶음별 학습/제외 ID, 표준화·계수, 행별 예측·출력 요약을 함께 남긴다. 다음 검증은 사전에 정한 실행 전 모델·기준선을 별도 수집 그룹에서 비교하는 것이다. 기존 17개를 다시 나누거나 실패 동작을 재전송해 독립 자료로 만들지 않는다.
+새 출력 디렉터리에 `development-evaluation.json`과 무결성 영수증 `result.json`을 저장하며 기존 실행 결과는 덮어쓰지 않는다. 입력·코드 해시, 실행환경, 묶음별 학습/제외 ID, 표준화·계수, 행별 예측·출력 요약을 함께 남긴다. 기존 17개를 다시 나눠 얻은 결과는 독립 수집 그룹에서 모델과 기준선을 비교한 결과로 볼 수 없다. 실패한 동작은 재전송하지 않는다.
 
 ## 새 그룹 평가를 위한 모델 고정
 
