@@ -4,7 +4,6 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { WebSocket } from 'ws'
 import { report } from '../src/opsProtocol.ts'
 import { journal } from '../operations.mjs'
 import { setup, token } from './manualFixture.mjs'
@@ -12,7 +11,7 @@ import { setup, token } from './manualFixture.mjs'
 const all = { type: 'query', filter: 'all', text: '', before: 0, since: 0, until: 0 }
 
 async function subscribe(t, data) {
-  const ws = new WebSocket('ws' + data.origin.slice(4) + '/operations', { origin: data.origin })
+  const ws = data.connect('/operations')
   t.after(() => ws.terminate())
   const queue = []
   let notify
@@ -90,7 +89,7 @@ test('장애에 여러 진행 기록을 추가하고 중복 및 오래된 수정
 test('실제 전송 경로의 요청과 응답을 연결하고 장치 토큰이나 영상 키를 기록하지 않는다', { timeout: 8000 }, async t => {
   const data=await setup(t)
   const { exchange }=await subscribe(t,data)
-  const ws=new WebSocket(data.url,{origin:data.origin})
+  const ws = data.connect('/manual')
   t.after(()=>ws.terminate())
   await once(ws,'open')
   ws.send(JSON.stringify({type:'login',token}))

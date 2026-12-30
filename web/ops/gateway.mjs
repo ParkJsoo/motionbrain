@@ -4,6 +4,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { localManual } from './manual.mjs'
 
+function consoleHost(port) {
+  return port === 80 ? 'motionbrain.localhost' : 'motionbrain.localhost:' + port
+}
+
 function portNumber(value) {
   if (!Number.isInteger(value) || value < 1 || value > 65535) throw Error('잘못된 포트')
   return value
@@ -25,7 +29,7 @@ function assets(directory) {
 
 export function gateway(manual, directory = join(import.meta.dirname, 'build')) {
   const files = directory ? assets(directory) : new Map()
-  const host = () => '127.0.0.1:' + server.address().port
+  const host = () => consoleHost(server.address().port)
   const server = createServer((req, res) => {
     if (req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
       return res.writeHead(403).end()
@@ -69,7 +73,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (args.some(arg => !['--console', '--manual'].includes(arg))) throw Error('지원하지 않는 실행 옵션')
   const manual = args.includes('--manual') ? localManual(process.env.OPS_SECRETS, apiPort) : null
   const relay = gateway(manual)
-  relay.server.listen(port, '127.0.0.1', () => console.log('http://127.0.0.1:' + port + '/'))
+  relay.server.listen(port, '127.0.0.1', () => console.log('http://' + consoleHost(port) + '/'))
   process.once('SIGTERM', relay.close)
   process.once('SIGINT', relay.close)
 }

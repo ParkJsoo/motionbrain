@@ -46,4 +46,4 @@ The [local console (Korean)](web/ops/README.md) pairs a dual-camera control wind
 
 During a hardware run, the controller acknowledged the operator’s release of the elbow button. The next output check timed out and the gateway requested DISARM. To trace incidents like this, I recorded command submission, acknowledgement and five-axis output verification separately and linked them to nearby observations. Reconnecting never repeats a movement with an unknown outcome.
 
-I connected the physical controller and both cameras and verified that both windows received new frames. I reproduced [delayed release checks and overlapping commands (Korean)](web/ops/README.md#검증-범위) in isolated tests. Motion on the revised build and mechanical stopping time remain unverified.
+I connected the physical controller and both cameras and verified that both windows received new frames. I reproduced [delayed release checks and overlapping commands (Korean)](web/ops/README.md#검증-범위) in isolated tests. After the release update, manual operation logs showed all five outputs off after both elbow releases, one in each direction. I did not measure travel or mechanical stopping time.

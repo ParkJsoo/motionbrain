@@ -30,7 +30,7 @@ The [M4 device goal guard (Korean)](docs/m4-device-goal-guard.md) is disabled by
 
 ## Starting, holding and releasing a manual control
 
-**Console access** requires the V2-based `esp32dev_ops_manual` firmware and the [gateway on the Mac (Korean)](web/ops/README.md#현장-설정). This firmware returns HTTP 410 for the controller’s own control page. Configure `OPS_CAMERAS` and [start the console (Korean)](web/ops/README.md#실행과-종료) on the same Mac.
+**Console access** requires the V2-based `esp32dev_ops_manual` firmware and the [gateway on the Mac (Korean)](web/ops/README.md#현장-설정). This firmware returns HTTP 410 for the controller’s own control page. Configure `OPS_CAMERAS` and [start the gateway (Korean)](web/ops/README.md#실행과-종료). Open [http://motionbrain.localhost:18479/](http://motionbrain.localhost:18479/) in Chrome on the same Mac.
 
 1. Check controller state and the current operator in **Operations overview**. Viewing the dashboard does not acquire control.
 2. As an operator or administrator, open **Manual control** and connect the controller and cameras. The connection persists across menu changes while idle. You can switch the light on and off in IDLE or ARMED with all five outputs confirmed off. The panel displays the controller’s reported setting.
@@ -39,7 +39,7 @@ The [M4 device goal guard (Korean)](docs/m4-device-goal-guard.md) is disabled by
 
 **Response deadlines** for standalone monitoring and initial connection are 650 ms per request and 1 s overall. Idle operator checks allow 500 ms per request and 750 ms overall. Pre-ARM and motion checks, commands and STOP/DISARM checks allow 300 ms per request. After a joint release is acknowledged, the gateway has 600 ms total to verify inactive leases, all five outputs off and unchanged lease generations. Each lease check allows up to 300 ms and the intervening status read up to 400 ms. A read timeout while armed triggers a DISARM request. Motion never resumes automatically.
 
-**Validation** covered the physical controller connection and both live feeds in both windows. Physical motion after the release changes, light activation and mechanical stopping time remain unverified. See [console checks (Korean)](web/ops/README.md#검증-범위).
+**Validation** covered the physical controller connection and both live feeds in both windows. Before the address change, manual operation logs confirmed both light settings, all five outputs off after each M3 release (up and down), and IDLE after DISARM. Brightness, travel and mechanical stopping time were not measured. See [console checks (Korean)](web/ops/README.md#검증-범위).
 
 Build the manual-only firmware with `pio run -e esp32dev_manual_only`. On `GET /actions`, `profile=manual_only_v1` and `enabled=false` indicate that the autonomous executor is absent. `manualReady=true` indicates initialization of the manual timer and PWM scale. Motion still requires ARM and a valid manual lease. This build retains the V2 renewal deadline of 750 ms, five-axis stop checks and output history. It omits detailed M1 pin diagnostics. Serial M4 samples and `/m4_diagnostics` are unavailable. Read the M4 angle from `/status`. Autonomous operation requires installing the V2 firmware and verifying the new boot.
 

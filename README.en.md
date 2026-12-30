@@ -48,7 +48,7 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 
 ## Robot arm console
 
-The [robot console (Korean)](web/ops/README.md) lets an operator move one axis at a time while watching the external and gripper cameras. A separate read-only window shows all five motor outputs, shoulder angle, frame freshness and incidents without taking control.
+[Start the gateway (Korean)](web/ops/README.md#실행과-종료), then open the [robot console](http://motionbrain.localhost:18479/) in Chrome on the same Mac. The console lets an operator move one axis at a time while watching the external and gripper cameras. A separate read-only window shows all five motor outputs, shoulder angle, frame freshness and incidents without taking control.
 
 If a movement stops unexpectedly, the operator can compare the command, controller response and output check in the event history, then review the incident and any actions taken. See [hardware checks and limits (Korean)](web/ops/README.md#검증-범위).
 

@@ -161,7 +161,7 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   t.after(relay.close)
   relay.server.listen(0, '127.0.0.1')
   await once(relay.server, 'listening')
-  const origin = 'http://127.0.0.1:' + relay.server.address().port
+  const origin = 'http://motionbrain.localhost:' + relay.server.address().port
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
   const page = await browser.newPage()
@@ -172,9 +172,9 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   assert.equal(await page.locator('.hardware>div').count(), 5)
   assert.equal(await page.locator('nav button:enabled').count(),0)
   for (const path of ['/v1/jobs', '/assets/unused.js', '/manual/external', '/gateway.mjs', '/recording.mp4']) {
-    assert.equal((await page.request.get(origin + path)).status(), 404)
+    assert.equal(await page.evaluate(async url => (await fetch(url)).status, path), 404)
   }
-  assert.equal((await page.request.post(origin + '/')).status(), 403)
+  assert.equal(await page.evaluate(async () => (await fetch('/', { method: 'POST' })).status), 403)
 })
 
 test('배정 절차 없이 장애 확인과 진행 기록, 응답 복구 후 종결 및 이력 조회', { timeout: 22000 }, async t => {
@@ -439,8 +439,9 @@ test('조작과 운영 현황을 동시에 보고 별도 관제 창이 조작권
   for(let i=0;i<50 && data.calls.at(-1)?.cmd!=='disarm';i++) await delay(30)
   assert.deepEqual(data.calls.map(p=>p.cmd),['arm','disarm'])
   await wall.locator('canvas').first().waitFor({state:'detached'})
-  const denied = await context.request.get(data.origin+'/manual/gripper',{headers:{'sec-fetch-site':'same-origin','x-observe-session':key}})
-  assert.equal(denied.status(),403)
+  const denied = await observer.evaluate(async session =>
+    (await fetch('/manual/gripper', { headers: { 'x-observe-session': session } })).status, key)
+  assert.equal(denied, 403)
   await click('로그아웃')
   if(!wall.isClosed()) await wall.waitForEvent('close')
   const popup = observer.waitForEvent('popup')

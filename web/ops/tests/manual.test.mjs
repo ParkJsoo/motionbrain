@@ -7,7 +7,6 @@ import { once } from 'node:events'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { WebSocket } from 'ws'
 import { setup, token } from './manualFixture.mjs'
 import { manualView } from '../src/manualProtocol.ts'
 
@@ -20,7 +19,7 @@ async function until(test) {
 }
 
 async function open(t, data, preview = true) {
-  const ws = new WebSocket(data.url, { origin: data.origin })
+  const ws = data.connect('/manual')
   const peer = {
     entries: [], displayed: { external: null, gripper: null }, ws, send: packet => ws.send(JSON.stringify(packet)), pulse: true,
     wait: phase => until(() => peer.view?.phase === phase &&
@@ -34,10 +33,9 @@ async function open(t, data, preview = true) {
   data.peers.push(peer)
   async function readFrame(view, camera) {
     const headers = { 'sec-fetch-site': 'same-origin', 'x-preview-session': view.mediaKey }
-    const response = await fetch(data.origin + '/manual/' + camera, { headers })
-    if (response.status !== 200) return
-    await response.arrayBuffer()
-    peer.displayed[camera] = response.headers.get('x-frame-key')
+    const response = await data.request('/manual/' + camera, { headers })
+    if (response.statusCode !== 200) return
+    peer.displayed[camera] = response.headers['x-frame-key']
   }
   ws.on('message', raw => {
     const view = manualView.parse(JSON.parse(raw))
@@ -67,10 +65,28 @@ async function armed(t, data) {
   return peer
 }
 
-test('다른 출처, 조회자, 이전 펌웨어 및 다른 부팅에서는 명령을 전송하지 않는다', async t => {
+test('관제 주소와 출처가 정확히 일치해야 화면, 영상, 조작과 조회를 허용한다', async t => {
   const data = await setup(t)
-  const blocked = new WebSocket(data.url, { origin: 'https://example.invalid' })
-  assert.match((await once(blocked, 'error'))[0].message, /403/)
+  const { host, port } = new URL(data.origin)
+  const ok = await data.request('/manual', { method: 'HEAD' })
+  assert.equal(ok.statusCode, 204)
+  assert.ok(ok.headers['content-security-policy'].includes("connect-src 'self' ws://" + host + ";"))
+  for (const other of ['127.0.0.1:' + port, 'other.localhost:' + port, 'motionbrain.localhost:1']) {
+    for (const path of ['/', '/manual/external', '/manual/gripper']) {
+      assert.equal((await data.request(path, { headers: { host: other } })).statusCode, 403)
+    }
+    for (const path of ['/manual', '/operations']) {
+      for (const [authority, origin] of [[other, data.origin], [host, 'http://' + other], [other, 'http://' + other]]) {
+        const blocked = data.connect(path, origin, authority)
+        assert.match((await once(blocked, 'error'))[0].message, /403/)
+      }
+    }
+  }
+  assert.deepEqual(data.reads, [])
+})
+
+test('조회자, 이전 펌웨어 및 다른 부팅에서는 명령을 전송하지 않는다', async t => {
+  const data = await setup(t)
   data.role = 'viewer'
   await (await open(t, data)).closed
   assert.deepEqual(data.reads, [])
@@ -247,10 +263,10 @@ test('영상은 현재 조작 연결만 조회하고 양쪽 표시 전에는 ARM
   peer.arm()
   await until(() => peer.entries.some(row => row.action === '조작 차단'))
   assert.deepEqual(data.calls, [])
-  const url = data.origin + '/manual/external'
+  const url = '/manual/external'
   const headers = { 'sec-fetch-site': 'same-origin', 'x-preview-session': peer.view.mediaKey }
-  assert.equal((await fetch(url)).status, 403)
-  assert.equal((await fetch(url, { headers })).status, 204)
+  assert.equal((await data.request(url)).statusCode, 403)
+  assert.equal((await data.request(url, { headers })).statusCode, 204)
   peer.skipFetch = true
   peer.displayed = { external: randomUUID(), gripper: randomUUID() }
   peer.send({ type: 'preview' })
@@ -260,19 +276,18 @@ test('영상은 현재 조작 연결만 조회하고 양쪽 표시 전에는 ARM
   assert.deepEqual(data.calls, [])
   peer.skipFetch = false
   await until(() => peer.view.displayConfirmed)
-  const head = await fetch(url, { method: 'HEAD', headers })
-  assert.equal(head.status, 405)
-  assert.equal(head.headers.has('x-frame-key'), false)
-  const image = await fetch(url, { headers })
-  assert.equal(image.status, 200)
-  assert.equal(image.headers.get('cache-control'), 'no-store')
-  assert.equal(image.headers.get('content-type'), 'image/jpeg')
-  await image.arrayBuffer()
+  const head = await data.request(url, { method: 'HEAD', headers })
+  assert.equal(head.statusCode, 405)
+  assert.equal(head.headers['x-frame-key'], undefined)
+  const image = await data.request(url, { headers })
+  assert.equal(image.statusCode, 200)
+  assert.equal(image.headers['cache-control'], 'no-store')
+  assert.equal(image.headers['content-type'], 'image/jpeg')
   peer.ws.close()
   await peer.closed
   const next = await open(t, data)
   await next.wait('idle')
-  assert.equal((await fetch(url, { headers })).status, 403)
+  assert.equal((await data.request(url, { headers })).statusCode, 403)
   assert.ok(next.entries.some(row => row.action === '조작 차단'))
 })
 

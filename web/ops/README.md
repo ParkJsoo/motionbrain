@@ -65,7 +65,7 @@ export OPS_CAMERAS="$PWD/.local/ops-cameras.json"
 
 ## 실행과 종료
 
-한 장치에는 중계 서버 하나만 연결한다. 인증 서버의 기본 포트는 18475다. 관제 화면은 중계 서버를 실행한 Mac에서 [http://127.0.0.1:18479/](http://127.0.0.1:18479/)로 연다. `motionbrain.local`은 제어기의 주소다. `esp32dev_ops_manual` 펌웨어에서 제어기 자체의 조작 페이지를 열면 HTTP 410이 반환된다.
+한 장치에는 중계 서버 하나만 연결한다. 인증 서버의 기본 포트는 18475다. 관제 화면은 중계 서버를 실행한 Mac의 Chrome에서 [http://motionbrain.localhost:18479/](http://motionbrain.localhost:18479/)로 연다. 숫자 IP 주소로 접속하면 중계 서버가 요청을 거부한다. `motionbrain.local`은 제어기의 주소다. `esp32dev_ops_manual` 펌웨어에서 제어기 자체의 조작 페이지를 열면 HTTP 410이 반환된다.
 
 ```sh
 docker compose -f services/ops/compose.yaml up --build --wait -d
@@ -132,6 +132,7 @@ ARM과 축 시작·유지 요청은 전송 준비를 저장한 후 기한과 영
 | --- | --- |
 | 실물 연결 | 제어기와 외부·집게 위 카메라를 연결했다. 수동 조작과 운영 현황 두 창에서 45초 동안 5초마다 확인한 9회 모두 두 영상의 프레임 번호가 증가했다. 제어기의 IDLE, 5축 OFF와 라이트 꺼짐 표시를 확인했다. |
 | 격리된 회귀 검사 | 영상 정체·JPEG 해독 실패, 축 해제 직후의 상태 응답 지연, 유지 명령과 해제의 경합, 라이트 전환 중 STOP, 장애 기록과 종결을 검사했다. |
-| 남은 실물 검증 | 해제 처리 변경 후 모터 구동과 정지, 라이트 점등, 기계적 정지 시간은 검증하지 않았다. 위 45초는 조작 대기 중 관측한 구간이다. |
+| 수동 조작 기록 | 해제 처리 변경 후 새 주소 적용 전 한 세션에서 라이트 켜기·끄기 각 1회와 제어기 설정값이 일치했다. M3 올림·내림 해제 2회 모두 5축 OFF, DISARM 후 IDLE과 5축 OFF를 확인했다. |
+| 측정 한계 | 위 45초는 조작 대기 중 관측한 구간이다. 설정값과 출력 기록만으로 라이트의 실제 밝기, 팔꿈치 이동량이나 기계적 정지 시간을 알 수 없다. |
 
 `web/ops`에서 `npm test`, `npm run build`, `npm run test:browser` 순서로 실행한다. 인증 서버 검사는 저장소 루트에서 `python3.12 -m unittest services.ops.test_access`로 실행한다. 별도 Compose 프로젝트와 임시 DB를 사용한다.

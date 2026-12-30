@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
+import { buffer } from 'node:stream/consumers'
+import { WebSocket } from 'ws'
 import { setTimeout as delay } from 'node:timers/promises'
 import { controller } from '../controller.mjs'
 import { gateway } from '../gateway.mjs'
@@ -180,8 +182,22 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
   }
   const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path)
   const relay = gateway(channel, browser ? undefined : null)
-  const host = '127.0.0.1:' + await listen(t, relay.server)
+  const relayPort = await listen(t, relay.server)
   t.after(() => relay.close())
-  Object.assign(data, { origin: 'http://' + host, url: 'ws://' + host + '/manual' })
+  const address = '127.0.0.1:' + relayPort
+  const host = 'motionbrain.localhost:' + relayPort
+  data.origin = 'http://' + host
+  data.url = 'ws://' + host + '/manual'
+  // Node uses the system resolver, which may not resolve subdomains of localhost.
+  data.connect = (path, origin = data.origin, authority = host) =>
+    new WebSocket('ws://' + address + path, { origin, headers: { host: authority } })
+  data.request = async (path, { method = 'GET', headers } = {}) => {
+    const req = request('http://' + address + path, { method, headers: { host, ...headers } })
+    const response = once(req, 'response')
+    req.end()
+    const [res] = await response
+    await buffer(res)
+    return res
+  }
   return data
 }
