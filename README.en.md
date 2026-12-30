@@ -33,7 +33,7 @@ Explore five trial summaries and replay the external camera video of trial 5 by 
 - **[Arm and controller](PIN_MAP.en.md)** · The STM32 reads operator input and the ESP32 drives and stops the motors. The Raspberry Pi [ROS 2 interface](ros2_ws/src/motionbrain_hardware_interface/README.en.md) reports shoulder angle and forwards operator-confirmed shoulder targets.
 - **[Vision and action learning (Korean)](docs/visual-action-learning.md)** · A model uses both pre-action views and a planned command to predict how the gripper will move relative to the block. I evaluated this model separately from the demonstration-based trial above.
 - **[Web console (Korean)](web/ops/README.md)** · Replay physical trials or trace commands and incidents in simulated jobs. This version of the console cannot send commands to the physical arm.
-- **[Virtual workcell (Korean)](docs/README.md#별도-버전의-영상-분석과-가상-작업장)** · Separate experiments in Gazebo and MuJoCo explore how two arms share an inspection station and sort objects.
+- **[Virtual workcell (Korean)](docs/README.md#가상-작업장)** · I tracked two stationary arms sharing an inspection station and returning to rest in Gazebo, then compared sorting decisions in MuJoCo. In a [10-minute simulation (Korean)](docs/fleet-simulation.md#10분-시험-결과), ten viewer tabs resynchronized the production ledger within three seconds on all 30 reconnects.
 
 [Engineering decisions](PORTFOLIO.en.md) · [Technical notes and experiments (Korean)](docs/README.md) · [Build and operations](OPERATIONS.en.md) · [Checks without hardware](OPERATIONS.en.md#checks-without-hardware)
 

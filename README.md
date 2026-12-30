@@ -33,7 +33,7 @@
 - **[로봇팔과 제어기](PIN_MAP.md)** · STM32가 원격조작 입력을 읽고 ESP32가 모터 출력과 정지를 담당합니다. Raspberry Pi의 [ROS 2 인터페이스](ros2_ws/src/motionbrain_hardware_interface/README.md)에서는 어깨각을 읽고 작업자 확인을 거쳐 어깨 목표를 전달합니다.
 - **[영상과 행동 학습](docs/visual-action-learning.md)** · 동작 전 두 영상과 예정 명령으로 집게와 물체의 상대 위치가 어떻게 바뀔지 예측합니다. 시연 자세를 따라간 위 영상과 별도로 평가한 모델입니다.
 - **[웹 관제](web/ops/README.md)** · 실물 시험 기록을 재생하거나 모의 작업의 명령과 장애를 추적합니다. 이 버전의 웹 관제 화면은 실물 팔로 명령을 보내지 않습니다.
-- **[가상 작업장](docs/README.md#별도-버전의-영상-분석과-가상-작업장)** · 별도 버전에서 Gazebo와 MuJoCo로 두 팔이 설비를 나눠 쓰는 상황과 물체 분류를 시험했습니다.
+- **[가상 작업장](docs/README.md#가상-작업장)** · Gazebo에서 고정 팔 두 대의 설비 점유와 복귀를 추적하고, MuJoCo에서 물체 분류를 비교했습니다. [10분 모의 시험](docs/fleet-simulation.md#10분-시험-결과)에서 조회 탭 10개가 재접속 30회 모두 3초 안에 생산 원장을 동기화했습니다.
 
 [설계와 문제 해결 사례](PORTFOLIO.md) · [기술 문서와 실험 기록](docs/README.md) · [빌드와 운영](OPERATIONS.md) · [장치 없이 검증하기](OPERATIONS.md#장치-없이-검증하기)
 

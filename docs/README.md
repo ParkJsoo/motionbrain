@@ -15,7 +15,7 @@
 
 **재현 범위** · [장치 없이 실행하는 검사](../OPERATIONS.md#장치-없이-검증하기)에서는 공개 코드와 합성 입력을 사용한다. 실측값을 다시 계산하려면 당시의 촬영 원본·모델·카메라 등록 자료가 필요하다. [날짜별 실험 기록](#날짜별-실험-증거)은 측정 당시의 구성과 한계를 포함한다.
 
-## 별도 버전의 영상 분석과 가상 작업장
+## 별도 버전의 영상 분석
 
 아래 링크는 실험 당시 버전으로 연결한다. 해당 버전의 실행 환경과 입력 조건을 확인해야 한다. 저장 영상 판독과 가상 장치의 결과는 실물 집기 성공률에 합산하지 않는다.
 
@@ -23,10 +23,19 @@
 | --- | --- |
 | [비대칭 간격과 가림 비교](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#비대칭-간격-검사-전후-비교) | 기둥이 한쪽으로 치우친 장면과 턱을 가린 합성 장면에서 허용 간격만 넓혔을 때의 차이를 확인한다. |
 | [시연의 들기·하강·열기 판독](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가) · [접근 영상의 OpenCV와 VLM](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#별도-접근-영상에서-opencv와-vlm의-판독-비교) | 같은 개발 시연의 재평가와 별도 접근 장면에서의 밀착·간격 판독을 구분한다. |
-| [Open-RMF 모의 배차](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8a-office-실행과-기록-검증) · [웹에서 임무 재생](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/web/ops/README.md#다중-로봇-기록-재생) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
-| [가상 팔 두 대의 설비 공유](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
-| [MuJoCo 분류 비교](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
-| [생산 원장 복원](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
+
+## 가상 작업장
+
+[실행과 설계](fleet-simulation.md) · [팔 작업장 재생](../web/ops/README.md#고정-팔-작업장) · [생산 관리](../web/ops/README.md#생산-관리) · [분류 평가](../web/ops/README.md#분류-평가)
+
+두 고정 팔의 검사 공정과 물체 분류는 모의 환경에서 시험했다. 동일 배치 10개에서 규칙은 7개를 분류하고 3개를 보류했다. 기존 고정 정책은 10개 모두 집게를 닫기 전에 보류했다. 별도 Gazebo 대조 2회는 보유를 확인했지만 해제 구간 접촉 기록이 빠져 최종 분류를 판정할 수 없었다.
+
+| 실험 | 확인할 내용 |
+| --- | --- |
+| [Open-RMF 모의 배차](fleet-simulation.md#8a-office-실행과-기록-검증) · [웹에서 임무 재생](../web/ops/README.md#다중-로봇-기록-재생) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
+| [가상 팔 두 대의 설비 공유](fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
+| [MuJoCo 분류 비교](fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
+| [생산 원장 복원](fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
 
 ## 팔 모델·보정과 결과 재생
 

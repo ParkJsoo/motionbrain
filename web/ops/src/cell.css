@@ -1,0 +1,27 @@
+.cell .intro,.cellTools { display:flex; flex-wrap:wrap; gap:12px }
+.cellTools { gap:7px }
+.cellTools [aria-pressed=true] { color:var(--accent); background:#103044; border-color:#32799c }
+.cellMap { display:block; width:100%; background:#0c1520; text-anchor:middle }
+.cellReadings { display:grid; grid-template-columns:1fr 1fr; padding:14px 0; border-block:1px solid var(--line) }
+.cellReadings div { padding-inline:7% }
+.cellReadings div+div { border-left:1px solid var(--line) }
+.cellReadings strong { margin:3px 0 }
+.cellSteps { padding:10px; display:grid; gap:3px }
+.cellSteps button { padding:13px 10px; display:flex; text-align:left; align-items:center; gap:12px; border-radius:7px }
+.cellSteps time { color:var(--muted); font:12px ui-monospace,monospace; flex-shrink:0 }
+.cellSteps button:hover { background:#1c2937 }
+.cellSteps [aria-current] { background:#123044; color:var(--accent) }
+.cellSteps [data-phase=held] { color:#ff948b }
+.cellDetail { border-top:1px solid var(--line); padding:19px }
+.cellDetail p { margin:8px 0 0; font-size:13px }
+@media(max-width:830px) {
+  .shell nav { overflow-x:auto; justify-content:flex-start }
+  .shell nav a { min-width:63px; flex:1 0 auto; width:auto }
+  .cellLog { grid-row:2 }
+}
+@media(max-width:540px) {
+  .cell .panelTitle small { font-size:11px }
+  .cell .transport { gap:4px; padding-inline:8px }
+  .cellTools { gap:5px }
+  .cell .intro .outline { padding:0 7px }
+}

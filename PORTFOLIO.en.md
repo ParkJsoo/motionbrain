@@ -48,4 +48,4 @@ The console replays physical trials. I tested command dispatch and recovery on v
 
 In a separate Gazebo workcell, two virtual arms shared one inspection station. When I cut the feed of joint observations from the first arm, the station stayed reserved and the second arm received no inspection command. This test verified how the supervisor handled dispatch.
 
-[Command timeline (Korean)](web/ops/README.md#명령-시간축과-운영-통계) · [Recovery design (Korean)](services/ops/README.md#일관성과-복구) · [Deployment and monitoring (Korean)](services/ops/DEPLOY.md) · [Workcell experiments (Korean)](docs/README.md#별도-버전의-영상-분석과-가상-작업장)
+[Command timeline (Korean)](web/ops/README.md#명령-시간축과-운영-통계) · [Recovery design (Korean)](services/ops/README.md#일관성과-복구) · [Deployment and monitoring (Korean)](services/ops/DEPLOY.md) · [Workcell experiments (Korean)](docs/README.md#가상-작업장)

@@ -1,6 +1,103 @@
 # MotionBrain 관제 화면
 
-**실시간 관제**는 [운영 백엔드](../../services/ops/README.md)에 등록된 모의 작업과 과거 기록을 구독한다. **모의 조작**은 로컬 중계 서버에서 가상 로봇팔 한 대를 공유한다. 나머지 화면은 설치된 공개 자료 또는 브라우저에서 선택한 관측을 조회한다. 어느 화면에서도 장치로 명령을 보내지 않는다.
+**실시간 관제**는 [운영 백엔드](../../services/ops/README.md)에 등록된 모의 작업과 과거 기록을 구독한다. **모의 조작**은 로컬 중계 서버에서 가상 로봇팔 한 대를 공유한다. **분류 평가**는 고정된 배치에서 두 영상에 따른 닫기 판단과 사후 접촉 근거를 비교한다. **생산 관리**는 인증된 전용 서버에서 주문과 공용 검사 설비를 관리한다. **팔 작업장**은 두 고정 팔의 설비 점유와 관측 오류를 재생한다. **다중 로봇**은 전용 서버에 따라 Office 기록을 재생하거나 시뮬레이션에 임무를 등록한다. 나머지 화면은 설치된 공개 자료 또는 브라우저에서 선택한 관측을 조회한다. 어느 화면에서도 장치로 명령을 보내지 않는다.
+
+## 고정 팔 작업장
+
+Node.js 22.13 이상에서 저장소 루트를 기준으로 실행한다. 내장된 정상 주기와 관측 단절 예제는 Docker와 ROS 설치 없이 열 수 있다.
+
+```sh
+(cd web/ops && npm ci && npm run dev)
+```
+
+터미널에 표시된 로컬 주소에서 **팔 작업장**을 선택하거나 주소 끝에 `/#cell`을 붙인다. 기본 화면은 A가 검사 자세에서 복귀 지시를 받은 시점이다. 공정 이력을 클릭해 사용권이 B로 넘어가는 시점, 마지막 반납을 비교한다. **A 관측 단절**에서는 A의 마지막 관측과 최신 B 표본을 대조한다. 점선은 목표 방향이고 팔 도식은 마지막으로 표시한 베이스 관측각을 따른다.
+
+두 예제는 [Gazebo 정상·단절 시험](../../docs/fleet-simulation.md#8d-고정-팔-작업장-실행)에서 모의 100 ms마다, 그리고 공정 전환 시 추린 표본이다. 원본 5축 관측으로 다시 판정하려면 **기록 열기**에서 해당 실행의 `report.json`을 선택한다. 파일은 브라우저에서 읽으며 서버에 올리지 않는다. 형식, 시각, 점유, 명령과 관절 관측을 대조한다. 파일 출처까지 인증하지는 않으므로 직접 생성한 기록을 사용한다.
+
+`(cd web/ops && npm test && npm run test:cell)`로 웹 검사와 로컬 Chrome 재생을 확인한다. `CELL_NORMAL`과 `CELL_DROP`에 각각 정상·단절 보고서의 절대 경로를 지정하면 파일 열기와 잘못된 점유 거부도 시험한다.
+
+## 분류 평가
+
+[8F 평가](../../docs/fleet-simulation.md#8f-가상-공급과-분류)로 생성한 `report.json`을 **분류 평가 → 평가 기록 열기**에서 선택한다. 브라우저에서 최대 12 MB까지 읽으며 선택한 파일을 업로드하지 않는다. 규칙 단독 기록도 지원한다. 전용 서버를 사용하려면 다음과 같이 실행한다.
+
+```sh
+cd web/ops
+npm ci
+npm run build
+npm run sorting -- ../../.local/sort-pair/report.json
+```
+
+전용 서버는 지정한 보고서의 판정과 축소 영상을 시작 시 읽어 [로컬 화면](http://127.0.0.1:18485/#sorting)에 제공한다. 같은 컴퓨터에서만 접근 가능한 개인용 서버다. 공유 컴퓨터에서는 파일 선택 방식을 사용한다. Ctrl+C로 종료한다.
+
+- 규칙 기준 또는 고정 정책을 고르고 시드별로 공정 단계를 선택한다. 작업장 전체, 외부 카메라, 집게 카메라의 세 장면과 해당 시점의 하단 높이·접촉을 함께 읽는다. **관측 1·2**만 닫기 판단에 사용한다.
+- 화면은 입력 해시, 중복 실행 기록, 배치별 판정과 집계, 분류 완료의 필수 조건을 대조한다. 파일 출처를 인증하거나 모든 물리 표본을 재계산하지 않는다. 원본 확인은 생성한 디렉터리의 `trace.jsonl`과 PNG로 한다. Gazebo 대조의 `result.json`은 독립된 검증 기록이다.
+- `npm test`로 파서를 검사한다. Chrome이 있으면 빌드 후 `SORTING_REPORT=../../.local/sort-pair/report.json node --experimental-strip-types --test tests/sorting.browser.mjs`로 10쌍의 비교 기록을 검증한다.
+
+## 생산 관리
+
+macOS 또는 Linux에서 Docker Compose v2, Python 3.12 이상, Node.js 22.13 이상과 [8D Gazebo 이미지](../../docs/fleet-simulation.md#8d-고정-팔-작업장-실행)를 준비한다. 저장소 루트에서 아래 명령을 실행한다. 가상환경과 패키지가 이미 있으면 활성화하고 빌드부터 진행한다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt
+cd web/ops
+npm ci
+npm run build
+npm run production -- ../../.local/production-01
+```
+
+처음에는 존재하지 않는 경로를 지정한다. 전용 PostgreSQL과 API 기동이 끝나면 [생산 관리](http://127.0.0.1:18484/#production)를 연다. 저장소 루트 기준 `.local/production-01/actors.json`에서 해당 역할의 `token`을 로컬에서 확인해 입력한다. 이 파일과 토큰을 공유하거나 로그에 남기지 않는다. Office 계정과 분리되며 `gateway`는 로그인할 수 없다.
+
+1. 조회자(`viewer`)는 원장과 이력을 읽는다. 운영자(`operator`)와 관리자(`admin`)는 주문을 등록한다. 번호는 대문자·숫자로 시작하며 이후 붙임표도 허용한다. 작업장당 최대 50건이며 취소한 주문 번호도 재사용하지 않는다.
+2. 일반 단일 검사와 긴급 연속 검사를 차례로 등록한다. **다음 공정**의 추천을 확인해 **공정 시작**을 누른다. A 복귀 후 B 공정도 별도로 시작한다. 백그라운드에서 자동으로 다음 공정을 시작하지 않는다.
+3. 시작 전 취소와 실행 중 취소를 구분한다. 실행 결과가 미결이면 이후 배정을 막는다. 관리자는 공정의 로그와 컨테이너 종료를 확인하고 **중단 종결**을 선택한다. 실행기가 아직 사용 중이거나 종료 확인이 불가능하면 요청이 거절된다. 성공으로 바꾸지 않는다.
+4. 브라우저를 닫아도 이미 시작한 작업은 계속된다. 재접속 시 다시 인증하고 마지막 주문·이력을 확인한다. 서버는 Ctrl+C로 종료한다. 동일한 경로와 원래 DB 볼륨을 유지해 재개한다. 서버 재시작 시 남은 점유는 미결로 확인한다.
+
+주문과 공정 이력 위의 **생산 지표**에서 설비별 시간을 펼친다. **미결 이력 → 최초 차단 찾기**에서 사건을 선택하면 실행 중 취소 요청 또는 최초 미결 기록으로 이동한다. 관리자가 중단 종결해도 기록은 남는다. [집계 기준](../../docs/fleet-simulation.md#8g-운영-검증)을 참고한다.
+
+[구독 부하 측정](../../docs/fleet-simulation.md#구독-부하-측정)은 같은 환경의 `web/ops`에서 실행한다. `npm run test:production-load`는 단기 검사다. `CELL_GAZEBO_TEST=1 npm run test:production-load`는 가상 팔 두 대와 조회 탭 10개로 10분간 실행한다. 별도 작업장과 시험 DB를 쓰며 기존 서버를 재사용하지 않는다.
+
+Chrome에서 `npm run test:production`은 별도 임시 DB로 권한·우선순위·재인증을 시험한다. `CELL_GAZEBO_TEST=1 npm run test:production`은 실제 모의 공정과 실행 도중 취소까지 확인한다. [공정별 기록과 미결 기준](../../docs/fleet-simulation.md#8e-생산-작업-관리)을 참고한다.
+
+## 다중 로봇 기록 재생
+
+[Office 실행과 검증](../../docs/fleet-simulation.md#8a-office-실행과-기록-검증)을 마친 로컬 디렉터리 한 곳을 선택한다. 재생에는 Docker·ROS·운영 DB나 운영 계정이 필요 없다. macOS 또는 Linux, Python 3.12 이상, Node.js 22.13 이상에서 저장소 루트를 기준으로 실행한다. 아래 `office.XXXXXXXX`를 실제 실행 경로로 바꾼다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt
+export FLEET_RECORDING="$PWD/.local/fleet-sim/office.XXXXXXXX"
+(cd web/ops && npm ci && npm run build && npm run fleet -- "$FLEET_RECORDING")
+```
+
+[다중 로봇 화면](http://127.0.0.1:18482/#fleet)을 연다. 포트가 사용 중이면 시작 전에 `FLEET_PORT`를 다르게 지정한다. Ctrl+C로 웹과 [기록 조회 API](../../services/ops/README.md#office-기록-조회)를 함께 종료한다. 전용 서버는 루프백에서만 접속할 수 있다. 사용자 인증이 없는 로컬 조회용이므로 신뢰하는 단일 사용자 환경에서만 사용한다. 웹 공개 디렉터리에 원본 기록을 넣지 않는다.
+
+- 기체 목록에서 로봇을 선택하면 지도에서 해당 궤적이 강조된다. 실선은 관측, 점선은 마지막으로 수신한 계획의 남은 구간이다. 화살표가 진행 방향을 나타낸다. 관측이 모의 2초를 넘기면 마지막 위치에 만료가 표시된다.
+- 타임라인에서 ‘배송 · 배차 요청’, ‘배송 · 접수’, ‘장비실 문 · 열림’을 순서대로 선택한다. 선택한 사건까지의 배정, 위치와 문 세션을 읽을 수 있다. 뒤의 사건은 탐색용으로 표시된다. 다시 공유 시계를 선택하면 다른 탭과 같은 시점으로 돌아온다.
+- 기존 관제와 모의 조작 서버에서는 다중 로봇 메뉴가 꺼져 있다. 전용 재생 서버는 `/fleet` 구독만 지원하며 화면에서 보낸 소켓 메시지는 연결을 종료한다.
+
+같은 가상환경과 `FLEET_RECORDING`을 유지한 채 별도 터미널 또는 서버 종료 후 `(cd web/ops && npm test && npm run test:fleet)`으로 웹 검사와 실제 기록 재생을 확인한다. 통합 시험에는 로컬 Chrome이 필요하다.
+
+## Office 모의 배차
+
+Docker Compose v2와 위의 Python·Node.js 환경이 필요하다. 저장소 루트에서 시작한다. 첫 실행은 ROS 2와 Gazebo 이미지를 빌드하므로 시간이 걸릴 수 있다. `OFFICE_DIR`은 아직 만들지 않은 전용 디렉터리의 절대 경로로 지정한다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt
+export OFFICE_DIR="$PWD/.local/office-demo-01"
+(cd web/ops && npm ci && npm run build && npm run dispatch -- "$OFFICE_DIR")
+```
+
+1. [모의 배차 화면](http://127.0.0.1:18483/#fleet)에서 원장이 연결될 때까지 기다린다. 로컬 사용자에게 임무 식별자·배정·지도와 이력이 공개되므로 신뢰하는 단일 사용자 환경에서만 실행한다. 외부 포트 전달은 사용하지 않는다.
+2. 실행 디렉터리의 `actors.json`을 비공개로 열고 `operator`의 `token`을 배차 계정 입력란에 넣어 인증한다. 토큰은 명령 인수·URL·로그에 넣지 않는다. `viewer`는 조회만 할 수 있다. 새로고침하면 같은 임무를 조회하며 조작에는 재인증이 필요하다.
+3. 배송 또는 순찰을 골라 **배차 등록**을 한 번 누른다. 준비, 요청, 예약, 담당 로봇, 종료를 [원장과 관측](../../docs/fleet-simulation.md#8c-웹-배차와-미결-처리)에서 대조한다. 웹에서 취소할 수 있는 시점은 준비 중과 배정이 확인된 수행 중이다. 응답이 끊기면 원장을 확인한다. 미결·보류는 `admin`으로 중단 종결할 수 있다. 종결해도 재발행되지 않는다.
+4. Ctrl+C로 서버를 종료하면 해당 DB가 정지하고 전용 볼륨과 실행 디렉터리가 남는다. 같은 디렉터리로 다시 열면 원장을 확인할 수 있다. 이전 지도나 진행 중이던 임무를 자동으로 복원하지 않는다. 다음 임무에는 새 디렉터리를 사용한다.
+
+통합 시험은 같은 가상환경에서 로컬 Chrome과 Docker를 준비하고 `(cd web/ops && npm run test:dispatch)`로 실행한다. 이미지 빌드를 먼저 마쳐 둔다. 시험마다 별도 DB를 만들며 시험 후 해당 볼륨만 정리한다.
 
 ## 실시간 관제 실행
 

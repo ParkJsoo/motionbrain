@@ -1,0 +1,80 @@
+.fleetMeta,.fleetMeta span,.fleetKey,.fleetLine,.fleetDoor,.fleetTransport,.fleetMission,.fleetMission>span,.fleetEvents button {
+  display:flex; align-items:center; gap:8px
+}
+.fleetMeta { gap:20px; font-size:13px }
+.fleetMeta time { font:600 24px ui-monospace,monospace; letter-spacing:-.04em }
+.fleet .connected,.fleet .fresh,.fleet .m2 { color:#65debb }
+.fleet .lost,.fleet .m1 { color:#ffc36a }
+.fleetGrid,.fleetBottom { display:grid; gap:16px; grid-template-columns:minmax(0,1fr) minmax(286px,28%) }
+.fleetBottom { grid-template-columns:1fr 1.25fr; margin-top:16px }
+.fleetSide { display:flex; flex-direction:column; gap:16px }
+.fleetSide section { flex:auto }
+.fleet .panelTitle { height:49px; padding:0 17px }
+.fleet .panelTitle h3 { font-size:15px }
+.fleetKey { color:#aec1d3; font-size:13px }
+.fleetKey i { width:22px; border-top:3px solid #91b6ce; margin-left:6px }
+.fleetKey i.planned { border-top-style:dashed }
+.floor { display:flex; flex-direction:column }
+.officeMap { display:block; width:100%; flex:1; min-height:295px; background:#0f1924; aspect-ratio:840/490 }
+.officeMap text { font-size:17px; fill:#dceafb; font-weight:600; paint-order:stroke; stroke:#101d29; stroke-width:5px }
+.officeMap .scale { font-size:14px; fill:#9fb5c6 }
+.officeMap .robotNumber { font-size:18px; fill:#0b1b27; stroke:none; font-weight:800 }
+.fleetTransport { padding:14px 16px; gap:12px; border-top:1px solid var(--line) }
+.fleetTransport input { background:#3c5265 }
+.fleetPlay { display:grid; place-items:center; background:var(--accent); color:#081926; width:31px; height:31px; border-radius:50%; flex:none }
+.fleetTransport select { height:30px; padding:0 4px; font-size:12px }
+.syncClock { color:var(--muted); font-size:13px; white-space:nowrap }
+.syncClock[aria-pressed=true] { color:var(--accent) }
+.fleetRobot { width:100%; display:block; text-align:left; padding:14px 16px; border-left:3px solid transparent }
+.fleetRobot[aria-pressed=true] { background:#192a3a; border-color:#72cfee }
+.fleetRobot:focus-visible,.fleetEvents button:focus-visible { outline-offset:-3px }
+.fleetLine { font-weight:600; font-size:15px }
+.fleetLine b { display:grid; place-items:center; border:1px solid; width:23px; height:23px; border-radius:50%; font-size:13px }
+.fleetLine span,.doorMode,.fleetMission>span { font-weight:550; margin-left:auto; font-size:13px }
+.fleetRobot small { margin:4px 0 0 31px }
+.fleetDoor { height:54px; padding:0 18px }
+.fleetDoor+.fleetDoor,.fleetMission+.fleetMission { border-top:1px solid var(--line) }
+.doorMode { color:#9fb4cb }
+.doorMode:before { content:''; display:inline-block; border-radius:50%; background:currentColor; width:6px; height:6px; margin-right:7px; vertical-align:2px }
+.fleetMission { padding:15px 17px; min-height:77px }
+.fleetMission b { margin-right:8px }
+.fleetMission small { margin-top:4px; font-size:12px; overflow-wrap:anywhere }
+.fleetEvents { position:relative; height:154px; overflow:auto; scrollbar-color:#354658 transparent }
+.fleetEvents button { gap:14px; text-align:left; width:100%; padding:9px 17px; font-size:13px }
+.fleetEvents time { font:12px ui-monospace,monospace; color:#97b4cd }
+.fleetEvents button svg { margin-left:auto; color:#91a8bc }
+.fleetEvents .upcoming { color:var(--muted) }
+.fleetEvents button:hover,.fleetRobot:hover,.fleetEvents button[aria-pressed=true] { background:#1d3347; color:var(--accent) }
+@media (max-width:940px) {
+  .fleetGrid,.fleetBottom { grid-template-columns:1fr }
+  .fleetSide { display:grid; grid-template-columns:1fr 1fr }
+}
+@media (max-width:660px) {
+  .fleetSide { grid-template-columns:1fr }
+  .fleet .intro { flex-wrap:wrap }
+  .fleetMeta { width:100%; justify-content:space-between }
+  .fleetMeta time { font-size:19px }
+  .fleetTransport { flex-wrap:wrap; padding:10px; gap:8px }
+  .fleetTransport input { min-width:90px }
+  .fleetTransport .timer { display:none }
+  .officeMap { min-height:0 }
+  .officeMap text { font-size:21px }
+  .fleetMission { font-size:13px }
+  nav:has(a[href="#fleet"]) { overflow:auto; justify-content:start; gap:8px }
+  nav:has(a[href="#fleet"]) a { min-width:68px }
+}
+
+.fleetDetail { padding:11px 16px; font-size:12px; color:var(--muted); border-top:1px solid var(--line) }
+.fleetSide section { display:flex; flex-direction:column }
+.fleetRobot,.fleetDoor { flex:1 0 auto }
+.fleetDoor div small { font-size:11px }
+.fleetEvents [aria-current=step] { background:#163144; color:var(--accent) }
+.dispatchBox { margin-bottom:22px; overflow-wrap:anywhere }
+.dispatchBox .panelTitle { flex-wrap:wrap; min-height:52px; height:auto; padding:12px 16px }
+.dispatchForm,.dispatchForm form { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+.dispatchForm { padding:16px }
+.dispatchForm b { color:var(--accent) }
+.dispatchForm input { height:36px; width:185px; max-width:100%; color:#e9f1ff; background:#0e1723; border:1px solid #35495e; border-radius:6px; padding:0 10px }
+.dispatchForm .issue { background:#52d2ff; color:#0b1723; font-weight:700 }
+.dispatchBox .fleetDetail { display:grid; gap:6px }
+.fleetEvents button:disabled { opacity:1 }

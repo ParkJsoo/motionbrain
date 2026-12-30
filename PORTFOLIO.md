@@ -48,4 +48,4 @@ OpenCV로 턱끝과 물체 사이의 틈을 확인하고 어두운 배경에 묻
 
 별도 Gazebo 작업장에서는 가상 팔 두 대가 검사 설비 하나를 공유했습니다. 첫 팔의 관절 관측을 끊어 보니, 설비 점유가 유지되고 두 번째 팔의 검사 지시가 보류됐습니다. 이 시험으로 확인한 범위는 관제의 명령 처리까지입니다.
 
-[웹 화면과 명령 시간축](web/ops/README.md#명령-시간축과-운영-통계) · [서버 복구 설계](services/ops/README.md#일관성과-복구) · [배포와 모니터링](services/ops/DEPLOY.md) · [가상 작업장 실험](docs/README.md#별도-버전의-영상-분석과-가상-작업장)
+[웹 화면과 명령 시간축](web/ops/README.md#명령-시간축과-운영-통계) · [서버 복구 설계](services/ops/README.md#일관성과-복구) · [배포와 모니터링](services/ops/DEPLOY.md) · [가상 작업장 실험](docs/README.md#가상-작업장)
