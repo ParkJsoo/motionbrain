@@ -6,39 +6,21 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "media": "node --input-type=module -e \"import {mkdirSync,copyFileSync} from 'node:fs'; mkdirSync('public',{recursive:true}); for (const name of ['whole-arm-cycle.mp4','motionbrain-preview.gif']) copyFileSync('../../docs/assets/'+name,'public/'+name)\"",
-    "dev": "npm run media && vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "start": "node --experimental-strip-types gateway.mjs --manual",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "build": "npm run media && tsc --noEmit && vite build",
-    "preview": "vite preview --host 127.0.0.1",
-    "sorting": "node --experimental-strip-types sorting.mjs",
-    "production": "node --experimental-strip-types fleet.mjs --production",
-    "test:production-load": "npm run build && node --experimental-strip-types --test tests/production-load.browser.mjs",
-    "test:production": "npm run build && node --experimental-strip-types --test tests/production.browser.mjs",
-    "dispatch": "node --experimental-strip-types fleet.mjs --dispatch",
-    "fleet": "node --experimental-strip-types fleet.mjs",
-    "console": "node --experimental-strip-types gateway.mjs --console",
-    "live": "node --experimental-strip-types gateway.mjs",
-    "test:cell": "npm run build && node --experimental-strip-types --test tests/cell.browser.mjs",
-    "test:fleet": "npm run build && node --experimental-strip-types --test tests/fleet.browser.mjs",
-    "test:dispatch": "npm run build && node --experimental-strip-types --test tests/dispatch.browser.mjs",
-    "test:live": "npm run build && node --experimental-strip-types --test tests/live.browser.mjs",
-    "sim": "node --experimental-strip-types gateway.mjs --simulation",
-    "test:sim": "npm run build && node --experimental-strip-types --test tests/simulation.browser.mjs",
-    "sim:ops": "node --experimental-strip-types gateway.mjs --audited"
+    "test:browser": "node --experimental-strip-types --test tests/manual.browser.mjs"
   },
   "dependencies": {
     "lucide-react": "1.90.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "sirv": "3.0.2",
     "ws": "8.23.4",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "jsdom": "27.4.0",
     "playwright-core": "1.66.1",
     "typescript": "5.9.3",
     "vite": "7.3.8"

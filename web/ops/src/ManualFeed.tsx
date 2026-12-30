@@ -1,0 +1,108 @@
+import { useEffect, useRef, useState } from 'react'
+import { VideoOff, Video } from 'lucide-react'
+import { cameraLimitMs, cameraNames, type Camera } from './manualProtocol'
+
+type Props = {
+  view: Camera
+  mediaKey?: string
+  acknowledge?: (view: Camera, frameKey: string | null) => void
+}
+
+export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const [sample, setSample] = useState<{ source: number, ingress: number, sequence: number } | null>(null)
+  const [problem, setProblem] = useState('')
+  const [age, setAge] = useState(0)
+
+  useEffect(() => {
+    if (!mediaKey) return
+    const key = mediaKey
+    const request = new AbortController()
+    const target = canvas.current!
+    const context = target.getContext('2d')!
+    let latest = -1, source = 0, expires = 0, stopped = false
+    let poll: number
+    function clear(reason: string) {
+      source = 0
+      acknowledge?.(view, null)
+      context.clearRect(0, 0, target.width, target.height)
+      setSample(null)
+      setProblem(reason)
+    }
+    const clock = window.setInterval(() => {
+      if (!source) return
+      const elapsed = Date.now() - source
+      if (elapsed < 0 || elapsed >= cameraLimitMs || performance.now() >= expires) clear('영상 지연')
+      else setAge(elapsed)
+    }, 40)
+
+    async function next() {
+      try {
+        const response = await fetch('/manual/' + view, {
+          headers: { [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key, 'X-Last-Sequence': String(latest) }, redirect: 'error', cache: 'no-store',
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(cameraLimitMs)]),
+        })
+        if (response.status === 204) return
+        const frameKey = response.headers.get('X-Frame-Key')
+        const sequence = Number(response.headers.get('X-Sequence'))
+        const at = Number(response.headers.get('X-Source-Ms'))
+        const ingress = Number(response.headers.get('X-Ingress-Ms'))
+        if (!response.ok || (acknowledge && !frameKey) || !Number.isSafeInteger(sequence) || !at) throw Error()
+        if (sequence <= latest) {
+          await response.body?.cancel()
+          return
+        }
+        const frame = await createImageBitmap(await response.blob())
+        try {
+          if (stopped) return
+          const elapsed = Date.now() - at
+          if (elapsed < 0 || elapsed >= cameraLimitMs) return clear('영상 지연')
+          target.width = frame.width
+          target.height = frame.height
+          context.drawImage(frame, 0, 0)
+          latest = sequence
+          source = at
+          expires = performance.now() + cameraLimitMs - elapsed
+          setSample({ source, ingress, sequence })
+          setAge(elapsed)
+          acknowledge?.(view, frameKey)
+        } finally {
+          frame.close()
+        }
+      } catch {
+        if (!stopped) clear('영상 수신 또는 해독 실패')
+      } finally {
+        if (!stopped) poll = window.setTimeout(next, 75)
+      }
+    }
+    void next()
+    return () => {
+      stopped = true
+      request.abort()
+      window.clearTimeout(poll)
+      window.clearInterval(clock)
+      acknowledge?.(view, null)
+    }
+  }, [view, mediaKey, acknowledge])
+
+  return <section className="manualFeed">
+    <div className="feedTitle">
+      <h3><Video size={17}/>{cameraNames[view]}</h3>
+      <span className={sample ? 'off' : problem ? 'fail' : ''}>
+        {sample ? age + ' ms 전' : problem || (mediaKey ? '수신 대기' : '꺼짐')}
+      </span>
+    </div>
+    <div className="manualFrame">
+      <canvas ref={canvas} aria-label={cameraNames[view] + ' 영상'} hidden={!sample}/>
+      {!sample && <VideoOff size={29}/>}
+      {sample && <span>#{sample.sequence}　수신까지 {sample.ingress} ms</span>}
+    </div>
+  </section>
+}
+
+export function ObserverFeeds({ access }: { access: string }) {
+  return <div className="manualFeeds observerFeeds">
+    {(['external','gripper'] as const).map(view=>
+      <ManualFeed key={view+access} view={view} mediaKey={access}/>)}
+  </div>
+}

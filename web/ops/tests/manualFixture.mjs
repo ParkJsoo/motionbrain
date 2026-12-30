@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
+import { buffer } from 'node:stream/consumers'
+import { WebSocket } from 'ws'
 import { setTimeout as delay } from 'node:timers/promises'
 import { controller } from '../controller.mjs'
 import { gateway } from '../gateway.mjs'
@@ -20,8 +22,15 @@ async function listen(t, server) {
   return server.address().port
 }
 
-export async function setup(t, { browser = false } = {}) {
-  const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId }
+export async function setup(t, { browser = false, path = ':memory:' } = {}) {
+  const data = { light:false, calls: [], reads: [], cancelled: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
+  t.after(async () => {
+    for (const peer of data.peers) {
+      peer.ws.terminate()
+      await peer.loading
+      assert.ifError(peer.error)
+    }
+  })
   const apiPort = await listen(t, createServer((req, res) => {
     assert.equal(req.url, '/v1/me')
     assert.equal(req.headers.authorization, 'Bearer ' + token)
@@ -34,6 +43,14 @@ export async function setup(t, { browser = false } = {}) {
     const send = value => res.end(JSON.stringify(value))
     if (req.method === 'GET') {
       data.reads.push(req.url)
+      res.once('close',()=>{ if (!res.writableEnded) data.cancelled.push(req.url) })
+      if (data.readDelay?.[req.url]) await delay(data.readDelay[req.url])
+      if (req.url==='/actions' && data.actionGate) await data.actionGate
+      if (data.slowRead===req.url || data.stall===req.url) {
+        data.slowRead=null
+        if (data.slowBody) res.flushHeaders()
+        await delay(data.slowMs ?? 820)
+      }
       if (req.url === '/actions') return send({
         schemaVersion: 'motionbrain.bounded_action.v1', profile: 'dual_view_sequence_v2',
         enabled: true, fullScalePwm: 255, bootId, active: false, sequenceLocked: false, stopOverrun: false,
@@ -45,9 +62,10 @@ export async function setup(t, { browser = false } = {}) {
           opsRevoked: !session || !!data.revoked, motors })
       }
       assert.equal(req.url, '/status')
+      if (data.statusGate) await data.statusGate
       return send({
         schemaVersion: 'phase3.v1', messageType: 'status', state: session ? 'ARMED' : 'IDLE',
-        motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
+        light:data.light, motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
         sensor: { blocked: false, faultLatched: false, simulated: false },
         teleop: { deadman: false, controlActive: false },
         shoulderAngle: { sensorReady: true, sensorFresh: true, angleDeg: 210 },
@@ -93,6 +111,14 @@ export async function setup(t, { browser = false } = {}) {
       }
       return send({ ...result, state: session ? 'ARMED' : 'IDLE' })
     }
+    if (req.url==='/light') {
+      assert.deepEqual(Object.keys(p),['action'])
+      assert.ok(['on','off'].includes(p.action))
+      if (data.lightGate) await data.lightGate
+      const light=p.action==='on'
+      if (!data.lightMismatch) data.light=light
+      return send({...result,light,state:session?'ARMED':'IDLE'})
+    }
     assert.equal(req.url, '/joint')
     const m = motors[joints.indexOf(p.joint)]
     if (p.action === 'stop') {
@@ -100,6 +126,10 @@ export async function setup(t, { browser = false } = {}) {
       assert.equal(p.opsSession, session)
       m.active = false
       m.generation++
+      if (data.slowReleaseCheck) data.slowRead='/status'
+      if (data.lateRenewal) data.rejectRenewal(result.commandId)
+      if (data.slowReleasePost) await delay(420)
+      if (data.releaseGate) await data.releaseGate
       return send(result)
     }
     assert.equal(p.opsSession, session)
@@ -114,6 +144,14 @@ export async function setup(t, { browser = false } = {}) {
       seq = 0
     } else {
       assert.equal(p.lease, 'renew')
+      if (data.lateRenewal) {
+        const id=await new Promise(resolve=>{data.rejectRenewal=resolve})
+        res.writeHead(409)
+        return send({schemaVersion:'phase3.v1',messageType:'error',success:false,
+          error:'manual_lease_inactive_or_expired',state:'ARMED',sensorBlocked:false,faultLatched:false,
+          lastCommand:{id,seen:true,type:'joint stop',source:'web',success:true,message:p.joint+' stop'},
+          ...data.lateRenewal(id)})
+      }
       assert.ok(m.active)
       assert.equal(Number(p.leaseSeq), ++seq)
     }
@@ -126,12 +164,40 @@ export async function setup(t, { browser = false } = {}) {
       leaseId: data.badLease ? 'wrong' : id, leaseGeneration: generation })
   }))
   const device = controller({ host: '127.0.0.1:' + port, token: credential, bootId })
-  // Unit tests only use WebSocket routes and run before Vite creates dist.
-  const relay = gateway({ token, gatewayKey: 'c'.repeat(64), audited: true, apiPort,
-    dist: browser ? undefined : import.meta.dirname })
-  relay.enableManual(manualChannel('http://127.0.0.1:' + apiPort + '/v1', device))
-  const host = '127.0.0.1:' + await listen(t, relay.server)
+  const jpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
+  function preview(receive, fail) {
+    const sequences = {}
+    data.failCamera = fail
+    function produce() {
+      for (const view of ['external', 'gripper']) {
+        if (data.freeze === view) continue
+        const sequence = (sequences[view] ?? -1) + 1
+        sequences[view] = sequence
+        receive({ view, sequence, sourceMs: Date.now() - 30, ingressMs: 20, jpeg: data.frames?.[view] ?? jpeg })
+      }
+    }
+    produce()
+    const timer = setInterval(produce, 180)
+    return () => clearInterval(timer)
+  }
+  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path)
+  const relay = gateway(channel, browser ? undefined : null)
+  const relayPort = await listen(t, relay.server)
   t.after(() => relay.close())
-  Object.assign(data, { origin: 'http://' + host, url: 'ws://' + host + '/manual' })
+  const address = '127.0.0.1:' + relayPort
+  const host = 'motionbrain.localhost:' + relayPort
+  data.origin = 'http://' + host
+  data.url = 'ws://' + host + '/manual'
+  // Node uses the system resolver, which may not resolve subdomains of localhost.
+  data.connect = (path, origin = data.origin, authority = host) =>
+    new WebSocket('ws://' + address + path, { origin, headers: { host: authority } })
+  data.request = async (path, { method = 'GET', headers } = {}) => {
+    const req = request('http://' + address + path, { method, headers: { host, ...headers } })
+    const response = once(req, 'response')
+    req.end()
+    const [res] = await response
+    await buffer(res)
+    return res
+  }
   return data
 }

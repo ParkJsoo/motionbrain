@@ -6,13 +6,13 @@
 
 | 분야 | 설계와 사용법 | 결과와 검증 범위 |
 | --- | --- | --- |
-| 실물 집기 | [단계별 판단 기준](visual-action-learning.md#단계와-판단-기준) · [관제 화면에서 재생](../web/ops/README.md#공개-기록-재생) | [다섯 개발 시험](whole-arm-cycle.md) · [V2 탁상 기록의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) |
+| 실물 집기 | [단계별 판단 기준](visual-action-learning.md#단계와-판단-기준) | [다섯 개발 시험](whole-arm-cycle.md) · [V2 탁상 기록의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) |
 | 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
 | 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
 | 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [양안 영상에서 YOLO·SVM과 VLM 비교](evidence/2026-12-30-dual-view-vlm.md) · [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
 | 자연어 물체 선택 | [Grounding DINO와 VLM](vlm-object-selection.md#grounding-dino와-vlm으로-요청한-종류-확인하기) · [YOLO와 VLM](vlm-object-selection.md#yolo와-vlm을-함께-사용하는-방법) | [결합 정책 실측](vlm-object-selection.md#결합-정책을-고정한-뒤의-선택-결과) · [YOLO와 Grounding DINO 비교](vlm-object-selection.md#개방형-어휘-검출기를-쓰면-물체를-더-찾을-수-있는가) · [새 다중 물체 사진](vlm-object-selection.md#처음-보는-다중-물체-사진에서의-선택) · [작업대 화면 오인 검증](vlm-object-selection.md#grounding-dino가-화면으로-오인한-물체를-다시-확인한-결과) · [합성 장면](vlm-object-selection.md#합성-장면에서의-선택과-보류) |
 | 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
-| 웹 관제 | [화면과 명령 시간축](../web/ops/README.md#명령-시간축과-운영-통계) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) | [모의 운전 기록](../services/ops/DEPLOY.md#8시간-모의-운전) · [재시작 시 미결 처리](../services/ops/README.md#일관성과-복구) |
+| 웹 관제 | [제어기와 카메라 연결](../web/ops/README.md) | [표시 시각과 장애 확인](../web/ops/README.md#표시-시각과-장애-확인) |
 
 **재현 범위** · [장치 없이 실행하는 검사](../OPERATIONS.md#장치-없이-검증하기)에서는 공개 코드와 합성 입력을 사용한다. 실측값을 다시 계산하려면 당시의 촬영 원본·모델·카메라 등록 자료가 필요하다. [날짜별 실험 기록](#날짜별-실험-증거)은 측정 당시의 구성과 한계를 포함한다.
 
@@ -27,16 +27,15 @@
 
 ## 가상 작업장
 
-[실행과 설계](fleet-simulation.md) · [팔 작업장 재생](../web/ops/README.md#고정-팔-작업장) · [생산 관리](../web/ops/README.md#생산-관리) · [분류 평가](../web/ops/README.md#분류-평가)
+[실행과 설계](fleet-simulation.md)
 
 두 고정 팔의 검사 공정과 물체 분류는 모의 환경에서 시험했다. 동일 배치 10개에서 규칙은 7개를 분류하고 3개를 보류했다. 기존 고정 정책은 10개 모두 집게를 닫기 전에 보류했다. 별도 Gazebo 대조 2회는 보유를 확인했지만 해제 구간 접촉 기록이 빠져 최종 분류를 판정할 수 없었다.
 
 | 실험 | 확인할 내용 |
 | --- | --- |
-| [Open-RMF 모의 배차](fleet-simulation.md#8a-office-실행과-기록-검증) · [웹에서 임무 재생](../web/ops/README.md#다중-로봇-기록-재생) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
-| [가상 팔 두 대의 설비 공유](fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
+| [Open-RMF 모의 배차](fleet-simulation.md#8a-office-실행과-기록-검증) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
+| [가상 팔 두 대의 설비 공유](fleet-simulation.md#8d-고정-팔-작업장-실행) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
 | [MuJoCo 분류 비교](fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
-| [생산 원장 복원](fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
 
 ## 팔 모델·보정과 결과 재생
 
@@ -120,7 +119,6 @@
 
 ## 공개 미디어
 
-- [관제 화면](assets/ops-replay.png) · [공개 기록 재생 방법](../web/ops/README.md#공개-기록-재생). 5회차에서 물체를 들어 올린 장면과 종료 판정을 함께 표시한다.
 - [전체 팔 자율 시험 장면](assets/whole-arm-cycle.jpg) · [MP4](assets/whole-arm-cycle.mp4). 고정 구도에서 집기부터 해제 후 후퇴까지 진행한 5회차의 공개용 편집본. 자세와 작업 결과는 [실물 판독](whole-arm-cycle.md)을 함께 본다.
 - [프로젝트 개요도](assets/overview.svg) · [English](assets/overview.en.svg). 공개 기하·표시 자세와 수집→예측→제한 실행의 흐름을 표현한 벡터 도식. 실물 사진이나 실시간 연동 화면이 아니다.
 - [원격조작 GIF](assets/demo/motionbrain-demo.gif) · [MP4](assets/demo/motionbrain-demo.mp4). 2026-06-08 고정 태그의 약 54초 편집 시연. 손동작·버튼 원격조작과 조명 동작을 보여주며, 학습 정책의 자율 조작 성과가 아니다.

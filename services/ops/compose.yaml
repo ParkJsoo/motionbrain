@@ -10,7 +10,6 @@ services:
       - data:/var/lib/postgresql/data
       - ./roles.sql:/opt/roles.sql:ro
       - ./schema.sql:/opt/schema.sql:ro
-      - ./decisions.sql:/opt/decisions.sql:ro
       - ./init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "motionbrain"]
@@ -18,29 +17,11 @@ services:
       timeout: 2s
       retries: 30
     networks: [database]
-  migrate:
-    image: postgres:16-alpine
-    depends_on:
-      db:
-        condition: service_healthy
-    networks: [database]
-    secrets: [db_password]
-    volumes:
-      - ./decisions.sql:/opt/decisions.sql:ro
-    read_only: true
-    security_opt: [no-new-privileges:true]
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        export PGPASSWORD="$$(cat /run/secrets/db_password)"
-        exec psql -X -w -h db -U postgres -d motionbrain -v ON_ERROR_STOP=1 -1 -f /opt/decisions.sql
   api:
     build: .
     depends_on:
       db:
         condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
     secrets: [app_password, actors]
     networks: [database, frontend]
     read_only: true

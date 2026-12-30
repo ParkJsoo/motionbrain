@@ -1,6 +1,6 @@
 # MotionBrain
 
-[한국어](README.md) · [90-second introduction](docs/assets/motionbrain-90s-en.mp4?raw=true) · [Try the replay](#replay-the-trials) · [Engineering portfolio](PORTFOLIO.en.md)
+[한국어](README.md) · [90-second introduction](docs/assets/motionbrain-90s-en.mp4?raw=true) · [Robot console (Korean)](web/ops/README.md) · [Engineering portfolio](PORTFOLIO.en.md)
 
 **MotionBrain is a personal robotics project that uses two cameras to guide a five-axis arm as it picks up a block and sets it back down.**
 
@@ -46,26 +46,11 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 - [Object detection (Korean)](services/vision/README.md) uses YOLO and OpenCV to locate the block and gripper in individual frames from a recorded external view.
 - [Behavior cloning (Korean)](docs/visual-action-learning.md#수동-시연에서-다음-행동-예측) uses images from just before a button press to predict which joint and direction the operator chose.
 
-## Simulated jobs and fault handling
+## Robot arm console
 
-In simulation mode, operators control a single virtual arm. In live monitoring mode, the [React console (Korean)](web/ops/README.md) receives job updates over WebSocket. The [FastAPI backend (Korean)](services/ops/README.md) stores command attempts and incidents together in PostgreSQL. A [simulation test (Korean)](docs/fleet-simulation.md#10분-시험-결과) measured how long it took disconnected browser tabs to reconnect and catch up on job records.
+[Start the gateway (Korean)](web/ops/README.md#실행과-종료), then open the [robot console](http://motionbrain.localhost:18479/) in Chrome on the same Mac. The console lets an operator move one axis at a time while watching the external and gripper cameras. A separate read-only window shows all five motor outputs, shoulder angle, frame freshness and incidents without taking control.
 
-In the [Gazebo workcell (Korean)](docs/README.md#가상-작업장), two arms shared an inspection station. When the supervisor lost joint updates from arm A, it could no longer confirm the arm’s return. It kept the station reserved and held back arm B’s inspection command. In MuJoCo, I compared two ways to decide whether to close the gripper before moving an object to its assigned bin.
-
-## Replay the trials
-
-![The web console displays the physical trial video alongside its stages.](docs/assets/ops-replay.png)
-
-Explore **physical trials and virtual workcell recordings** without a robot or database. Use Node.js 22.13+, npm and a browser with H.264 support. Run this from the repository root.
-
-```sh
-(cd web/ops && npm ci && npm run build && npm run preview -- --port 4377 --strictPort)
-```
-
-- [Open the physical trial](http://127.0.0.1:4377/#overview), select **판정 근거 보기** (review the verdict), then **후퇴 시작으로 이동** (jump to retreat). Compare the shoulder angle at the stop decision with the final reading in trial 5.
-- [Open the virtual workcell](http://127.0.0.1:4377/#cell) and select **A 관측 단절** (loss of observations from arm A). Watch how the station stays reserved for arm A while arm B waits.
-
-The [five trial summaries (Korean)](web/ops/README.md#공개-기록-재생) and [virtual workcell recordings (Korean)](web/ops/README.md#고정-팔-작업장) are read-only. Press Ctrl+C to exit the preview.
+If a movement stops unexpectedly, the operator can compare the command, controller response and output check in the event history, then review the incident and any actions taken. See [hardware checks and limits (Korean)](web/ops/README.md#검증-범위).
 
 ## Explore the project
 
