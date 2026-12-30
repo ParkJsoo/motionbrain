@@ -33,10 +33,10 @@ export const manualView = z.strictObject({
   mediaKey: z.uuid(),
   cameras: z.enum(['off', 'started', 'failed']),
   cameraFault: z.string(),
-  armRejected: z.boolean(),
+  armRejected: z.boolean(), holdReason: z.string(),
   displayConfirmed: z.boolean(),
   entries: z.array(entry),
-  phase: z.enum(['idle', 'arming', 'armed', 'pressing', 'running', 'releasing', 'ending', 'failed', 'recovery']),
+  phase: z.enum(['idle', 'arming', 'armed', 'pressing', 'running', 'releasing', 'ending', 'failed', 'recovery', 'checking']),
   axis: axis.nullable(),
   reading: z.strictObject({
     state: z.enum(['ARMED', 'IDLE']), off: z.boolean(),

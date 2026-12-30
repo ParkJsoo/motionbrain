@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads'
 import { WebSocketServer, WebSocket } from 'ws'
 import { report } from './src/opsProtocol.ts'
 import { authenticate } from './access.mjs'
-import { failureReason } from './controller.mjs'
+import { failureReason, ReadTimeout } from './controller.mjs'
 
 export function journal(path) {
   const worker = new Worker(new URL('./journal.mjs', import.meta.url), { workerData: path })
@@ -57,7 +57,7 @@ export function operations(base, controller, path) {
   const subscribers = new Set()
   const samples = []
   let current = null, sample = null, issue = '', observing = false, closed = false
-  let generation = 0
+  let generation = 0, timedOut = false
   let summary = null, refreshing = false
   const snapshot = () => ({
     sample, issue, operator: current?.actor ?? null, phase: current?.phase ?? null,
@@ -78,6 +78,7 @@ export function operations(base, controller, path) {
     if (samples.length > 60) samples.shift()
     if (issue) append({ kind: 'session', action: '상태 수신 재개', detail: reading.state }, current)
     issue = ''
+    timedOut = false
   }
   async function poll() {
     if (current || observing || !subscribers.size) return
@@ -85,16 +86,18 @@ export function operations(base, controller, path) {
     const epoch = generation
     const start = performance.now()
     try {
-      const reading = await controller.ready()
+      const reading = await controller.ready(()=>!current && !closed && epoch===generation)
       if (!current && !closed && epoch === generation) observe(reading, start)
     } catch (error) {
       if (current || closed || epoch !== generation) return
       const reason = failureReason(error)
-      if (issue !== reason) {
-        issue = reason
-        sample = null
-        append({ kind: 'fault', action: '상태 조회', detail: issue })
+      const timeout = error instanceof ReadTimeout
+      if (issue !== reason && !(timedOut && timeout)) {
+        append({ kind:'fault', action:'상태 조회', detail:reason })
       }
+      timedOut = timeout
+      issue = reason
+      sample = null
     } finally {
       observing = false
     }
@@ -227,6 +230,12 @@ export function operations(base, controller, path) {
       return {
         device: controller.scoped(event => append(event, source)),
         phase(value) { source.phase = value },
+        unavailable(reason) {
+          if (current!==source) return
+          issue = reason
+          timedOut = true
+          sample = null
+        },
         sample(reading, start) { if (current === source) observe(reading, start) },
         release() {
           if (current !== source) return

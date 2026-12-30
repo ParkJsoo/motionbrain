@@ -1,6 +1,7 @@
 // Only the local gateway sees the device credential, boot identity and lease IDs.
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -53,6 +54,55 @@ const accepted = receipt.extend({
 })
 
 export class ControllerError extends Error {}
+export class ReadTimeout extends ControllerError {}
+
+const deadlineMs = 300
+// One request, one socket. The ESP32 closes each response. Never replay a POST.
+function exchange(host, path, fields, token) {
+  const body = fields && new URLSearchParams(fields).toString()
+  const method = body ? 'POST' : 'GET'
+  const headers = { Connection:'close' }
+  if (body) Object.assign(headers, {
+    'Content-Type':'application/x-www-form-urlencoded',
+    'Content-Length':Buffer.byteLength(body), 'X-MotionBrain':'1', 'X-MotionBrain-Token':token,
+  })
+  const start = performance.now()
+  let connected, head, bytes=0
+  function timeout() {
+    const phase = connected == null ? 'TCP 연결 대기' : head == null ?
+      '헤더 대기 · 연결 ' + connected + 'ms' : '본문 수신 · 헤더 ' + head + 'ms · ' + bytes + 'B'
+    const Failure = body ? ControllerError : ReadTimeout
+    return new Failure('제어기 응답 시간 초과 · ' + method + ' ' + path + ' · ' + deadlineMs + 'ms · ' + phase)
+  }
+  return new Promise((resolve,reject)=>{
+    const signal = AbortSignal.timeout(deadlineMs)
+    const fail = error => reject(signal.aborted ? timeout() : error)
+    const req = httpRequest('http://'+host+path, { method, headers, signal, agent:false }, res=>{
+      head = Math.round(performance.now()-start)
+      res.once('error', fail)
+      if (res.statusCode!==200) {
+        reject(new ControllerError('제어기 HTTP ' + res.statusCode))
+        res.destroy()
+        return
+      }
+      const parts=[]
+      res.on('data',chunk=>{
+        bytes+=chunk.length
+        if (bytes>65536) return res.destroy(new ControllerError('제어기 응답 크기 초과'))
+        parts.push(chunk)
+      })
+      res.once('end',()=>{
+        if (!res.complete) return reject(new ControllerError('제어기 응답 잘림'))
+        if (signal.aborted || performance.now()-start>=deadlineMs) return reject(timeout())
+        try { resolve(JSON.parse(Buffer.concat(parts).toString('utf8'))) }
+        catch (error) { reject(error) }
+      })
+    })
+    req.once('error',fail)
+    req.once('socket',socket=>socket.once('connect',()=>{ connected=Math.round(performance.now()-start) }))
+    req.end(body)
+  })
+}
 
 function check(ok, message = '제어기 응답 불일치') {
   if (!ok) throw new ControllerError(message)
@@ -60,7 +110,6 @@ function check(ok, message = '제어기 응답 불일치') {
 
 export function failureReason(error) {
   if (error instanceof ControllerError) return error.message
-  if (error?.name === 'TimeoutError') return '제어기 응답 시간 초과'
   if (error instanceof z.ZodError) {
     const path = error.issues[0]?.path.join('.')
     return '제어기 응답 검증 실패' + (path ? ' · ' + path : '')
@@ -110,24 +159,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       throw error
     }
   }
-  async function request(path, body) {
-    const options = {
-      redirect: 'error', signal: AbortSignal.timeout(300),
-      headers: { Connection: 'close' },
-    }
-    if (body) {
-      options.method = 'POST'
-      options.body = new URLSearchParams(body)
-      options.headers['X-MotionBrain'] = '1'
-      options.headers['X-MotionBrain-Token'] = token
-    }
-    const response = await fetch('http://' + host + path, options)
-    if (response.status !== 200) {
-      await response.body?.cancel()
-      throw new ControllerError('제어기 HTTP ' + response.status)
-    }
-    return response.json()
-  }
+  const request = (path, body) => exchange(host, path, body, token)
 
   async function leases() {
     const current = snapshot.parse(await request('/manual_leases'))
@@ -151,8 +183,11 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     }
   }
 
-  async function idle(armed) {
+  async function idle(armed, valid) {
+    if (valid) check(valid(), '이전 상태 조회 종료')
     const state = await read(armed)
+    // A newer stop or owner supersedes this observation. Do not start its next GET.
+    if (valid) check(valid(), '이전 상태 조회 종료')
     const current = await leases()
     check(current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every(m => !m.active))
     return { state, current }
@@ -164,18 +199,20 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       if (!recorded.has(error)) record('fault', action, failureReason(error))
     },
     scoped: observer => controller(settings, shared, observer),
-    async ready() {
+    async ready(valid) {
       const data = capability.parse(await request('/actions'))
       check(data.bootId === bootId, '제어기 부팅 ID 변경')
-      return (await idle(false)).state
+      if (valid) check(valid(), '이전 상태 조회 종료')
+      return (await idle(false, valid)).state
     },
-    async connect() {
+    async connect(valid) {
       // After a lost DISARM an authenticated operator can still issue STOP.
       if ((await leases()).opsArmed) return null
-      return this.ready()
+      check(valid(), '종료된 연결의 상태 조회 중단')
+      return this.ready(valid)
     },
-    async arm(begin) {
-      const { current } = await idle(false)
+    async arm(begin, valid) {
+      const { current } = await idle(false, valid)
       const requestId = await prepare('ARM')
       const opsSession = begin()
       permit(opsSession, 'ARM', requestId)
@@ -183,9 +220,9 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
         cmd: 'arm', opsSession, opsAtMs: current.opsAtMs,
         expectedBootId: bootId, expectedGeneration: current.motors[0].generation,
       }, receipt.extend({ state: z.literal('ARMED') }), null, requestId)
-      return (await idle(true)).state
+      return (await idle(true, valid)).state
     },
-    async move(opsSession, gesture, valid) {
+    async move(opsSession, gesture, valid, currentTask) {
       const { axis, joint, action, lease } = gesture
       const current = await leases()
       const row = current.motors[axis - 1]
@@ -206,20 +243,21 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
         check(result.leaseBootId === bootId && result.leaseId === leaseId && result.leaseGeneration === generation, '조작권 응답 불일치')
       }, requestId)
       await gesture.receipt
+      check(currentTask(), '해제된 조작의 상태 조회 종료')
       gesture.lease = { generation, seq: lease ? lease.seq + 1 : 0 }
       return read(true, axis)
     },
-    async release(joint, opsSession, label) {
+    async release(joint, opsSession, label, valid) {
       await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt)
-      return (await idle(true)).state
+      return (await idle(true, valid)).state
     },
-    async end(cmd, opsSession) {
+    async end(cmd, opsSession, valid) {
       const body = cmd === 'stop' ? { cmd } : { cmd, expectedBootId: bootId, opsSession }
       await command(cmd.toUpperCase(), '/command', body, receipt.extend({ state: z.literal('IDLE') }))
-      return (await idle(false)).state
+      return (await idle(false, valid)).state
     },
-    async checkArmed() {
-      return (await idle(true)).state
+    async checkArmed(valid) {
+      return (await idle(true, valid)).state
     },
   }
 }

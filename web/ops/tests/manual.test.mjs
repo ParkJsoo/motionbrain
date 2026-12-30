@@ -43,6 +43,8 @@ async function open(t, data, preview = true) {
     const view = manualView.parse(JSON.parse(raw))
     peer.entries.unshift(...view.entries)
     if (!peer.view && preview && view.phase === 'idle') peer.send({ type: 'preview' })
+    if (view.phase==='idle') peer.idleTicket=view.ticket
+    if (view.armRejected) peer.rejected=true
     peer.view = view
     if (view.cameras === 'started' && !peer.loading && !peer.skipFetch) {
       peer.loading = Promise.all(['external', 'gripper'].map(camera => readFrame(view, camera)))
@@ -332,4 +334,135 @@ test('기록 잠금 중 구동하지 않고 STOP을 즉시 전달한다', { time
   await delay(200)
   assert.equal(data.calls.length, 2)
   assert.ok(peer.entries.some(row => row.detail.includes('미전송')))
+})
+
+test('대기 중 조회 지연은 현재값과 ARM을 잠그고 다음 조회에서 같은 영상으로 복귀한다', async t=>{
+  const data=await setup(t)
+  const peer=await open(t,data)
+  await peer.wait('idle')
+  const key=peer.view.mediaKey
+  data.slowRead='/actions'
+  await peer.wait('checking')
+  assert.equal(peer.view.reading,null)
+  assert.match(peer.entries[0].detail,/GET \/actions · 300ms · 헤더 대기/)
+  peer.send({type:'arm',ticket:peer.idleTicket})
+  await until(()=>peer.rejected)
+  peer.arm()
+  await peer.wait('idle')
+  assert.equal(peer.view.mediaKey,key)
+  assert.deepEqual(data.calls,[])
+})
+
+test('M3 해제 승인 후 상태 조회만 늦으면 DISARM과 OFF를 확인하고 새 ARM 전까지 구동하지 않는다', async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  const key=peer.view.mediaKey
+  data.slowReleaseCheck=true
+  peer.press(3)
+  await peer.wait('running')
+  peer.held=null
+  peer.send({type:'release'})
+  await peer.wait('checking')
+  assert.equal(peer.view.reading,null)
+  assert.equal(peer.view.cameras,'started')
+  const history=peer.entries.slice().reverse()
+  const stop=history.findIndex(row=>row.kind==='accepted' && row.action.includes('해제'))
+  assert.ok(stop>0)
+  const fault=history.findIndex(row=>row.kind==='fault' && row.action==='해제 확인')
+  assert.ok(fault>stop)
+  assert.match(history[fault].detail,/GET \/status · 300ms · 헤더 대기/)
+  assert.ok(history.slice(fault+1).some(row=>row.kind==='verified' && row.action==='DISARM 종료 확인'))
+  await peer.wait('idle')
+  assert.equal(peer.view.mediaKey,key)
+  assert.ok(peer.view.reading.off)
+  assert.match(peer.view.holdReason,/다시 ARM 필요/)
+  assert.deepEqual(data.calls.map(p=>p.cmd ?? p.action),['arm','up','stop','disarm'])
+  peer.arm()
+  await peer.wait('armed')
+  assert.equal(peer.view.holdReason,'')
+  assert.equal(data.calls.at(-1).cmd,'arm')
+})
+
+for(const failure of ['lostDisarm','slowReleasePost']){
+  test('해제 지연과 '+failure+' 발생 시 연결 또는 ARM을 복구하지 않는다',async t=>{
+    const data=await setup(t)
+    const peer=await armed(t,data)
+    data.slowReleaseCheck=failure==='lostDisarm'
+    data[failure]=true
+    peer.press()
+    await peer.wait('running')
+    peer.held=null
+    peer.send({type:'release'})
+    await peer.closed
+    assert.equal(peer.view.phase,'failed')
+    assert.equal(peer.view.reading?.off, failure==='lostDisarm' ? undefined : true)
+    assert.deepEqual(data.calls.map(p=>p.cmd ?? p.action),['arm','up','stop','disarm'])
+    if(failure==='slowReleasePost') assert.ok(peer.entries.some(e=>e.detail.includes('POST /joint')))
+  })
+}
+
+test('읽던 본문이 늦어져도 전체 기한을 유지하고 실패 구간을 구분한다',async t=>{
+  const data=await setup(t)
+  const peer=await open(t,data)
+  await peer.wait('idle')
+  data.slowBody=true
+  data.slowRead='/manual_leases'
+  await peer.wait('checking')
+  assert.match(peer.entries[0].detail,/GET \/manual_leases · 300ms · 본문 수신/)
+  assert.deepEqual(data.calls,[])
+})
+
+test('해제 응답보다 STOP이 먼저 끝나면 해제 작업에서 추가 상태 조회를 시작하지 않는다', async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  peer.press()
+  await peer.wait('running')
+  let resume
+  data.releaseGate=new Promise(resolve=>{ resume=resolve })
+  peer.held=null
+  peer.send({type:'release'})
+  await until(()=>data.calls.at(-1)?.action==='stop')
+  peer.send({type:'stop'})
+  await peer.wait('idle')
+  const reads=data.reads.length
+  resume()
+  await delay(140)
+  assert.equal(data.reads.length,reads)
+  assert.equal(data.calls.at(-1).cmd,'stop')
+  assert.equal(peer.view.phase,'idle')
+})
+
+test('대기 조회 도중 사용자가 연결을 종료하면 후속 조회와 취소 장애를 남기지 않는다',async t=>{
+  const data=await setup(t)
+  const peer=await open(t,data)
+  await peer.wait('idle')
+  let resume
+  data.actionGate=new Promise(resolve=>{resume=resolve})
+  const size=data.reads.length
+  await until(()=>data.reads.length>size)
+  peer.ws.close()
+  await peer.closed
+  resume()
+  await delay(100)
+  assert.deepEqual(data.reads.slice(size),['/actions'])
+  const next=await open(t,data,false)
+  await next.wait('idle')
+  assert.deepEqual(next.entries.filter(r=>r.kind==='fault'),[])
+})
+
+test('DISARM 확인 중 STOP이 우선하면 뒤늦은 조회 취소를 장애로 기록하지 않는다',async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  let resume
+  data.statusGate=new Promise(resolve=>{resume=resolve})
+  const size=data.reads.length
+  peer.send({type:'disarm'})
+  await until(()=>data.reads.length>size && data.calls.at(-1)?.cmd==='disarm')
+  data.statusGate=null
+  peer.send({type:'stop'})
+  await peer.wait('idle')
+  resume()
+  await delay(130)
+  assert.deepEqual(data.reads.slice(size),['/status','/status','/manual_leases'])
+  assert.deepEqual(peer.entries.filter(r=>r.kind==='fault'),[])
 })

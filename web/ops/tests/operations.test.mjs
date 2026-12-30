@@ -126,3 +126,16 @@ test('상태 조회 실패가 계속되면 장애를 종결할 수 없다', { ti
   assert.equal(result.event.state,'resolved')
   assert.equal(result.related.length,1)
 })
+
+test('연속된 조회 시간 초과는 한 장애로 기록하고 정상 수신 뒤 재발을 구분한다', {timeout:10000},async t=>{
+  const data=await setup(t)
+  data.stall='/actions'
+  const {exchange}=await subscribe(t,data)
+  await exchange(null,p=>p.type==='monitor' && p.health.issue && data.reads.length>=3)
+  assert.equal((await exchange({...all,filter:'fault'})).result.items.length,1)
+  data.stall=null
+  await exchange(null,p=>p.type==='monitor' && p.health.sample)
+  data.stall='/status'
+  await exchange(null,p=>p.type==='monitor' && p.health.issue.includes('/status'))
+  assert.equal((await exchange({...all,filter:'fault'})).result.items.length,2)
+})

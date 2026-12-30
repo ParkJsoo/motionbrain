@@ -11,7 +11,7 @@ import { joints, manualView, type Camera, type Displayed, type ManualEntry, type
 import './manual.css'
 
 const phases = {
-  recovery: '이전 ARM 감지 · STOP 필요',
+  recovery: '이전 ARM 감지 · STOP 필요', checking: '제어기 확인 중',
   idle: '조작 대기', arming: 'ARM 확인 중', armed: '방향 입력 대기', pressing: '누름 확인 중',
   running: '수동 명령 승인', releasing: '출력 확인 중', ending: '종료 확인 중', failed: '요청 결과 미확인',
 }
@@ -174,7 +174,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
         if (data.phase === 'failed') {
           return leave(data.reading?.off ? '요청 실패 · IDLE 및 5축 OFF 확인' : '요청 실패 · 종료 상태와 출력 미확인')
         }
-        if (data.phase === 'ending' || data.phase === 'releasing') clearHold()
+        if (['ending','releasing','checking'].includes(data.phase)) clearHold()
         if (data.phase !== 'idle' || data.armRejected) setArming(false)
         setView(data)
         setConnecting(false)
@@ -230,7 +230,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
 
   const ready = active && inFocus && framesReady && view?.displayConfirmed
   const armed = view?.phase === 'armed' && ready
-  const busy = arming || (!!view && view.phase !== 'idle')
+  const busy = arming || (!!view && view.phase !== 'idle' && view.phase !== 'checking')
   const reading = view?.reading
   const latestFault = entries.find(row => row.kind === 'fault')
   const mediaKey = view?.cameras === 'started' ? view.mediaKey : undefined
@@ -238,7 +238,8 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
     onLock(busy || connecting)
     return () => onLock(false)
   }, [busy, connecting, onLock])
-  const warning = view?.cameraFault || (!inFocus && active ? '조회 중 · 조작 창으로 돌아오면 새 영상을 확인합니다.' :
+  const warning = view?.cameraFault || (view?.phase==='checking' ?
+    '제어기 상태 미확인 · 새 관측 전까지 조작 잠금' : view?.holdReason) || (!inFocus && active ? '조회 중 · 조작 창으로 돌아오면 새 영상을 확인합니다.' :
     mediaKey && active && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
   const receiving = active ? ready : framesReady
   const showFeeds = active || (overview && !!view)
@@ -260,7 +261,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
         <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
       </div>
       <div className="manualActions">
-        <button className="outline" disabled={!monitor.storage || !ready || busy || !view} onClick={() => {
+        <button className="outline" disabled={!monitor.storage || !ready || busy || view?.phase!=='idle'} onClick={() => {
           if (!focused.current || !document.hasFocus()) return
           idle.current = false
           setArming(true)

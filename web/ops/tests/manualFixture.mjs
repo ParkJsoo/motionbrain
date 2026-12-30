@@ -41,6 +41,12 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
     const send = value => res.end(JSON.stringify(value))
     if (req.method === 'GET') {
       data.reads.push(req.url)
+      if (req.url==='/actions' && data.actionGate) await data.actionGate
+      if (data.slowRead===req.url || data.stall===req.url) {
+        data.slowRead=null
+        if (data.slowBody) res.flushHeaders()
+        await delay(420)
+      }
       if (req.url === '/actions') return send({
         schemaVersion: 'motionbrain.bounded_action.v1', profile: 'dual_view_sequence_v2',
         enabled: true, fullScalePwm: 255, bootId, active: false, sequenceLocked: false, stopOverrun: false,
@@ -52,6 +58,7 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
           opsRevoked: !session || !!data.revoked, motors })
       }
       assert.equal(req.url, '/status')
+      if (data.statusGate) await data.statusGate
       return send({
         schemaVersion: 'phase3.v1', messageType: 'status', state: session ? 'ARMED' : 'IDLE',
         motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
@@ -107,6 +114,9 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       assert.equal(p.opsSession, session)
       m.active = false
       m.generation++
+      if (data.slowReleaseCheck) data.slowRead='/status'
+      if (data.slowReleasePost) await delay(420)
+      if (data.releaseGate) await data.releaseGate
       return send(result)
     }
     assert.equal(p.opsSession, session)
