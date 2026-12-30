@@ -107,6 +107,18 @@ function useClock(packet: Monitor | null) {
   return packet && { ...packet, now: Math.max(Date.now(), packet.now + Math.floor(performance.now() - packet.received)) }
 }
 
+export function ControllerResponse({ packet, since }: { packet: Monitor, since: number }) {
+  const data = useClock(packet)!
+  const sample = data.health.sample
+  const age = sample && data.now - sample.at
+  return <div className="faultHealth">
+    <b>제어기 통신</b>
+    {data.health.issue ? <span className="fail">{data.health.issue}</span> :
+      sample && sample.at>since && age!=null && age>=0 && age<2200 ?
+        <span className="ok">응답 확인 · {stamp(sample.at)}</span> : <span>새 응답 대기</span>}
+  </div>
+}
+
 export function LivePanel({ packet }: { packet: Monitor }) {
   const data = useClock(packet)!
   const summary = data.summary

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from 'lucide-react'
-import { Kind, labels, stamp } from './Overview'
+import { ControllerResponse, Kind, labels, stamp } from './Overview'
 import type { Detail, EventRow, Monitor, Page, Report } from './opsProtocol'
 import type { Run } from './monitor'
 
@@ -35,7 +35,7 @@ export function Records({ data, run, inspect, incidents, revision }: Props & { i
   }
 
   return <>
-    <div className="intro"><div><h2>{incidents?'장애 관리':'운영 이력'}</h2><span>{incidents?'장애는 자동 등록됩니다. 항목을 열어 담당자와 조치 내역을 확인하세요.':'실행자 · 전송 · 응답 · 출력 확인'}</span></div>
+    <div className="intro"><div><h2>{incidents?'장애 관리':'운영 이력'}</h2><span>{incidents?'발생 시각 · 관측 상태 · 조치 이력':'실행자 · 전송 · 응답 · 출력 확인'}</span></div>
       <button className="outline" disabled={busy} onClick={()=>reload()}><RefreshCw/>새로고침</button></div>
     <section className="records">
       <form className="filters" onSubmit={e=>{ e.preventDefault(); if (!busy) reload() }}>
@@ -54,14 +54,14 @@ export function Records({ data, run, inspect, incidents, revision }: Props & { i
           const value=Number(e.target.value)
           setPeriod(value); reload(filter,value)
         }}>{[[0,'전체 기간'],[1,'24시간'],[7,'7일'],[30,'30일']].map(([id,name])=><option key={id} value={id}>{name}</option>)}</select>
-        <input aria-label="기록 검색" placeholder={incidents?'담당자, 항목, 원인 검색':'실행자, 명령, 원인 검색'} maxLength={80} value={text} onChange={e=>setText(e.target.value)}/>
+        <input aria-label="기록 검색" placeholder={incidents?'최근 조치자, 항목, 원인 검색':'실행자, 명령, 원인 검색'} maxLength={80} value={text} onChange={e=>setText(e.target.value)}/>
         <button className="primary" disabled={busy}><Search/>검색</button>
       </form>
-      <div className="row headerRow"><span>발생 시각</span><span>{incidents?'처리 상태':'유형'}</span><span>항목</span><span>상세</span><span>{incidents?'담당자':'실행자'}</span><span/></div>
+      <div className="row headerRow"><span>발생 시각</span><span>{incidents?'처리 상태':'유형'}</span><span>항목</span><span>상세</span><span>{incidents?'최근 조치자':'실행자'}</span><span/></div>
       {error && <p className="fail">{error}</p>}
       {busy ? <p>조회 중…</p> : items && !items.items.length ? <p>조건에 맞는 기록이 없습니다.</p> :
         items?.items.map(row=><button key={row.id} className="row" onClick={()=>inspect(row.id)}>
-          <time>{stamp(row.at,true)}</time><Kind row={row}/><b>{row.action}</b><span>{row.detail}</span><span>{incidents ? row.assignee ?? '미배정' : row.actor}</span><ChevronRight/>
+          <time>{stamp(row.at,true)}</time><Kind row={row}/><b>{row.action}</b><span>{row.detail}</span><span>{incidents ? row.reviewer ?? '—' : row.actor}</span><ChevronRight/>
         </button>)}
       <footer><small>{at ? stamp(at)+' 조회' : ''}　최신순 · 최대 40건씩</small>
         <button disabled={busy || !trail.length} onClick={()=>{
@@ -97,6 +97,7 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
   useEffect(()=>{
     let live=true
     setBusy(true)
+    setDetail(null)
     run({type:'inspect',id}).then(result=>{
       if (!live) return
       setDetail(result)
@@ -105,16 +106,16 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
     return ()=>{ live=false }
   },[id,version])
 
-  async function review() {
-    const state = detail?.event.state === 'open' ? 'ack' : 'resolved'
-    if (busy || !detail || (state==='resolved' && (!note.trim() || /[a-f0-9]{64}/i.test(note)))) return
+  const invalid = !note.trim() || /[a-f0-9]{64}/i.test(note)
+  async function review(state: 'ack'|'resolved') {
+    if (busy || !detail || invalid) return
     setBusy(true)
     setError('')
     try {
-      const result=await run({ type:'review', id, note, state })
+      const result=await run({ type:'review', id, previous:reviews.at(-1)?.id ?? 0, note, state })
       if (result.blocked) return setError('새 제어기 상태를 확인한 후 종결할 수 있습니다.')
-      if (result.conflict) setError('다른 담당자가 상태를 변경했습니다. 현재 상태를 확인하세요.')
-      setNote('')
+      if (result.conflict) setError('다른 창에서 처리 내역이 변경됐습니다. 최신 기록을 확인하세요.')
+      else setNote('')
       setVersion(v=>v+1)
       changed()
     } catch (e) { setError((e as Error).message) }
@@ -132,25 +133,7 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
       {error && <p className="fail" role="alert">{error}</p>}
       {!busy && detail && event && <>
         <Kind row={event}/><h2>{event.action}</h2><p>{event.detail}</p>
-        {event.state && <section className="handling">
-          <div><b>{event.assignee ? '담당자 · '+event.assignee : '담당자 미배정'}</b>
-            {event.assignedAt!=null && <small>{stamp(event.assignedAt,true)} 담당 시작</small>}
-          </div>
-          {event.state==='resolved' ? <div>
-            <b>조치 결과</b><p>{reviews.at(-1)?.detail}</p>
-            <small>{reviews.at(-1)?.actor} · {stamp(reviews.at(-1)?.at ?? event.at,true)} 완료</small>
-          </div> : data.role==='viewer' ? <small>운영자와 관리자가 처리할 수 있습니다.</small> :
-          event.state==='open' ?
-            <button className="primary" onClick={()=>void review()}>내가 담당</button> :
-            <form className="review" onSubmit={e=>{e.preventDefault();void review()}}>
-              <label>조치 결과<textarea required maxLength={300} value={note} onChange={e=>setNote(e.target.value)}
-                placeholder="확인한 원인, 조치한 내용과 복구 확인 결과를 적으세요."/></label>
-              <button className="primary" disabled={!note.trim() || /[a-f0-9]{64}/i.test(note)}>처리 완료</button>
-              <small>{/[a-f0-9]{64}/i.test(note)?'인증 정보는 기록할 수 없습니다.':'처리 이력만 기록하며 장치를 재가동하지 않습니다.'}</small>
-            </form>}
-        </section>}
-        {reviews.length>0 && <><h3>처리 이력</h3>
-          <Sequence rows={reviews} selected={id} inspect={inspect}/></>}
+        {event.state && event.action==='상태 조회' && <ControllerResponse packet={data} since={event.at}/>}
         {event.state && <h3>발생 당시 정보</h3>}
         <dl>
           <dt>기록 시각</dt><dd>{stamp(event.at,true)}</dd>
@@ -168,10 +151,26 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
             })}
           </>}
         </dl>
+        {event.state && <>
+          <h3>조치 이력</h3>
+          {reviews.length ? <ol className="reviewLog">{reviews.map(row=><li key={row.id}>
+            <b>{row.action.replace(/^장애 #\d+ /,'')}</b>　{row.actor}
+            <time>{stamp(row.at,true)}</time><p>{row.detail}</p>
+          </li>)}</ol> : <small>등록된 조치가 없습니다.</small>}
+          {event.state!=='resolved' && data.role!=='viewer' && <section className="review">
+            <label>조치 내용<textarea maxLength={300} value={note} onChange={e=>setNote(e.target.value)}
+              placeholder="점검한 내용이나 복구 결과를 입력하세요."/></label>
+            <div>
+              <button className="outline" disabled={invalid} onClick={()=>void review('ack')}>진행 기록</button>
+              <button className="primary" disabled={invalid} onClick={()=>void review('resolved')}>처리 완료</button>
+            </div>
+            {/[a-f0-9]{64}/i.test(note) && <small className="fail">인증 정보는 기록할 수 없습니다.</small>}
+          </section>}
+        </>}
         {related.length>0 && <><h3>{event.request?'동일 명령':'관련 장애'}</h3>
           <Sequence rows={related} selected={id} inspect={inspect}/></>}
         <h3>전후 5분 · 각 10건 이내</h3>
-        <Sequence rows={detail.nearby} selected={id} inspect={inspect}/>
+        <Sequence rows={detail.nearby.filter(row=>row.incident!==id)} selected={id} inspect={inspect}/>
       </>}
     </div>
   </dialog>

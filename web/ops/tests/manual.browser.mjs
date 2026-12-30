@@ -177,7 +177,7 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   assert.equal((await page.request.post(origin + '/')).status(), 403)
 })
 
-test('장애 자동 등록, 담당 지정, 복구 확인 후 종결과 조치 이력 조회', { timeout: 22000 }, async t => {
+test('배정 절차 없이 장애 확인과 진행 기록, 응답 복구 후 종결 및 이력 조회', { timeout: 22000 }, async t => {
   const data = await setup(t, { browser: true })
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
@@ -187,6 +187,13 @@ test('장애 자동 등록, 담당 지정, 복구 확인 후 종결과 조치 �
   page.on('pageerror', error => errors.push(error.message))
   const nav = name => page.getByRole('navigation').getByRole('button', { name }).click()
   const click = name => page.getByRole('button', { name, exact:true }).click()
+  let pause=false
+  await page.routeWebSocket('**/operations', socket=>{
+    const server=socket.connectToServer()
+    server.onMessage(raw=>{
+      if (!pause || JSON.parse(String(raw)).type!=='monitor') socket.send(raw)
+    })
+  })
   await page.goto(data.origin)
   await page.getByLabel('운영 토큰').fill(token)
   await click('관제 연결')
@@ -200,23 +207,27 @@ test('장애 자동 등록, 담당 지정, 복구 확인 후 종결과 조치 �
   await page.locator('.digest').getByText('제어기 부팅 ID 변경').first().waitFor()
   await nav('장애 관리')
   await click('신규')
-  await page.locator('button.row').getByText('미배정').first().click()
-  await page.getByText('담당자 미배정').waitFor()
-  assert.equal(await page.locator('textarea').count(),0)
-  await click('내가 담당')
-  await page.getByText('담당자 · local',{exact:true}).waitFor()
-  assert.ok(await page.locator('form.review button').isDisabled())
+  await page.locator('button.row').first().click()
+  await page.getByText('발생 당시 정보').waitFor()
+  assert.equal(await page.locator('.review button:enabled').count(),0)
+  await page.getByLabel('조치 내용').fill('부팅 번호 점검 중')
+  await click('진행 기록')
+  await page.locator('.reviewLog').getByText('부팅 번호 점검 중').waitFor()
   await click('상세 닫기')
   await click('처리 중')
   await page.locator('button.row').getByText('local').first().click()
-  await page.getByLabel('조치 결과').fill('등록 대조 완료')
-  await page.locator('form.review button').click()
+  await page.getByLabel('조치 내용').fill('등록 대조 완료')
+  await page.locator('.review').getByRole('button',{name:'처리 완료'}).click()
   await page.getByText(/새 제어기 상태를 확인한 후/).waitFor()
   data.bootId = boot
-  await page.locator('.banner').waitFor({state:'hidden'})
-  await page.locator('form.review button').click()
+  await page.locator('.faultHealth .ok').waitFor()
+  pause=true
+  await page.getByText('새 응답 대기').waitFor({timeout:2700})
+  pause=false
+  await page.locator('.faultHealth .ok').waitFor()
+  await page.locator('.review').getByRole('button',{name:'처리 완료'}).click()
   await page.locator('.inspector .kind').filter({hasText:'처리 완료'}).waitFor()
-  await page.locator('.handling').getByText('등록 대조 완료').waitFor()
+  await page.locator('.reviewLog').getByText('등록 대조 완료').waitFor()
   await click('상세 닫기')
   await page.getByText('조건에 맞는 기록이 없습니다.').waitFor()
   await nav('운영 이력')

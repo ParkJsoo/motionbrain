@@ -23,9 +23,9 @@ db.exec(`
 `)
 const insert = db.prepare(`INSERT INTO events(at,actor,session,kind,action,detail,request,duration,context,incident)
   VALUES (?,?,?,?,?,?,?,?,?,?)`)
-const select = `SELECT e.*, i.state, a.actor AS assignee, a.at AS assignedAt
+const select = `SELECT e.*, i.state, a.actor AS reviewer
   FROM events e LEFT JOIN incidents i ON i.event=e.id
-  LEFT JOIN events a ON a.id=(SELECT min(id) FROM events WHERE incident=i.event AND kind='review') `
+  LEFT JOIN events a ON a.id=(SELECT max(id) FROM events WHERE incident=i.event AND kind='review') `
 function append({ at, actor, session, kind, action, detail, request, duration, context, incident }) {
   const id = insert.run(at, actor, session ?? null, kind, action, detail,
     request ?? null, duration ?? null, context ? JSON.stringify(context) : null, incident ?? null).lastInsertRowid
@@ -98,17 +98,17 @@ function execute(message) {
     case 'query': return query(message)
     case 'inspect': return inspect(message.id)
     case 'review': return transaction(() => {
-      const { id, state, actor, note } = message
-      if (state === 'resolved' && !message.observed &&
-          db.prepare("SELECT 1 FROM events WHERE id=? AND action='상태 조회'").get(id)) {
-        return { blocked: true }
+      const { id, state, actor, note, previous } = message
+      const event = db.prepare(`SELECT i.state, e.action, e.at,
+        (SELECT max(id) FROM events WHERE incident=i.event AND kind='review') AS last
+        FROM incidents i JOIN events e ON i.event=e.id WHERE i.event=?`).get(id)
+      if (!event || event.state==='resolved' || (event.last ?? 0)!==previous) return { conflict:true }
+      if (state==='resolved' && event.action==='상태 조회' && !(message.observedAt > event.at)) {
+        return { blocked:true }
       }
-      const expected = state === 'ack' ? 'open' : 'ack'
-      const result = db.prepare('UPDATE incidents SET state=? WHERE event=? AND state=?').run(state, id, expected)
-      if (!result.changes) return { conflict: true }
-      append({ at: Date.now(), kind: 'review', actor, incident: id,
-        action: '장애 #' + id + (state === 'ack' ? ' 담당 시작' : ' 처리 완료'),
-        detail: note || '담당자 지정 · ' + actor })
+      db.prepare('UPDATE incidents SET state=? WHERE event=?').run(state, id)
+      append({ at:Date.now(), kind:'review', actor, incident:id,
+        action:'장애 #' + id + (state==='ack' ? ' 진행 기록' : ' 처리 완료'), detail:note })
       return { conflict: false }
     })
   }

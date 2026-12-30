@@ -180,10 +180,14 @@ nav svg,.station svg,.topbar svg,.primary svg,.signin svg,.intro svg,.panelTitle
 .incidentTabs { display:flex; gap:3px; padding:3px; background:#09131e; border-radius:8px; flex-wrap:wrap }
 .incidentTabs button { padding:7px 11px; font-size:13px; color:#b8cadb; border-radius:6px }
 .incidentTabs button[aria-pressed=true] { color:var(--accent); background:#17383e }
-.handling { display:grid; gap:14px; background:#142434; padding:16px; border-radius:9px }
-.handling small { margin-top:4px }
-.handling p { white-space:pre-wrap; margin-bottom:6px }
-.handling .primary { width:100% }
+.faultHealth,.review>div { display:flex; align-items:center; gap:10px; justify-content:space-between }
+.faultHealth { padding:10px 14px; background:#142434; border-radius:8px; font-size:13px }
+.reviewLog { padding:0 0 0 14px; list-style:none; border-left:2px solid #345267; font-size:13px }
+.reviewLog time { color:var(--muted); margin-left:10px; font-size:12px }
+.reviewLog p { white-space:pre-wrap; margin-top:3px }
+.review { padding:14px; margin-top:16px }
+.review>div { justify-content:flex-end }
+.review .outline { height:40px }
 @media (max-width:680px) {
   .incidentTabs { width:100% }
   .incidentTabs button { flex:auto; padding:7px 4px; font-size:12px }

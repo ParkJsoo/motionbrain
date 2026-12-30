@@ -22,7 +22,7 @@ async function subscribe(t, data) {
   })
   await once(ws,'open')
   async function exchange(request, accept = packet => packet.type !== 'monitor' && packet.type !== 'metrics') {
-    ws.send(JSON.stringify(request))
+    if (request) ws.send(JSON.stringify(request))
     while (!queue.some(accept)) await new Promise(resolve => { notify = resolve })
     return queue.splice(queue.findIndex(accept), 1)[0]
   }
@@ -41,14 +41,14 @@ test('조회자는 상태와 장애만 보고 조작권과 처리 권한을 얻�
   assert.match(first.health.issue,/부팅/)
   const { result } = await exchange({ ...all, filter:'active' })
   assert.equal(result.items.length,1)
-  assert.equal((await exchange({ type:'review', id:result.items[0].id, state:'ack', note:'점검' })).type,'error')
+  assert.equal((await exchange({ type:'review', previous:0, id:result.items[0].id, state:'ack', note:'점검' })).type,'error')
   const closed = once(ws,'close')
   ws.send(JSON.stringify({ type:'arm' }))
   await closed
   assert.deepEqual(data.calls,[])
 })
 
-test('장애 접수와 처리 완료는 순서대로 한 번만 기록하고 재시작 후에도 조회한다', { timeout: 8000 }, async t => {
+test('장애에 여러 진행 기록을 추가하고 중복 및 오래된 수정은 거부한다', { timeout: 8000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(),'ops-'))
   t.after(() => rm(dir,{ recursive:true, force:true }))
   const path = join(dir,'events.sqlite')
@@ -65,21 +65,24 @@ test('장애 접수와 처리 완료는 순서대로 한 번만 기록하고 재
   assert.equal(page.more,true)
   assert.equal((await exchange({ ...all, before:page.items.at(-1).id })).result.items.length,3)
   assert.equal((await exchange({ ...all, text:'외부', since:at, until:at })).result.items[0].id,id)
-  const review = state => exchange({ type:'review', id, state, ...(state==='ack'?{}:{ note:'배선 확인' }) }).then(r=>r.result.conflict)
-  assert.equal(report.safeParse({type:'review',id,state:'resolved',note:'  '}).success,false)
+  const review = (state,previous=0) => exchange({ type:'review', id, state, previous, note:'배선 확인' }).then(r=>r.result.conflict)
+  const latest = async()=> (await exchange({ type:'inspect',id })).result.related.at(-1).id
+  assert.equal(report.safeParse({type:'review',id,previous:0,state:'resolved',note:'  '}).success,false)
   const pending = (await exchange({...all,filter:'open'})).result.items
-  assert.equal(pending[0].assignee,null)
-  assert.equal(await review('resolved'),true)
+  assert.equal(pending[0].reviewer,null)
   assert.equal(await review('ack'),false)
   assert.equal(await review('ack'),true)
-  const assigned = (await exchange({...all,filter:'ack',text:'local'})).result.items
-  assert.equal(assigned[0].assignee,'local')
-  assert.ok(assigned[0].assignedAt>=at)
+  const firstNote=await latest()
+  assert.equal(await review('ack',firstNote),false)
+  assert.equal(await review('resolved',firstNote),true)
+  const updated = (await exchange({...all,filter:'ack',text:'local'})).result.items
+  assert.equal(updated[0].reviewer,'local')
   assert.equal((await exchange({...all,filter:'open'})).result.items.length,0)
-  assert.equal(await review('resolved'),false)
+  assert.equal(await review('resolved',await latest()),false)
+  assert.equal(await review('resolved',await latest()),true)
   const detail = (await exchange({ type:'inspect',id })).result
   assert.equal(detail.event.state,'resolved')
-  assert.deepEqual(detail.related.map(r=>r.actor),['local','local'])
+  assert.deepEqual(detail.related.map(r=>r.actor),['local','local','local'])
   assert.equal((await exchange({ ...all,filter:'active' })).result.items.length,0)
   assert.deepEqual(data.calls,[])
 })
@@ -113,8 +116,13 @@ test('상태 조회 실패가 계속되면 장애를 종결할 수 없다', { ti
   data.bootId = 'f'.repeat(32)
   const { exchange } = await subscribe(t, data)
   const { id } = (await exchange({ ...all, filter:'active' })).result.items[0]
-  const review = state => exchange({ type:'review', id, state, note:'부팅 확인' })
-  assert.equal((await review('ack')).result.conflict, false)
-  assert.equal((await review('resolved')).result.blocked, true)
-  assert.equal((await exchange({ type:'inspect', id })).result.event.state,'ack')
+  const review = () => exchange({ type:'review', id, state:'resolved', previous:0, note:'부팅 확인' })
+  assert.equal((await review()).result.blocked, true)
+  assert.equal((await exchange({ type:'inspect', id })).result.event.state,'open')
+  data.bootId='b'.repeat(32)
+  await exchange(null,packet=>packet.type==='monitor' && packet.health.sample)
+  assert.equal((await review()).result.conflict,false)
+  const {result}=await exchange({type:'inspect', id})
+  assert.equal(result.event.state,'resolved')
+  assert.equal(result.related.length,1)
 })

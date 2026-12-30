@@ -165,7 +165,7 @@ export function operations(base, controller, path) {
           await client.account.verify()
           if (!subscribers.has(client) || ws.readyState !== WebSocket.OPEN) return
           request.actor = client.account.actor
-          request.observed = !issue && sample && Date.now() >= sample.at && Date.now() - sample.at < 2200
+          request.observedAt = !issue && sample && Date.now() >= sample.at && Date.now() - sample.at < 2200 ? sample.at : null
         }
         const result = await storage.run(request)
         if (request.type === 'review') await refresh()
