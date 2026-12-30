@@ -53,13 +53,30 @@ const accepted = receipt.extend({
   manualLeaseMs: z.literal(750), leaseBootId: boot, leaseGeneration: uint, leaseId: z.string(),
 })
 
+const stoppedRenewal = z.object({
+  schemaVersion: z.literal('phase3.v1'), messageType: z.literal('error'), success: z.literal(false),
+  error: z.literal('manual_lease_inactive_or_expired'), state: z.literal('ARMED'),
+  sensorBlocked: z.literal(false), faultLatched: z.literal(false),
+  lastCommand: z.object({ seen:z.literal(true), type:z.literal('joint stop'), source:z.literal('web'),
+    success:z.literal(true), id:uint.positive(), message:z.string() }),
+})
+
 export class ControllerError extends Error {}
+class RenewalAfterStop extends ControllerError {
+  constructor(id) {
+    super('제어기 HTTP 409 · 해제 #' + id + ' 이후 유지 거절')
+    this.stopId = id
+  }
+}
 export class ReadTimeout extends ControllerError {}
 export class NotSent extends ControllerError {}
 
 // Passive reads share one cycle deadline. A missing policy always selects
-// the control limit, including every POST and every output/stop check.
+// the control limit. Every POST uses that limit.
 const controlMs = 300
+// The two original release reads had a combined 600 ms limit. Verify lease
+// revocation first, then bracket the output sample within that same limit.
+const released = { name:'해제 후 출력 대조', requestMs:400, cycleMs:600 }
 const overview = { name: '운영 현황', requestMs: 650, cycleMs: 1000 }
 const standby = { name: '조작 대기', requestMs: 500, cycleMs: 750 }
 function budget(policy) {
@@ -94,7 +111,8 @@ function exchange(host, path, fields, token, limits, cancel) {
     const req = httpRequest('http://'+host+path, { method, headers, signal, agent:false }, res=>{
       head = Math.round(performance.now()-start)
       res.once('error', fail)
-      if (res.statusCode!==200) {
+      const renewalConflict = res.statusCode===409 && path==='/joint' && fields?.lease==='renew'
+      if (res.statusCode!==200 && !renewalConflict) {
         reject(new ControllerError('제어기 HTTP ' + res.statusCode))
         res.destroy()
         return
@@ -108,8 +126,17 @@ function exchange(host, path, fields, token, limits, cancel) {
       res.once('end',()=>{
         if (!res.complete) return reject(new ControllerError('제어기 응답 잘림'))
         if (signal.aborted || performance.now()-start>=deadlineMs) return reject(timeout())
-        try { resolve(JSON.parse(Buffer.concat(parts).toString('utf8'))) }
-        catch (error) { reject(error) }
+        try {
+          const data = JSON.parse(Buffer.concat(parts).toString('utf8'))
+          if (!renewalConflict) return resolve(data)
+          const conflict = stoppedRenewal.safeParse(data)
+          if (conflict.success && conflict.data.lastCommand.message === fields.joint + ' stop') {
+            return reject(new RenewalAfterStop(conflict.data.lastCommand.id))
+          }
+          reject(new ControllerError('제어기 HTTP 409'))
+        } catch (error) {
+          reject(renewalConflict ? new ControllerError('제어기 HTTP 409') : error)
+        }
       })
     })
     req.once('error',fail)
@@ -167,7 +194,12 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       const result = schema.parse(await exchange(host, path, body, token))
       verify?.(result)
       record('accepted', action, '응답 #' + result.commandId, resultInfo())
+      return result.commandId
     } catch (error) {
+      if (error instanceof RenewalAfterStop) {
+        record('session', action, error.message, resultInfo())
+        throw error
+      }
       record('fault', action, failureReason(error), resultInfo())
       recorded.add(error)
       throw error
@@ -200,14 +232,18 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     }
   }
 
+  async function inactive(armed, limits) {
+    const current = await leases(limits)
+    check(current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every(m => !m.active))
+    return current
+  }
+
   async function idle(armed, valid, limits) {
     if (valid) check(valid(), '이전 상태 조회 종료')
     const state = await read(armed, 0, limits)
     // A newer stop or owner supersedes this observation. Do not start its next GET.
     if (valid) check(valid(), '이전 상태 조회 종료')
-    const current = await leases(limits)
-    check(current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every(m => !m.active))
-    return { state, current }
+    return { state, current: await inactive(armed, limits) }
   }
 
   async function ready(valid, limits) {
@@ -223,7 +259,9 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       reads = new AbortController()
     },
     fault(action, error) {
-      if (!recorded.has(error)) record('fault', action, failureReason(error))
+      if (recorded.has(error)) return
+      if (error instanceof Error) recorded.add(error)
+      record('fault', action, failureReason(error))
     },
     scoped: observer => controller(settings, shared, observer),
     monitor: valid => ready(valid, budget(overview)),
@@ -272,9 +310,22 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       gesture.lease = { generation, seq: lease ? lease.seq + 1 : 0 }
       return read(true, axis)
     },
-    async release(joint, opsSession, label, valid) {
-      await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt)
-      return (await idle(true, valid)).state
+    async release(joint, opsSession, label, valid, movement) {
+      // Never wait for a pending renewal before sending the release.
+      const stopId = await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt)
+      check(valid(), '이전 해제 조회 종료')
+      const limits = budget(released)
+      const strict = { ...limits, requestMs:controlMs }
+      const before = await inactive(true, strict)
+      check(valid(), '이전 해제 조회 종료')
+      const state = await read(true, 0, limits)
+      check(valid(), '이전 해제 조회 종료')
+      const after = await inactive(true, strict)
+      check(before.motors.every((m,i)=>m.generation===after.motors[i].generation), '해제 확인 중 축 세대 변경')
+      try { await movement } catch (error) {
+        if (!(error instanceof RenewalAfterStop) || error.stopId !== stopId) throw error
+      }
+      return state
     },
     async end(cmd, opsSession, valid) {
       const body = cmd === 'stop' ? { cmd } : { cmd, expectedBootId: bootId, opsSession }

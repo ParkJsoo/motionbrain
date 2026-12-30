@@ -96,7 +96,11 @@ export function manualChannel(base, controller, preview, path) {
         device.fault(cmd.toUpperCase() + ' 종료 확인', error)
         fault = true
       }
-      try { await lastMove?.receipt } catch { fault = true; readFailure = '' }
+      try { await lastMove?.receipt } catch (error) {
+        device.fault('구동 응답 확인', error)
+        fault = true
+        readFailure = ''
+      }
       if (generation !== current) return
       // STOP can verify outputs while the complete readiness check is still missing.
       if (state && !readinessRequired) channel.sample(state, start)
@@ -177,12 +181,8 @@ export function manualChannel(base, controller, preview, path) {
       const { joint, label } = gesture
       gesture = null
       transition('releasing')
-      void perform(async valid => {
-        const state = await device.release(joint, session, label, valid)
-        // The stop is urgent. Only wait for an outstanding receipt after sending it.
-        await lastMove?.receipt
-        return state
-      }, state => {
+      void perform(valid => device.release(joint, session, label, valid, lastMove?.receipt), state => {
+        lastMove = null
         device.record('verified', label + ' 해제', 'ARMED · 5축 OFF')
         transition('armed', state)
       })

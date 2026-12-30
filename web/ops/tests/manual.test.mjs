@@ -370,7 +370,7 @@ test('M3 해제 승인 후 상태 조회만 늦으면 DISARM과 OFF를 확인하
   assert.ok(stop>0)
   const fault=history.findIndex(row=>row.kind==='fault' && row.action==='해제 확인')
   assert.ok(fault>stop)
-  assert.match(history[fault].detail,/GET \/status · 300ms · 헤더 대기/)
+  assert.match(history[fault].detail,/GET \/status · 400ms · 헤더 대기/)
   assert.ok(history.slice(fault+1).some(row=>row.kind==='verified' && row.action==='DISARM 종료 확인'))
   await peer.wait('idle')
   assert.equal(peer.view.mediaKey,key)
@@ -554,4 +554,79 @@ test('ARM 조회 지연 후 STOP이 성공해도 전체 대기 조회가 끝나�
   peer.arm()
   await peer.wait('armed')
   assert.deepEqual(data.calls.map(p=>p.cmd),['stop','arm'])
+})
+
+test('해제 승인과 5축 권한 종료 뒤 상태 본문이 345ms 걸려도 전체 기한 안에서 대조한다',async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  data.slowReleaseCheck=true
+  data.slowBody=true
+  data.slowMs=345
+  peer.press(4)
+  await peer.wait('running')
+  peer.held=null
+  peer.send({type:'release'})
+  await peer.wait('armed')
+  assert.deepEqual(data.reads.slice(-3),['/manual_leases','/status','/manual_leases'])
+  assert.equal(peer.view.reading.off,true)
+  assert.deepEqual(data.calls.map(c=>c.cmd??c.action),['arm','up','stop'])
+})
+
+for(const conflict of ['same','different','other']){
+  test('해제와 겹친 유지 요청의 거절을 해제 명령 번호와 대조한다 '+conflict,async t=>{
+    const data=await setup(t)
+    const peer=await armed(t,data)
+    data.lateRenewal=id=>conflict==='same'?{}:conflict==='other'?{error:'ops_manual_session_or_time'}:
+      {lastCommand:{id:id+1,seen:true,type:'joint stop',source:'web',success:true,message:'wrist stop'}}
+    peer.press()
+    await until(()=>data.rejectRenewal)
+    peer.held=null
+    peer.send({type:'release'})
+    if(conflict==='same'){
+      await peer.wait('armed')
+      assert.ok(peer.view.reading.off)
+      assert.ok(peer.entries.some(e=>e.detail.includes('유지 거절')))
+      assert.deepEqual(peer.entries.filter(e=>e.kind==='fault'),[])
+      peer.send({type:'disarm'})
+      await peer.wait('idle')
+    } else {
+      await peer.closed
+      assert.equal(peer.view.phase,'failed')
+      assert.ok(peer.entries.some(e=>e.kind==='fault' && e.detail.includes('409')))
+    }
+    assert.deepEqual(data.calls.map(c=>c.cmd??c.lease??c.action),['arm','start','renew','stop','disarm'])
+  })
+}
+
+test('축 해제 승인 후 개별 응답이 빨라도 합계가 600ms에 이르면 DISARM 한다',async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  peer.press()
+  await peer.wait('running')
+  data.readDelay={'/manual_leases':210,'/status':230}
+  peer.held=null
+  peer.send({type:'release'})
+  await until(()=>data.calls.at(-1)?.cmd==='disarm')
+  data.readDelay=null
+  await peer.wait('checking')
+  assert.ok(peer.entries.some(e=>e.kind==='fault' && e.detail.includes('해제 후 출력 대조 전체 600ms')))
+  await peer.wait('idle')
+  assert.equal(peer.view.reading.off,true)
+})
+
+test('해제 검증 도중 STOP으로 중단돼도 확인하지 못한 유지 거절 원인을 보존한다',async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  data.lateRenewal=id=>({lastCommand:{id:id+1,seen:true,type:'joint stop',source:'web',success:true,message:'wrist stop'}})
+  data.slowReleaseCheck=true
+  peer.press()
+  await until(()=>data.rejectRenewal)
+  peer.held=null
+  peer.send({type:'release'})
+  await until(()=>data.calls.at(-1)?.action==='stop' && data.slowRead===null)
+  peer.send({type:'stop'})
+  await peer.closed
+  assert.equal(peer.view.phase,'failed')
+  assert.equal(peer.entries.filter(e=>e.kind==='fault' && e.detail.includes('409')).length,1)
+  assert.equal(data.calls.at(-1).cmd,'stop')
 })

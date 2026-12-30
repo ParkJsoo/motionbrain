@@ -117,6 +117,7 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       m.active = false
       m.generation++
       if (data.slowReleaseCheck) data.slowRead='/status'
+      if (data.lateRenewal) data.rejectRenewal(result.commandId)
       if (data.slowReleasePost) await delay(420)
       if (data.releaseGate) await data.releaseGate
       return send(result)
@@ -133,6 +134,14 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       seq = 0
     } else {
       assert.equal(p.lease, 'renew')
+      if (data.lateRenewal) {
+        const id=await new Promise(resolve=>{data.rejectRenewal=resolve})
+        res.writeHead(409)
+        return send({schemaVersion:'phase3.v1',messageType:'error',success:false,
+          error:'manual_lease_inactive_or_expired',state:'ARMED',sensorBlocked:false,faultLatched:false,
+          lastCommand:{id,seen:true,type:'joint stop',source:'web',success:true,message:p.joint+' stop'},
+          ...data.lateRenewal(id)})
+      }
       assert.ok(m.active)
       assert.equal(Number(p.leaseSeq), ++seq)
     }
