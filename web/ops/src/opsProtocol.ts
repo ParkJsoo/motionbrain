@@ -28,7 +28,7 @@ export type Overview = {
   recent: EventRow[], issues: EventRow[]
 }
 export type Monitor = {
-  received: number, actor: string, role: 'admin'|'operator'|'viewer', now: number, health: Snapshot, samples: Sample[],
+  observerKey: string | null, received: number, actor: string, role: 'admin'|'operator'|'viewer', now: number, health: Snapshot, samples: Sample[],
   storage: boolean, summary: Overview | null
 }
 export type Page = { items: EventRow[], more: boolean }

@@ -263,7 +263,7 @@ export function manualChannel(base, controller, preview, path) {
         account = await authenticate(base, message)
         if (closed) return
         if (!account.canControl || owner) {
-          ws.close(1008, owner ? '다른 콘솔에서 조작 중입니다.' : '운영자 또는 관리자 권한이 필요합니다.')
+          ws.close(1008, owner ? '조작권이 이미 사용 중입니다. 운영 현황에서 실시간 상태를 확인하세요.' : '운영자 또는 관리자 권한이 필요합니다.')
           return disconnect()
         }
         owner = ws
@@ -295,9 +295,10 @@ export function manualChannel(base, controller, preview, path) {
     frame(view, req, res) {
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
-      if (!media?.alive() || req.headers['sec-fetch-site'] !== 'same-origin' ||
-          req.headers['x-preview-session'] !== media.mediaKey) return res.writeHead(403).end()
-      media.cameras.serve(view, req.headers['x-last-sequence'], res)
+      if (!media?.alive() || req.headers['sec-fetch-site'] !== 'same-origin') return res.writeHead(403).end()
+      const ownerFrame = req.headers['x-preview-session'] === media.mediaKey
+      if (!ownerFrame && !ops.canObserve(req.headers['x-observe-session'])) return res.writeHead(403).end()
+      media.cameras.serve(view, req.headers['x-last-sequence'], res, ownerFrame)
     },
     upgrade(req, socket, head) { sockets.handleUpgrade(req, socket, head, connect) },
     close() {

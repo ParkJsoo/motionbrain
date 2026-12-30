@@ -105,10 +105,20 @@ export function operations(base, controller, path) {
     if (ws.bufferedAmount > 256000) return ws.terminate()
     ws.send(JSON.stringify(packet))
   }
+  // Read-only access is scoped to this subscriber and the current operator session.
+  function observerKey(client) {
+    if (!current || current.feeds.status !== 'started' || !client.account.canControl ||
+        client.account.actor !== current.actor || performance.now() - client.verified >= 5000) return null
+    if (client.source !== current.id) {
+      client.source = current.id
+      client.preview = randomUUID()
+    }
+    return client.preview
+  }
   function monitor(client) {
     if (!subscribers.has(client)) return
     const { actor, role } = client.account
-    send(client.ws, { type: 'monitor', actor, role, health: snapshot(), samples, now: Date.now(),
+    send(client.ws, { type: 'monitor', actor, role, health: snapshot(), observerKey: observerKey(client), samples, now: Date.now(),
       storage: storage.healthy, summary: storage.healthy ? summary : null })
   }
   async function refresh() {
@@ -187,7 +197,7 @@ export function operations(base, controller, path) {
       if (current?.feeds.status === 'started') {
         for (const client of subscribers) {
           if (client.started && performance.now() - client.verified < 5000) {
-            send(client.ws, { type: 'metrics', now: Date.now(), health: snapshot() })
+            send(client.ws, { type: 'metrics', now: Date.now(), health: snapshot(), observerKey: observerKey(client) })
           }
         }
       }
@@ -201,6 +211,13 @@ export function operations(base, controller, path) {
   return {
     upgrade(req, socket, head) { sockets.handleUpgrade(req, socket, head, connect) },
     get healthy() { return storage.healthy },
+    canObserve(key) {
+      if (!key) return false
+      for (const client of subscribers) {
+        if (client.started && client.ws.readyState === WebSocket.OPEN && observerKey(client) === key) return true
+      }
+      return false
+    },
     claim(actor, feeds) {
       const source = { actor, feeds, id: randomUUID(), phase: null }
       generation++

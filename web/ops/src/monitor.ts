@@ -56,7 +56,7 @@ export function useMonitor() {
           packet.received = performance.now()
           packet.now += delay
           if (packet.type === 'metrics') {
-            setMonitor(previous => previous && { ...previous, health: packet.health,
+            setMonitor(previous => previous && { ...previous, health: packet.health, observerKey: packet.observerKey,
               now: packet.now, received: packet.received })
             return
           }

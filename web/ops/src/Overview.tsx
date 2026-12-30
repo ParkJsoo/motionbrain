@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, Camera, CheckCircle2, ChevronRight, Cpu, Database, Timer, Radio, TriangleAlert, SlidersHorizontal } from 'lucide-react'
+import { ObserverFeeds } from './ManualFeed'
 import { joints, cameraLimitMs, cameraNames } from './manualProtocol'
 import type { EventRow, Monitor, Sample } from './opsProtocol'
 
@@ -15,8 +16,8 @@ export function Kind({ row }: { row: EventRow }) {
 }
 type Props = {
   data: Monitor | null
-  go: (page: 'control'|'events'|'incidents') => void
-  inspect: (id: number) => void
+  go?: (page: 'control'|'events'|'incidents') => void
+  inspect?: (id: number) => void
 }
 function current(data: Monitor | null) {
   const phase = data?.health.phase
@@ -90,20 +91,43 @@ export function Devices({ data }: Pick<Props,'data'>) {
 
 function List({ rows, inspect, empty }: { rows?: EventRow[], inspect: Props['inspect'], empty: string }) {
   if (!rows?.length) return <div className="empty">{rows ? <><CheckCircle2/>{empty}</> : '기록 조회 대기'}</div>
-  return <div className="digest">{rows.map(row=><button key={row.id} onClick={()=>inspect(row.id)}>
+  return <div className="digest">{rows.map(row=><button key={row.id} disabled={!inspect} onClick={()=>inspect?.(row.id)}>
     <Kind row={row}/><span><b>{row.action}</b><small>{row.detail}</small></span>
-    <time title={stamp(row.at,true)}>{new Date(row.at).toDateString()===new Date().toDateString()?stamp(row.at):stamp(row.at,true).slice(5,16)}</time><ChevronRight/>
+    <time title={stamp(row.at,true)}>{new Date(row.at).toDateString()===new Date().toDateString()?stamp(row.at):stamp(row.at,true).slice(5,16)}</time>{inspect && <ChevronRight/>}
   </button>)}</div>
 }
 
-export function Overview({ data: packet, go, inspect }: Props) {
+function useClock(packet: Monitor | null) {
   const [, repaint] = useState(0)
   useEffect(() => {
     if (!packet) return
     const tick = window.setInterval(() => repaint(n=>n+1), 80)
     return () => window.clearInterval(tick)
   }, [!!packet])
-  const data = packet && { ...packet, now: Math.max(Date.now(), packet.now + Math.floor(performance.now() - packet.received)) }
+  return packet && { ...packet, now: Math.max(Date.now(), packet.now + Math.floor(performance.now() - packet.received)) }
+}
+
+export function LivePanel({ packet }: { packet: Monitor }) {
+  const data = useClock(packet)!
+  const summary = data.summary
+  const issue = summary?.issues[0]
+  const sample = current(data)
+  return <div className="livePanel" aria-label="운영 현황">
+    <section>
+      <div className="panelTitle"><h3><Activity/>운영 현황</h3><small>{sample ? stamp(sample.at) : '현재값 미확인'}</small></div>
+      <div className="liveStats">
+        <span>상태 확인<b>{sample ? sample.elapsed+' ms' : '—'}</b></span>
+        <span>24시간 응답<b>{summary ? summary.accepted+'건' : '—'}</b></span>
+        <span>미해결 장애<b className={summary?.active?'fail':''}>{summary ? summary.active+'건' : '—'}</b></span>
+      </div>
+      {(data.health.issue || issue) && <div className="liveFault">{data.health.issue || issue?.action+' · '+issue?.detail}</div>}
+    </section>
+    <Trend samples={data.samples}/>
+  </div>
+}
+
+export function Overview({ data: packet, go, inspect }: Props) {
+  const data = useClock(packet)
   const sample = current(data)
   const read = sample?.reading
   const stats = data?.summary
@@ -113,7 +137,8 @@ export function Overview({ data: packet, go, inspect }: Props) {
   return <>
     <div className="intro">
       <div><h2>운영 현황</h2><span>OWI-535　/　5축 로봇팔</span></div>
-      <button className="primary" disabled={!data || data.role==='viewer'} onClick={()=>go('control')}><SlidersHorizontal/>수동 조작<ArrowRight/></button>
+      {go ? <button className="primary" disabled={!data || data.role==='viewer'} onClick={()=>go('control')}><SlidersHorizontal/>수동 조작<ArrowRight/></button> :
+        <span>조회 전용　{data && stamp(data.now)}</span>}
     </div>
     <div className="tiles">
       <section><h3><Radio/>제어기</h3><strong className={read?'ok':''}>{read?.state || (transition?'전환 중':'미확인')}</strong><small>{owner?'조작자 '+owner:data?'조작권 미점유':'인증 대기'}</small></section>
@@ -121,6 +146,7 @@ export function Overview({ data: packet, go, inspect }: Props) {
       <section><h3><Timer/>명령 응답 · 24시간</h3><strong>{stats?.accepted ?? '—'} <em>건　전송 {stats?.sent ?? '—'}건</em></strong><small>평균 응답　{stats?.latency == null?'—':stats.latency+' ms'}</small></section>
       <section><h3><TriangleAlert/>미해결 장애</h3><strong className={stats?.active?'fail':''}>{stats?.active ?? '—'} <em>건</em></strong><small>최근 24시간 발생　{stats?.faults ?? '—'}건</small></section>
     </div>
+    {!go && data?.observerKey && <ObserverFeeds access={data.observerKey}/>}
     <div className="overviewGrid">
       <div>
         <Devices data={data}/>
@@ -128,11 +154,11 @@ export function Overview({ data: packet, go, inspect }: Props) {
       </div>
       <div>
         <section>
-          <div className="panelTitle"><h3><TriangleAlert/>대응 필요</h3><button disabled={!data} onClick={()=>go('incidents')}>장애 관리 <ArrowRight/></button></div>
+          <div className="panelTitle"><h3><TriangleAlert/>대응 필요</h3>{go && <button disabled={!data} onClick={()=>go('incidents')}>장애 관리 <ArrowRight/></button>}</div>
           <List rows={stats?.issues} empty="미해결 장애가 없습니다." inspect={inspect}/>
         </section>
         <section>
-          <div className="panelTitle"><h3><Activity/>최근 활동</h3><button disabled={!data} onClick={()=>go('events')}>전체 이력 <ArrowRight/></button></div>
+          <div className="panelTitle"><h3><Activity/>최근 활동</h3>{go && <button disabled={!data} onClick={()=>go('events')}>전체 이력 <ArrowRight/></button>}</div>
           <List rows={stats?.recent} empty="저장된 이벤트가 없습니다." inspect={inspect}/>
         </section>
       </div>

@@ -4,7 +4,9 @@ import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft,
   History, OctagonX, Power, ShieldAlert, Unplug, Video,
 } from 'lucide-react'
-import { ManualFeed } from './ManualFeed'
+import { ManualFeed, ObserverFeeds } from './ManualFeed'
+import { LivePanel } from './Overview'
+import type { Monitor } from './opsProtocol'
 import { joints, manualView, type Camera, type Displayed, type ManualEntry, type ManualView } from './manualProtocol'
 import './manual.css'
 
@@ -37,9 +39,9 @@ function HistoryPanel({ entries }: { entries: ManualEntry[] }) {
   </section>
 }
 
-type Props = { active: boolean, overview: boolean, credential: RefObject<string>, onLock: (value: boolean) => void, storage: boolean }
+type Props = { active: boolean, overview: boolean, credential: RefObject<string>, onLock: (value: boolean) => void, monitor: Monitor }
 
-export function Manual({ active, overview, credential, onLock, storage }: Props) {
+export function Manual({ active, overview, credential, onLock, monitor }: Props) {
   const socket = useRef<WebSocket | null>(null)
   const held = useRef<Hold | null>(null)
   const stickPointer = useRef<number | null>(null)
@@ -56,6 +58,12 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
   const [connecting, setConnecting] = useState(false)
   const [arming, setArming] = useState(false)
   const control = useRef(active)
+  const idle = useRef(false)
+  const focused = useRef(document.hasFocus())
+  const [inFocus, setInFocus] = useState(focused.current)
+  useLayoutEffect(()=>{
+    idle.current = !arming && view?.phase==='idle' && view.reading?.state==='IDLE' && view.reading.off
+  }, [view, arming])
   useLayoutEffect(() => {
     control.current = active
     frames.current = { external: null, gripper: null }
@@ -101,7 +109,19 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
     const escape = (event: KeyboardEvent) => {
       if (control.current && socket.current && event.key === 'Escape' && !event.repeat) interrupt('stop')
     }
-    window.addEventListener('blur', close)
+    function focus(value: boolean) {
+      focused.current = value
+      setInFocus(value)
+      frames.current = { external: null, gripper: null }
+      setReady(false)
+    }
+    const blur = () => {
+      focus(false)
+      if (!idle.current || held.current) close()
+    }
+    const resume = () => focus(true)
+    window.addEventListener('blur', blur)
+    window.addEventListener('focus', resume)
     const navigate = () => {
       close()
       history.replaceState(null, '', location.pathname)
@@ -111,7 +131,8 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
     window.addEventListener('keydown', escape)
     document.addEventListener('visibilitychange', hidden)
     return () => {
-      window.removeEventListener('blur', close)
+      window.removeEventListener('blur', blur)
+      window.removeEventListener('focus', resume)
       window.removeEventListener('hashchange', navigate)
       window.removeEventListener('pagehide', close)
       window.removeEventListener('keydown', escape)
@@ -121,7 +142,7 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
   }, [])
 
   function login() {
-    if (!active || !credential.current || socket.current || document.hidden) return
+    if (!active || !focused.current || !credential.current || socket.current || document.hidden) return
     const ws = new WebSocket('ws://' + location.host + '/manual')
     socket.current = ws
     setConnecting(true)
@@ -142,7 +163,8 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
       if (socket.current !== ws) return
       try {
         const data = manualView.parse(JSON.parse(event.data))
-        if (document.hidden || location.hash || (ticket.current && performance.now() - received >= 400)) {
+        if ((!focused.current && (data.phase!=='idle' || !data.reading?.off || data.reading.state!=='IDLE')) ||
+            document.hidden || location.hash || (ticket.current && performance.now() - received >= 400)) {
           return leave('상태 갱신 지연 · 출력 미확인')
         }
         received = performance.now()
@@ -157,7 +179,7 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
         setView(data)
         setConnecting(false)
         send({ type: 'pulse', ticket: data.ticket, held: held.current?.id ?? null,
-          percent: held.current?.percent ?? 1, displayed: control.current ? frames.current : { external: null, gripper: null } })
+          percent: held.current?.percent ?? 1, displayed: control.current && focused.current ? frames.current : { external: null, gripper: null } })
         if (!previewRequested && data.phase === 'idle' && data.cameras === 'off') {
           previewRequested = true
           send({ type: 'preview' })
@@ -174,7 +196,7 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
   }
 
   function start(axis: number, side: number, source: number | string, percent: number) {
-    if (!ready || view?.phase !== 'armed' || held.current) return
+    if (!focused.current || !ready || view?.phase !== 'armed' || held.current) return
     const id = crypto.randomUUID()
     held.current = { axis, side, source, id, percent }
     setPress(held.current)
@@ -206,7 +228,7 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
     }
   }
 
-  const ready = active && framesReady && view?.displayConfirmed
+  const ready = active && inFocus && framesReady && view?.displayConfirmed
   const armed = view?.phase === 'armed' && ready
   const busy = arming || (!!view && view.phase !== 'idle')
   const reading = view?.reading
@@ -216,9 +238,18 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
     onLock(busy || connecting)
     return () => onLock(false)
   }, [busy, connecting, onLock])
-  const warning = view?.cameraFault || (mediaKey && active && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
+  const warning = view?.cameraFault || (!inFocus && active ? '조회 중 · 조작 창으로 돌아오면 새 영상을 확인합니다.' :
+    mediaKey && active && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
   const receiving = active ? ready : framesReady
   const showFeeds = active || (overview && !!view)
+  if (!view && !connecting && monitor.health.operator && (overview || active)) {
+    return <div className="watching">
+      {message && <div className="banner" role="alert">{message}</div>}
+      <div className="intro"><h2>실시간 모니터링</h2><span>조회 전용 · 조작자 {monitor.health.operator}</span></div>
+      {monitor.observerKey && <ObserverFeeds access={monitor.observerKey}/>}
+      {active && <LivePanel packet={monitor}/>}
+    </div>
+  }
   if (!active && !view) return message && !connecting ? <div className="banner" role="status">{message}</div> : null
   return <div className={active ? 'manualBoard' : 'connectedDevices'}>
     {active && <div className="manualBar">
@@ -229,7 +260,9 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
         <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
       </div>
       <div className="manualActions">
-        <button className="outline" disabled={!storage || !ready || busy || !view} onClick={() => {
+        <button className="outline" disabled={!monitor.storage || !ready || busy || !view} onClick={() => {
+          if (!focused.current || !document.hasFocus()) return
+          idle.current = false
           setArming(true)
           send({ type: 'arm', ticket: ticket.current })
         }}><Power size={16}/>ARM</button>
@@ -316,6 +349,7 @@ export function Manual({ active, overview, credential, onLock, storage }: Props)
         <p>한 축씩 누르는 동안만 구동 · 전체 정지 Esc<br/>5축 OFF 후 기계 정지와 장면 안정은 현장에서 확인하세요.</p>
       </section>}
       {active && <div className="manualRecords">
+        <LivePanel packet={monitor}/>
         <div className="manualIncident" data-fault={!!latestFault}>
           <ShieldAlert size={17}/><b>최근 장애</b>
           {latestFault ? <><time>{time(latestFault.at)}</time><span>{latestFault.action} · {latestFault.detail}</span></> :

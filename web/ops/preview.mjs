@@ -116,13 +116,14 @@ export function cameraSession(start, fault) {
       }
       return ''
     },
-    serve(view, lastSequence, res) {
+    serve(view, lastSequence, res, ownerFrame) {
       const item = feeds.get(view)
       if (!item || performance.now() >= item.times.get(item.frameKey).deadline ||
           Date.now() - item.sourceMs >= cameraLimitMs) return res.writeHead(204).end()
       if (lastSequence === String(item.sequence)) return res.writeHead(204).end()
+      if (ownerFrame) res.setHeader('X-Frame-Key', item.frameKey)
       res.writeHead(200, {
-        'Content-Type': 'image/jpeg', 'X-Sequence': item.sequence, 'X-Frame-Key': item.frameKey,
+        'Content-Type': 'image/jpeg', 'X-Sequence': item.sequence,
         'X-Source-Ms': item.sourceMs, 'X-Ingress-Ms': item.ingressMs,
       }).end(item.bytes)
     },

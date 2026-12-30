@@ -377,3 +377,67 @@ test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀�
   await page.getByText('영상 수신 중').waitFor()
   assert.deepEqual(data.calls,[])
 })
+
+test('조작과 운영 현황을 동시에 보고 별도 관제 창이 조작권이나 영상 확인 키를 받지 않는다', {timeout:20000}, async t=>{
+  const data = await setup(t,{browser:true})
+  const browser = await chromium.launch({channel:'chrome',headless:true})
+  t.after(()=>browser.close())
+  const context = await browser.newContext({viewport:{width:1440,height:900}})
+  context.setDefaultTimeout(4500)
+  const control = await context.newPage()
+  const observer = await context.newPage()
+  const manual = []
+  const errors = []
+  for (const page of [control,observer]) {
+    page.on('websocket',socket=>{ if (socket.url()===data.url) manual.push(socket) })
+    page.on('pageerror',e=>errors.push(e.message))
+  }
+  await control.bringToFront()
+  await control.goto(data.origin)
+  await enter(control)
+  const click = name=>control.getByRole('button',{name,exact:true}).click()
+  await click('제어기·카메라 연결')
+  await control.getByText('영상 수신 중').waitFor()
+  await control.locator('.livePanel .liveStats').waitFor()
+  const pending = control.waitForEvent('popup')
+  await click('운영 현황 새 창')
+  const wall = await pending
+  await wall.locator('.tiles').getByText('IDLE').waitFor()
+  await wall.locator('canvas:visible').nth(1).waitFor()
+  assert.equal(await wall.locator('.manualActions, input').count(),0)
+  const response = observer.waitForResponse(res=>res.url().endsWith('/manual/external') && res.status()===200)
+  await observer.goto(data.origin)
+  await observer.getByLabel('운영 토큰').fill(token)
+  await observer.getByRole('button',{name:'관제 연결'}).click()
+  const image = await response
+  assert.equal(await image.headerValue('x-frame-key'),null)
+  const key = (await image.request().allHeaders())['x-observe-session']
+  assert.ok(key)
+  await observer.locator('canvas:visible').nth(1).waitFor()
+  await observer.getByRole('navigation').getByText('수동 조작').click()
+  await observer.getByText(/조회 전용 · 조작자/).waitFor()
+  assert.equal(await observer.locator('.manualActions,.manualControls').count(),0)
+  await control.bringToFront()
+  await click('ARM')
+  await control.getByText('방향 입력 대기').waitFor()
+  await wall.locator('.tiles').getByText('ARMED').waitFor()
+  assert.equal(manual.length,1)
+  data.delayDisarm = 240
+  await control.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  await control.getByText(/5축 출력 OFF를 다시 확인/).waitFor()
+  for(let i=0;i<50 && data.calls.at(-1)?.cmd!=='disarm';i++) await delay(30)
+  assert.deepEqual(data.calls.map(p=>p.cmd),['arm','disarm'])
+  await wall.locator('canvas').first().waitFor({state:'detached'})
+  const denied = await context.request.get(data.origin+'/manual/gripper',{headers:{'sec-fetch-site':'same-origin','x-observe-session':key}})
+  assert.equal(denied.status(),403)
+  await click('로그아웃')
+  if(!wall.isClosed()) await wall.waitForEvent('close')
+  const popup = observer.waitForEvent('popup')
+  await observer.getByRole('button',{name:'운영 현황 새 창'}).click()
+  const second = await popup
+  await second.locator('.tiles').waitFor()
+  const closed = second.waitForEvent('close')
+  await observer.reload()
+  await closed
+  assert.deepEqual(errors,[])
+})

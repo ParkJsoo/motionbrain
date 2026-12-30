@@ -5,7 +5,7 @@ import { cameraLimitMs, cameraNames, type Camera } from './manualProtocol'
 type Props = {
   view: Camera
   mediaKey?: string
-  acknowledge: (view: Camera, frameKey: string | null) => void
+  acknowledge?: (view: Camera, frameKey: string | null) => void
 }
 
 export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
@@ -24,7 +24,7 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
     let poll: number
     function clear(reason: string) {
       source = 0
-      acknowledge(view, null)
+      acknowledge?.(view, null)
       context.clearRect(0, 0, target.width, target.height)
       setSample(null)
       setProblem(reason)
@@ -39,7 +39,7 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
     async function next() {
       try {
         const response = await fetch('/manual/' + view, {
-          headers: { 'X-Preview-Session': key, 'X-Last-Sequence': String(latest) }, redirect: 'error', cache: 'no-store',
+          headers: { [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key, 'X-Last-Sequence': String(latest) }, redirect: 'error', cache: 'no-store',
           signal: AbortSignal.any([request.signal, AbortSignal.timeout(cameraLimitMs)]),
         })
         if (response.status === 204) return
@@ -47,7 +47,7 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
         const sequence = Number(response.headers.get('X-Sequence'))
         const at = Number(response.headers.get('X-Source-Ms'))
         const ingress = Number(response.headers.get('X-Ingress-Ms'))
-        if (!response.ok || !frameKey || !Number.isSafeInteger(sequence) || !at) throw Error()
+        if (!response.ok || (acknowledge && !frameKey) || !Number.isSafeInteger(sequence) || !at) throw Error()
         if (sequence <= latest) {
           await response.body?.cancel()
           return
@@ -65,7 +65,7 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
           expires = performance.now() + cameraLimitMs - elapsed
           setSample({ source, ingress, sequence })
           setAge(elapsed)
-          acknowledge(view, frameKey)
+          acknowledge?.(view, frameKey)
         } finally {
           frame.close()
         }
@@ -81,7 +81,7 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
       request.abort()
       window.clearTimeout(poll)
       window.clearInterval(clock)
-      acknowledge(view, null)
+      acknowledge?.(view, null)
     }
   }, [view, mediaKey, acknowledge])
 
@@ -98,4 +98,11 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
       {sample && <span>#{sample.sequence}　수신까지 {sample.ingress} ms</span>}
     </div>
   </section>
+}
+
+export function ObserverFeeds({ access }: { access: string }) {
+  return <div className="manualFeeds observerFeeds">
+    {(['external','gripper'] as const).map(view=>
+      <ManualFeed key={view+access} view={view} mediaKey={access}/>)}
+  </div>
 }
