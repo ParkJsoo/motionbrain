@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from learning.near_gripper_tip_observer import _tip, observer_policy
 from learning.pink_prism_height import _pink_mask, open_scene_prism_candidate, pink_prism_in_crop
 
 
@@ -32,7 +33,7 @@ def reference_bottom(reference):
     return y + h - 1
 
 
-def component(image, *, top):
+def component(image, *, top, profile=False):
     mask = _pink_mask(image)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
     candidates = []
@@ -40,7 +41,7 @@ def component(image, *, top):
         # The side view can be split by a dark jaw. Use only the long lower patch.
         if not (24 <= w <= 65 and area >= 0.55 * w * h):
             continue
-        if (top and 24 <= h <= 60) or (not top and 70 <= h <= 150):
+        if (top and 24 <= h <= (90 if profile else 60)) or (not top and 70 <= h <= 150):
             candidates.append((i, x, y, w, h))
     if len(candidates) != 1:
         return None
@@ -54,16 +55,60 @@ def component(image, *, top):
     return labels == i, y, h
 
 
-def jaw_clearances(top):
+def _gap_class(left, right):
+    if max(left, right) <= 3:
+        return 'flush'
+    if min(left, right) >= 8:
+        return 'space'
+    return 'unclear'
+
+
+def _profile_band(top, pink, y, height):
+    """Anchor each finger at the top of its ROI before using distal rows."""
+    policy = observer_policy(version=3)
+    # Keep the panel's dark threshold, not the live observer's calibration.
+    policy['blackMaximumValue'] = 100
+    hsv = cv2.cvtColor(top, cv2.COLOR_RGB2HSV)
+    hsv[pink, 2] = 255
+    try:
+        left, right = (_tip(hsv, policy[side+'Roi'], policy) for side in ('left', 'right'))
+    except ValueError:
+        return None
+    if abs(left['point'][1] - right['point'][1]) > policy['maximumTipYDifferencePx']:
+        return None
+    # A loose spot can sit inside a finger box without belonging to the
+    # finger. Match the actual component rather than accepting the box.
+    roots = np.zeros(pink.shape, np.uint8)
+    start, end = y, y + height
+    for side, tip in enumerate((left, right), start=1):
+        x, top_y, w, h = tip['bbox']
+        start, end = max(start, top_y), min(end, top_y + h)
+        roi = np.s_[top_y:top_y+h, x:x+w]
+        mask = np.uint8(hsv[roi][:, :, 2] < policy['blackMaximumValue'])
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        matches = [i for i, row in enumerate(stats.tolist()) if i and row == [0, 0, w, h, tip['area']]]
+        if len(matches) != 1:
+            return None
+        roots[roi][labels == matches[0]] = side
+    return range(start, end), roots
+
+
+def jaw_clearances(top, *, profile=False):
     """Median distances from pink edges to the inner dark edges, in image pixels."""
-    obj = component(top, top=True)
+    obj = component(top, top=True, profile=profile)
     if obj is None:
         return None, None
     pink, y, height = obj
     # Shaded pink edge pixels can also pass the dark threshold. Count each once.
     dark = (top.max(axis=2) < 100) & ~pink
-    distances = []
-    for row in range(y + height // 4, y + 3 * height // 4):
+    rows = range(y + height // 4, y + 3 * height // 4)
+    if profile:
+        band = _profile_band(top, pink, y, height)
+        if band is None:
+            return None, None
+        rows, roots = band
+    distances = {}
+    for row in rows:
         xs = np.flatnonzero(pink[row])
         if len(xs) < 20 or np.diff(xs).max() > 2:
             continue
@@ -71,27 +116,45 @@ def jaw_clearances(top):
         jaws = [(a, b) for a, b in edges if 8 <= b - a <= 40 and 0 < a and b < top.shape[1]]
         if len(jaws) != 2:
             continue
+        if profile and any(not np.all(roots[row, a:b] == side)
+                           for side, (a, b) in enumerate(jaws, start=1)):
+            continue
+        # A specular stripe can leave a thin, still attached inner edge.
+        # A discarded dark run must never be counted as empty space.
+        if profile and (dark[row, jaws[0][1]:xs[0]].any()
+                        or dark[row, xs[-1]+1:jaws[1][0]].any()):
+            continue
         left = int(xs[0] - jaws[0][1])
         right = int(jaws[1][0] - xs[-1] - 1)
         if 0 <= min(left, right) and max(left, right) <= 60:
-            distances.append((left, right))
-    if len(distances) < height // 3:
+            distances[row] = (left, right)
+    if len(distances) < (4 if profile else height // 3):
         return None, None
-    return tuple(median(values) for values in zip(*distances))
+    result = tuple(median(values) for values in zip(*distances.values()))
+    if profile:
+        # Do not combine left and right evidence from different rows into a
+        # confident pair. Require a majority and four consecutive joint votes.
+        vote = _gap_class(*result)
+        support = {row for row, pair in distances.items() if _gap_class(*pair) == vote}
+        if len(support) * 2 <= len(rows) or not any(
+                all(i in support for i in range(row, row+4)) for row in support):
+            return None, None
+    return result
 
 
-def measure(detail, reference, *, extended=False, group_patches=False):
+def measure(detail, reference, *, extended=False, group_patches=False, jaw_profile=False):
     """Optionally prepend 240 rows to the side view, keeping the bottom and scale fixed.
 
     The reference always covers the original bottom 300 rows. Grouping and
     field of view can be varied independently on the same saved frame.
+    jaw_profile selects the shared visible finger/object band in the top view.
     """
     extra = 240 if extended else 0
     image = rgb(detail, (320, 555 + extra))
     side = image[255:]
     if np.array_equal(reference, side[extra:]):
         raise ValueError('table reference repeated as evaluation input')
-    left, right = jaw_clearances(image[:240])
+    left, right = jaw_clearances(image[:240], profile=jaw_profile)
     if group_patches:
         _, y, _, h = _reference_box(reference)
         box = pink_prism_in_crop(side, h)
@@ -134,8 +197,9 @@ def pixel_baseline(values):
     """Development comparator only. A near-table closed pose can still be in air."""
     left, right, rise = (values[k] for k in ('leftPx', 'rightPx', 'risePx'))
     if None not in (left, right, rise):
-        if max(left, right) <= 3 and rise >= 8:
+        gap = _gap_class(left, right)
+        if gap == 'flush' and rise >= 8:
             return 'air_held'
-        if min(left, right) >= 8 and abs(rise) <= 3:
+        if gap == 'space' and abs(rise) <= 3:
             return 'released_standing'
     return 'unknown'

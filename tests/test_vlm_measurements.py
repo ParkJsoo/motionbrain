@@ -30,6 +30,15 @@ def panel(left, right, rise):
     return image
 
 
+def finger_panel(left, right, *, tip=120, height=44):
+    image = panel(left, right, 0)
+    image[:240] = 230
+    image[100:100 + height, 140:180] = (235, 38, 110)
+    image[20:tip, 120-left:140-left] = 30
+    image[20:tip, 180+right:200+right] = 30
+    return image
+
+
 class PanelTest(unittest.TestCase):
     def setUp(self):
         self.reference = panel(10, 10, 0)[255:].copy()
@@ -51,6 +60,67 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(values, {'leftPx': None, 'rightPx': None, 'risePx': None})
         self.assertEqual(vision.pixel_baseline(values), 'unknown')
         self.assertEqual(paired.prompts(values)['imageWithPixels'].count('null'), 3)
+
+    def test_profile_uses_only_the_common_visible_rows_and_keeps_the_side_measurement(self):
+        for gaps, tip, height in [((1, 2), 120, 74), ((25, 30), 104, 44), ((5, 3), 110, 40)]:
+            with self.subTest(gaps=gaps):
+                im = finger_panel(*gaps, tip=tip, height=height)
+                old = vision.measure(png(im), self.reference)
+                self.assertEqual(old, dict(leftPx=None, rightPx=None, risePx=0))
+                new = vision.measure(png(im), self.reference, group_patches=True, jaw_profile=True)
+                self.assertEqual(new, dict(leftPx=gaps[0], rightPx=gaps[1], risePx=0))
+                self.assertEqual(vision.pixel_baseline(new),
+                                 'released_standing' if min(gaps) >= 8 else 'unknown')
+
+    def test_profile_rejects_missing_disconnected_or_ambiguous_fingers(self):
+        for name, rows, cols, color in [
+                ('absent', slice(0, 240), slice(0, 140), 230),
+                ('no root', slice(0, 75), slice(0, 140), 230),
+                ('second root', slice(20, 105), slice(50, 75), 30),
+                ('uneven tips', slice(120, 155), slice(180, 200), 30),
+                ('other block', slice(70, 110), slice(245, 285), (235, 38, 110))]:
+            im = finger_panel(0, 0)
+            im[rows, cols] = color
+            with self.subTest(name=name):
+                self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
+    def test_profile_requires_contiguous_paired_support(self):
+        for tip in (95, 100, 103):
+            im = finger_panel(20, 20, tip=tip)
+            self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+        # Independent medians would be (3, 3), but neither row type is flush on both sides.
+        im = finger_panel(0, 0)
+        im[100:120:2, 134:140] = 230
+        im[101:120:2, 180:186] = 230
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+        # A majority with no four consecutive supporting rows is also insufficient.
+        im = finger_panel(0, 0)
+        im[103:120:4, 130:140] = 230
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
+    def test_profile_does_not_use_a_detached_shadow_inside_a_finger_box(self):
+        im = finger_panel(0, 0, tip=104)
+        im[97:104, 126:140] = 230
+        im[100:104, 130:140] = 30
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
+
+    def test_profile_does_not_convert_a_highlight_into_free_space(self):
+        for tip in (120, 140):
+            im = finger_panel(0, 0, tip=tip)
+            im[100:tip, 130:135] = im[100:tip, 185:190] = 200
+            with self.subTest(tip=tip):
+                values = vision.measure(png(im), self.reference, jaw_profile=True)
+                self.assertEqual(values, dict(leftPx=None, rightPx=None, risePx=0))
+                self.assertEqual(vision.pixel_baseline(values), 'unknown')
+
+    def test_profile_requires_two_distinct_fingers_on_each_row(self):
+        im = finger_panel(0, 0, tip=104)
+        im[:240] = 230
+        im[100:140, 100:140] = (235, 38, 110)
+        im[20:104, 80:100] = im[20:104, 140:150] = 30
+        im[90:100, 100:140] = 30  # Both wide runs belong to the same fork.
+        im[20:104, 205:211] = im[20:100, 211:225] = 30
+        self.assertEqual(vision.jaw_clearances(im[:240], profile=True), (None, None))
 
     def test_lower_fragment_cannot_turn_occlusion_into_a_lift(self):
         im = panel(0, 0, 0)
