@@ -14,7 +14,7 @@ from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.m3_sequence_maintenance import append_maintenance, check_entry, _progress
 from learning.dual_view_policy import GripperDispatchGate, VisualControl, _stop_reason, run_actions
-from learning.phase1_m3 import TARGET
+from learning.phase1_m3 import TARGET, USB_MODE
 from learning.pick_approach_audit import policy_digest
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from tests.test_autonomous_output import profile
@@ -106,12 +106,25 @@ class M3PilotTest(SequenceFixture):
                              leftMargin=20, rightMargin=30, sideTracking='paired_markers',
                              sideBox=[500, 500, 50, 150], distalDepth=None)
 
-    def pilot(self, change=None, label=TARGET, *, after='progress'):
+    def use_usb(self):
+        camera = 'c'*32
+        serial = dict(port='/dev/test-camera', hardwareMac='0123456789ab',
+                      retainedPty=dict(path='/dev/pts/4', device=42, boot=camera))
+        fixed = dict(self.plan, gripperBootId=camera, gripperSerial=serial)
+        del fixed['phase1M3Pilot']
+        self.usb_digest = policy_digest(fixed)
+        self.enterContext(patch('learning.phase1_m3.USB_POLICY', self.usb_digest))
+        self.plan = dict(fixed, phase1M3Pilot=USB_MODE)
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+
+    def pilot(self, change=None, label=TARGET, *, after='progress', camera_stall=False):
         def sample(i, boundary):
             vote = dict(pair(label, boundary+i*.1, i + 3*len(self.port.posts)),
                         features=self.features.copy(), reason='direction',
                         candidateVerifiedOffAt=boundary, eligibleActions=sorted(self.profiles), modelAction=label,
                         unsafeMotionCommandId=None)
+            if 'gripperSerial' in self.plan:
+                vote['nearFrameId'] = self.plan['gripperBootId'] + ':' + str(i + 3*len(self.port.posts))
             if self.port.posts and after == 'progress':
                 vote['features']['sy'] += 10
             if label == 'hold':
@@ -125,6 +138,9 @@ class M3PilotTest(SequenceFixture):
 
         def active(req, vote, ack):
             if req:
+                if camera_stall:
+                    self.clock.sleep(.70)
+                    return
                 self.clock.sleep(.1)
                 self.current = dict(pair('hold', self.clock.monotonic(), 3), modelAction='hold',
                                     motionDecision='planned_stop', reason='visual_brake', lastUnsafeHold=0.,
@@ -164,6 +180,61 @@ class M3PilotTest(SequenceFixture):
         self.assertTrue(row['plannedStopConfirmed'])
         self.assertEqual(self.port.posts, [row['phase1M3Pilot']['request']])
         self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_usb_single_action_records_distinct_policy(self):
+        self.use_usb()
+        row = self.pilot()
+        self.assertEqual(self.outcome, 'phase1_m3_observed')
+        self.assertEqual(row['phase1M3Pilot']['policySha256'], self.usb_digest)
+        self.assertEqual(self.port.posts, [row['phase1M3Pilot']['request']])
+        self.assertTrue(row['plannedStopConfirmed'])
+
+    def test_usb_rejects_wrong_transport_camera_or_budget(self):
+        wifi = self.plan
+        self.use_usb()
+        serial = self.plan['gripperSerial']
+        for bad in (dict(wifi, phase1M3Pilot=USB_MODE), dict(self.plan, phase1M3Pilot=True),
+                    dict(self.plan, gripperBootId='d'*32), dict(self.plan, maxActions=2),
+                    dict(self.plan, gripperSerial=dict(serial, hardwareMac='0123456789ac')),
+                    dict(self.plan, gripperSerial={k:v for k,v in serial.items() if k != 'retainedPty'})):
+            with self.subTest(plan=bad), self.assertRaises(ValueError):
+                live_catalog(bad, self.profiles, policy=self.policy)
+        self.assertFalse(self.port.posts)
+
+    def test_usb_rejects_frame_from_different_boot(self):
+        self.use_usb()
+        self.plan['gripperBootId'] = 'e'*32
+        self.assert_blocked('phase1_m3_camera_boot_mismatch')
+
+    def test_usb_stale_before_dispatch(self):
+        self.use_usb()
+        self.assert_blocked('insufficient_visual_time_before_submit', lambda: self.clock.sleep(.31))
+
+    def test_usb_stall_after_dispatch_cancels_once(self):
+        self.use_usb()
+
+        def cancel(request):
+            self.port.cancels.append(deepcopy(request))
+            self.port.last_record.update(state='cancelled', reason='cancelled', outputOff=True,
+                                         elapsedMs=700, endedAtMs=100700)
+            return dict(self.port.last_record, cancelApplied=True)
+
+        with patch.object(self.port, 'cancel', cancel):
+            row = self.pilot(camera_stall=True)
+        self.assertTrue(row['cancelConfirmed'])
+        self.assertTrue(row['action']['record']['outputOff'])
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'observation_expired_or_camera_stopped')
+        self.assertEqual((len(self.port.posts), len(self.port.cancels), self.port.stops), (1, 1, 0))
+        self.assertNotEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_usb_unverified_cancel_never_resubmits(self):
+        self.use_usb()
+        row = self.pilot(camera_stall=True)
+        self.assertEqual(row['executionState'], 'outcome_unknown')
+        self.assertFalse(row['cancelConfirmed'])
+        self.assertEqual(row['motionFeedback'][-1]['decision'], 'cancel')
+        self.assertEqual((len(self.port.posts), len(self.port.cancels), self.port.stops), (1, 1, 0))
+        self.assertNotEqual(self.outcome, 'phase1_m3_observed')
 
     def test_initial_preclose_does_not_complete_pilot(self):
         self.pilot(label='hold')

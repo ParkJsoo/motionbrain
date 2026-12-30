@@ -1,6 +1,9 @@
 """V2 단발 수집 검증. 방향 선택만 사용하며 변위 평가나 학습에 넣지 않는다."""
+import re
+
 from learning.autonomous_output import LiveApproachCatalog
 from learning.dual_view_policy import PoseRejected
+from learning.gripper_uart import check_config
 from learning.pick_approach_audit import policy_digest
 from learning.relative_response_policy import normalized
 from learning.sequence_approach import SequenceApproachPolicy, stable_pair
@@ -10,6 +13,8 @@ from learning.supervised_collection import plan_digest
 TARGET = 'elbow/down'
 # 주소와 부팅 식별자를 제외한 고정 정책. 전체 후보, 관측, 시간, 예산을 포함한다.
 POLICY = 'b1dd984064c725c655c0e4abb9a45417070906ce875918e9a1f79e64a0347651'
+USB_MODE = 'retained_usb_v1'
+USB_POLICY = '7e71c8d071f1e7a9d606216aa193716ad3591a43b149e65a8db07f38cfe096ce'
 
 
 class M3PilotCatalog(LiveApproachCatalog):
@@ -17,8 +22,22 @@ class M3PilotCatalog(LiveApproachCatalog):
 
     def __init__(self, plan, profiles, policy):
         fixed = dict(plan)
-        if (fixed.pop('phase1M3Pilot', None) is not True or 'pickTrial' in fixed
-                or profiles != fixed['profiles'] or policy_digest(fixed) != POLICY):
+        mode = fixed.pop('phase1M3Pilot', None)
+        self.camera_boot = None
+        if mode == USB_MODE:
+            # 직접 포트 개방은 허용하지 않는다. 유지 중인 카메라 부팅과 세션을 대조한다.
+            serial = fixed.get('gripperSerial')
+            self.camera_boot = fixed.get('gripperBootId')
+            check_config(serial, boot=self.camera_boot)
+            if 'retainedPty' not in serial:
+                raise ValueError('phase1_m3_retained_camera_required')
+            self.policy_sha256 = USB_POLICY
+        elif mode is True and 'gripperSerial' not in fixed:
+            self.policy_sha256 = POLICY
+        else:
+            raise ValueError('phase1_m3_policy_mismatch')
+        if ('pickTrial' in fixed or profiles != fixed['profiles']
+                or policy_digest(fixed) != self.policy_sha256):
             raise ValueError('phase1_m3_policy_mismatch')
         super().__init__(profiles)
         self.policy = policy
@@ -47,6 +66,9 @@ class M3PilotCatalog(LiveApproachCatalog):
             raise ValueError('phase1_m3_vote_mismatch')
         for vote in step.admission:
             f = vote['features']
+            if self.camera_boot is not None and not re.fullmatch(
+                    self.camera_boot + r':[1-9][0-9]*', str(vote.get('nearFrameId'))):
+                raise ValueError('phase1_m3_camera_boot_mismatch')
             if (vote['action'] != TARGET or vote.get('modelAction', TARGET) != TARGET
                     or vote.get('closeCommandId') or vote.get('fault') or vote.get('supervisedMotor')
                     or vote.get('candidateVerifiedOffAt') != step.boundary
@@ -57,7 +79,7 @@ class M3PilotCatalog(LiveApproachCatalog):
             prediction = self.policy.decide(f, eligible=menu)
             if prediction['action'] != TARGET or prediction['reason'] != vote['reason']:
                 raise ValueError('phase1_m3_prediction_mismatch')
-        proof = dict(policySha256=POLICY, request=dict(request), direction=TARGET,
+        proof = dict(policySha256=self.policy_sha256, request=dict(request), direction=TARGET,
                      pairs=[[v['frameId'], v['nearFrameId']] for v in step.admission],
                      start=normalized(last['features']).tolist(), observationSha256=plan_digest(last),
                      predictedAt=step.control.clock(), evaluationEligible=False)
