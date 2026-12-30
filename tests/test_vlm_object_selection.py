@@ -59,6 +59,88 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(detect.call_count, len(batches))
         return result, calls
 
+    def dino(self, rows, texts, replies, screens=()):
+        messages = []
+        with (patch('tools.grounding_dino.load_dino') as load, self.simulate(replies, messages)):
+            load.return_value.side_effect = [{'dino': rows}, list(screens)]
+            out = selection.run(self.path, texts, dino_dir=Path('pinned'))
+            self.assertEqual(load.return_value.call_count, 2 if rows else 1)
+            if rows:
+                self.assertTrue(load.return_value.call_args.kwargs['screens'])
+        self.assertFalse(out['controlEligible'])
+        self.assertEqual(out['schema'], 'motionbrain.dino_selection.v1')
+        return out, messages
+
+    def row(self, phrase, box=(30, 20, 70, 220), score=.7):
+        return dict(xyxy=list(box), phrase=phrase, score=score,
+                    label=phrase if phrase in selection.CLASSES else None)
+
+    def test_dino_only_reviews_relevant_uncertain_crops_once(self):
+        rows = [self.row('mug', (260, 40, 360, 150)), self.row('pencil pen'),
+                self.row('hammer', (100, 150, 150, 250), .5)]
+        out, messages = self.dino(rows, ['머그컵과 볼펜', '연필', '볼펜'],
+                                  [{'targets': ['mug', 'pen']}, {'label': 'pen'},
+                                   {'targets': ['pencil']}, {'targets': ['pen']}])
+        self.assertEqual([r['ids'] for r in out['results']], [[1, 2], [], [1]])
+        self.assertEqual([o['label'] for o in out['objects']], ['pen', 'mug'])
+        self.assertIsNone(out['objects'][1]['requestMs'])
+        self.assertEqual(len(messages), 4)
+        self.assertNotIn('images', messages[0])
+        self.assertEqual(messages[1]['content'], selection.CLASSIFY)
+        self.assertEqual(base64.b64decode(messages[1]['images'][0]),
+                         selection.crop_png(self.image, rows[1]['xyxy']))
+
+    def test_dino_treats_screen_and_empty_scene_as_holds(self):
+        for rows in ([], [self.row('mug')]):
+            out, calls = self.dino(rows, ['머그컵'], [], screens=[[69, 200, 100, 230]])
+            self.assertEqual(out['results'][0]['status'], 'hold')
+            self.assertEqual((out['objects'], calls), ([], []))
+
+    def test_dino_does_not_replace_class_or_pick_partial_pair(self):
+        rows = [self.row('mug'), self.row('pencil', (260, 40, 360, 150), .69)]
+        out, calls = self.dino(rows, ['볼펜', '머그컵과 연필', '머그컵'],
+                               [{'targets': ['pen']}, {'targets': ['mug', 'pencil']},
+                                {'label': 'pen'}, {'targets': ['mug']}])
+        self.assertEqual(out['results'][0]['reason'], 'no_match')
+        self.assertEqual(out['results'][1]['reason'], 'incomplete_targets')
+        self.assertEqual([r['ids'] for r in out['results']], [[], [], [1]])
+        self.assertEqual(out['objects'][1]['label'], 'unknown')
+        self.assertNotIn('images', calls[1])
+
+    def test_dino_limits_candidates_per_request_and_skips_thin_crops(self):
+        rows = [self.row('pen', (i*30, 10, i*30+28, 200), .6) for i in range(9)]
+        rows.append(self.row('hammer', (350, 10, 360, 200), .55))
+        out, calls = self.dino(rows, ['볼펜', '망치'], [{'targets': ['pen']}, {'targets': ['hammer']}])
+        self.assertEqual([r['reason'] for r in out['results']], ['too_many_candidates', 'no_match'])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out['detector']['candidates'][-1]['route'], 'too_small')
+
+    def test_dino_holds_for_nested_boxes_and_unsupported_instructions(self):
+        rows = [self.row('mug'), self.row('mug', (32, 50, 65, 90))]
+        out, calls = self.dino(rows, ['아무거나', '빨간 컵', '모두', '머그컵'],
+                               [{'targets': list(selection.CLASSES)}, {'targets': ['mug']}])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([r['reason'] for r in out['results']],
+                         ['unsupported_request'] * 3 + ['conflicting_boxes'])
+
+    def test_dino_rejects_mixed_backends_and_bad_input_before_inference(self):
+        with (patch.object(vlm, 'request') as req, patch('tools.grounding_dino.load_dino') as load):
+            with self.assertRaisesRegex(ValueError, 'choose one'):
+                selection.run(self.path, ['컵'], dino_dir=self.path, yolo_model=self.path)
+            with self.assertRaises(ValueError):
+                selection.run(self.path, [], dino_dir=self.path)
+            req.assert_not_called()
+            load.assert_not_called()
+
+    def test_dino_failure_after_first_result_never_returns_a_partial_batch(self):
+        with (patch('tools.grounding_dino.load_dino') as load,
+              patch.object(vlm, 'check_model') as check,
+              patch.object(selection, 'interpret', return_value=(['mug'], 1))):
+            load.return_value.side_effect = [{'dino': [self.row('mug')]}, []]
+            check.side_effect = [None, ValueError('changed model')]
+            with self.assertRaisesRegex(ValueError, 'changed model'):
+                selection.run(self.path, ['컵'], dino_dir=self.path)
+
     def test_policy_boundaries_and_exclusions(self):
         cases = [('cup', .70, 'direct'), ('scissors', .699, 'confirm'), ('cup', .2, 'confirm'),
                  ('vase', .499, 'excluded'), ('vase', .5, 'review'), ('vase', .70, 'excluded'),

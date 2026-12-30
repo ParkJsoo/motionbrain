@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from tools import compare_tabletop_detectors as bench
+from tools import grounding_dino as dino
 
 
 def item(label, box):
@@ -52,12 +53,13 @@ class DetectorComparisonTest(unittest.TestCase):
     def test_nms_clipping_and_ambiguous_phrase(self):
         result = dict(boxes=[[-1, 0, 9.1, 10], [0, 0, 10, 10], [13.1, 0, 22, 14], [21, 2, 23, 9]],
                       scores=[.9, .8, .6, .5], text_labels=['pencil pen', 'pen', 'mug', 'hammer'])
-        first, second = bench.reduce_boxes(result, (20, 10))
+        first, second = dino.reduce_boxes(result, (20, 10))
+        self.assertEqual(len(dino.reduce_boxes(result, (20, 10), suppress=False)), 3)
         self.assertEqual((first['label'], first['xyxy']), (None, [0, 0, 10, 10]))
         self.assertEqual((second['label'], second['xyxy']), ('mug', [13, 0, 20, 10]))
         result['scores'][0] = float('nan')
         with self.assertRaises(ValueError):
-            bench.reduce_boxes(result, (20, 10))
+            dino.reduce_boxes(result, (20, 10))
 
     def test_dataset_contract(self):
         raw = bench.DATA.read_bytes()
@@ -77,7 +79,7 @@ class DetectorComparisonTest(unittest.TestCase):
 
     def test_config_digest_before_model_loading(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for name in bench.CONFIG_FILES:
+            for name in dino.CONFIG_FILES:
                 (Path(tmp) / name).write_bytes(b'{}')
             with self.assertRaisesRegex(ValueError, 'configuration'):
-                bench.verify_dino(Path(tmp))
+                dino.verify_dino(Path(tmp))

@@ -49,7 +49,7 @@ python3 tools/select_vlm_objects.py --image workbench.jpg \
   --instruction '아무거나 하나 골라 줘'
 ```
 
-- 이 옵션에서만 불투명 RGB JPEG 또는 PNG 한 장을 최대 2,073,600화소까지 허용한다. 4,000,000바이트, 각 변 128px 이상, 회전 보정 불필요 조건은 같다. 기본 단색 배경 경로는 유지했다.
+- YOLO와 Grounding DINO 옵션에서는 불투명 RGB JPEG 또는 PNG 한 장을 최대 2,073,600화소까지 허용한다. 4,000,000바이트, 각 변 128px 이상, 회전 보정 불필요 조건은 같다. 기본 단색 배경 경로는 유지했다.
 - 입력 640, 점수 0.20 이상에서 후보를 찾는다. 원본 검출이 정상적으로 끝나고 후보가 0개일 때만 좌우로 뒤집어 한 번 더 검출한다. 위치를 원본 좌표로 환산하고 VLM에는 원본에서 자른 사진을 준다.
 - TV·노트북·휴대전화는 다른 물체와 분리해 중복 상자를 제거한다(각 그룹 NMS 0.45). 남은 상자가 겹치면 해당 후보들을 모두 제외한다. 중복으로 제거된 화면과 겹치는 물체도 제외한다. 화면 자체가 검출되지 않으면 이 보호가 작동하지 않는다.
 - 결과의 `detector.mirrored`는 반전 검출 사용 여부다. `detector.candidates`는 원본 위치 순으로 정렬한 전체 후보와 점수, 처리 방식(`route`)을 담는다. `objects`에는 제외되지 않은 후보만 담고 번호는 전체 후보의 1부터 시작하는 순번을 유지한다. 8개 초과는 오류다.
@@ -62,6 +62,24 @@ python3 tools/select_vlm_objects.py --image workbench.jpg \
 | 나머지 종류, 0.50 이상 0.70 미만 | `review`로 VLM이 독립 판독한다. 나머지 점수 구간은 제외한다. |
 
 후보를 모두 제외하면 `no_eligible_candidates`로 보류한다. ‘아무거나’, ‘뭐든’ 같은 표현과 모델이 8종 전체를 반환하는 요청도 보류한다. 지원하는 8종 중 YOLO와 직접 연결한 것은 컵과 가위뿐이다. 점수 구간은 개발용 설정이며 실제 정답 확률이 아니다.
+
+## Grounding DINO와 VLM으로 요청한 종류 확인하기
+
+[결합 정책](../tools/dino_selection.py)은 사진에서 8종의 위치를 찾고 한국어 지시에 필요한 후보만 확인한다. [비교 실행](#비교-실행)에서 준비한 가상 환경과 모델 폴더, 로컬 Ollama를 사용한다. `--dino-dir`과 `--yolo-model` 중 하나만 지정한다. 기본 VLM은 3B이며 아래 예시는 7B를 사용한다.
+
+```sh
+HF_HUB_OFFLINE=1 python3 tools/select_vlm_objects.py --image workbench.jpg \
+  --dino-dir .local/grounding-dino-tiny --model qwen2.5vl:7b \
+  --instruction '가위와 볼펜을 둘 다 골라 줘' \
+  --instruction '종이를 자를 때 쓰는 도구를 찾아 줘'
+```
+
+1. 사진 크기와 형식은 YOLO 경로와 같다. [검출기](../tools/grounding_dino.py)는 고정한 8종을 한꺼번에 찾는다. 상자와 텍스트 문턱값은 각각 0.25이며 종류 구분 없이 IoU 0.45를 초과하는 중복 후보를 제거한다. 별도 화면 검색에서 모니터·노트북·휴대전화 화면·TV 후보와 겹치는 물체를 제외한다. 화면 검색의 문턱값은 0.40·0.30이다. 검출하지 못한 화면 속 물체를 고를 위험은 남는다.
+2. VLM은 사진 없이 지시를 종류 목록으로 해석한다. 검출 문구에서 공백으로 구분한 단어 중 지원 종류와 정확히 일치하는 것만 사용한다. 지시와 관련된 후보가 8개를 넘으면 해당 지시를 보류한다. 한 사진에서 여러 지시가 같은 후보를 참조하면 판독 결과를 재사용한다.
+3. 단일 종류에 점수 0.70 이상이면 그대로 사용한다. 나머지는 원본 상자를 여백 없이 잘라 VLM에 보낸다. 긴 변을 최대 448px로 제한했을 때 짧은 변이 28px 미만이면 판독을 건너뛴다. 예를 들어 `pencil pen`은 연필 또는 볼펜으로만 확인할 수 있다. 다른 종류나 `unknown`으로 읽으면 그 후보를 선택에서 제외한다.
+4. 요청 종류 중 하나라도 빠지면 번호를 반환하지 않는다. 선택할 두 상자가 작은 쪽 면적의 80% 이상 겹치면 중복 여부를 판단하기 어려워 보류한다. 같은 종류의 별개 후보는 모두 반환한다. 검출 누락과 미분류 때문에 사진에 있는 같은 종류의 물체를 일부만 고를 수 있다.
+
+결과 형식은 `motionbrain.dino_selection.v1`이다. `detector.candidates`에는 제외된 후보까지 번호와 처리 방식이 남는다. `objects`에는 요청을 처리하면서 검토한 후보만 남으므로 `results[].ids`를 `objects[].id`와 대조한다. 모든 결과에 `controlEligible: false`가 붙는다.
 
 ## 처음 보는 다중 물체 사진에서의 선택
 
@@ -164,7 +182,7 @@ Qwen2.5-VL 7B로 검출 상자의 내용을 다시 판독하고, 앞선 실험�
 
 ### 비교 실행
 
-[평가 자료](assets/vlm-selection/multi-object.json)에 맞는 원본을 `.local/multi/<key>.jpg`로 준비한다. [고정 버전의 모델 파일](https://huggingface.co/IDEA-Research/grounding-dino-tiny/tree/a2bb814dd30d776dcf7e30523b00659f4f141c71) 중 `model.safetensors`, `vocab.txt`와 [비교 도구](../tools/compare_tabletop_detectors.py)의 `CONFIG_FILES`에 있는 JSON 6개를 아래 모델 폴더에 둔다. YOLO는 앞의 ONNX 파일을 사용한다. 사진과 모델의 해시가 달라지면 평가를 중단한다.
+[평가 자료](assets/vlm-selection/multi-object.json)에 맞는 원본을 `.local/multi/<key>.jpg`로 준비한다. [고정 버전의 모델 파일](https://huggingface.co/IDEA-Research/grounding-dino-tiny/tree/a2bb814dd30d776dcf7e30523b00659f4f141c71) 중 `model.safetensors`, `vocab.txt`와 [검출기](../tools/grounding_dino.py)의 `CONFIG_FILES`에 있는 JSON 6개를 아래 모델 폴더에 둔다. YOLO는 앞의 ONNX 파일을 사용한다. 사진과 모델의 해시가 달라지면 평가를 중단한다.
 
 ```sh
 python3.12 -m venv .local/detector-env

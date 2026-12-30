@@ -135,6 +135,14 @@ def match(objects, targets):
     return {'status': 'hold', 'reason': reason, 'ids': []}
 
 
+def hybrid_targets(text, port, model):
+    compact = ''.join(text.split())
+    if any(word in compact for word in ('아무거', '아무꺼', '아무물건', '아무것', '뭐든', '무작위', '랜덤')):
+        return [], None
+    targets, ms = interpret(text, port, model)
+    return ([] if len(targets) == len(CLASSES) else targets), ms
+
+
 def hybrid(image_path, instructions, port, model, yolo_model):
     from tools import yolo_selection as yolo
 
@@ -157,12 +165,7 @@ def hybrid(image_path, instructions, port, model, yolo_model):
             label = answer if label is None or answer == label else 'unknown'
         objects.append(dict(id=i, xyxy=item['xyxy'], label=label, requestMs=ms))
     for text in instructions:
-        compact = ''.join(text.split())
-        ambiguous = any(word in compact for word in ('아무거', '아무꺼', '아무물건', '아무것',
-                                                     '뭐든', '무작위', '랜덤'))
-        targets, ms = ([], None) if not active or ambiguous else interpret(text, port, model)
-        if len(targets) == len(CLASSES):
-            targets = []
+        targets, ms = hybrid_targets(text, port, model) if active else ([], None)
         decision = match(objects, targets)
         if candidates and not active:
             decision['reason'] = 'no_eligible_candidates'
@@ -174,13 +177,18 @@ def hybrid(image_path, instructions, port, model, yolo_model):
                 detector=detector, objects=objects, results=results)
 
 
-def run(image_path, instructions, *, port=11434, model=vlm.MODEL, yolo_model=None):
+def run(image_path, instructions, *, port=11434, model=vlm.MODEL, yolo_model=None, dino_dir=None):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('invalid local port')
     if (not isinstance(instructions, list) or not 1 <= len(instructions) <= 32
             or not all(isinstance(s, str) and s.strip() and len(s) <= 256 for s in instructions)):
         raise ValueError('expected 1 to 32 nonempty instructions up to 256 characters each')
     digest = vlm.pinned_digest(model)
+    if dino_dir is not None:
+        if yolo_model is not None:
+            raise ValueError('choose one detector')
+        from tools import dino_selection
+        return dino_selection.run(image_path, instructions, port, model, dino_dir)
     if yolo_model is not None:
         return hybrid(image_path, instructions, port, model, yolo_model)
     sha, raw = vlm.panel(image_path)
@@ -209,14 +217,18 @@ def run(image_path, instructions, *, port=11434, model=vlm.MODEL, yolo_model=Non
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', required=True, type=Path)
-    parser.add_argument('--yolo-model', type=Path, help='opt in to hybrid selection with pinned YOLOv5s ONNX')
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument('--yolo-model', type=Path, help='use pinned YOLOv5s ONNX')
+    detector.add_argument('--dino-dir', type=Path, help='use pinned Grounding DINO Tiny with selective VLM checks')
     parser.add_argument('--instruction', required=True, action='append')
     parser.add_argument('--model', choices=vlm.MODEL_DIGESTS, default=vlm.MODEL)
     parser.add_argument('--port', type=int, default=11434)
     args = parser.parse_args()
     try:
-        result = run(args.image, args.instruction, port=args.port, model=args.model, yolo_model=args.yolo_model)
-    except (ValueError, KeyError, TypeError, OSError, HTTPException, Image.DecompressionBombError, cv2.error) as exc:
+        result = run(args.image, args.instruction, port=args.port, model=args.model,
+                     yolo_model=args.yolo_model, dino_dir=args.dino_dir)
+    except (ValueError, KeyError, TypeError, OSError, ImportError, RuntimeError,
+            HTTPException, Image.DecompressionBombError, cv2.error) as exc:
         print(f'Selection incomplete: {exc}', file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
