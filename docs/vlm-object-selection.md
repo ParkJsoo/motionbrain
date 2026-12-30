@@ -127,6 +127,63 @@ python3 tools/select_vlm_objects.py --image workbench.jpg \
 2. 위 `--yolo-model` 예시에서 각 사진을 `--image`로 지정하고 `queries`의 `command` 8개를 순서대로 각각 `--instruction`에 전달한다. `qwen2.5vl:3b`와 `qwen2.5vl:7b`로 한 번씩 실행한다. 모델에는 파일명이나 정답을 전달하지 않는다.
 3. 지시별 `targets` 정답에 해당하는 모든 `gold` 영역을 모은다. 도구가 반환한 `results[].ids`를 `objects[].id`로 찾아 종류와 원본 좌표를 위 기준으로 대조한다. 후보에서 제외된 번호가 있어 배열 순서로 찾으면 안 된다.
 
+## 개방형 어휘 검출기를 쓰면 물체를 더 찾을 수 있는가
+
+[앞선 평가의 실물 사진 7장](#처음-보는-다중-물체-사진에서의-선택)을 그대로 사용했다. **Grounding DINO Tiny 기본 설정은 물체 23개 중 21개의 위치를 찾았다.** YOLOv5s는 10개였다. 같은 입력에서 더 많은 후보가 생겼고, 이름이 섞이거나 요청하지 않은 물체까지 함께 고르는 문제가 남았다.
+
+### 검출 단계 비교
+
+[비교 도구](../tools/compare_tabletop_detectors.py)는 두 검출기의 후보를 기존 장면 보류 규칙에 넣기 전에 비교한다. 사진별 정답 종류나 한국어 요청을 검출기에 주지 않는다.
+
+- YOLOv5s는 기존 640 입력과 점수 0.20 이상, 화면 기기와 나머지 후보별 NMS 0.45를 유지했다. 7장 모두 원본에서 후보가 나와 좌우 반전 검출은 사용하지 않았다. COCO 80종에서 `cup`과 `scissors`만 각각 머그컵과 가위로 연결한다.
+- [Grounding DINO Tiny](https://huggingface.co/IDEA-Research/grounding-dino-tiny)는 모든 사진에 `pencil. pen. eraser. ruler. scissors. screwdriver. hammer. mug.`를 한 번씩 입력했다. 이미지 처리기의 짧은 변 800px, 긴 변 최대 1,333px를 사용했다. 같은 추론 결과에 Transformers 4.57.3 기본 문턱값과 [모델 카드 예시](https://huggingface.co/IDEA-Research/grounding-dino-tiny#how-to-use)를 각각 적용했다. 중복 상자는 종류 구분 없이 NMS 0.45로 줄였다. `pencil pen`처럼 여러 이름을 반환하면 위치만 인정하고 어느 한 종류로 임의 배정하지 않았다.
+
+| 검출기와 상자·텍스트 문턱값 | 후보 수 | 위치 일치 | 위치·종류 일치 | 필요한 위치를 모두 찾은 요청 | 종류로 선택 성공 | 없는 물체 보류 |
+|---|---:|---:|---:|---:|---:|---:|
+| YOLOv5s | 24 | 10/23 | 4/23 | 12/42 | 10/42 | 7/7 |
+| Grounding DINO 0.25·0.25 | 74 | 21/23 | 13/23 | 34/42 | 12/42 | 6/7 |
+| Grounding DINO 0.40·0.30 | 27 | 13/23 | 9/23 | 20/42 | 16/42 | 7/7 |
+
+위치는 정답과 검출 상자를 IoU 0.5 이상으로 일대일 대응했다. ‘필요한 위치’는 종류가 틀려도 모든 요청 물체의 상자가 있는 경우다. ‘종류로 선택’은 정답 요청 종류와 일치하는 검출을 전부 골라 위치와 종류에 누락·추가가 없는 경우다. 정확한 종류 집합을 미리 주기 때문에 빈 집합인 모호한 문장 7건은 표에서 제외했다. 사진에 있는 다른 종류까지 전부 주석으로 표시한 자료가 아니므로 후보 수로 전체 정밀도를 추정하지 않는다.
+
+이전에 기록한 2/42건은 실제 지시 해석과 겹침 제외, 미분류 후보가 있는 장면 전체의 보류까지 적용한 점수다. 위 표는 검출기 차이를 보기 위해 그 규칙을 적용하지 않았다. 두 모델의 어휘와 입력 해상도도 다르다.
+
+### 같은 VLM으로 후보를 다시 판독한 결과
+
+Qwen2.5-VL 7B로 검출 상자의 내용을 다시 판독하고, 앞선 실험에서 같은 모델이 해석한 지시를 적용했다. 이름이나 용도로 요청한 물체를 빠짐없이 고르고 다른 후보를 하나도 넣지 않아야 성공이다. 두 종류를 함께 요청한 14건은 전체 42건에 포함된다.
+
+| 후보를 만든 검출기 | 위치·종류 일치 | 선택 성공 | 두 종류 함께 성공 | 일부만 선택 | 선택 없음 | 오선택·추가 선택 |
+|---|---:|---:|---:|---:|---:|---:|
+| YOLOv5s | 10/23 | 12/42 | 2/14 | 10 | 16 | 4 |
+| Grounding DINO 0.25·0.25 | 18/23 | 16/42 | 2/14 | 12 | 2 | 12 |
+| Grounding DINO 0.40·0.30 | 11/23 | **18/42** | **4/14** | 10 | 10 | 4 |
+
+[학용품 사진](https://commons.wikimedia.org/wiki/File:School_Supplies.jpg)에서 문턱값을 높이자 후보가 8개에서 4개로 줄었고, 가위와 볼펜을 함께 고르는 요청까지 맞혀 2/6건에서 6/6건으로 늘었다. 반면 7장 전체에서 아무것도 고르지 못한 요청은 2건에서 10건으로 늘었다. 사진에 없는 종류를 요청한 7건과 모호한 지시 7건은 세 조건 모두 아무것도 고르지 않았다.
+
+이번 진단에서는 후보가 8개를 넘거나 화면·겹침·미분류 후보가 있어도 장면 전체를 보류하지 않았다. 실제 선택 정책과 로봇 제어는 변경하지 않았다. 같은 7장을 다시 쓴 결과이므로 새 사진에서 문턱값을 높이는 것이 유리한지는 추가 검증이 필요하다.
+
+### 비교 실행
+
+[평가 자료](assets/vlm-selection/multi-object.json)에 맞는 원본을 `.local/multi/<key>.jpg`로 준비한다. [고정 버전의 모델 파일](https://huggingface.co/IDEA-Research/grounding-dino-tiny/tree/a2bb814dd30d776dcf7e30523b00659f4f141c71) 중 `model.safetensors`, `vocab.txt`와 [비교 도구](../tools/compare_tabletop_detectors.py)의 `CONFIG_FILES`에 있는 JSON 6개를 아래 모델 폴더에 둔다. YOLO는 앞의 ONNX 파일을 사용한다. 사진과 모델의 해시가 달라지면 평가를 중단한다.
+
+```sh
+python3.12 -m venv .local/detector-env
+. .local/detector-env/bin/activate
+python3 -m pip install numpy==2.2.6 opencv-python-headless==4.12.0.88 Pillow==12.2.0 \
+  torch==2.8.0 torchvision==0.23.0 transformers==4.57.3
+HF_HUB_OFFLINE=1 python3 tools/compare_tabletop_detectors.py \
+  --images .local/multi --yolo-model .local/models/yolov5s.onnx \
+  --dino-dir .local/grounding-dino-tiny
+```
+
+이 명령은 첫 표의 검출 단계 집계와 사진별 후보를 JSON으로 출력한다. Apple M3 Pro CPU에서 OpenCV 1스레드, PyTorch 2스레드로 실행했다. 지연 시간은 비교하지 않았다.
+
+두 번째 표는 다음 절차로 따로 계산했다.
+
+1. `rows[].detections`의 각 `xyxy`를 여백 없이 원본에서 잘라 [선택 도구](../tools/select_vlm_objects.py)의 `classify`로 판독한다. 긴 변을 최대 448px로 줄인 뒤 짧은 변이 28px 미만이면 `unknown`으로 둔다. 총 125개 중 동일한 PNG를 한 번씩만 세면 98개였고, 이 중 7개가 너무 작아 91개를 판독했다. 크기 미달도 평가 분모에 포함했다.
+2. 검출 좌표를 유지하고 `label`을 판독 결과로 교체한다. `unknown`은 선택에서 제외한다. Ollama 0.20.4에서 `qwen2.5vl:7b`의 `interpret`로 얻은 문장별 종류 목록을 세 조건에 공통으로 사용한다.
+3. 사진마다 비교 도구의 `score(scene, predicted, interpretations)`에 주석, 후보 목록, 문장을 키로 하고 종류 목록을 값으로 하는 사전을 전달한다. `exact`를 합산하고 그중 `pair`와 `pairUse`를 더한 값으로 두 종류 선택을 비교한다.
+
 ## 실제 작업대 사진에서의 선택과 보류
 
 2026년 6월 1일에 촬영한 10개 묶음에서 각 첫 사진을 한 장씩 골랐다. 첫 사진조차 저장되지 않은 촬영 시도 한 묶음은 제외했다. 머그컵 2장, 병 3장, 휴대전화 2장, 빈 배경 3장이다. 지원하는 8종 중 실제 사진에 등장한 종류는 머그컵뿐이다.
