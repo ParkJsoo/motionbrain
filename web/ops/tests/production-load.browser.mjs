@@ -182,8 +182,12 @@ test('생산 원장의 탭별 재인증과 누적 이력 복원', { timeout: ful
         await send({ action: 'start', code, cursor: order.cursor })
         await state('completed')
       } else {
-        await send({ action: 'cancel', code, version: order.version })
+        const cancelled = await send({ action: 'cancel', code, version: order.version })
         await state('cancelled')
+        // Short runs have no minute-long interval before the next forced disconnect.
+        // Wait for both sampled frames without dropping or overwriting a missing measurement.
+        await Promise.all(pages.map(page => page.waitForFunction(cursor =>
+          window.samples.some(s => s.cursor === cursor && Number.isFinite(s.ms)), cancelled.cursor)))
       }
       console.log(JSON.stringify({ round: i + 1, reads: reads.length, reconnects: reconnect.length }))
     }
