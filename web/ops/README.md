@@ -75,6 +75,10 @@ npm run build
 npm start
 ```
 
+Docker가 시작되면 기존 PostgreSQL과 인증 API 컨테이너가 자동으로 시작된다(`restart: unless-stopped`). 직접 중지한 컨테이너는 중지 상태를 유지한다. 다시 켤 때는 같은 프로젝트와 인증 디렉터리로 `docker compose -f services/ops/compose.yaml up -d --wait`를 실행한다. 설치 시 프로젝트 이름을 지정했다면 같은 이름을 `-p`로 지정한다. 컨테이너를 삭제하면 자동 시작도 해제된다.
+
+Mac의 중계 서버는 별도로 실행한다. Docker를 재시작해도 카메라 연결이나 ARM, 구동은 시작되지 않는다.
+
 `npm start`는 `manual.json`을 읽지 못하거나 내용이 잘못되면 시작을 거부한다. 장치 연결을 열지 않고 화면만 확인할 때는 `npm start` 대신 `node --experimental-strip-types gateway.mjs`로 실행한다. 이 경우 영상과 조작이 잠기고 운영 토큰을 받지 않는다.
 
 1. 관제 화면에서 `actors.json`에 등록된 본인의 운영 토큰을 입력하고 **관제 연결**을 누른다. 제어기 토큰은 중계 서버에서만 사용한다. 작업을 마치면 관제에서도 로그아웃한다.

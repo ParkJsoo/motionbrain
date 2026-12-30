@@ -38,6 +38,12 @@ class Access(unittest.TestCase):
 
             try:
                 compose('up', '--build', '--wait', '--wait-timeout', '120')
+                for service in ('db', 'api'):
+                    container = compose('ps', '--quiet', service).strip()
+                    policy = subprocess.check_output(
+                        ['docker', 'inspect', '--format', '{{.HostConfig.RestartPolicy.Name}}', container],
+                        text=True).strip()
+                    self.assertEqual(policy, 'unless-stopped', service)
                 address = compose('port', 'api', '8000').strip()
                 self.assertTrue(address.startswith('127.0.0.1:'))
                 base = 'http://' + address
