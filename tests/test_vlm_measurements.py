@@ -280,6 +280,61 @@ class PanelTest(unittest.TestCase):
         image[605-rise:725-rise, 120:160] = (235, 38, 110)
         return image
 
+    def shadow_panel(self, left=1, right=1, *, rise=35):
+        image = self.cycle_image(finger_panel(left, right, tip=136), rise)
+        # The background touches both outer edges at different heights.
+        image[126:131, 24:120-left] = 85
+        image[128:133, 200+right:292] = 85
+        return image
+
+    def test_wide_background_requires_paired_flush_evidence_at_both_thresholds(self):
+        image = self.shadow_panel(rise=8)
+        values, pose = vision.measure_cycle_panel(image, self.reference)
+        self.assertEqual(values, dict(leftPx=None, rightPx=None, risePx=8))
+        self.assertEqual(vision.pixel_baseline(values), 'unknown')
+        self.assertEqual(pose, 'above_flush')
+        self.assertEqual(vision.jaw_clearances(image[:240], profile=True), (None, None))
+        for rise in (0, -8, 7):
+            self.assertEqual(vision.measure_cycle_panel(
+                self.shadow_panel(rise=rise), self.reference)[1], 'unknown')
+        image[255:] = 230
+        self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_background_cannot_turn_gaps_or_an_unrooted_strip_into_a_grip(self):
+        for left, right in [(0, 4), (8, 0), (10, 10)]:
+            self.assertEqual(vision.measure_cycle_panel(
+                self.shadow_panel(left, right), self.reference)[1], 'unknown')
+        for name, rows, cols, color in [
+                ('no left root', slice(51, 58), slice(119, 139), 85),
+                ('one wide side', slice(128, 133), slice(201, 292), 230),
+                ('joined', slice(115, 117), slice(119, 201), 85),
+                ('other root', slice(35, 96), slice(40, 55), 85),
+                ('light left edge', slice(35, 136), slice(135, 139), 85),
+                ('too few original rows', slice(100, 118), slice(72, 119), 85),
+                ('interrupted original rows', slice(103, 136, 4), slice(72, 119), 85)]:
+            image = self.shadow_panel()
+            image[rows, cols] = color
+            with self.subTest(name=name):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_dark_core_cannot_shrink_away_visible_gaps_in_the_original_image(self):
+        for offset in (4, 10):
+            image = self.shadow_panel()
+            image[104:136, 119:139] = image[104:136, 181:201] = 230
+            image[104:136, 119-offset:139-offset] = image[104:136, 181+offset:201+offset] = 85
+            self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+        image = self.shadow_panel()
+        image[112:117, 130:139] = 230
+        self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_background_recovery_requires_two_adjacent_thresholds(self):
+        for intensity, expected in [(81, 'above_flush'), (82, 'unknown'), (85, 'unknown')]:
+            image = self.shadow_panel()
+            top = image[:240]
+            top[np.all(top == 30, axis=2)] = intensity
+            with self.subTest(intensity=intensity):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], expected)
+
     def test_short_overlap_can_show_space_but_cannot_supply_row_distances(self):
         for tip in (97, 100, 103):
             image = self.cycle_image(finger_panel(8, 18, tip=tip), rise=3)

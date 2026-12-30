@@ -11,6 +11,9 @@ from PIL import Image
 from learning.near_gripper_tip_observer import _tip, observer_policy
 from learning.pink_prism_height import _pink_mask, open_scene_prism_candidate, pink_prism_in_crop
 
+# QVGA panel calibration. Exclude the mount but retain large fingers below row 204.
+_BELOW_MOUNT, _TIP_LIMIT = 65, 216
+
 
 def rgb(raw, size):
     with Image.open(BytesIO(raw), formats=['PNG']) as image:
@@ -65,13 +68,10 @@ def _gap_class(left, right):
     return 'unclear'
 
 
-def _profile_band(top, pink, y, height):
+def _profile_band(top, pink, y, height, *, threshold=100):
     """Require root continuity, but only measure the distal halves below the mount."""
     policy = observer_policy(version=5)
-    # Use local panel calibration only. The fixed QVGA mount and pin can
-    # occupy the first 64 rows, while large fingers extend below row 204.
-    policy['blackMaximumValue'] = 100
-    below_mount, limit = 65, 216
+    policy['blackMaximumValue'] = threshold
     hsv = cv2.cvtColor(top, cv2.COLOR_RGB2HSV)
     hsv[pink, 2] = 255
     dark = np.uint8(hsv[:, :, 2] < policy['blackMaximumValue'])
@@ -81,7 +81,7 @@ def _profile_band(top, pink, y, height):
     for side, key in enumerate(('leftRoi', 'rightRoi'), start=1):
         left, root, right, _ = policy[key]
         try:
-            tip = _tip(hsv, [left, below_mount, right, limit], policy)
+            tip = _tip(hsv, [left, _BELOW_MOUNT, right, _TIP_LIMIT], policy)
         except ValueError:
             return None
         tip_rows.append(tip['point'][1])
@@ -95,7 +95,7 @@ def _profile_band(top, pink, y, height):
             return None
         finger = labels == matches[0]
         # Cropping out the mount must not turn a floating strip into a finger.
-        _, full = cv2.connectedComponents(dark[root:limit, left:right])
+        _, full = cv2.connectedComponents(dark[root:_TIP_LIMIT, left:right])
         connected = full[top_y-root:top_y-root+h, x-left:x-left+w][finger]
         if connected[0] not in full[:policy['maximumRootOffsetPx'] + 1]:
             return None
@@ -105,10 +105,10 @@ def _profile_band(top, pink, y, height):
     return range(start, end), roots
 
 
-def _paired_rows(top, pink, rows, roots):
+def _paired_rows(top, pink, rows, roots, *, threshold=100):
     """Yield the two gaps and object span from the same visible row."""
     # Shaded pink edge pixels can also pass the dark threshold. Count each once.
-    dark = (top.max(axis=2) < 100) & ~pink
+    dark = (top.max(axis=2) < threshold) & ~pink
     for row in rows:
         xs = np.flatnonzero(pink[row])
         if len(xs) < 20 or np.diff(xs).max() > 2:
@@ -317,19 +317,74 @@ def _tips_separated(top):
     return not np.any(occupied & ~pink[roi])
 
 
+def _merged_jaws_flush(top):
+    """Check both jaws when a dark background widens both silhouettes."""
+    obj = component(top, top=True, profile=True)
+    if obj is None:
+        return False
+    pink, y, height = obj
+    policy = observer_policy(version=5)
+    left = policy['leftRoi'][0]
+    roi = np.s_[_BELOW_MOUNT:_TIP_LIMIT, left:policy['rightRoi'][2]]
+    dark = (top[roi].max(axis=2) < 100) & ~pink[roi]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(dark))
+    components = [i for i, box in enumerate(stats[1:], 1)
+                  if box[4] >= policy['componentArea'][0]]
+    if len(components) != 2:
+        return False
+    # Reject bridges and additional components. Each darker core must be
+    # contained in the original over-wide component on its own side.
+    roots = np.zeros_like(pink, dtype=np.uint8)
+    components.sort(key=lambda i: stats[i, 0])
+    for side, (label, key) in enumerate(zip(components, ('leftRoi', 'rightRoi')), 1):
+        x, _, width, _, _ = stats[label]
+        lo, _, hi, _ = policy[key]
+        if width <= policy['componentWidth'][1] or x + left < lo or x + left + width > hi:
+            return False
+        roots[roi][labels == label] = side
+    # Stricter thresholds can erase the distal ends of open fingers.
+    # Preserve the original denominator and veto any clear one-sided gap.
+    visible = {i: max(l, r) for i, l, r, _ in _paired_rows(top, pink, range(y, y+height), roots)}
+    if any(gap >= 8 for gap in visible.values()):
+        return False
+    original = {i for i, gap in visible.items() if gap <= 3}
+    if len(original) < 4:
+        return False
+    # Require common evidence at two consecutive darker thresholds and at
+    # the original one. Do not choose a single best threshold per image.
+    previous = set()
+    previous_rows = ()
+    for threshold in range(84, 59, -2):
+        band = _profile_band(top, pink, y, height, threshold=threshold)
+        if band is None:
+            previous = set()
+            continue
+        rows, cores = band
+        if np.any((cores != 0) & (cores != roots)):
+            return False
+        support = {i for i, l, r, _ in _paired_rows(top, pink, rows, cores, threshold=threshold)
+                   if i in original and _gap_class(l, r) == 'flush'}
+        common = previous & support
+        if (_supported(visible, common) and _supported(rows, common)
+                and _supported(previous_rows, common)):
+            return True
+        previous, previous_rows = support, rows
+    return False
+
+
 def measure_cycle_panel(image, reference):
     """Return measurements and a pose for one decoded 320x795 offline panel.
 
-    A separate silhouette check can establish visible space near the table.
-    When common rows are insufficient, both numerical clearances stay missing.
+    Supplemental checks only change the pose. Missing clearances stay missing.
     """
     values = measure_rgb(image, reference, extended=True, group_patches=True, jaw_profile=True)
     pose = panel_pose(values)
     rise = values['risePx']
-    if (rise is not None and abs(rise) <= 3
-            and values['leftPx'] is None and values['rightPx'] is None
-            and _tips_separated(image[:240])):
-        pose = 'near_space'
+    if rise is not None and values['leftPx'] is None and values['rightPx'] is None:
+        if abs(rise) <= 3 and _tips_separated(image[:240]):
+            pose = 'near_space'
+        elif rise >= 8 and _merged_jaws_flush(image[:240]):
+            pose = 'above_flush'
     return values, pose
 
 
