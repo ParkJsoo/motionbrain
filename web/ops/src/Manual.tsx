@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, PointerEvent } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft, OctagonX, Power, Unplug } from 'lucide-react'
-import { joints, manualView, type ManualView } from './manualProtocol'
+import {
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft,
+  History, OctagonX, Power, ShieldAlert, Unplug, Video,
+} from 'lucide-react'
+import { ManualFeed } from './ManualFeed'
+import { joints, manualView, type Camera, type Displayed, type ManualEntry, type ManualView } from './manualProtocol'
 import './manual.css'
 
 const phases = {
@@ -11,11 +15,40 @@ const phases = {
 }
 type Hold = { id: string, axis: number, side: number, source: number | string, percent: number }
 
+function time(at: number) {
+  return new Date(at).toTimeString().slice(0, 8) + '.' + String(at % 1000).padStart(3, '0')
+}
+
+function HistoryPanel({ entries }: { entries: ManualEntry[] }) {
+  const [faults, setFaults] = useState(false)
+  const visible = faults ? entries.filter(row => row.kind === 'fault') : entries
+  return <section className="manualHistory">
+    <div className="feedTitle">
+      <h3><History size={17}/>명령 이력</h3>
+      <small>중계 서버 시각 · 최근 100건</small>
+      <button aria-pressed={faults} onClick={() => setFaults(!faults)}>장애만 보기</button>
+    </div>
+    <div className="manualLog" tabIndex={0}>
+      {!visible.length && <p>{faults ? '기록된 장애가 없습니다.' : '세션에서 확인한 명령이 없습니다.'}</p>}
+      {visible.map(row => <div key={row.id} data-kind={row.kind}>
+        <time>{time(row.at)}</time><b>{row.action}</b><span>{row.detail}</span>
+      </div>)}
+    </div>
+  </section>
+}
+
 export function Manual() {
   const socket = useRef<WebSocket | null>(null)
   const held = useRef<Hold | null>(null)
   const stickPointer = useRef<number | null>(null)
   const ticket = useRef('')
+  const frames = useRef<Displayed>({ external: null, gripper: null })
+  const [framesReady, setReady] = useState(false)
+  const [entries, setEntries] = useState<ManualEntry[]>([])
+  const acknowledge = useCallback((camera: Camera, frameKey: string | null) => {
+    frames.current[camera] = frameKey
+    setReady(!!frames.current.external && !!frames.current.gripper)
+  }, [])
   const [view, setView] = useState<ManualView | null>(null)
   const [message, setMessage] = useState('현장에서 팔의 이동 여유를 확인한 뒤 연결하세요.')
   const [connecting, setConnecting] = useState(false)
@@ -43,6 +76,8 @@ export function Manual() {
     socket.current = null
     if (ws && ws.readyState < WebSocket.CLOSING) ws.close()
     clearHold()
+    frames.current = { external: null, gripper: null }
+    setReady(false)
     setView(null)
     setMessage(reason)
     setConnecting(false)
@@ -95,10 +130,12 @@ export function Manual() {
       if (socket.current !== ws) return
       try {
         const data = manualView.parse(JSON.parse(event.data))
-        if (document.hidden || location.hash !== '#manual' || (ticket.current && performance.now() - received >= 400)) {
+        if (document.hidden || (location.hash && location.hash !== '#manual') || (ticket.current && performance.now() - received >= 400)) {
           return leave('상태 갱신 지연 · 출력 미확인')
         }
         received = performance.now()
+        if (!ticket.current) setEntries(data.entries)
+        else if (data.entries.length) setEntries(previous => [...data.entries, ...previous].slice(0, 100))
         ticket.current = data.ticket
         if (data.phase === 'failed') {
           return leave(data.reading?.off ? '요청 실패 · IDLE 및 5축 OFF 확인' : '요청 실패 · 종료 상태와 출력 미확인')
@@ -106,20 +143,21 @@ export function Manual() {
         if (data.phase === 'ending' || data.phase === 'releasing') clearHold()
         setView(data)
         setConnecting(false)
-        send({ type: 'pulse', ticket: data.ticket, held: held.current?.id ?? null, percent: held.current?.percent ?? 1 })
+        send({ type: 'pulse', ticket: data.ticket, held: held.current?.id ?? null,
+          percent: held.current?.percent ?? 1, displayed: frames.current })
       } catch {
         leave('응답 형식 오류 · 출력 미확인')
       }
     }
-    ws.onclose = () => {
+    ws.onclose = event => {
       window.clearInterval(watchdog)
       if (socket.current === ws) leave(ticket.current ? '연결 끊김 · 출력 미확인' :
-        '연결 보류 · 운영 권한, 다른 콘솔의 점유와 제어기 상태를 확인하세요.')
+        event.reason || '연결 보류 · 운영 권한, 다른 콘솔의 점유와 제어기 상태를 확인하세요.')
     }
   }
 
   function start(axis: number, side: number, source: number | string, percent: number) {
-    if (view?.phase !== 'armed' || held.current) return
+    if (!ready || view?.phase !== 'armed' || held.current) return
     const id = crypto.randomUUID()
     held.current = { axis, side, source, id, percent }
     setPress(held.current)
@@ -151,32 +189,46 @@ export function Manual() {
     }
   }
 
-  if (!view) return <section className="manualLogin panel">
-    <h2>실물 로봇팔 연결</h2>
-    <p role="status">{message}</p>
-    <form onSubmit={login}>
-      <label>운영 토큰<input name="credential" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={connecting}/></label>
-      <button className="outline" disabled={connecting}>실물 조작 연결</button>
-    </form>
-  </section>
-
-  const armed = view.phase === 'armed'
-  const busy = view.phase !== 'idle'
-  const reading = view.reading
+  const ready = framesReady && view?.displayConfirmed
+  const armed = view?.phase === 'armed' && ready
+  const busy = !!view && view.phase !== 'idle'
+  const reading = view?.reading
+  const latestFault = entries.find(row => row.kind === 'fault')
+  const mediaKey = view?.cameras === 'started' ? view.mediaKey : undefined
+  const warning = view?.cameraFault || (mediaKey && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
   return <div className="manualBoard">
     <div className="manualBar">
-      <h2 role="status">{phases[view.phase]}</h2>
-      <button className="outline" disabled={busy} onClick={() => send({ type: 'arm', ticket: ticket.current })}><Power size={16}/>ARM</button>
-      <button className="outline" disabled={!busy || view.phase === 'recovery' || view.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</button>
-      <button className="manualStop" onClick={() => interrupt('stop')}><OctagonX size={21}/>STOP</button>
+      <h2 role="status"><Activity size={18}/>{view ? phases[view.phase] : '연결 대기'}</h2>
+      <div className="manualSummary">
+        <span>제어기 <b>{reading?.state ?? '미확인'}</b></span>
+        <span>출력 <b className={reading?.off ? 'off' : ''}>{!reading ? '미확인' : reading.off ? '5축 OFF' : '출력 감지'}</b></span>
+        <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
+      </div>
+      <div className="manualActions">
+        <button className="outline" disabled={!ready || busy || !view} onClick={() => send({ type: 'arm', ticket: ticket.current })}><Power size={16}/>ARM</button>
+        <button className="outline" disabled={!busy || view?.phase === 'recovery' || view?.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</button>
+        <button className="manualStop" disabled={!view} onClick={() => interrupt('stop')}><OctagonX size={21}/>STOP</button>
+      </div>
     </div>
-    <div className="manualSummary">
-      <span>제어기 <b>{reading?.state ?? '확인 중'}</b></span>
-      <span>출력 <b>{!reading ? '미확인' : reading.off ? '5축 OFF' : '출력 감지'}</b></span>
-      <span>어깨 각도 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
-      <button className="outline" onClick={() => leave('연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.')}><Unplug size={15}/>연결 종료</button>
+    <div className="manualSession">
+      {view ? <>
+        <button className="outline" disabled={view.cameras !== 'off' || busy} onClick={() => send({ type: 'preview' })}>
+          <Video size={16}/>{view.cameras === 'off' ? '두 카메라 시작' : view.cameraFault ? '영상 중단' : ready ? '영상 수신 중' : '영상 확인 중'}
+        </button>
+        <span className={warning ? 'fail' : ''} role="status">{warning || (ready ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '영상 시작 후 두 화면을 확인하세요.')}</span>
+        <button className="outline" onClick={() => leave('연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.')}><Unplug size={15}/>연결 종료</button>
+      </> : <form onSubmit={login}>
+        <input name="credential" aria-label="운영 토큰" placeholder="운영 토큰" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={connecting}/>
+        <button className="outline" disabled={connecting}>실물 조작 연결</button>
+        <span role="status">{message}</span>
+      </form>}
     </div>
-    <section className="panel">
+    <div className="manualWorkspace">
+      <div className="manualFeeds">
+        {(['external', 'gripper'] as const).map(camera => <ManualFeed key={camera + mediaKey}
+          view={camera} mediaKey={mediaKey} acknowledge={acknowledge}/>)}
+      </div>
+      <section className="manualControls">
       <div className="manualOptions">
         <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!!press || !(armed || !busy)}
           onChange={event => setStick(event.target.value === 'stick')}>
@@ -234,7 +286,16 @@ export function Manual() {
           <div><small>PWM</small><b>{reading?.pwm[index] ?? '—'}</b></div>
         </div>
       })}
-    </section>
-    <p>한 번에 한 축만 누르고 있는 동안 움직입니다. 전체 정지는 STOP 또는 Esc를 누르세요.</p>
+      <p>한 축씩 누르는 동안만 구동 · 전체 정지 Esc<br/>5축 OFF 후 기계 정지와 장면 안정은 현장에서 확인하세요.</p>
+      </section>
+      <div className="manualRecords">
+        <div className="manualIncident" data-fault={!!latestFault}>
+          <ShieldAlert size={17}/><b>최근 장애</b>
+          {latestFault ? <><time>{time(latestFault.at)}</time><span>{latestFault.action} · {latestFault.detail}</span></> :
+            <span>{view ? '기록된 장애 없음' : '연결 후 이력 확인'}</span>}
+        </div>
+        <HistoryPanel entries={entries}/>
+      </div>
+    </div>
   </div>
 }

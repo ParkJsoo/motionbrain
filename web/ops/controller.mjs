@@ -51,11 +51,40 @@ const accepted = receipt.extend({
   manualLeaseMs: z.literal(750), leaseBootId: boot, leaseGeneration: uint, leaseId: z.string(),
 })
 
-function check(ok) {
-  if (!ok) throw Error('제어기 응답 불일치')
+export class ControllerError extends Error {}
+
+function check(ok, message = '제어기 응답 불일치') {
+  if (!ok) throw new ControllerError(message)
+}
+
+export function failureReason(error) {
+  if (error instanceof ControllerError) return error.message
+  if (error?.name === 'TimeoutError') return '제어기 응답 시간 초과'
+  if (error instanceof z.ZodError) {
+    const path = error.issues[0]?.path.join('.')
+    return '제어기 응답 검증 실패' + (path ? ' · ' + path : '')
+  }
+  return '제어기 통신 또는 응답 해석 실패'
 }
 
 export function controller({ host, token, bootId }) {
+  const history = []
+  let serial = 0
+  function record(kind, action, detail) {
+    history.unshift({ id: ++serial, at: Date.now(), kind, action, detail })
+    history.length = Math.min(history.length, 100)
+  }
+  async function command(action, path, body, schema, verify) {
+    record('sent', action, '전송 요청')
+    try {
+      const result = schema.parse(await request(path, body))
+      verify?.(result)
+      record('accepted', action, '응답 #' + result.commandId)
+    } catch (error) {
+      record('fault', action, failureReason(error))
+      throw error
+    }
+  }
   async function request(path, body) {
     const options = {
       redirect: 'error', signal: AbortSignal.timeout(300),
@@ -70,24 +99,25 @@ export function controller({ host, token, bootId }) {
     const response = await fetch('http://' + host + path, options)
     if (response.status !== 200) {
       await response.body?.cancel()
-      throw Error('제어기 요청 거부')
+      throw new ControllerError('제어기 HTTP ' + response.status)
     }
     return response.json()
   }
 
   async function leases() {
     const current = snapshot.parse(await request('/manual_leases'))
-    check(current.bootId === bootId && current.motors.every((m, i) => m.motor === i + 1))
+    check(current.bootId === bootId, '제어기 부팅 ID 변경')
+    check(current.motors.every((m, i) => m.motor === i + 1), '축 순서 불일치')
     return current
   }
 
   async function read(armed, moving = 0) {
     const data = status.parse(await request('/status'))
-    check(data.state === (armed ? 'ARMED' : 'IDLE'))
+    check(data.state === (armed ? 'ARMED' : 'IDLE'), '제어기 상태 불일치 · ' + data.state)
     const motors = Object.values(data.motors)
     const off = m => !m.enabled && !m.speed && !m.directionBits && !m.pwmDutyRaw
-    check(motors.every((m, i) => moving === i + 1 || off(m)))
-    if (!moving) check(!data.motorEnabled)
+    check(motors.every((m, i) => moving === i + 1 || off(m)), '정지 대상 축의 출력 OFF 미확인')
+    if (!moving) check(!data.motorEnabled, '모터 활성 상태 유지')
     const angle = data.shoulderAngle
     return {
       state: data.state, off: !data.motorEnabled && motors.every(off),
@@ -104,9 +134,10 @@ export function controller({ host, token, bootId }) {
   }
 
   return {
+    history, record,
     async ready() {
       const data = capability.parse(await request('/actions'))
-      check(data.bootId === bootId)
+      check(data.bootId === bootId, '제어기 부팅 ID 변경')
       return (await idle(false)).state
     },
     async connect() {
@@ -118,41 +149,41 @@ export function controller({ host, token, bootId }) {
       const { current } = await idle(false)
       const opsSession = begin()
       check(opsSession)
-      const response = await request('/command', {
+      await command('ARM', '/command', {
         cmd: 'arm', opsSession, opsAtMs: current.opsAtMs,
         expectedBootId: bootId, expectedGeneration: current.motors[0].generation,
-      })
-      receipt.extend({ state: z.literal('ARMED') }).parse(response)
+      }, receipt.extend({ state: z.literal('ARMED') }))
       return (await idle(true)).state
     },
     async move(opsSession, gesture, valid) {
       const { axis, joint, action, lease } = gesture
       const current = await leases()
       const row = current.motors[axis - 1]
-      check(current.opsArmed && !current.opsRevoked && current.motors.every(m => m.active === (!!lease && m.motor === axis)))
+      check(current.opsArmed && !current.opsRevoked, '수동 조작권 해제')
+      check(current.motors.every(m => m.active === (!!lease && m.motor === axis)), '활성 축 불일치')
       const generation = lease ? lease.generation : row.generation + 1
       if (lease) check(row.generation === generation)
       const leaseId = bootId + '-' + axis + '-' + generation.toString(16).padStart(8, '0')
       const fields = lease ? { lease: 'renew', leaseId, leaseSeq: lease.seq + 1 }
         : { lease: 'start', expectedBootId: bootId, expectedGeneration: row.generation }
-      check(valid())
-      gesture.receipt = request('/joint', {
+      check(valid(), '출력 전송 조건 만료')
+      const label = gesture.label + ' ' + gesture.percent + '%' + (lease ? ' 유지' : '')
+      gesture.receipt = command(label, '/joint', {
         joint, action, percent: gesture.percent, opsSession, opsAtMs: current.opsAtMs, ...fields,
-      }).then(raw => {
-        const result = accepted.parse(raw)
-        check(result.leaseBootId === bootId && result.leaseId === leaseId && result.leaseGeneration === generation)
+      }, accepted, result => {
+        check(result.leaseBootId === bootId && result.leaseId === leaseId && result.leaseGeneration === generation, '조작권 응답 불일치')
       })
       await gesture.receipt
       gesture.lease = { generation, seq: lease ? lease.seq + 1 : 0 }
       return read(true, axis)
     },
-    async release(joint, opsSession) {
-      receipt.parse(await request('/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }))
+    async release(joint, opsSession, label) {
+      await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt)
       return (await idle(true)).state
     },
     async end(cmd, opsSession) {
-      const response = await request('/command', cmd === 'stop' ? { cmd } : { cmd, expectedBootId: bootId, opsSession })
-      receipt.extend({ state: z.literal('IDLE') }).parse(response)
+      const body = cmd === 'stop' ? { cmd } : { cmd, expectedBootId: bootId, opsSession }
+      await command(cmd.toUpperCase(), '/command', body, receipt.extend({ state: z.literal('IDLE') }))
       return (await idle(false)).state
     },
     async checkArmed() {

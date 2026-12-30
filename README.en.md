@@ -46,7 +46,9 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 - [Object detection (Korean)](services/vision/README.md) uses YOLO and OpenCV to locate the block and gripper in individual frames from a recorded external view.
 - [Behavior cloning (Korean)](docs/visual-action-learning.md#수동-시연에서-다음-행동-예측) uses images from just before a button press to predict which joint and direction the operator chose.
 
-## Simulated jobs and fault handling
+## On-site control and simulated jobs
+
+The [local console (Korean)](web/ops/README.md#실물-수동-조작으로-전환) shows both cameras alongside five-axis manual controls, shoulder angle, command responses and fault history. Tests with synthetic frames and a simulated controller covered DISARM on loss of either feed. Hardware integration with the new screen remains unverified.
 
 In simulation mode, operators control a single virtual arm. In live monitoring mode, the [React console (Korean)](web/ops/README.md) receives job updates over WebSocket. The [FastAPI backend (Korean)](services/ops/README.md) stores command attempts and incidents together in PostgreSQL. A [simulation test (Korean)](docs/fleet-simulation.md#10분-시험-결과) measured how long it took disconnected browser tabs to reconnect and catch up on job records.
 

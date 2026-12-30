@@ -21,7 +21,7 @@ import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
 
-type Services = { sorting?: boolean, production?: boolean, dispatch?: boolean, fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
+type Services = { manual?: boolean, sorting?: boolean, production?: boolean, dispatch?: boolean, fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
 const offline: Services = { live: false, control: null }
 const ServicesContext = createContext<Services>(offline)
 
@@ -30,8 +30,8 @@ async function capabilities(): Promise<Services> {
   try {
     const response = await fetch('/capabilities', { redirect: 'error', signal: AbortSignal.timeout(3000) })
     if (!response.ok) return offline
-    const { live, control, fleet, dispatch, production, sorting } = await response.json()
-    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, sorting: sorting === true, production: production === true, fleet: fleet === true, dispatch: dispatch === true }
+    const { manual, live, control, fleet, dispatch, production, sorting } = await response.json()
+    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, manual: manual === true, sorting: sorting === true, production: production === true, fleet: fleet === true, dispatch: dispatch === true }
   } catch { /* Static record viewers have no gateway. */ }
   return offline
 }
@@ -57,41 +57,44 @@ const pages = [
   { id: 'incidents', title: '시험 장애', Icon: TriangleAlert },
 ]
 
-function currentPage() {
-  if (location.hash === '#manual') return { id: 'manual', title: '실물 수동 조작', Icon: Gauge }
+function currentPage(manual = false) {
+  if (location.hash === '#manual' || (manual && !location.hash)) return { id: 'manual', title: '실물 수동 조작', Icon: Gauge }
   if (location.hash === '#authorized') return { id: 'authorized', title: '모의 조작', Icon: Joystick }
   if (location.hash === '#simulation') return { id: 'simulation', title: '모의 조작', Icon: Joystick }
   return pages.find(p => '#' + p.id === location.hash) ?? pages.find(p => p.id === 'overview')!
 }
 
 function App() {
-  const [page, setPage] = useState(currentPage)
   const services = useContext(ServicesContext)
+  const manual = services.manual
+  const [page, setPage] = useState(() => currentPage(manual))
   const workcell = ['production', 'cell', 'sorting'].includes(page.id)
   const sim = page.id === 'simulation' || page.id === 'authorized'
   const [collapsed, setCollapsed] = useState(false)
   const [position, setPosition] = useState(16)
   const help = useRef<HTMLDialogElement>(null)
-  const [manual, setManual] = useState(false)
-  useEffect(() => {
-    if (services.control === 'authorized' && services.live) {
-      fetch('/manual', { method: 'HEAD', redirect: 'error', signal: AbortSignal.timeout(3000) })
-        .then(response => setManual(response.status === 204), () => setManual(false))
-    }
-  }, [services])
   useEffect(() => {
     function navigate() {
-      setPage(currentPage())
+      setPage(currentPage(manual))
       window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', navigate)
     return () => window.removeEventListener('hashchange', navigate)
-  }, [])
+  }, [manual])
   useEffect(() => { document.title = 'MotionBrain · ' + page.title }, [page])
+
+  if (page.id === 'manual') return <div className="manualShell">
+    <header>
+      <a href="#manual"><Orbit size={24}/>MotionBrain</a>
+      <h1>실물 로봇 관제</h1>
+      <a className="mode" href="#overview"><History size={16}/>기록 · 모의</a>
+    </header>
+    <main>{manual ? <Manual/> : <section className="copy">이 서버에서는 실물 수동 조작이 꺼져 있습니다.</section>}</main>
+  </div>
 
   return <div className={collapsed ? 'shell compact' : 'shell'}>
     <aside>
-      <a className="brand" href="#overview" aria-label="MotionBrain 홈"><Orbit size={30}/><span>MotionBrain</span></a>
+      <a className="brand" href={manual ? '#manual' : '#overview'} aria-label="MotionBrain 홈"><Orbit size={30}/><span>MotionBrain</span></a>
       <nav aria-label="관제 메뉴">
         {pages.filter(item => (item.id !== 'live' || services.live) && (item.id !== 'fleet' || services.fleet) && (item.id !== 'production' || services.production)).map(({ id, title, Icon }) =>
           <a href={'#' + (id === 'control' && services.control ? services.control : id)} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
@@ -105,15 +108,7 @@ function App() {
         <div className="robot"><Bot size={21}/><span>{page.id === 'fleet' ? 'Office · L1' : workcell ? '고정 팔 2대' : '5축 로봇팔'}<small>MotionBrain</small></span></div>
       </div>
     </aside>
-    {page.id === 'manual' ? <div className="body">
-      <header>
-        <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
-          onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
-        <h1>{page.title}</h1>
-        <span className="mode"><Joystick size={16}/>현장 전용</span>
-      </header>
-      <main>{manual ? <Manual/> : <section className="copy">이 서버에서는 실물 수동 조작이 꺼져 있습니다.</section>}</main>
-    </div> : <div className="body">
+    <div className="body">
       <header>
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
@@ -143,7 +138,7 @@ function App() {
           <Review key={page.id} view={page.id} initial={position} remember={setPosition}/>
         </>}
       </main>
-    </div>}
+    </div>
     <dialog ref={help} aria-labelledby="about">
       <div className="panelTitle"><h3 id="about">기록 안내</h3>
         <button className="icon" aria-label="닫기" onClick={() => help.current?.close()}><X size={19}/></button>

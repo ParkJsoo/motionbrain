@@ -15,22 +15,37 @@ async function until(test) {
   assert.fail('상태 전환 대기 만료')
 }
 
-async function open(t, data) {
+async function open(t, data, preview = true) {
   const ws = new WebSocket(data.url, { origin: data.origin })
-  t.after(() => ws.terminate())
   const peer = {
-    ws, send: packet => ws.send(JSON.stringify(packet)), pulse: true,
-    wait: phase => until(() => peer.view?.phase === phase),
+    entries: [], displayed: { external: null, gripper: null }, ws, send: packet => ws.send(JSON.stringify(packet)), pulse: true,
+    wait: phase => until(() => peer.view?.phase === phase &&
+      (phase !== 'idle' || !preview || peer.view.displayConfirmed)),
     arm: () => peer.send({ type: 'arm', ticket: peer.view.ticket }),
     press(axis = 2, side = 0) {
       peer.held = randomUUID()
       peer.send({ type: 'press', ticket: peer.view.ticket, id: peer.held, axis, side })
     },
   }
+  data.peers.push(peer)
+  async function readFrame(view, camera) {
+    const headers = { 'sec-fetch-site': 'same-origin', 'x-preview-session': view.mediaKey }
+    const response = await fetch(data.origin + '/manual/' + camera, { headers })
+    if (response.status !== 200) return
+    await response.arrayBuffer()
+    peer.displayed[camera] = response.headers.get('x-frame-key')
+  }
   ws.on('message', raw => {
     const view = manualView.parse(JSON.parse(raw))
+    peer.entries.unshift(...view.entries)
+    if (!peer.view && preview && view.phase === 'idle') peer.send({ type: 'preview' })
     peer.view = view
-    if (peer.pulse) peer.send({ type: 'pulse', ticket: view.ticket, held: peer.held ?? null, percent: 40 })
+    if (view.cameras === 'started' && !peer.loading && !peer.skipFetch) {
+      peer.loading = Promise.all(['external', 'gripper'].map(camera => readFrame(view, camera)))
+        .catch(error => { peer.error = error })
+        .finally(() => { peer.loading = null })
+    }
+    if (peer.pulse) peer.send({ type: 'pulse', ticket: view.ticket, held: peer.held ?? null, percent: 40, displayed: peer.displayed })
   })
   await once(ws, 'open')
   peer.closed = once(ws, 'close')
@@ -158,7 +173,7 @@ test('ARM 직전 부팅 변경은 미전송으로 끝나고 다른 세션이 얻
   await second.closed
   assert.equal(second.view.phase, 'failed')
   assert.equal(second.view.reading, null)
-  const third = await open(t, data)
+  const third = await open(t, data, false)
   await third.wait('recovery')
   third.send({ type: 'stop' })
   await third.wait('idle')
@@ -176,6 +191,7 @@ test('DISARM 처리 중 STOP을 즉시 전달하고 늦은 응답은 새 상태�
   await delay(300)
   assert.equal(peer.view.phase, 'idle')
   assert.deepEqual(data.calls.map(p => p.cmd), ['arm', 'disarm', 'stop'])
+  assert.deepEqual(peer.entries.filter(row => row.kind === 'verified').map(row => row.action), ['STOP 종료 확인'])
 })
 
 test('DISARM 유실 후 새 로그인에서 STOP으로 종료를 확인한다', async t => {
@@ -184,7 +200,7 @@ test('DISARM 유실 후 새 로그인에서 STOP으로 종료를 확인한다', 
   data.lostDisarm = true
   peer.send({ type: 'disarm' })
   await peer.closed
-  const second = await open(t, data)
+  const second = await open(t, data, false)
   await second.wait('recovery')
   second.send({ type: 'stop' })
   await second.wait('idle')
@@ -215,4 +231,76 @@ test('갱신 전에 권한이 철회되면 새 출력 없이 소유한 ARM을 �
   assert.equal(peer.view.phase, 'failed')
   assert.equal(peer.view.reading.off, true)
   assert.deepEqual(data.calls.map(p => p.cmd ?? p.lease), ['arm', 'start', 'disarm'])
+})
+
+test('영상은 현재 조작 연결만 조회하고 양쪽 표시 전에는 ARM을 차단한다', async t => {
+  const data = await setup(t)
+  const peer = await open(t, data, false)
+  await peer.wait('idle')
+  peer.arm()
+  await until(() => peer.entries.some(row => row.action === '조작 차단'))
+  assert.deepEqual(data.calls, [])
+  const url = data.origin + '/manual/external'
+  const headers = { 'sec-fetch-site': 'same-origin', 'x-preview-session': peer.view.mediaKey }
+  assert.equal((await fetch(url)).status, 403)
+  assert.equal((await fetch(url, { headers })).status, 204)
+  peer.skipFetch = true
+  peer.displayed = { external: randomUUID(), gripper: randomUUID() }
+  peer.send({ type: 'preview' })
+  await until(() => peer.view.cameras === 'started')
+  peer.arm()
+  await until(() => peer.entries.filter(row => row.action === '조작 차단').length === 2)
+  assert.deepEqual(data.calls, [])
+  peer.skipFetch = false
+  await until(() => peer.view.displayConfirmed)
+  const head = await fetch(url, { method: 'HEAD', headers })
+  assert.equal(head.status, 405)
+  assert.equal(head.headers.has('x-frame-key'), false)
+  const image = await fetch(url, { headers })
+  assert.equal(image.status, 200)
+  assert.equal(image.headers.get('cache-control'), 'no-store')
+  assert.equal(image.headers.get('content-type'), 'image/jpeg')
+  await image.arrayBuffer()
+  peer.ws.close()
+  await peer.closed
+  const next = await open(t, data)
+  await next.wait('idle')
+  assert.equal((await fetch(url, { headers })).status, 403)
+  assert.ok(next.entries.some(row => row.action === '조작 차단'))
+})
+
+test('집게 영상 정체 시 유지 중단과 DISARM을 확인하고 원인을 재접속 후에도 제공한다', async t => {
+  const data = await setup(t)
+  const peer = await armed(t, data)
+  peer.press()
+  await peer.wait('running')
+  data.freeze = 'gripper'
+  await peer.closed
+  assert.equal(peer.view.phase, 'failed')
+  assert.equal(peer.view.reading.off, true)
+  assert.equal(data.calls.at(-1).cmd, 'disarm')
+  assert.ok(peer.entries.some(row => row.kind === 'fault' && row.detail.includes('집게 위 카메라')))
+  assert.ok(peer.entries.some(row => row.kind === 'accepted' && row.detail === '응답 #2'))
+  assert.ok(peer.entries.some(row => row.kind === 'verified' && row.detail.includes('5축 OFF')))
+  const next = await open(t, data, false)
+  await next.wait('idle')
+  assert.equal(next.view.cameras, 'off')
+  assert.ok(next.entries.some(row => row.kind === 'fault' && row.detail.includes('집게 위 카메라')))
+  assert.equal(data.calls.filter(p => p.lease === 'start').length, 1)
+})
+
+test('영상 실패 전 시작한 축 권한 조회가 늦게 끝나도 새 출력을 전송하지 않는다', async t => {
+  const data = await setup(t)
+  const peer = await armed(t, data)
+  let resume
+  data.waitLease = new Promise(resolve => { resume = resolve })
+  const before = data.reads.length
+  peer.press()
+  await until(() => data.reads.length > before)
+  data.failCamera('외부 카메라 · 응답 시간 초과')
+  await until(() => data.calls.at(-1)?.cmd === 'disarm')
+  resume()
+  await peer.closed
+  assert.deepEqual(data.calls.map(p => p.cmd), ['arm', 'disarm'])
+  assert.ok(peer.entries.some(row => row.detail.includes('외부 카메라')))
 })

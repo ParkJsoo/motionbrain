@@ -8,16 +8,33 @@ export const joints = [
   { joint: 'base', name: '베이스', actions: ['left', 'right'], labels: ['왼쪽', '오른쪽'] },
 ]
 
+export const cameraNames = { external: '외부 카메라', gripper: '집게 위 카메라' }
+export const cameraLimitMs = 690
+export type Camera = keyof typeof cameraNames
+const displayed = z.strictObject({ external: z.uuid().nullable(), gripper: z.uuid().nullable() })
+export type Displayed = z.infer<typeof displayed>
+const entry = z.strictObject({
+  id: z.int(), at: z.int(), action: z.string(), detail: z.string(),
+  kind: z.enum(['sent', 'accepted', 'verified', 'fault']),
+})
+export type ManualEntry = z.infer<typeof entry>
+
 const axis = z.int().min(1).max(5)
 const percent = z.int().min(1).max(100)
 export const manualInput = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('preview') }),
   z.strictObject({ type: z.literal('arm'), ticket: z.uuid() }),
   z.strictObject({ type: z.literal('press'), ticket: z.uuid(), id: z.uuid(), axis, side: z.int().min(0).max(1) }),
-  z.strictObject({ type: z.literal('pulse'), ticket: z.uuid(), held: z.uuid().nullable(), percent }),
+  z.strictObject({ type: z.literal('pulse'), ticket: z.uuid(), held: z.uuid().nullable(), percent, displayed }),
   z.strictObject({ type: z.enum(['release', 'stop', 'disarm']) }),
 ])
 export const manualView = z.strictObject({
   ticket: z.uuid(),
+  mediaKey: z.uuid(),
+  cameras: z.enum(['off', 'started', 'failed']),
+  cameraFault: z.string(),
+  displayConfirmed: z.boolean(),
+  entries: z.array(entry),
   phase: z.enum(['idle', 'arming', 'armed', 'pressing', 'running', 'releasing', 'ending', 'failed', 'recovery']),
   axis: axis.nullable(),
   reading: z.strictObject({

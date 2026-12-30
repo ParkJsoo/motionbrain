@@ -21,7 +21,14 @@ async function listen(t, server) {
 }
 
 export async function setup(t, { browser = false } = {}) {
-  const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId }
+  const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
+  t.after(async () => {
+    for (const peer of data.peers) {
+      peer.ws.terminate()
+      await peer.loading
+      assert.ifError(peer.error)
+    }
+  })
   const apiPort = await listen(t, createServer((req, res) => {
     assert.equal(req.url, '/v1/me')
     assert.equal(req.headers.authorization, 'Bearer ' + token)
@@ -129,7 +136,23 @@ export async function setup(t, { browser = false } = {}) {
   // Unit tests only use WebSocket routes and run before Vite creates dist.
   const relay = gateway({ token, gatewayKey: 'c'.repeat(64), audited: true, apiPort,
     dist: browser ? undefined : import.meta.dirname })
-  relay.enableManual(manualChannel('http://127.0.0.1:' + apiPort + '/v1', device))
+  const jpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
+  function preview(receive, fail) {
+    const sequences = {}
+    data.failCamera = fail
+    function produce() {
+      for (const view of ['external', 'gripper']) {
+        if (data.freeze === view) continue
+        const sequence = (sequences[view] ?? -1) + 1
+        sequences[view] = sequence
+        receive({ view, sequence, sourceMs: Date.now() - 30, ingressMs: 20, jpeg: data.frames?.[view] ?? jpeg })
+      }
+    }
+    produce()
+    const timer = setInterval(produce, 180)
+    return () => clearInterval(timer)
+  }
+  relay.enableManual(manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview))
   const host = '127.0.0.1:' + await listen(t, relay.server)
   t.after(() => relay.close())
   Object.assign(data, { origin: 'http://' + host, url: 'ws://' + host + '/manual' })

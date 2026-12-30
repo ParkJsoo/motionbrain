@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { authenticate } from './access.mjs'
-import { controller, manualSettings } from './controller.mjs'
+import { controller, manualSettings, failureReason } from './controller.mjs'
+import { cameraSession, startPreview } from './preview.mjs'
 import { joints, manualInput } from './src/manualProtocol.ts'
 
 export function localManual(directory, apiPort) {
@@ -9,15 +10,30 @@ export function localManual(directory, apiPort) {
   return manualChannel('http://127.0.0.1:' + apiPort + '/v1', device)
 }
 
-export function manualChannel(base, device) {
+export function manualChannel(base, device, preview = startPreview) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
   let owner = null
+  let media = null
 
   function connect(ws) {
     let account, verifying = false, authenticating = false, closed = false
     let phase, reading, gesture, session, pending, timer, endingCommand, lastMove
     let generation = 0, lastPulse = 0, lastCheck = 0, verified = 0
     const tickets = new Map()
+    const mediaKey = randomUUID()
+    let displayed = null, lastEntry = 0
+    const cameras = cameraSession(preview, reason => {
+      device.record('fault', '카메라', reason)
+      if (requiresVideo()) void finish('disarm', true)
+    })
+    const requiresVideo = () => ['arming', 'armed', 'pressing', 'running', 'releasing'].includes(phase)
+    function checkVideo() {
+      const issue = cameras.missing(displayed)
+      if (!issue) return true
+      device.record('fault', '조작 차단', issue)
+      if (requiresVideo()) void finish('disarm', true)
+      return false
+    }
     const now = () => performance.now()
     const alive = () => !closed && owner === ws && ws.readyState === WebSocket.OPEN &&
       now() - lastPulse < 350 && now() - verified < 5000
@@ -27,7 +43,11 @@ export function manualChannel(base, device) {
       const ticket = randomUUID()
       tickets.set(ticket, { time: now(), generation, used: false })
       for (const [key, entry] of tickets) if (now() - entry.time >= 350) tickets.delete(key)
-      ws.send(JSON.stringify({ ticket, phase, axis: gesture?.axis ?? null, reading }))
+      const entries = device.history.filter(row => row.id > lastEntry)
+      if (entries.length) lastEntry = entries[0].id
+      ws.send(JSON.stringify({ ticket, phase, axis: gesture?.axis ?? null, reading,
+        mediaKey, cameras: cameras.status, cameraFault: cameras.failure,
+        displayConfirmed: !cameras.missing(displayed), entries }))
     }
 
     function transition(next, state = null) {
@@ -49,13 +69,16 @@ export function manualChannel(base, device) {
       transition('ending')
       const current = generation
       let state = null
-      if (ending || cmd === 'stop') {
-        try { state = await device.end(cmd, ending) } catch { fault = true }
-      } else if (!fault) {
-        try { state = await device.ready() } catch { fault = true }
+      try {
+        if (ending || cmd === 'stop') state = await device.end(cmd, ending)
+        else if (!fault) state = await device.ready()
+      } catch (error) {
+        device.record('fault', cmd.toUpperCase() + ' 종료 확인', failureReason(error))
+        fault = true
       }
       try { await lastMove?.receipt } catch { fault = true }
       if (generation !== current) return
+      if (state?.off) device.record('verified', cmd.toUpperCase() + ' 종료 확인', 'IDLE · 5축 OFF')
       lastMove = null
       if (closed) {
         if (owner === ws) owner = null
@@ -70,6 +93,11 @@ export function manualChannel(base, device) {
     function disconnect(code = 1008) {
       if (closed) return
       closed = true
+      if (owner === ws) {
+        media = null
+        if (session) device.record('fault', '조작 연결 종료', 'DISARM 요청')
+      }
+      cameras.close()
       clearInterval(timer)
       clearTimeout(loginDeadline)
       if (owner === ws && phase !== 'ending') {
@@ -89,22 +117,28 @@ export function manualChannel(base, device) {
         if (!valid()) return disconnect()
         pending = null
         success(state)
-      } catch {
-        if (generation === current) void finish('disarm', true)
+      } catch (error) {
+        if (generation !== current) return
+        const stage = { arming: 'ARM', pressing: '구동 시작', running: '유지', releasing: '해제 확인' }
+        device.record('fault', stage[phase] ?? '상태 조회', failureReason(error))
+        void finish('disarm', true)
       }
     }
 
     function release() {
       if (!gesture) return
-      const { joint } = gesture
+      const { joint, label } = gesture
       gesture = null
       transition('releasing')
       void perform(async () => {
-        const state = await device.release(joint, session)
+        const state = await device.release(joint, session, label)
         // The stop is urgent. Only wait for an outstanding receipt after sending it.
         await lastMove?.receipt
         return state
-      }, state => transition('armed', state))
+      }, state => {
+        device.record('verified', label + ' 해제', 'ARMED · 5축 OFF')
+        transition('armed', state)
+      })
     }
 
     function receive(message) {
@@ -113,6 +147,10 @@ export function manualChannel(base, device) {
         return
       }
       if (message.type === 'release') return release()
+      if (message.type === 'preview') {
+        if (phase === 'idle' && alive()) cameras.begin()
+        return
+      }
       const entry = tickets.get(message.ticket)
       if (!alive()) return disconnect()
       if (!entry || entry.generation !== generation || now() - entry.time >= 350) {
@@ -123,20 +161,23 @@ export function manualChannel(base, device) {
         if (entry.used) return
         entry.used = true
         lastPulse = entry.time
+        displayed = message.displayed
+        if (requiresVideo() && !checkVideo()) return
         if (!gesture) return
         if (message.held !== gesture.id) return release()
         if (pending !== null || now() - gesture.sentAt < 180) return
         gesture.percent = message.percent
         gesture.sentAt = now()
         lastMove = gesture
-        void perform(valid => device.move(session, gesture, () => valid() && now() - entry.time < 350),
+        void perform(valid => device.move(session, gesture, () => valid() && now() - entry.time < 350 && !cameras.missing(displayed)),
           state => transition('running', state))
         return
       }
       if (message.type === 'arm' && phase === 'idle') {
+        if (!checkVideo()) return
         transition('arming')
         void perform(valid => device.arm(() => {
-          if (!valid() || now() - entry.time >= 350) return null
+          if (!valid() || now() - entry.time >= 350 || cameras.missing(displayed)) return null
           session = randomBytes(16).toString('hex')
           return session
         }), state => transition('armed', state))
@@ -144,8 +185,10 @@ export function manualChannel(base, device) {
       }
       if (message.type === 'press' && phase === 'armed') {
         const { axis, side, id } = message
-        const { joint, actions } = joints[axis - 1]
-        gesture = { axis, joint, action: actions[side], id, sentAt: -Infinity }
+        if (!checkVideo()) return
+        const { joint, name, actions, labels } = joints[axis - 1]
+        const label = 'M' + axis + ' ' + name + ' ' + labels[side]
+        gesture = { axis, joint, label, action: actions[side], id, sentAt: -Infinity }
         // A new challenge must return with this press still held before the first POST.
         transition('pressing')
         return
@@ -155,6 +198,8 @@ export function manualChannel(base, device) {
 
     function tick() {
       if (!alive() || ws.bufferedAmount > 4096) return disconnect()
+      cameras.checkSource()
+      if (requiresVideo() && !checkVideo()) return
       if (!verifying && now() - verified >= 3000) {
         verifying = true
         account.verify().then(() => {
@@ -181,22 +226,39 @@ export function manualChannel(base, device) {
         if (authenticating) return disconnect()
         authenticating = true
         account = await authenticate(base, message)
-        if (closed || !account.canControl || owner) return disconnect()
+        if (closed) return
+        if (!account.canControl || owner) {
+          ws.close(1008, owner ? '다른 콘솔에서 조작 중입니다.' : '운영자 또는 관리자 권한이 필요합니다.')
+          return disconnect()
+        }
         owner = ws
         verified = now()
         const state = await device.connect()
         if (closed) return
         clearTimeout(loginDeadline)
         lastPulse = now()
+        media = { mediaKey, cameras, alive }
         transition(state ? 'idle' : 'recovery', state)
         timer = setInterval(tick, 90)
-      } catch {
+      } catch (error) {
+        if (owner === ws && !phase && !closed) {
+          const reason = failureReason(error)
+          device.record('fault', '초기 상태 확인', reason)
+          ws.close(1011, reason.slice(0, 40))
+        }
         disconnect()
       }
     })
   }
 
   return {
+    frame(view, req, res) {
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+      if (!media?.alive() || req.headers['sec-fetch-site'] !== 'same-origin' ||
+          req.headers['x-preview-session'] !== media.mediaKey) return res.writeHead(403).end()
+      media.cameras.serve(view, req.headers['x-last-sequence'], res)
+    },
     upgrade(req, socket, head) { sockets.handleUpgrade(req, socket, head, connect) },
     close() {
       for (const ws of sockets.clients) ws.terminate()

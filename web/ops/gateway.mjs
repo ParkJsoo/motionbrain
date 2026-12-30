@@ -104,8 +104,12 @@ export function gateway({ sorting, production, fleet, token, gatewayKey, apiPort
     if (path === '/capabilities') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         'Cross-Origin-Resource-Policy': 'same-origin' })
-      res.end(JSON.stringify({ ...(sorting && { sorting: true }), ...(production && { production: true }), ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
+      res.end(JSON.stringify({ ...(manual && { manual: true }), ...(sorting && { sorting: true }), ...(production && { production: true }), ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
       return
+    }
+    if (manual && (path === '/manual/external' || path === '/manual/gripper')) {
+      if (req.method !== 'GET') return res.writeHead(405, { Allow: 'GET' }).end()
+      return manual.frame(path.slice('/manual/'.length), req, res)
     }
     if (path === '/manual' && req.method === 'HEAD') {
       return res.writeHead(manual ? 204 : 404, { 'Cache-Control': 'no-store' }).end()
@@ -255,7 +259,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { localManual } = await import('./manual.mjs')
     relay.enableManual(localManual(process.env.OPS_SECRETS, apiPort))
   }
-  relay.server.listen(port, container ? '0.0.0.0' : '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
+  relay.server.listen(port, container ? '0.0.0.0' : '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (process.argv.includes('--manual') ? '/#manual' : integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
   if (container) {
     // Internal Compose network only. Never include session or job identifiers.
     const metrics = createServer(async (req, res) => {
