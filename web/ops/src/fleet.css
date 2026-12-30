@@ -69,3 +69,12 @@
 .fleetRobot,.fleetDoor { flex:1 0 auto }
 .fleetDoor div small { font-size:11px }
 .fleetEvents [aria-current=step] { background:#163144; color:var(--accent) }
+.dispatchBox { margin-bottom:22px; overflow-wrap:anywhere }
+.dispatchBox .panelTitle { flex-wrap:wrap; min-height:52px; height:auto; padding:12px 16px }
+.dispatchForm,.dispatchForm form { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+.dispatchForm { padding:16px }
+.dispatchForm b { color:var(--accent) }
+.dispatchForm input { height:36px; width:185px; max-width:100%; color:#e9f1ff; background:#0e1723; border:1px solid #35495e; border-radius:6px; padding:0 10px }
+.dispatchForm .issue { background:#52d2ff; color:#0b1723; font-weight:700 }
+.dispatchBox .fleetDetail { display:grid; gap:6px }
+.fleetEvents button:disabled { opacity:1 }

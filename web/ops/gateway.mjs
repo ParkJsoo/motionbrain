@@ -95,7 +95,7 @@ export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container =
     if (path === '/capabilities') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         'Cross-Origin-Resource-Policy': 'same-origin' })
-      res.end(JSON.stringify({ ...(fleet && { fleet: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
+      res.end(JSON.stringify({ ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
       return
     }
     if (path === '/analysis') return void report(req, res)
@@ -171,7 +171,7 @@ export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container =
     socket.on('error', () => socket.destroy())
     const sim = req.url === (audited ? '/authorized' : '/simulation') && virtual
     const live = req.url === '/live' && token && subscribers.size < 50
-    const replay = req.url === '/fleet' && fleet
+    const replay = req.url === '/fleet' ? fleet : req.url === '/fleet-control' && fleet?.control
     if ((!sim && !live && !replay) || req.headers.host !== host() || req.headers.origin !== 'http://' + host()) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return

@@ -17,7 +17,7 @@ const transition = z.discriminatedUnion('type', [
   z.object({ ...event, type: z.literal('session'), door, owners: z.array(robot) }),
   z.object({ ...event, type: z.enum(['requested', 'dispatched']), mission }),
   z.object({ ...event, type: z.literal('accepted'), mission, booking: z.string().max(128) }),
-  z.object({ ...event, type: z.enum(['queued', 'underway', 'standby', 'completed']), mission, robot }),
+  z.object({ ...event, type: z.enum(['queued', 'underway', 'standby', 'completed', 'canceled', 'failed']), mission, robot }),
 ])
 const sample = z.object({ ...step, stamp: n, pose: z.tuple([coord, coord, coord]) })
 const plan = z.object({ ...step, robot, plan_id: n, itinerary_version: n,

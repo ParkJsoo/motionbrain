@@ -68,7 +68,7 @@ test('한 조회를 공유하고 연결 회복 때 전체 기록을 다시 보�
   const origin = 'http://127.0.0.1:' + relay.server.address().port
   const url = origin.replace('http:', 'ws:')
   for (const [path, from] of [['/fleet', 'http://unknown.test'], ['/live', origin],
-    ['/fleet?run=file', origin], ['/simulation', origin], ['/authorized', origin]]) {
+    ['/fleet?run=file', origin], ['/simulation', origin], ['/authorized', origin], ['/fleet-control', origin]]) {
     const rejected = new WebSocket(url + path, { origin: from })
     assert.match((await once(rejected, 'error'))[0].message, /403/)
   }

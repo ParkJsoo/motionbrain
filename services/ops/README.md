@@ -166,8 +166,17 @@ docker compose -f services/ops/compose.yaml up --build -d --wait
 
 [별도 Compose 설정](fleet-compose.yaml)은 기존 DB 초기화 뒤 [임무 원장](fleet.sql)을 설치한다. 실행마다 새 프로젝트와 PostgreSQL 볼륨을 사용한다. 전용 앱은 운영 DB 주소를 받지 않으며 로컬 임시 포트로 해당 DB에만 접속한다. 실행 디렉터리가 이미 있다면 기존 원장의 실행 번호를 대조한다. 운영 API와 장치 작업은 이 프로젝트에서 시작하지 않는다.
 
-[등록과 상태 전이](dispatch.py)는 한 실행에서 배송 또는 순찰 한 건을 허용한다. 등록은 허용된 시나리오와 실행 번호, 요청 키를 받는다. 동일한 사용자가 같은 키·본문을 다시 보내면 처음 저장한 영수증을 돌려준다. 별도 키로 같은 실행에 등록하거나 다른 사용자가 키를 재사용하면 거절한다. 임무 조회는 인증된 계정에만 열고 등록과 취소는 operator와 admin, 미결 중단 종결은 admin에게만 허용한다.
+[등록과 상태 전이](dispatch.py)는 한 실행에서 배송 또는 순찰 한 건을 허용한다. 등록은 허용된 시나리오와 실행 번호, 요청 키를 받는다. 동일한 사용자가 같은 키·본문을 다시 보내면 처음 저장한 영수증을 돌려준다. 별도 키로 같은 실행에 등록하거나 다른 사용자가 키를 재사용하면 거절한다. 상세 감사 기록을 포함하는 `GET /v1/fleet/missions`는 인증된 계정에만 열고 등록과 취소는 operator와 admin, 미결 중단 종결은 admin에게만 허용한다.
 
 준비 확인 후 브리지에서 발행권 소진과 외부 요청 ID를 먼저 커밋한다. 송신 직전의 중단도 가능하므로 소진은 발행 성공을 의미하지 않는다. API 재시작 시 대기 중이던 건은 보류, 소진 뒤의 진행 건은 미결로 남긴다. 미결을 자동 재개하거나 같은 임무에 새 발행권을 주지 않는다. 취소는 버전을 대조하며 소진 전만 즉시 확정한다.
 
 앞의 가상환경에서 `python -m unittest services.ops.test_dispatch`를 실행하면 Docker에서 일회성 테스트 DB를 만들고 권한·중복·경합·취소·DB 중단과 복구를 확인한 뒤 테스트 볼륨을 정리한다.
+
+[전용 앱](office_api.py)은 [웹 중계](../../web/ops/README.md#office-모의-배차)가 소유한 비공개 유닉스 소켓에만 바인딩한다. 로컬 화면의 읽기 전용 구독은 `/v1/fleet/snapshot`의 임무·전이 요약과 지도만 보여준다. 제어 채널은 계정 확인 후 등록·취소·중단 종결만 전달한다. [실행기](office_worker.py)는 격리한 Office의 표준 입출력으로만 명령과 사건을 주고받는다. 지도 검증 실패 시 원장은 계속 조회할 수 있다.
+
+가상환경과 Docker가 준비된 상태에서 아래 명령으로 발행 확인 유실·응답 유실·발행 직후 DB 중단·실행 중 취소를 재현한다. 각 시험은 별도 DB와 시뮬레이터를 사용한다. CI에서는 이미지 실행을 제외한 기록·원장·사건 검사를 수행한다.
+
+```sh
+docker build --iidfile .local/office-test.id tools/fleet_sim
+FLEET_TEST_IMAGE="$(cat .local/office-test.id)" python -m unittest -v services.ops.test_office_worker
+```

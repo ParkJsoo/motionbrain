@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Bot, CheckCircle2, ChevronRight, DoorOpen, History, Map, Pause, Play, Radio, RotateCcw, Route } from 'lucide-react'
 import { advance, doors, fleetFrame, missionAt, position, robots } from './fleetProtocol'
 import type { Door, FleetEvent, Recording, Robot, Snapshot } from './fleetProtocol'
+import { Dispatch } from './Dispatch'
+import type { DispatchView } from './dispatchProtocol'
 import './fleet.css'
 
 const colors = { tinyRobot1: '#50dcfc', tinyRobot2: '#ffc36a' }
@@ -9,7 +11,7 @@ const missions = ['delivery', 'patrol'] as const
 const titles = { delivery: '배송', patrol: '순찰' }
 const labels = {
   requested: '배차 요청', accepted: '접수', dispatched: '플릿 확정', queued: '배정 대기',
-  underway: '수행 중', standby: '대기', completed: '완료', door: '문 상태', session: '문 세션',
+  underway: '수행 중', standby: '대기', completed: '완료', canceled: '취소', failed: '실패', door: '문 상태', session: '문 세션',
 }
 const doorLabel = { coe_door: 'COE', main_door: '중앙', hardware_door: '장비실' }
 const modes = ['닫힘', '이동 중', '열림']
@@ -141,8 +143,10 @@ function Office({ data, at, selected, select, events, through }: {
   </svg>
 }
 
-function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
+function Player({ snapshot, online, live }: { snapshot: Snapshot, online: boolean, live?: DispatchView }) {
   const { recording: data } = snapshot
+  const ended = live?.mission && !['queued','dispatching','accepted','executing','cancel_pending'].includes(live.mission.state)
+  const expired = live && (!online || !live.fresh || ended)
   const [selected, select] = useState<Robot>('tinyRobot2')
   const [local, seek] = useState<number>()
   const [speed, rate] = useState(1)
@@ -156,10 +160,10 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
   const latestId = events.at(-1)?.id
   useEffect(() => {
     const box = list.current
-    if (!box || !playing || box.matches(':hover,:focus-within')) return
+    if (!box || (!playing && !live) || box.matches(':hover,:focus-within')) return
     const item = box.querySelector<HTMLElement>('[aria-current="step"]')
     box.scrollTop = item ? item.offsetTop - box.clientHeight / 2 + item.offsetHeight / 2 : 0
-  }, [latestId, playing])
+  }, [latestId, playing, !!live])
   const missionsNow = missions.map(name => missionAt(events, name, at))
   useEffect(() => {
     if (!running || !online) return
@@ -178,7 +182,7 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
         <span title={snapshot.run_id}>실행 {snapshot.run_id.slice(0, 8)}</span></div>
         <h2>이동로봇 관제</h2></div>
       <div className="fleetMeta"><span className={online ? 'connected' : 'lost'} role="status">
-        <Radio size={15}/>{online ? '기록 연결됨' : '연결 끊김 · 재접속 중'}</span>
+        <Radio size={15}/>{!online ? '연결 끊김 · 재접속 중' : !live ? '기록 연결됨' : ended ? '마지막 기록' : expired ? '관측 중단' : '모의 실시간'}</span>
         <time>{clock(at)}</time></div>
     </div>
     <div className="fleetGrid">
@@ -186,7 +190,7 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
         <div className="panelTitle"><h3><Map size={18}/>주행 지도</h3>
           <div className="fleetKey"><i/>관측<i className="planned"/>계획</div></div>
         <Office data={data} at={at} selected={selected} select={select} events={events} through={through}/>
-        <div className="fleetTransport">
+        {!live && <div className="fleetTransport">
           <button className="icon" title="처음으로" aria-label="처음으로" onClick={() => go(0)}><RotateCcw size={16}/></button>
           <button className="fleetPlay" aria-label={playing ? '일시 정지' : '재생'} disabled={!online}
             onClick={() => go(at >= data.duration ? 0 : at, !playing)}>{playing ? <Pause size={15}/> : <Play size={15}/>}</button>
@@ -197,16 +201,16 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
             {[.5, 1, 2, 4, 8, 16].map(s => <option key={s} value={s}>{s}×</option>)}</select>
           <button className="syncClock" aria-pressed={local === undefined} disabled={!online}
             onClick={() => { seek(undefined); play(false); rate(1); focus(undefined) }}>공유 시계</button>
-        </div>
+        </div>}
       </section>
       <div className="fleetSide">
         <section><div className="panelTitle"><h3><Bot size={19}/>이동로봇</h3><small>tinyRobot · 2대</small></div>
           {robots.map(r => {
             const { stale, last, age, plan } = position(data, r, at, through)
-            const index = missionsNow.findIndex(m => m.robot === r && m.status !== 'completed')
+            const index = missionsNow.findIndex(m => m.robot === r && !['completed', 'canceled', 'failed'].includes(m.status ?? ''))
             return <button className="fleetRobot" key={r} aria-pressed={selected === r} onClick={() => select(r)}>
               <span className="fleetLine"><b style={{ color: colors[r] }}>{r.slice(-1)}</b>{r}
-                <span className={stale ? 'lost' : 'fresh'}>{!last ? '미관측' : stale ? '관측 만료' : index < 0 ? '임무 없음' :
+                <span className={stale || expired ? 'lost' : 'fresh'}>{expired ? '마지막 관측' : !last ? '미관측' : stale ? '관측 만료' : index < 0 ? '임무 없음' :
                   titles[missions[index]] + ' · ' + labels[missionsNow[index].status!]}</span></span>
               <small>{last ? last.pose.slice(0, 2).map(v => v.toFixed(2)).join(', ') + ' m' : '위치 대기'}
                 {age !== undefined && ' · ' + (age / 1000).toFixed(2) + '초 전'}</small>
@@ -227,19 +231,21 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
     </div>
     <div className="fleetBottom">
       <section><div className="panelTitle"><h3><Route size={18}/>임무 배정</h3>
-        <small>{missionsNow.filter(m => m.status === 'completed').length} / 2 완료</small></div>
+        {live ? <small>RMF 관측 상태</small> : <small>{missionsNow.filter(m => m.status === 'completed').length} / 2 완료</small>}</div>
         {missions.map((name, i) => {
+          if (live && live.mission?.scenario_id !== 'office_' + name) return null
           const m = missionsNow[i]
+          const missing = ended && !['completed', 'canceled', 'failed'].includes(m.status ?? '')
           return <div className="fleetMission" key={name}>
             <div><b>{titles[name]}</b> {i ? 'COE ↔ Lounge · 3회' : 'Pantry → Hardware 2'}
-              <small>{m.booking ?? (m.status ? '접수 대기' : '요청 전')} {m.robot && ' · ' + m.robot}</small></div>
+              <small>{m.booking ?? (ended ? '예약 미확인' : m.status ? '접수 대기' : '요청 전')} {m.robot && ' · ' + m.robot}</small></div>
             <span className={m.status === 'completed' ? 'fresh' : ''}>{m.status === 'completed' && <CheckCircle2 size={14}/>}
-              {m.status ? labels[m.status] : '예정'}</span></div>
+              {missing ? '종료 미관측' : m.status ? labels[m.status] : '예정'}</span></div>
         })}
       </section>
-      <section><div className="panelTitle"><h3><History size={18}/>사건 타임라인</h3><small>선택한 시점으로 이동</small></div>
+      <section><div className="panelTitle"><h3><History size={18}/>사건 타임라인</h3><small>{live ? '수신 순서' : '선택한 시점으로 이동'}</small></div>
         <div ref={list} className="fleetEvents">{data.events.map(e =>
-          <button key={e.id} aria-pressed={eventId === e.id}
+          <button disabled={!!live} key={e.id} aria-pressed={eventId === e.id}
             aria-current={latestId === e.id ? 'step' : undefined} className={e.id > (latestId ?? 0) ? 'upcoming' : ''}
             onClick={() => { go(e.at, false, e.id); if ('robot' in e) select(e.robot) }}>
             <time>{clock(e.at)}</time>{explain(e)}<ChevronRight size={14}/></button>)}</div>
@@ -248,7 +254,12 @@ function Player({ snapshot, online }: { snapshot: Snapshot, online: boolean }) {
   </div>
 }
 
-export function Fleet() {
+export function Fleet({ dispatch }: { dispatch?: boolean }) {
+  return dispatch ? <Dispatch render={(snapshot, online, live) =>
+    <Player key={snapshot.instance} snapshot={snapshot} online={online} live={live}/>}/> : <Replay/>
+}
+
+function Replay() {
   const { snapshot, online } = useReplay()
   return snapshot ? <Player key={snapshot.instance} snapshot={snapshot} online={online}/> :
     <section className="copy" role="status">Office 기록 연결 대기 중 · 서버와 실행 기록을 확인하세요.</section>

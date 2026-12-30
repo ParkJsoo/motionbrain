@@ -17,7 +17,7 @@ import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
 
-type Services = { fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
+type Services = { dispatch?: boolean, fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
 const offline: Services = { live: false, control: null }
 const ServicesContext = createContext<Services>(offline)
 
@@ -26,8 +26,8 @@ async function capabilities(): Promise<Services> {
   try {
     const response = await fetch('/capabilities', { redirect: 'error', signal: AbortSignal.timeout(3000) })
     if (!response.ok) return offline
-    const { live, control, fleet } = await response.json()
-    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, fleet: fleet === true }
+    const { live, control, fleet, dispatch } = await response.json()
+    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, fleet: fleet === true, dispatch: dispatch === true }
   } catch { /* Static record viewers have no gateway. */ }
   return offline
 }
@@ -96,10 +96,10 @@ function App() {
         <button className="mode" onClick={() => help.current?.showModal()} aria-label="기록 모드 안내">
           <History size={16}/>기록 모드<CircleHelp size={14}/>
         </button>}
-        <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : '읽기 전용'}</span>
+        <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : services.dispatch && page.id === 'fleet' ? '모의 배차' : '읽기 전용'}</span>
       </header>
       <main>
-        {page.id === 'fleet' ? (services.fleet ? <Fleet/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
+        {page.id === 'fleet' ? (services.fleet ? <Fleet dispatch={services.dispatch}/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
           (sim && page.id !== services.control) || (page.id === 'live' && !services.live) ? <ServiceGuide/> :
           sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">

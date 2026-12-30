@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
+import { dispatchChannel } from './dispatch.mjs'
+import { officeView } from './src/dispatchProtocol.ts'
 import { gateway } from './gateway.mjs'
 import { advance, fleetFrame } from './src/fleetProtocol.ts'
 
@@ -28,15 +30,21 @@ function snapshot(socketPath, known) {
   })
 }
 
-export function fleetRelay(read) {
+export function parseOffice(data) {
+  const parsed = officeView.safeParse(data)
+  if (parsed.success) return parsed.data
+  return officeView.parse({ ...data, frame: null, fresh: false, observation_error: true })
+}
+
+export function fleetRelay(read, control) {
   const server = new WebSocketServer({ noServer: true, maxPayload: 256, perMessageDeflate: false })
   let timer, active = false, cached
   async function poll() {
     if (active || !server.clients.size) return
     active = true
     try {
-      const data = fleetFrame.parse(await read(cached?.instance))
-      cached = advance(cached, data)
+      const data = await read(cached?.instance)
+      cached = control ? parseOffice(data) : advance(cached, fleetFrame.parse(data))
     } catch {
       cached = undefined
     } finally {
@@ -48,13 +56,14 @@ export function fleetRelay(read) {
       if (ws.readyState !== WebSocket.OPEN) continue
       if (ws.bufferedAmount > 1_000_000) { ws.terminate(); continue }
       if (!cached) ws.send('{"unavailable":true}')
-      else if (ws.instance !== cached.instance) ws.send(full ??= JSON.stringify(cached))
+      else if (control || ws.instance !== cached.instance) ws.send(full ??= JSON.stringify(cached))
       else ws.send(JSON.stringify(tick))
       ws.instance = cached?.instance
     }
-    if (server.clients.size) timer = setTimeout(poll, cached ? 200 : 800)
+    if (server.clients.size) timer = setTimeout(poll, cached ? (control ? 500 : 200) : 800)
   }
   return {
+    control,
     upgrade(req, socket, head) {
       if (server.clients.size >= 50) return socket.destroy()
       server.handleUpgrade(req, socket, head, ws => {
@@ -67,6 +76,7 @@ export function fleetRelay(read) {
       })
     },
     close() {
+      control?.close()
       clearTimeout(timer)
       for (const ws of server.clients) ws.terminate()
       server.close()
@@ -75,15 +85,16 @@ export function fleetRelay(read) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const port = Number(process.env.FLEET_PORT ?? 18482)
-  if (process.argv.length !== 3 || !Number.isInteger(port) || port < 0 || port > 65535) {
+  const dispatch = process.argv[2] === '--dispatch'
+  const port = Number(process.env.FLEET_PORT ?? (dispatch ? 18483 : 18482))
+  if (process.argv.length !== (dispatch ? 4 : 3) || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw Error('npm run fleet -- <Office 기록 디렉터리> 및 FLEET_PORT 설정 확인')
   }
   if (!existsSync(new URL('./dist/index.html', import.meta.url))) throw Error('npm run build를 먼저 실행하세요.')
   const temp = mkdtempSync(join(tmpdir(), 'mb-fleet-'))
   const socket = join(temp, 'api.sock')
-  const relay = gateway({ fleet: fleetRelay(known => snapshot(socket, known)) })
-  const api = spawn('python3', ['-B', '-m', 'services.ops.fleet', resolve(process.argv[2]), '--uds', socket],
+  const relay = gateway({ fleet: fleetRelay(known => snapshot(socket, known), dispatch ? dispatchChannel(socket) : null) })
+  const api = spawn('python3', ['-B', '-m', dispatch ? 'services.ops.office_api' : 'services.ops.fleet', resolve(process.argv.at(-1)), '--uds', socket],
     { cwd: fileURLToPath(new URL('../../', import.meta.url)), stdio: 'inherit' })
   let stopping = false
   function stop() {

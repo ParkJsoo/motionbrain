@@ -110,10 +110,10 @@ def project(rows, graph, tasks):
         elif kind == "task" and data["booking"]["id"] in booking:
             ident = data["booking"]["id"]
             state = data["status"]
-            if state not in ("queued", "underway", "standby", "completed"):
+            if state not in ("queued", "underway", "standby", "completed", "canceled", "failed"):
                 continue
             previous = status.get(ident, (None, None))[0]
-            if previous == "completed" or (state == "queued" and previous in ("underway", "standby")):
+            if previous in ("completed", "canceled", "failed") or (state == "queued" and previous in ("underway", "standby")):
                 dropped += 1
                 continue
             assigned = data["assigned_to"]
