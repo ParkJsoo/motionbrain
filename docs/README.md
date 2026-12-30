@@ -21,7 +21,9 @@
 
 | 실험 | 확인할 내용 |
 | --- | --- |
+| [비대칭 간격과 가림 비교](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#비대칭-간격-검사-전후-비교) | 기둥이 한쪽으로 치우친 장면과 턱을 가린 합성 장면에서 허용 간격만 넓혔을 때의 차이를 확인한다. |
 | [시연의 들기·하강·열기 판독](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가) · [접근 영상의 OpenCV와 VLM](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#별도-접근-영상에서-opencv와-vlm의-판독-비교) | 같은 개발 시연의 재평가와 별도 접근 장면에서의 밀착·간격 판독을 구분한다. |
+| [Open-RMF 모의 배차](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8a-office-실행과-기록-검증) · [웹에서 임무 재생](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/web/ops/README.md#다중-로봇-기록-재생) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
 | [가상 팔 두 대의 설비 공유](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
 | [MuJoCo 분류 비교](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
 | [생산 원장 복원](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
