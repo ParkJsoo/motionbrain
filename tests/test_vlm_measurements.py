@@ -290,6 +290,47 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(vision.cycle_candidates([
                 vision.PanelSample('a', (0, 0), (0, 0), pose)]), ['unknown'])
 
+    def test_off_center_space_requires_a_clear_pair_without_extending_measurements(self):
+        for left, right in [(66, 20), (20, 66), (70, 50), (70, 10)]:
+            image = self.cycle_image(finger_panel(left, right), rise=-3)
+            values, pose = vision.measure_cycle_panel(image, self.reference)
+            self.assertEqual(pose, 'near_space')
+            self.assertEqual(values, dict(leftPx=None, rightPx=None, risePx=-3))
+            self.assertEqual(vision.pixel_baseline(values), 'unknown')
+            self.assertEqual(vision.jaw_clearances(image[:240], profile=True), (None, None))
+
+    def test_off_center_space_rejects_excess_span_and_one_sided_or_distant_objects(self):
+        for left, right, tip, rise in [
+                (70, 51, 120, 0), (71, 10, 120, 0), (10, 71, 120, 0),
+                (64, 7, 120, 0), (0, 65, 120, 0), (65, 20, 103, 0),
+                (65, 20, 120, 4), (65, 20, 120, 35)]:
+            image = self.cycle_image(finger_panel(left, right, tip=tip), rise=rise)
+            with self.subTest(left=left, right=right, tip=tip, rise=rise):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_off_center_space_rejects_obstructions_and_inconsistent_rows(self):
+        for name, rows, cols, color in [
+                ('inner edge', slice(105, 108), slice(128, 131), 30),
+                ('pink fragment', slice(103, 106), slice(116, 118), (235, 38, 110)),
+                ('broken root', slice(51, 58), slice(50, 76), 230)]:
+            image = self.cycle_image(finger_panel(66, 20))
+            image[rows, cols] = color
+            with self.subTest(name=name):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+        # Narrowing the block by one pixel puts these rows beyond the combined limit.
+        for rows in (slice(100, 110), slice(103, 120, 4)):
+            image = self.cycle_image(finger_panel(70, 50))
+            image[rows, 140] = 230
+            self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_off_center_space_rejects_occlusion_beyond_the_visible_object_patch(self):
+        for y in (114, 154):
+            image = self.cycle_image(finger_panel(66, 20, tip=158))
+            image[y:y+2, 76:198] = 30
+            with self.subTest(y=y):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
     def test_opening_needs_the_two_preceding_observations_even_with_tip_evidence(self):
         samples = []
         for i, (gap, tip, rise) in enumerate([(1, 120, 32), (2, 120, 0), (20, 100, 0)]):

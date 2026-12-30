@@ -105,21 +105,10 @@ def _profile_band(top, pink, y, height):
     return range(start, end), roots
 
 
-def jaw_clearances(top, *, profile=False):
-    """Median distances from pink edges to the inner dark edges, in image pixels."""
-    obj = component(top, top=True, profile=profile)
-    if obj is None:
-        return None, None
-    pink, y, height = obj
+def _paired_rows(top, pink, rows, roots):
+    """Yield the two gaps and object span from the same visible row."""
     # Shaded pink edge pixels can also pass the dark threshold. Count each once.
     dark = (top.max(axis=2) < 100) & ~pink
-    rows = range(y + height // 4, y + 3 * height // 4)
-    if profile:
-        band = _profile_band(top, pink, y, height)
-        if band is None:
-            return None, None
-        rows, roots = band
-    distances = {}
     for row in rows:
         xs = np.flatnonzero(pink[row])
         if len(xs) < 20 or np.diff(xs).max() > 2:
@@ -128,18 +117,40 @@ def jaw_clearances(top, *, profile=False):
         jaws = [(a, b) for a, b in edges if 8 <= b - a <= 40 and 0 < a and b < top.shape[1]]
         if len(jaws) != 2:
             continue
-        if profile and any(not np.all(roots[row, a:b] == side)
-                           for side, (a, b) in enumerate(jaws, start=1)):
+        if roots is not None and any(not np.all(roots[row, a:b] == side)
+                                     for side, (a, b) in enumerate(jaws, start=1)):
             continue
         # A specular stripe can leave a thin, still attached inner edge.
         # A discarded dark run must never be counted as empty space.
-        if profile and (dark[row, jaws[0][1]:xs[0]].any()
-                        or dark[row, xs[-1]+1:jaws[1][0]].any()):
+        if roots is not None and (dark[row, jaws[0][1]:xs[0]].any()
+                                  or dark[row, xs[-1]+1:jaws[1][0]].any()):
             continue
         left = int(xs[0] - jaws[0][1])
         right = int(jaws[1][0] - xs[-1] - 1)
-        if 0 <= min(left, right) and max(left, right) <= 60:
-            distances[row] = (left, right)
+        if min(left, right) >= 0:
+            yield row, left, right, int(xs[-1] - xs[0] + 1)
+
+
+def _supported(rows, support):
+    return len(support) * 2 > len(rows) and any(
+        all(i in support for i in range(row, row+4)) for row in support)
+
+
+def jaw_clearances(top, *, profile=False):
+    """Median distances from pink edges to the inner dark edges, in image pixels."""
+    obj = component(top, top=True, profile=profile)
+    if obj is None:
+        return None, None
+    pink, y, height = obj
+    rows = range(y + height // 4, y + 3 * height // 4)
+    roots = None
+    if profile:
+        band = _profile_band(top, pink, y, height)
+        if band is None:
+            return None, None
+        rows, roots = band
+    distances = {row: (left, right) for row, left, right, _ in _paired_rows(top, pink, rows, roots)
+                 if max(left, right) <= 60}
     if len(distances) < (4 if profile else height // 3):
         return None, None
     result = tuple(median(values) for values in zip(*distances.values()))
@@ -148,8 +159,7 @@ def jaw_clearances(top, *, profile=False):
         # confident pair. Require a majority and four consecutive joint votes.
         vote = _gap_class(*result)
         support = {row for row, pair in distances.items() if _gap_class(*pair) == vote}
-        if len(support) * 2 <= len(rows) or not any(
-                all(i in support for i in range(row, row+4)) for row in support):
+        if not _supported(rows, support):
             return None, None
     return result
 
@@ -246,7 +256,7 @@ def _solid_edge(rows, min_width):
 
 
 def _tips_separated(top):
-    """Check horizontal separation at the top edge without estimating row gaps."""
+    """Check visible separation without reporting out-of-range pixel distances."""
     obj = component(top, top=True, profile=True)
     if obj is None:
         return False
@@ -254,7 +264,7 @@ def _tips_separated(top):
     band = _profile_band(top, pink, y, height)
     if band is None:
         return False
-    _, roots = band
+    rows, roots = band
     offset = _solid_edge(pink[y:y+8], 20)
     if offset is None:
         return False
@@ -263,13 +273,15 @@ def _tips_separated(top):
     # centered below open fingers is not evidence of a release.
     ends = []
     edges = []
+    overlap = 0
     for side in (1, 2):
         ys, xs = np.nonzero(roots == side)
         end = int(ys.max()) + 1
         terminal = roots[end-8:end] == side
         taper = _solid_edge(terminal[::-1], 8)
-        if taper is None or end - y > 8 or end - taper < block_start - 3:
+        if taper is None or end - taper < block_start - 3:
             return False
+        overlap = max(overlap, end - y)
         ends.append(end - taper)
         edges.append(int(xs.max()) + 1 if side == 1 else int(xs.min()))
         for row in terminal:
@@ -281,11 +293,26 @@ def _tips_separated(top):
     # Use the full silhouettes, not just the narrow, rounded endpoints.
     left, right = edges
     columns = np.flatnonzero(pink.any(axis=0))
-    if not (8 <= columns[0] - left <= 60 and 8 <= right - columns[-1] - 1 <= 60):
+    gaps = (columns[0] - left, right - columns[-1] - 1)
+    if min(gaps) < 8 or sum(gaps) > 120:
+        return False
+    roi = np.s_[min(ends)-8:y+height, left:right]
+    if max(gaps) > 60:
+        # For an off-center block require direct evidence on common rows.
+        # Retain the combined 2*60 budget and keep the block center within
+        # the middle half of the visible opening on every supporting row.
+        support = {row for row, a, b, width in _paired_rows(top, pink, rows, roots)
+                   if min(a, b) >= 8 and a + b <= 120
+                   and 2 * abs(a - b) <= a + width + b}
+        if not _supported(rows, support):
+            return False
+        # A crossbar can split off the top of the detected patch or lie
+        # below it but still between the extended fingers.
+        roi = np.s_[max(0, y-8):y+max(height, overlap), left:right]
+    elif overlap > 8:
         return False
     # A thin detached edge, reflection or extra pink patch must not be
     # counted as empty space between either jaw and the block.
-    roi = np.s_[min(ends)-8:y+height, left:right]
     occupied = (top[roi].max(axis=2) < 100) | (_pink_mask(top[roi]) != 0)
     return not np.any(occupied & ~pink[roi])
 
