@@ -75,10 +75,10 @@ def decode_json(data):
     return value
 
 
-def request(port, path, payload=None):
+def request(port, path, payload=None, *, timeout=60):
     # No proxies, DNS, redirects, automatic pulls or retries.
     with_body = payload is not None
-    conn = HTTPConnection('127.0.0.1', port, timeout=60)
+    conn = HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
         conn.request('POST' if with_body else 'GET', path,
                      body=json.dumps(payload).encode() if with_body else None,
@@ -158,25 +158,30 @@ def from_observations(answer):
     return dict(answer, jaws=jaws, base=base, state=state, stateSource='observationRule')
 
 
-def predict(port, raw, prompt=PROMPT, *, model=MODEL, observations=False):
+def structured_chat(port, raw, prompt, *, model, schema, **request_options):
+    """Run one local query. The caller validates the decoded fields against its schema."""
     pinned_digest(model)
     message = {'role': 'user', 'content': prompt}
     if raw is not None:
         message['images'] = [base64.b64encode(raw).decode('ascii')]
-    elif not observations:
-        raise ValueError('image required for state prediction')
-    schema = OBSERVATION_FORMAT if observations else FORMAT
     payload = {'model': model, 'stream': False, 'messages': [message],
                'format': schema, 'options': OPTIONS, 'keep_alive': '30s'}
     start = time.monotonic()
-    result = request(port, '/api/chat', payload)
+    result = request(port, '/api/chat', payload, **request_options)
     elapsed = round((time.monotonic() - start) * 1000, 2)
     if (result['model'] != model or result['done'] is not True
             or result['done_reason'] != 'stop' or result['message']['role'] != 'assistant'):
         raise ValueError(f"unexpected model or incomplete response (reason={result.get('done_reason')!r}, "
                          f"tokens={result.get('eval_count')}, chars={len(result['message']['content'])})")
     content = result['message']['content']
-    answer = decode_json(content)
+    return decode_json(content), content, elapsed
+
+
+def predict(port, raw, prompt=PROMPT, *, model=MODEL, observations=False):
+    if raw is None and not observations:
+        raise ValueError('image required for state prediction')
+    schema = OBSERVATION_FORMAT if observations else FORMAT
+    answer, content, elapsed = structured_chat(port, raw, prompt, model=model, schema=schema)
     fields = schema['properties']
     if answer.keys() != fields.keys() or any(answer[k] not in spec['enum'] for k, spec in fields.items()):
         raise ValueError('invalid answer')
