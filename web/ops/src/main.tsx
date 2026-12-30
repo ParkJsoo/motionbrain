@@ -64,7 +64,7 @@ function Console() {
           <button aria-label="로그아웃" title="로그아웃" disabled={locked} onClick={()=>leave()}><LogOut/></button>
         </>}
       </header>
-      <main>
+      <main className={page==='home'?'dashboard':''}>
         {!data && <section className="signin">
           {!available ? <span className="fail" role="status">{available===undefined?'관제 서버 확인 중':'제어기 미연결 · 현장 서버의 장치 설정을 확인하세요.'}</span> :
             <form onSubmit={e=>{
@@ -82,7 +82,7 @@ function Console() {
         {data && !data.storage && <div className="banner" role="alert">기록 저장소 확인 필요 · 새 구동 잠금</div>}
         {data?.health.issue && page!=='control' && <div className="banner" role="alert">제어기 상태 확인 실패 · {data.health.issue}</div>}
         {(!data || page==='home') && <Overview data={data} go={go} inspect={inspect}/>}
-        {data && page==='control' && <Manual onLock={lock} credential={credential} storage={data.storage}/>}
+        {canControl && <Manual active={page==='control'} overview={page==='home'} onLock={lock} credential={credential} storage={data.storage}/>}
         {data && (page==='events' || page==='incidents') && <Records key={page} revision={revision} data={data} run={run}
           incidents={page==='incidents'} inspect={inspect}/>}
         {data && selected!=null && <Inspector key={selected} id={selected} data={data} run={run}

@@ -52,7 +52,7 @@ export function manualChannel(base, controller, preview, path) {
     const alive = () => !closed && owner === ws && ws.readyState === WebSocket.OPEN &&
       now() - lastPulse < 350 && now() - verified < 5000
 
-    function publish() {
+    function publish(armRejected = false) {
       if (closed || ws.readyState !== WebSocket.OPEN) return
       const ticket = randomUUID()
       tickets.set(ticket, { time: now(), generation, used: false })
@@ -61,7 +61,7 @@ export function manualChannel(base, controller, preview, path) {
       if (entries.length) lastEntry = entries[0].id
       ws.send(JSON.stringify({ ticket, phase, axis: gesture?.axis ?? null, reading,
         mediaKey, cameras: cameras.status, cameraFault: cameras.failure,
-        displayConfirmed: !cameras.missing(displayed), entries }))
+        armRejected, displayConfirmed: !cameras.missing(displayed), entries }))
     }
 
     function transition(next, state = null) {
@@ -197,8 +197,11 @@ export function manualChannel(base, controller, preview, path) {
         return
       }
       if (message.type === 'arm' && phase === 'idle') {
-        if (!checkVideo()) return
-        if (!ops.healthy) return device.record('fault', 'ARM 차단', '기록 저장소 확인 필요')
+        if (!checkVideo()) return publish(true)
+        if (!ops.healthy) {
+          device.record('fault', 'ARM 차단', '기록 저장소 확인 필요')
+          return publish(true)
+        }
         transition('arming')
         void perform(valid => device.arm(() => {
           if (!valid() || !ops.healthy || now() - entry.time >= 350 || cameras.missing(displayed)) return null

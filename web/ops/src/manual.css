@@ -100,3 +100,13 @@
 @media (max-height:540px) {
   .manualFeeds { position:static }
 }
+
+.manualWorkspace[hidden] { display:none }
+.feedState { display:flex; align-items:center; gap:7px; color:var(--accent); font-weight:600 }
+.connectedDevices { margin:0 0 16px }
+.connectedDevices .manualSession { min-height:42px; margin-bottom:6px }
+.connectedDevices .manualWorkspace { grid-template-columns:minmax(0,1fr) }
+.connectedDevices .manualFeeds { position:static }
+.connectedDevices .manualFrame { aspect-ratio:2/1; max-height:29dvh }
+.dashboard { display:flex; flex-direction:column }
+.dashboard .overviewGrid { order:1 }

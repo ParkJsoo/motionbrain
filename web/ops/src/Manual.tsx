@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent, RefObject } from 'react'
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft,
@@ -37,9 +37,9 @@ function HistoryPanel({ entries }: { entries: ManualEntry[] }) {
   </section>
 }
 
-type Props = { credential: RefObject<string>, onLock: (value: boolean) => void, storage: boolean }
+type Props = { active: boolean, overview: boolean, credential: RefObject<string>, onLock: (value: boolean) => void, storage: boolean }
 
-export function Manual({ credential, onLock, storage }: Props) {
+export function Manual({ active, overview, credential, onLock, storage }: Props) {
   const socket = useRef<WebSocket | null>(null)
   const held = useRef<Hold | null>(null)
   const stickPointer = useRef<number | null>(null)
@@ -52,8 +52,15 @@ export function Manual({ credential, onLock, storage }: Props) {
     setReady(!!frames.current.external && !!frames.current.gripper)
   }, [])
   const [view, setView] = useState<ManualView | null>(null)
-  const [message, setMessage] = useState('현장에서 팔의 이동 여유를 확인한 뒤 연결하세요.')
+  const [message, setMessage] = useState('')
   const [connecting, setConnecting] = useState(false)
+  const [arming, setArming] = useState(false)
+  const control = useRef(active)
+  useLayoutEffect(() => {
+    control.current = active
+    frames.current = { external: null, gripper: null }
+    setReady(false)
+  }, [active])
   const [speed, setSpeed] = useState(50)
   const [stick, setStick] = useState(false)
   const [press, setPress] = useState<Hold | null>(null)
@@ -80,6 +87,7 @@ export function Manual({ credential, onLock, storage }: Props) {
     clearHold()
     frames.current = { external: null, gripper: null }
     setReady(false)
+    setArming(false)
     setView(null)
     setMessage(reason)
     setConnecting(false)
@@ -91,7 +99,7 @@ export function Manual({ credential, onLock, storage }: Props) {
     }
     const hidden = () => { if (document.hidden) close() }
     const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.repeat) interrupt('stop')
+      if (control.current && socket.current && event.key === 'Escape' && !event.repeat) interrupt('stop')
     }
     window.addEventListener('blur', close)
     const navigate = () => {
@@ -113,11 +121,12 @@ export function Manual({ credential, onLock, storage }: Props) {
   }, [])
 
   function login() {
-    if (!credential.current || socket.current || document.hidden) return
+    if (!active || !credential.current || socket.current || document.hidden) return
     const ws = new WebSocket('ws://' + location.host + '/manual')
     socket.current = ws
     setConnecting(true)
     setMessage('권한과 제어기 상태 확인 중')
+    let previewRequested = false
     let received = performance.now()
     const watchdog = window.setInterval(() => {
       if (socket.current !== ws) return window.clearInterval(watchdog)
@@ -144,10 +153,15 @@ export function Manual({ credential, onLock, storage }: Props) {
           return leave(data.reading?.off ? '요청 실패 · IDLE 및 5축 OFF 확인' : '요청 실패 · 종료 상태와 출력 미확인')
         }
         if (data.phase === 'ending' || data.phase === 'releasing') clearHold()
+        if (data.phase !== 'idle' || data.armRejected) setArming(false)
         setView(data)
         setConnecting(false)
         send({ type: 'pulse', ticket: data.ticket, held: held.current?.id ?? null,
-          percent: held.current?.percent ?? 1, displayed: frames.current })
+          percent: held.current?.percent ?? 1, displayed: control.current ? frames.current : { external: null, gripper: null } })
+        if (!previewRequested && data.phase === 'idle' && data.cameras === 'off') {
+          previewRequested = true
+          send({ type: 'preview' })
+        }
       } catch {
         leave('응답 형식 오류 · 출력 미확인')
       }
@@ -192,19 +206,22 @@ export function Manual({ credential, onLock, storage }: Props) {
     }
   }
 
-  const ready = framesReady && view?.displayConfirmed
+  const ready = active && framesReady && view?.displayConfirmed
   const armed = view?.phase === 'armed' && ready
-  const busy = !!view && view.phase !== 'idle'
+  const busy = arming || (!!view && view.phase !== 'idle')
   const reading = view?.reading
   const latestFault = entries.find(row => row.kind === 'fault')
   const mediaKey = view?.cameras === 'started' ? view.mediaKey : undefined
-  useEffect(() => {
+  useLayoutEffect(() => {
     onLock(busy || connecting)
     return () => onLock(false)
   }, [busy, connecting, onLock])
-  const warning = view?.cameraFault || (mediaKey && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
-  return <div className="manualBoard">
-    <div className="manualBar">
+  const warning = view?.cameraFault || (mediaKey && active && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
+  const receiving = active ? ready : framesReady
+  const showFeeds = active || (overview && !!view)
+  if (!active && !view) return message && !connecting ? <div className="banner" role="status">{message}</div> : null
+  return <div className={active ? 'manualBoard' : 'connectedDevices'}>
+    {active && <div className="manualBar">
       <h2 role="status"><Activity size={18}/>{view ? phases[view.phase] : '연결 대기'}</h2>
       <div className="manualSummary">
         <span>제어기 <b>{reading?.state ?? '미확인'}</b></span>
@@ -212,29 +229,33 @@ export function Manual({ credential, onLock, storage }: Props) {
         <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
       </div>
       <div className="manualActions">
-        <button className="outline" disabled={!storage || !ready || busy || !view} onClick={() => send({ type: 'arm', ticket: ticket.current })}><Power size={16}/>ARM</button>
+        <button className="outline" disabled={!storage || !ready || busy || !view} onClick={() => {
+          setArming(true)
+          send({ type: 'arm', ticket: ticket.current })
+        }}><Power size={16}/>ARM</button>
         <button className="outline" disabled={!busy || view?.phase === 'recovery' || view?.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</button>
         <button className="manualStop" disabled={!view} onClick={() => interrupt('stop')}><OctagonX size={21}/>STOP</button>
       </div>
-    </div>
+    </div>}
     <div className="manualSession">
       {view ? <>
-        <button className="outline" disabled={view.cameras !== 'off' || busy} onClick={() => send({ type: 'preview' })}>
-          <Video size={16}/>{view.cameras === 'off' ? '두 카메라 시작' : view.cameraFault ? '영상 중단' : ready ? '영상 수신 중' : '영상 확인 중'}
-        </button>
-        <span className={warning ? 'fail' : ''} role="status">{warning || (ready ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '영상 시작 후 두 화면을 확인하세요.')}</span>
-        <button className="outline" onClick={() => leave('연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.')}><Unplug size={15}/>연결 종료</button>
+        <span className="feedState"><Video size={16}/>{view.cameraFault ? '영상 중단' :
+          receiving ? '영상 수신 중' : '영상 확인 중'}</span>
+        <span className={warning ? 'fail' : ''} role="status">{warning || (active
+          ? ready ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '두 영상을 확인하고 있습니다.'
+          : '제어기 연결됨 · 이 창에서 조작권 보유')}</span>
+        <button className="outline" onClick={() => leave(busy || !reading?.off ? '연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.' : '')}><Unplug size={15}/>연결 종료</button>
       </> : <>
-        <button className="outline" disabled={connecting} onClick={login}>제어기 연결</button>
-        <span role="status">{message}</span>
+        <button className="outline" disabled={connecting} onClick={login}>제어기·카메라 연결</button>
+        <span role="status">{message || '현장에서 팔의 이동 여유를 확인한 뒤 연결하세요.'}</span>
       </>}
     </div>
-    <div className="manualWorkspace">
+    <div className="manualWorkspace" hidden={!showFeeds}>
       <div className="manualFeeds">
         {(['external', 'gripper'] as const).map(camera => <ManualFeed key={camera + mediaKey}
           view={camera} mediaKey={mediaKey} acknowledge={acknowledge}/>)}
       </div>
-      <section className="manualControls">
+      {active && <section className="manualControls">
         <div className="manualOptions">
           <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!view || !!press || (busy && !armed)}
             onChange={event => setStick(event.target.value === 'stick')}>
@@ -293,15 +314,15 @@ export function Manual({ credential, onLock, storage }: Props) {
           </div>
         })}
         <p>한 축씩 누르는 동안만 구동 · 전체 정지 Esc<br/>5축 OFF 후 기계 정지와 장면 안정은 현장에서 확인하세요.</p>
-      </section>
-      <div className="manualRecords">
+      </section>}
+      {active && <div className="manualRecords">
         <div className="manualIncident" data-fault={!!latestFault}>
           <ShieldAlert size={17}/><b>최근 장애</b>
           {latestFault ? <><time>{time(latestFault.at)}</time><span>{latestFault.action} · {latestFault.detail}</span></> :
             <span>{view ? '기록된 장애 없음' : '연결 후 이력 확인'}</span>}
         </div>
         <HistoryPanel entries={entries}/>
-      </div>
+      </div>}
     </div>
   </div>
 }
