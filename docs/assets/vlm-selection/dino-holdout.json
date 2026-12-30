@@ -1,0 +1,59 @@
+[
+  {
+    "key": "notepad",
+    "author": "@carolinabonito",
+    "source": "https://unsplash.com/photos/white-pen-beside-notebook-and-coffee-cup-iGAskcHIfVU",
+    "jpeg": "https://images.unsplash.com/photo-1501075194766-25dad883d9ad?w=960&h=960&fit=max&q=85&fm=jpg",
+    "sha256": "8d33f5b8f2aaef87ad2f749b33f07c168f1e3ea5a289e4b300b1d825c39cef1c",
+    "size": [960, 616],
+    "gold": {"mug": [[0, 348, 157, 550]], "pen": [[502, 369, 751, 551]]},
+    "queries": [
+      {"kind": "name", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "name", "command": "볼펜 종류를 모두 골라 줘", "targets": ["pen"]},
+      {"kind": "use", "command": "커피를 담아 마실 물건을 모두 찾아 줘", "targets": ["mug"]},
+      {"kind": "use", "command": "잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["pen"]},
+      {"kind": "pair", "command": "머그컵 및 볼펜 둘 다 찾아 줘", "targets": ["mug", "pen"]},
+      {"kind": "pairUse", "command": "커피를 담아 마실 물건과 잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["mug", "pen"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "notebook",
+    "author": "@foodistika",
+    "source": "https://unsplash.com/photos/a-cup-of-coffee-next-to-a-notebook-and-pen-56J8143b7PU",
+    "jpeg": "https://images.unsplash.com/photo-1698843813652-2dc8b8d81f4c?w=960&h=960&fit=max&q=85&fm=jpg",
+    "sha256": "a96c96af048243328fe70b3040c5225eb5204ba51ec58343d1058f1540a929fd",
+    "size": [960, 640],
+    "gold": {"mug": [[606, 76, 825, 345]], "pen": [[586, 393, 772, 550]]},
+    "queries": [
+      {"kind": "name", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "name", "command": "볼펜 종류를 모두 골라 줘", "targets": ["pen"]},
+      {"kind": "use", "command": "커피를 담아 마실 물건을 모두 찾아 줘", "targets": ["mug"]},
+      {"kind": "use", "command": "잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["pen"]},
+      {"kind": "pair", "command": "머그컵 및 볼펜 둘 다 찾아 줘", "targets": ["mug", "pen"]},
+      {"kind": "pairUse", "command": "커피를 담아 마실 물건과 잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["mug", "pen"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "sketch",
+    "author": "@wiseboysca",
+    "source": "https://unsplash.com/photos/desk-with-lamp-sketchbook-pencils-and-eraser-6hVS5dXige8",
+    "jpeg": "https://images.unsplash.com/photo-1771366629879-8b3128ee62ca?w=960&h=960&fit=max&q=85&fm=jpg",
+    "sha256": "ac3ac0b21778dbe6fb1b6a3610291c8de5827ed06b2a1db188a84a1c5bb3b874",
+    "size": [960, 639],
+    "gold": {"pencil": [[527, 292, 652, 341]], "eraser": [[779, 385, 827, 425]]},
+    "queries": [
+      {"kind": "name", "command": "연필 종류를 모두 골라 줘", "targets": ["pencil"]},
+      {"kind": "name", "command": "지우개 종류를 모두 골라 줘", "targets": ["eraser"]},
+      {"kind": "use", "command": "흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["pencil"]},
+      {"kind": "use", "command": "연필 자국을 지울 때 쓰는 물건을 모두 찾아 줘", "targets": ["eraser"]},
+      {"kind": "pair", "command": "연필 및 지우개 둘 다 찾아 줘", "targets": ["pencil", "eraser"]},
+      {"kind": "pairUse", "command": "흑연 심을 깎아서 쓰는 필기구와 연필 자국을 지울 때 쓰는 물건을 모두 찾아 줘", "targets": ["pencil", "eraser"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  }
+]
