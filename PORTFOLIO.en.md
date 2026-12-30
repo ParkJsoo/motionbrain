@@ -40,6 +40,21 @@ I used OpenCV to check gaps at the jaw tips and distinguish both jaws from a dar
 
 [Detection and acceleration (Korean)](services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [Live timing with motors off (Korean)](docs/evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) · [Removing images from VLM inputs (Korean)](docs/visual-action-learning.md#관찰과-상태-판단을-분리한-비교)
 
+## VLMs | Selecting objects and judging motion
+
+I built a tool that takes a Korean request such as “Find both the mug and the pen.” Qwen2.5-VL 7B interprets the request, and the tool returns matching locations from Grounding DINO detections. The detector mistook a notebook for a screen, so the tool excluded the pen on it. After I added a [second check of the object and its surroundings (Korean)](docs/vlm-object-selection.md#grounding-dino가-화면으로-오인한-물체를-다시-확인한-결과), complete selections rose from 10 to 14 of 18 requests on the same three public photos. The tool abstained on the four requests that required a pencil.
+
+On saved robot footage, I tested **whether a vision-language model (VLM) could improve the existing checks**.
+
+| Question | Result on saved images |
+| --- | --- |
+| [Could the system identify more gaps between the jaws and the block? (Korean)](docs/evidence/2026-12-31-dual-view-hybrid.md) | OpenCV contour rules identified 40 of 41 image pairs with visible gaps on both sides. Requiring agreement from a linear classifier trained on frozen Qwen visual features reduced that count to 38, with three abstentions. |
+| [Could a model describe what changed between two frames? (Korean)](docs/evidence/2026-12-31-dual-view-model-comparison.md) | Qwen2.5-VL 7B and Gemma 3 4B each got every scored detail right in just one of 28 intervals. Both missed the block falling over. |
+
+The object selection demo runs on saved photos. I kept robot control and automatic failure assessment independent of VLM outputs.
+
+[Run the demo with synthetic images (Korean)](docs/vlm-object-selection.md#실행) · [Candidate selection code](tools/dino_selection.py) · [Evaluating calibration on held-out recordings (Korean)](docs/evidence/2026-12-31-dual-view-holdout.md)
+
 ## Operations | Recovering without repeating a command
 
 The [local console (Korean)](web/ops/README.md) pairs a dual-camera control window with a read-only dashboard. The operator opens the dashboard before arming. Both windows share the same observations without polling the controller twice.

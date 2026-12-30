@@ -9,12 +9,21 @@
 | 실물 집기 | [단계별 판단 기준](visual-action-learning.md#단계와-판단-기준) | [다섯 개발 시험](whole-arm-cycle.md) · [V2 탁상 기록의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) |
 | 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
 | 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
-| 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [양안 영상에서 YOLO·SVM과 VLM 비교](evidence/2026-12-30-dual-view-vlm.md) · [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
-| 자연어 물체 선택 | [Grounding DINO와 VLM](vlm-object-selection.md#grounding-dino와-vlm으로-요청한-종류-확인하기) · [YOLO와 VLM](vlm-object-selection.md#yolo와-vlm을-함께-사용하는-방법) | [결합 정책 실측](vlm-object-selection.md#결합-정책을-고정한-뒤의-선택-결과) · [YOLO와 Grounding DINO 비교](vlm-object-selection.md#개방형-어휘-검출기를-쓰면-물체를-더-찾을-수-있는가) · [새 다중 물체 사진](vlm-object-selection.md#처음-보는-다중-물체-사진에서의-선택) · [작업대 화면 오인 검증](vlm-object-selection.md#grounding-dino가-화면으로-오인한-물체를-다시-확인한-결과) · [합성 장면](vlm-object-selection.md#합성-장면에서의-선택과-보류) |
+| 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
+| VLM 실험 | [한국어로 물체 선택하기](vlm-object-selection.md) · [두 카메라 판독 비교](#vlm-실험-찾아보기) | [가림과 판독 보류](evidence/2026-12-31-dual-view-hybrid.md) · [동작 전후 사진에서 두 모델 비교](evidence/2026-12-31-dual-view-model-comparison.md) |
 | 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
 | 웹 관제 | [제어기와 카메라 연결](../web/ops/README.md) | [표시 시각과 장애 확인](../web/ops/README.md#표시-시각과-장애-확인) |
 
 **재현 범위** · [장치 없이 실행하는 검사](../OPERATIONS.md#장치-없이-검증하기)에서는 공개 코드와 합성 입력을 사용한다. 실측값을 다시 계산하려면 당시의 촬영 원본·모델·카메라 등록 자료가 필요하다. [날짜별 실험 기록](#날짜별-실험-증거)은 측정 당시의 구성과 한계를 포함한다.
+
+## VLM 실험 찾아보기
+
+| 질문 | 비교한 방법 | 결과와 한계 |
+| --- | --- | --- |
+| 한국어로 요청한 물체를 모두 찾았나? | [합성 사진으로 실행](vlm-object-selection.md#실행) · [YOLO와 Grounding DINO](vlm-object-selection.md#개방형-어휘-검출기를-쓰면-물체를-더-찾을-수-있는가) | [고정 정책의 새 사진 평가](vlm-object-selection.md#결합-정책을-고정한-뒤의-선택-결과) · [화면 오인 수정 후 같은 사진 재평가](vlm-object-selection.md#grounding-dino가-화면으로-오인한-물체를-다시-확인한-결과) |
+| 턱과 기둥 사이의 틈을 구분했나? | [YOLO·SVM, OpenCV와 VLM](evidence/2026-12-30-dual-view-vlm.md) · [예시 순서](evidence/2026-12-30-dual-view-few-shot.md) | [시각 특징과 선형 분류기](evidence/2026-12-30-dual-view-linear-probe.md) · [YOLO 관심 영역](evidence/2026-12-30-dual-view-roi-probe.md) |
+| 가려진 장면에서 판정을 보류했나? | [신뢰도 보정](evidence/2026-12-31-dual-view-calibration.md) · [미사용 촬영 회차 평가](evidence/2026-12-31-dual-view-holdout.md) | [윤곽 검사와 VLM의 기여](evidence/2026-12-31-dual-view-hybrid.md) · [연속으로 가린 프레임 수의 영향](evidence/2026-12-31-dual-view-temporal.md) |
+| 전후 사진으로 실패를 설명할 수 있나? | [영상 계측과 Qwen의 설명](evidence/2026-12-31-dual-view-failure-review.md) | [사진 순서와 목표선을 바꿔 Qwen과 Gemma 비교](evidence/2026-12-31-dual-view-model-comparison.md) |
 
 ## 별도 버전의 영상 분석
 
