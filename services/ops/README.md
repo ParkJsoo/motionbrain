@@ -180,3 +180,13 @@ docker compose -f services/ops/compose.yaml up --build -d --wait
 docker build --iidfile .local/office-test.id tools/fleet_sim
 FLEET_TEST_IMAGE="$(cat .local/office-test.id)" python -m unittest -v services.ops.test_office_worker
 ```
+
+## 고정 팔 생산 원장
+
+[생산 작업 API](production.py)는 작업장마다 [새 PostgreSQL 볼륨](production-compose.yaml)과 별도 계정을 만든다. 기존 `ops.devices`, `jobs`, `attempts`, `events`를 재사용하고 [주문·공정·점유·요청 영수증](production.sql)을 연결한다. Office와 운영 DB 양쪽에서 독립된 모의 작업장이다.
+
+- 한 작업장은 이력까지 주문 50건을 보관한다. 표준 검사는 누적 배정 수가 적은 팔을 선택하고 동률이면 A가 먼저다. 연속 검사는 A 복귀가 확인된 뒤 B 공정을 대기열에 넣는다. 긴급 주문, 최초 등록 순으로 다음 공정을 추천한다.
+- 인증한 `GET /v1/production`은 작업장·API 세대·마지막 순번과 주문, 공정, 전이 이력, 다음 배정 후보를 돌려준다. `POST /v1/production`은 동일 주체·요청 키·본문에 처음 영수증을 돌려준다. 주문 번호는 작업장 안에서 재사용할 수 없다.
+- `operator`와 `admin`이 등록·다음 공정 시작·취소를 요청한다. 시작은 화면에서 확인한 순번과 추천 주문을 대조하고 취소는 주문 버전을 대조한다. 거래 하나에서 팔과 공용 검사 설비를 함께 확보한다. 발행권을 소진한 뒤의 취소와 실행 결과 유실은 미결로 남긴다. 관리자 중단 종결은 실행 종료를 확인할 수 있는 경우에만 허용한다. 미결을 완료로 바꾸거나 자동 재시도하지 않는다.
+
+앞의 Office 기록 조회 가상환경에서 `python -m unittest -v services.ops.test_production services.ops.test_dispatch`로 두 원장을 검증한다. 시험 전용 DB에서 요청 경합, 중복, 취소, 세대 교체와 DB 중단·복구를 재현한다.

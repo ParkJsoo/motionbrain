@@ -54,7 +54,7 @@ jobs:
       - name: Office 기록·배차 원장과 고정 팔 공정 검사
         run: |
           python -m pip install -r services/ops/requirements-fleet.txt
-          python -m unittest -v tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_office_worker.Stream
+          python -m unittest -v tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_production services.ops.test_office_worker.Stream
       - name: 이전 DB 업그레이드와 감사·장애 복구 검증
         run: python -m unittest -v services.ops.test_reconcile services.ops.test_stack
 

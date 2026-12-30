@@ -36,7 +36,7 @@ def require(ok, detail="conflict", status=409):
         raise HTTPException(status, detail)
 
 
-class Ledger:
+class LocalLedger:
     def __init__(self, root: Path, port: int, run: UUID):
         self.root, self.port, self.run = root, port, run
         self.instance, self.bridge = uuid4(), uuid4()
@@ -49,6 +49,8 @@ class Ledger:
                              options="-c search_path=ops -c statement_timeout=2000 -c lock_timeout=1500") as db:
             yield db
 
+
+class Ledger(LocalLedger):
     def start(self):
         with self.connect() as db:
             db.execute("""INSERT INTO fleet_runs(run_id,instance,bridge) VALUES (%s,%s,%s)
@@ -136,7 +138,7 @@ class Ledger:
             return dict(run_id=str(self.run), mission=m, events=events)
 
 
-def app_for(ledger: Ledger):
+def local_app(ledger: LocalLedger):
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
 
     @app.middleware("http")
@@ -177,20 +179,28 @@ def app_for(ledger: Ledger):
                 return user
         raise HTTPException(401, "unauthorized")
 
-    def write(req, action, body, mission=None):
-        actor = identity(req)
+    def request_key(req):
         keys = req.headers.getlist("idempotency-key")
         require(len(keys) == 1, "invalid_key", 400)
         try:
             key = UUID(keys[0])
         except ValueError:
             raise HTTPException(400, "invalid_key") from None
-        return ledger.command(actor, key, action, body, mission)
+        return key
 
     @app.get("/v1/me")
     def me(request: Request):
         actor, role = identity(request)
         return dict(actor=actor, role=role)
+
+    return app, identity, request_key
+
+
+def app_for(ledger: Ledger):
+    app, identity, request_key = local_app(ledger)
+
+    def write(req, action, body, mission=None):
+        return ledger.command(identity(req), request_key(req), action, body, mission)
 
     @app.get("/v1/fleet/missions")
     def missions(request: Request):
