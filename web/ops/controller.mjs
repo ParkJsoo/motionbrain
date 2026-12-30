@@ -38,7 +38,7 @@ const motor = z.object({
 })
 const status = z.object({
   schemaVersion: z.literal('phase3.v1'), messageType: z.literal('status'),
-  state: z.enum(['IDLE', 'ARMED']), motorEnabled: z.boolean(),
+  state: z.enum(['IDLE', 'ARMED']), motorEnabled: z.boolean(), light: z.boolean().optional(),
   driverDiagnostics: z.object({ firstFault: z.null() }),
   sensor: z.object({ blocked: z.literal(false), faultLatched: z.literal(false), simulated: z.literal(false) }),
   teleop: z.object({ deadman: z.literal(false), controlActive: z.literal(false) }),
@@ -226,7 +226,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     if (!moving) check(!data.motorEnabled, '모터 활성 상태 유지')
     const angle = data.shoulderAngle
     return {
-      state: data.state, off: !data.motorEnabled && motors.every(off),
+      state: data.state, light: data.light ?? null, off: !data.motorEnabled && motors.every(off),
       pwm: motors.map(m => m.speed),
       angle: angle.sensorReady && angle.sensorFresh ? angle.angleDeg : null,
     }
@@ -273,6 +273,17 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       if ((await leases(limits)).opsArmed) return null
       check(valid(), '종료된 연결의 상태 조회 중단')
       return ready(valid, limits)
+    },
+    async light(on, armed, valid, canSend) {
+      const label = on ? '라이트 켜기' : '라이트 끄기'
+      const requestId = await prepare(label)
+      permit(canSend(), label, requestId)
+      await command(label, '/light', { action:on ? 'on' : 'off' },
+        receipt.extend({ state:z.literal(armed ? 'ARMED' : 'IDLE'), light:z.literal(on) }), null, requestId)
+      const { state } = await idle(armed, valid)
+      check(state.light === on, '라이트 상태 불일치')
+      record('verified', label, on ? '켜짐 확인' : '꺼짐 확인', { request:requestId })
+      return state
     },
     async arm(begin, valid) {
       const { current } = await idle(false, valid)

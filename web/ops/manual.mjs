@@ -42,7 +42,7 @@ export function manualChannel(base, controller, preview, path) {
       device.record('fault', '카메라', reason)
       if (requiresVideo()) void finish('disarm', true)
     })
-    const requiresVideo = () => ['arming', 'armed', 'pressing', 'running', 'releasing'].includes(phase)
+    const requiresVideo = () => (phase === 'lighting' && !!session) || ['arming', 'armed', 'pressing', 'running', 'releasing'].includes(phase)
     function checkVideo() {
       const issue = cameras.missing(displayed)
       if (!issue) return true
@@ -54,7 +54,7 @@ export function manualChannel(base, controller, preview, path) {
     const alive = () => !closed && owner === ws && ws.readyState === WebSocket.OPEN &&
       now() - lastPulse < 350 && now() - verified < 5000
 
-    function publish(armRejected = false) {
+    function publish(inputRejected = false) {
       if (closed || ws.readyState !== WebSocket.OPEN) return
       const ticket = randomUUID()
       tickets.set(ticket, { time: now(), generation, phase, used: false })
@@ -63,7 +63,7 @@ export function manualChannel(base, controller, preview, path) {
       if (entries.length) lastEntry = entries[0].id
       ws.send(JSON.stringify({ ticket, phase, axis: gesture?.axis ?? null, reading,
         mediaKey, cameras: cameras.status, cameraFault: cameras.failure,
-        armRejected, holdReason, displayConfirmed: !cameras.missing(displayed), entries }))
+        inputRejected, holdReason, displayConfirmed: !cameras.missing(displayed), entries }))
     }
 
     function transition(next, state = null) {
@@ -156,7 +156,7 @@ export function manualChannel(base, controller, preview, path) {
       } catch (error) {
         if (closed || generation !== current) return
         if (ws.readyState !== WebSocket.OPEN) return disconnect()
-        const stage = { arming: 'ARM', pressing: '구동 시작', running: '유지', releasing: '해제 확인' }
+        const stage = { lighting:'라이트 확인', arming: 'ARM', pressing: '구동 시작', running: '유지', releasing: '해제 확인' }
         const action = stage[phase] ?? '상태 조회'
         const beforeArm = phase==='arming' && !session
         if (error instanceof ReadTimeout || (beforeArm && error instanceof NotSent)) {
@@ -164,7 +164,7 @@ export function manualChannel(base, controller, preview, path) {
           if (phase!=='checking') device.fault(action, error)
           readinessRequired = true
           channel.unavailable(reason, error instanceof ReadTimeout)
-          if (phase==='idle' || phase==='checking' || beforeArm) {
+          if (phase==='idle' || phase==='checking' || beforeArm || (phase==='lighting' && !session)) {
             if (phase==='idle') holdReason = ''
             if (beforeArm) holdReason = 'ARM 조건 미확인 · 명령 미전송 · 다시 ARM 필요'
             transition('checking')
@@ -203,9 +203,11 @@ export function manualChannel(base, controller, preview, path) {
       }
       const entry = tickets.get(message.ticket)
       if (!alive()) return disconnect()
+      if (entry?.beforeLight && (message.type==='arm' || message.type==='press')) return publish(true)
       if (message.type==='arm' && phase==='checking' && entry?.phase==='idle' &&
           entry.generation===generation-1 && now()-entry.time<350) return publish(true)
       if (!entry || entry.generation !== generation || now() - entry.time >= 350) {
+        if (message.type === 'light') return publish(true)
         if (message.type !== 'pulse') disconnect()
         return
       }
@@ -224,6 +226,17 @@ export function manualChannel(base, controller, preview, path) {
         lastMove = gesture
         void perform(valid => device.move(session, gesture, () => valid() && ops.healthy && now() - entry.time < 350 && !cameras.missing(displayed), valid),
           state => transition('running', state))
+        return
+      }
+      if (message.type === 'light') {
+        if (!['idle','armed'].includes(phase) || !reading?.off || reading.light==null ||
+            reading.light===message.on || !ops.healthy || (session && !checkVideo())) return publish(true)
+        for (const ticket of tickets.values()) if (ticket.generation===generation) ticket.beforeLight=true
+        const previous = phase
+        transition('lighting')
+        void perform(valid => device.light(message.on, previous==='armed', valid,
+          () => valid() && ops.healthy && now()-entry.time<350 && (!session || !cameras.missing(displayed))),
+          state => transition(previous, state))
         return
       }
       if (message.type === 'arm' && phase==='checking') return publish(true)

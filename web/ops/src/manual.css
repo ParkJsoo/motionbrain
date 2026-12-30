@@ -35,6 +35,10 @@
 .manualFrame canvas { position:absolute; width:100%; height:100%; object-fit:contain }
 .manualFrame span { position:absolute; bottom:8px; left:8px; font-size:11px; background:#03080ec9; color:#fff; border-radius:4px; padding:3px 7px }
 .manualControls { grid-column:2; grid-row:1/3; align-self:stretch; display:flex; flex-direction:column }
+.manualLight { display:flex; align-items:center; gap:8px; padding:9px 13px; font-size:13px; border-bottom:1px solid var(--line) }
+.manualLight small { color:var(--muted); margin-right:auto; font-size:12px }
+.manualLight svg[data-on=true],.manualLight svg[data-on=true]~small { color:#ffcf73 }
+.manualLight .outline { min-height:32px; padding:0 13px; font-weight:600 }
 .manualOptions { justify-content:space-between; padding:13px; flex-wrap:wrap; font-size:13px }
 .manualOptions select { padding:0 7px }
 .manualOptions label { gap:7px; flex:1 }

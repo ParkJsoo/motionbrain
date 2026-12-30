@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { PointerEvent, RefObject } from 'react'
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft,
-  History, OctagonX, Power, ShieldAlert, Unplug, Video,
+  History, Lightbulb, OctagonX, Power, ShieldAlert, Unplug, Video,
 } from 'lucide-react'
 import { ManualFeed, ObserverFeeds } from './ManualFeed'
 import { LivePanel } from './Overview'
@@ -11,7 +11,7 @@ import { joints, manualView, type Camera, type Displayed, type ManualEntry, type
 import './manual.css'
 
 const phases = {
-  recovery: '이전 ARM 감지 · STOP 필요', checking: '제어기 확인 중',
+  lighting: '라이트 확인 중', recovery: '이전 ARM 감지 · STOP 필요', checking: '제어기 확인 중',
   idle: '조작 대기', arming: 'ARM 확인 중', armed: '방향 입력 대기', pressing: '누름 확인 중',
   running: '수동 명령 승인', releasing: '출력 확인 중', ending: '종료 확인 중', failed: '요청 결과 미확인',
 }
@@ -56,6 +56,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
   const [view, setView] = useState<ManualView | null>(null)
   const [message, setMessage] = useState('')
   const [connecting, setConnecting] = useState(false)
+  const [switching, setSwitching] = useState(false)
   const [arming, setArming] = useState(false)
   const control = useRef(active)
   const idle = useRef(false)
@@ -96,6 +97,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
     frames.current = { external: null, gripper: null }
     setReady(false)
     setArming(false)
+    setSwitching(false)
     setView(null)
     setMessage(reason)
     setConnecting(false)
@@ -174,8 +176,9 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
         if (data.phase === 'failed') {
           return leave(data.reading?.off ? '요청 실패 · IDLE 및 5축 OFF 확인' : '요청 실패 · 종료 상태와 출력 미확인')
         }
-        if (['ending','releasing','checking'].includes(data.phase)) clearHold()
-        if (data.phase !== 'idle' || data.armRejected) setArming(false)
+        if (['ending','releasing','checking','lighting'].includes(data.phase)) clearHold()
+        if (data.inputRejected || !['idle','armed'].includes(data.phase)) setSwitching(false)
+        if (data.phase !== 'idle' || data.inputRejected) setArming(false)
         setView(data)
         setConnecting(false)
         send({ type: 'pulse', ticket: data.ticket, held: held.current?.id ?? null,
@@ -196,7 +199,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
   }
 
   function start(axis: number, side: number, source: number | string, percent: number) {
-    if (!focused.current || !ready || view?.phase !== 'armed' || held.current) return
+    if (switching || !focused.current || !ready || view?.phase !== 'armed' || held.current) return
     const id = crypto.randomUUID()
     held.current = { axis, side, source, id, percent }
     setPress(held.current)
@@ -229,9 +232,11 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
   }
 
   const ready = active && inFocus && framesReady && view?.displayConfirmed
-  const armed = view?.phase === 'armed' && ready
-  const busy = arming || (!!view && view.phase !== 'idle' && view.phase !== 'checking')
+  const armed = !switching && view?.phase === 'armed' && ready
+  const busy = switching || arming || (!!view && view.phase !== 'idle' && view.phase !== 'checking')
   const reading = view?.reading
+  const canLight = !switching && inFocus && monitor.storage && !arming && !press && reading?.off &&
+    reading.light != null && (view?.phase === 'idle' || armed)
   const latestFault = entries.find(row => row.kind === 'fault')
   const mediaKey = view?.cameras === 'started' ? view.mediaKey : undefined
   useLayoutEffect(() => {
@@ -290,6 +295,20 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
           view={camera} mediaKey={mediaKey} acknowledge={acknowledge}/>)}
       </div>
       {active && <section className="manualControls">
+        <div className="manualLight">
+          <Lightbulb size={17} aria-hidden="true" data-on={reading?.light === true}/>
+          <strong>라이트</strong>
+          <small role="status">{view?.phase === 'lighting' ? '확인 중' :
+            reading?.light == null ? '미확인' : reading.light ? '켜짐' : '꺼짐'}</small>
+          {[true,false].map(on => <button key={String(on)} className="outline"
+            aria-label={on ? '라이트 켜기' : '라이트 끄기'}
+            disabled={!canLight || reading?.light===on}
+            onClick={() => {
+              if (!focused.current || !document.hasFocus() || held.current) return
+              setSwitching(true)
+              send({type:'light',ticket:ticket.current,on})
+            }}>{on ? '켜기' : '끄기'}</button>)}
+        </div>
         <div className="manualOptions">
           <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!view || !!press || (busy && !armed)}
             onChange={event => setStick(event.target.value === 'stick')}>

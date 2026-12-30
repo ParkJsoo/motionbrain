@@ -44,7 +44,7 @@ async function open(t, data, preview = true) {
     peer.entries.unshift(...view.entries)
     if (!peer.view && preview && view.phase === 'idle') peer.send({ type: 'preview' })
     if (view.phase==='idle') peer.idleTicket=view.ticket
-    if (view.armRejected) peer.rejected=true
+    if (view.inputRejected) peer.rejected=true
     peer.view = view
     if (view.cameras === 'started' && !peer.loading && !peer.skipFetch) {
       peer.loading = Promise.all(['external', 'gripper'].map(camera => readFrame(view, camera)))
@@ -629,4 +629,67 @@ test('해제 검증 도중 STOP으로 중단돼도 확인하지 못한 유지 �
   assert.equal(peer.view.phase,'failed')
   assert.equal(peer.entries.filter(e=>e.kind==='fault' && e.detail.includes('409')).length,1)
   assert.equal(data.calls.at(-1).cmd,'stop')
+})
+
+test('라이트는 대기와 ARM 후 정지 상태에서만 한 번씩 전송하고 실제 상태를 확인한다',async t=>{
+  const data=await setup(t)
+  const peer=await open(t,data)
+  await peer.wait('idle')
+  const packet={type:'light',on:true,ticket:peer.view.ticket}
+  peer.send(packet)
+  peer.send(packet)
+  peer.arm()
+  await until(()=>peer.view.reading?.light===true)
+  assert.deepEqual(data.calls,[{action:'on'}])
+  peer.arm()
+  await peer.wait('armed')
+  peer.press()
+  await peer.wait('running')
+  peer.send({type:'light',on:false,ticket:peer.view.ticket})
+  await until(()=>data.calls.some(c=>c.lease==='renew'))
+  assert.equal(data.light,true)
+  peer.held=null
+  peer.send({type:'release'})
+  await peer.wait('armed')
+  peer.send({type:'light',on:false,ticket:peer.view.ticket})
+  peer.press()
+  await until(()=>peer.view.reading?.light===false)
+  assert.equal(data.calls.filter(c=>c.lease==='start').length,1)
+  assert.equal(peer.view.phase,'armed')
+  assert.equal(data.calls.filter(c=>c.action==='off').length,1)
+  assert.ok(peer.entries.some(e=>e.kind==='verified' && e.action==='라이트 끄기'))
+})
+
+test('라이트 상태가 없거나 제어기 응답과 불일치하면 확인 완료로 표시하지 않는다',async t=>{
+  const data=await setup(t)
+  data.light=undefined
+  const peer=await open(t,data)
+  await peer.wait('idle')
+  assert.equal(peer.view.reading.light,null)
+  peer.send({type:'light',on:true,ticket:peer.view.ticket})
+  data.light=false
+  await until(()=>peer.view.reading?.light===false)
+  assert.deepEqual(data.calls,[])
+  data.lightMismatch=true
+  peer.send({type:'light',on:true,ticket:peer.view.ticket})
+  await peer.closed
+  assert.deepEqual(data.calls,[{action:'on'}])
+  assert.ok(peer.entries.some(e=>e.kind==='fault' && e.detail.includes('라이트 상태 불일치')))
+  assert.ok(!peer.entries.some(e=>e.kind==='verified'))
+})
+
+test('라이트 응답 도중 STOP을 지연하지 않고 늦은 응답으로 ARM을 회복하지 않는다',async t=>{
+  const data=await setup(t)
+  const peer=await armed(t,data)
+  let resume
+  data.lightGate=new Promise(resolve=>{resume=resolve})
+  peer.send({type:'light',on:true,ticket:peer.view.ticket})
+  await until(()=>data.calls.at(-1)?.action==='on')
+  peer.send({type:'stop'})
+  await peer.wait('idle')
+  resume()
+  await delay(120)
+  assert.equal(peer.view.phase,'idle')
+  assert.deepEqual(data.calls.map(c=>c.cmd??c.action),['arm','on','stop'])
+  assert.ok(!peer.entries.some(e=>e.kind==='verified' && e.action==='라이트 켜기'))
 })

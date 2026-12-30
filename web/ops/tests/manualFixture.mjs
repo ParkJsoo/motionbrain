@@ -21,7 +21,7 @@ async function listen(t, server) {
 }
 
 export async function setup(t, { browser = false, path = ':memory:' } = {}) {
-  const data = { calls: [], reads: [], cancelled: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
+  const data = { light:false, calls: [], reads: [], cancelled: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
   t.after(async () => {
     for (const peer of data.peers) {
       peer.ws.terminate()
@@ -63,7 +63,7 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       if (data.statusGate) await data.statusGate
       return send({
         schemaVersion: 'phase3.v1', messageType: 'status', state: session ? 'ARMED' : 'IDLE',
-        motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
+        light:data.light, motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
         sensor: { blocked: false, faultLatched: false, simulated: false },
         teleop: { deadman: false, controlActive: false },
         shoulderAngle: { sensorReady: true, sensorFresh: true, angleDeg: 210 },
@@ -108,6 +108,14 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
         m.generation++
       }
       return send({ ...result, state: session ? 'ARMED' : 'IDLE' })
+    }
+    if (req.url==='/light') {
+      assert.deepEqual(Object.keys(p),['action'])
+      assert.ok(['on','off'].includes(p.action))
+      if (data.lightGate) await data.lightGate
+      const light=p.action==='on'
+      if (!data.lightMismatch) data.light=light
+      return send({...result,light,state:session?'ARMED':'IDLE'})
     }
     assert.equal(req.url, '/joint')
     const m = motors[joints.indexOf(p.joint)]

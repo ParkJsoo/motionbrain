@@ -23,6 +23,7 @@ const axis = z.int().min(1).max(5)
 const percent = z.int().min(1).max(100)
 export const manualInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('preview') }),
+  z.strictObject({ type: z.literal('light'), ticket: z.uuid(), on: z.boolean() }),
   z.strictObject({ type: z.literal('arm'), ticket: z.uuid() }),
   z.strictObject({ type: z.literal('press'), ticket: z.uuid(), id: z.uuid(), axis, side: z.int().min(0).max(1) }),
   z.strictObject({ type: z.literal('pulse'), ticket: z.uuid(), held: z.uuid().nullable(), percent, displayed }),
@@ -33,13 +34,13 @@ export const manualView = z.strictObject({
   mediaKey: z.uuid(),
   cameras: z.enum(['off', 'started', 'failed']),
   cameraFault: z.string(),
-  armRejected: z.boolean(), holdReason: z.string(),
+  inputRejected: z.boolean(), holdReason: z.string(),
   displayConfirmed: z.boolean(),
   entries: z.array(entry),
-  phase: z.enum(['idle', 'arming', 'armed', 'pressing', 'running', 'releasing', 'ending', 'failed', 'recovery', 'checking']),
+  phase: z.enum(['idle', 'arming', 'armed', 'pressing', 'running', 'releasing', 'ending', 'failed', 'recovery', 'checking', 'lighting']),
   axis: axis.nullable(),
   reading: z.strictObject({
-    state: z.enum(['ARMED', 'IDLE']), off: z.boolean(),
+    state: z.enum(['ARMED', 'IDLE']), light: z.boolean().nullable(), off: z.boolean(),
     pwm: z.array(z.int().min(-255).max(255)).length(5), angle: z.number().nullable(),
   }).nullable(),
 })
