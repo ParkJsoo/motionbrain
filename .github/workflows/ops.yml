@@ -116,5 +116,6 @@ jobs:
       - name: Chrome에서 모의 조작과 운영 서버 연동 검증
         run: |
           google-chrome --version
+          node --experimental-strip-types --test tests/cell.browser.mjs
           node --experimental-strip-types --test tests/simulation.browser.mjs
           node --experimental-strip-types --test tests/live.browser.mjs

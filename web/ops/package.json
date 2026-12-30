@@ -15,6 +15,7 @@
     "fleet": "node --experimental-strip-types fleet.mjs",
     "console": "node --experimental-strip-types gateway.mjs --console",
     "live": "node --experimental-strip-types gateway.mjs",
+    "test:cell": "npm run build && node --experimental-strip-types --test tests/cell.browser.mjs",
     "test:fleet": "npm run build && node --experimental-strip-types --test tests/fleet.browser.mjs",
     "test:dispatch": "npm run build && node --experimental-strip-types --test tests/dispatch.browser.mjs",
     "test:live": "npm run build && node --experimental-strip-types --test tests/live.browser.mjs",

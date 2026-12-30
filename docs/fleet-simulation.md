@@ -100,6 +100,8 @@ python3 -B -m unittest discover -s tests -p 'test_fleet_simulation.py'
 
 ## 8D 고정 팔 작업장 실행
 
+[팔 작업장 재생 화면](../web/ops/README.md#고정-팔-작업장) · [공정 제어](../tools/arm_cell/cycle.py)
+
 기존 [시각화 이미지](../tools/visualization/Dockerfile)와 [URDF 변환기](../learning/robot_visualization.py)를 사용한다. Docker를 준비한 뒤 저장소 루트에서 실행한다. 이미지가 이미 있으면 빌드는 생략한다. 실행 컨테이너에는 외부 네트워크와 장치를 연결하지 않는다.
 
 ```sh

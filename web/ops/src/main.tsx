@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, Route, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
+  Activity, Factory, Route, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
   CirclePause, Clock3, Crosshair, Eye, Gauge, History, Joystick, LayoutGrid, ListChecks,
   LockKeyhole, Maximize2, Minimize2, Orbit, PanelLeft, Pause, Play, RotateCcw,
   Radio, ScanEye, ShieldCheck, TriangleAlert, X,
@@ -11,6 +11,7 @@ import {
   stageAt, stages, timestamp, trials,
 } from './record'
 import './styles.css'
+import { ArmCell } from './ArmCell'
 import { Fleet } from './Fleet'
 import { Live } from './Live'
 import { Monitor } from './Monitor'
@@ -41,6 +42,7 @@ function ServiceGuide() {
 }
 const pages = [
   { id: 'live', title: '실시간 관제', Icon: Radio },
+  { id: 'cell', title: '팔 작업장', Icon: Factory },
   { id: 'fleet', title: '다중 로봇', Icon: Route },
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
   { id: 'monitor', title: '모니터링', Icon: Activity },
@@ -83,7 +85,7 @@ function App() {
           </a>)}
       </nav>
       <div className="sideFoot">
-        <div className="robot"><Bot size={21}/><span>{page.id === 'fleet' ? 'Office · L1' : '5축 로봇팔'}<small>MotionBrain</small></span></div>
+        <div className="robot"><Bot size={21}/><span>{page.id === 'fleet' ? 'Office · L1' : page.id === 'cell' ? '고정 팔 2대' : '5축 로봇팔'}<small>MotionBrain</small></span></div>
       </div>
     </aside>
     <div className="body">
@@ -91,7 +93,7 @@ function App() {
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
         <h1>{page.title}</h1>
-        {page.id === 'fleet' ? <span className="mode"><History size={16}/>시뮬레이션 전용</span> : sim ? <a className="mode" href="#control"><History size={16}/>기록 보기</a> :
+        {page.id === 'fleet' || page.id === 'cell' ? <span className="mode"><History size={16}/>시뮬레이션 전용</span> : sim ? <a className="mode" href="#control"><History size={16}/>기록 보기</a> :
         page.id === 'live' ? <span className="mode"><Radio size={16}/>운영 서버</span> :
         <button className="mode" onClick={() => help.current?.showModal()} aria-label="기록 모드 안내">
           <History size={16}/>기록 모드<CircleHelp size={14}/>
@@ -99,7 +101,7 @@ function App() {
         <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : services.dispatch && page.id === 'fleet' ? '모의 배차' : '읽기 전용'}</span>
       </header>
       <main>
-        {page.id === 'fleet' ? (services.fleet ? <Fleet dispatch={services.dispatch}/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
+        {page.id === 'cell' ? <ArmCell/> : page.id === 'fleet' ? (services.fleet ? <Fleet dispatch={services.dispatch}/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
           (sim && page.id !== services.control) || (page.id === 'live' && !services.live) ? <ServiceGuide/> :
           sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">
