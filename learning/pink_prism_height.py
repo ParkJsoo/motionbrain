@@ -77,14 +77,21 @@ def pink_prism_box(rgb, reference_height):
     The recorded pre-lift prism height defines the scale. An opaque jaw can
     split the prism into two vertically aligned patches of the same color.
     """
-    if reference_height <= 0:
-        raise ValueError("reference_height must be positive")
     image_height, image_width = rgb.shape[:2]
     left, right = int(0.24 * image_width), int(0.52 * image_width)
     top = int(0.18 * image_height)
-    crop = rgb[top:, left:right]
-    mask = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV),
-                       (147, 95, 95), (179, 255, 255))
+    box = pink_prism_in_crop(rgb[top:, left:right], reference_height)
+    if box is None:
+        return None
+    x, y, w, h = box
+    return left+x, top+y, w, h
+
+
+def pink_prism_in_crop(crop, reference_height):
+    """Group overlapping pink patches in an already selected ROI, in ROI coordinates."""
+    if reference_height <= 0:
+        raise ValueError("reference_height must be positive")
+    mask = _pink_mask(crop)
     stats = cv2.connectedComponentsWithStats(mask)[2][1:]
     patches = []
     for x, y, width, height, area in stats:
@@ -123,5 +130,5 @@ def pink_prism_box(rgb, reference_height):
             continue
         if (0.94 * reference_height <= h <= 1.08 * reference_height
                 and 0.18 * reference_height <= w <= 0.85 * reference_height):
-            candidates.append((left+x, top+y, w, h))
+            candidates.append((x, y, w, h))
     return candidates[0] if len(candidates) == 1 else None
