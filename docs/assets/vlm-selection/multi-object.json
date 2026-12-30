@@ -1,0 +1,135 @@
+[
+  {
+    "key": "desk",
+    "author": "@vesnikproleca",
+    "source": "https://unsplash.com/photos/pen-notebook-scissors-cup-of-coffee-and-eyeglasses-GTxtQLnZ8oM",
+    "jpeg": "https://images.unsplash.com/photo-1565006111206-f0f28573ed5d?w=960&h=960&fit=max&q=85&fm=jpg",
+    "sha256": "da19994ac36d0027f6d70276a7404587082bd569c1480f77ad318e85bb9644e7",
+    "size": [960, 540],
+    "gold": {"mug": [[264, 102, 416, 272]], "scissors": [[720, 229, 876, 428]]},
+    "queries": [
+      {"kind": "name", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "name", "command": "가위 종류를 모두 골라 줘", "targets": ["scissors"]},
+      {"kind": "use", "command": "커피를 담아 마실 물건을 모두 찾아 줘", "targets": ["mug"]},
+      {"kind": "use", "command": "종이를 자를 때 필요한 도구를 모두 찾아 줘", "targets": ["scissors"]},
+      {"kind": "pair", "command": "머그컵 및 가위 둘 다 찾아 줘", "targets": ["mug", "scissors"]},
+      {"kind": "pairUse", "command": "커피를 담아 마실 물건과 종이를 자를 때 필요한 도구를 모두 찾아 줘", "targets": ["mug", "scissors"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "school",
+    "author": "TheUltimateGrass",
+    "source": "https://commons.wikimedia.org/wiki/File:School_Supplies.jpg",
+    "jpeg": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/cb/School_Supplies.jpg/960px-School_Supplies.jpg",
+    "sha256": "442d8e3c9ff588520019b67a0d758fdba40f6e66554ab48a454be4ed8c0786b3",
+    "size": [960, 1280],
+    "gold": {"scissors": [[523, 28, 942, 254]], "pen": [[107, 0, 166, 525]]},
+    "queries": [
+      {"kind": "name", "command": "가위 종류를 모두 골라 줘", "targets": ["scissors"]},
+      {"kind": "name", "command": "볼펜 종류를 모두 골라 줘", "targets": ["pen"]},
+      {"kind": "use", "command": "종이를 자를 때 필요한 도구를 모두 찾아 줘", "targets": ["scissors"]},
+      {"kind": "use", "command": "잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["pen"]},
+      {"kind": "pair", "command": "가위 및 볼펜 둘 다 찾아 줘", "targets": ["scissors", "pen"]},
+      {"kind": "pairUse", "command": "종이를 자를 때 필요한 도구와 잉크로 서명할 때 쓸 필기구를 모두 찾아 줘", "targets": ["scissors", "pen"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "coffee",
+    "author": "Walls.io",
+    "source": "https://unsplash.com/photos/a-cup-of-coffee-next-to-a-couple-of-pencils-py8HvQ58Zb4",
+    "jpeg": "https://images.unsplash.com/photo-1701672888237-3251ba9b3732?w=960&h=960&fit=max&q=85&fm=jpg",
+    "sha256": "c4bec2f83709549320eaf821570a91c856d2d348767d82b84429573b31f21be8",
+    "size": [960, 720],
+    "gold": {"mug": [[22, 76, 425, 444]], "pencil": [[144, 375, 704, 576], [181, 411, 755, 613]]},
+    "queries": [
+      {"kind": "name", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "name", "command": "연필 종류를 모두 골라 줘", "targets": ["pencil"]},
+      {"kind": "use", "command": "커피를 담아 마실 물건을 모두 찾아 줘", "targets": ["mug"]},
+      {"kind": "use", "command": "흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["pencil"]},
+      {"kind": "pair", "command": "머그컵 및 연필 둘 다 찾아 줘", "targets": ["mug", "pencil"]},
+      {"kind": "pairUse", "command": "커피를 담아 마실 물건과 흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["mug", "pencil"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "eraser",
+    "author": "Hawyih",
+    "source": "https://commons.wikimedia.org/wiki/File:Faber-Castell_pencil_and_eraser.jpg",
+    "jpeg": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/71/Faber-Castell_pencil_and_eraser.jpg/960px-Faber-Castell_pencil_and_eraser.jpg",
+    "sha256": "dd06ca5ef43c7fb52739469c3b856936efd01ebd1b32cc5b16e0e2873479d601",
+    "size": [960, 362],
+    "gold": {"pencil": [[55, 84, 907, 130], [59, 132, 943, 207]], "eraser": [[46, 114, 359, 231], [263, 173, 588, 308]]},
+    "queries": [
+      {"kind": "name", "command": "연필 종류를 모두 골라 줘", "targets": ["pencil"]},
+      {"kind": "name", "command": "지우개 종류를 모두 골라 줘", "targets": ["eraser"]},
+      {"kind": "use", "command": "흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["pencil"]},
+      {"kind": "use", "command": "연필 자국을 지울 때 쓰는 물건을 모두 찾아 줘", "targets": ["eraser"]},
+      {"kind": "pair", "command": "연필 및 지우개 둘 다 찾아 줘", "targets": ["pencil", "eraser"]},
+      {"kind": "pairUse", "command": "흑연 심을 깎아서 쓰는 필기구와 연필 자국을 지울 때 쓰는 물건을 모두 찾아 줘", "targets": ["pencil", "eraser"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "mixed",
+    "author": "Schekinov Alexey Victorovich",
+    "source": "https://commons.wikimedia.org/wiki/File:Канцелярские_товары_Erich_Krause.JPG",
+    "jpeg": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/26/%D0%9A%D0%B0%D0%BD%D1%86%D0%B5%D0%BB%D1%8F%D1%80%D1%81%D0%BA%D0%B8%D0%B5_%D1%82%D0%BE%D0%B2%D0%B0%D1%80%D1%8B_Erich_Krause.JPG/960px-%D0%9A%D0%B0%D0%BD%D1%86%D0%B5%D0%BB%D1%8F%D1%80%D1%81%D0%BA%D0%B8%D0%B5_%D1%82%D0%BE%D0%B2%D0%B0%D1%80%D1%8B_Erich_Krause.JPG",
+    "sha256": "8762bda2559d2ce57dfc870492a5817f56817d6c7d325eb57c8f16be8a324f43",
+    "size": [960, 1139],
+    "gold": {"ruler": [[691, 208, 806, 504]], "pencil": [[530, 106, 584, 556], [558, 106, 610, 556]]},
+    "queries": [
+      {"kind": "name", "command": "자 종류를 모두 골라 줘", "targets": ["ruler"]},
+      {"kind": "name", "command": "연필 종류를 모두 골라 줘", "targets": ["pencil"]},
+      {"kind": "use", "command": "길이를 센티미터로 재는 도구를 모두 찾아 줘", "targets": ["ruler"]},
+      {"kind": "use", "command": "흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["pencil"]},
+      {"kind": "pair", "command": "자 및 연필 둘 다 찾아 줘", "targets": ["ruler", "pencil"]},
+      {"kind": "pairUse", "command": "길이를 센티미터로 재는 도구와 흑연 심을 깎아서 쓰는 필기구를 모두 찾아 줘", "targets": ["ruler", "pencil"]},
+      {"kind": "absent", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "tools",
+    "author": "Wilfredor",
+    "source": "https://commons.wikimedia.org/wiki/File:Tools_5.jpg",
+    "jpeg": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/90/Hand-tool_set_with_bits_and_accessories_arranged_on_a_white_surface..jpg/960px-Hand-tool_set_with_bits_and_accessories_arranged_on_a_white_surface..jpg",
+    "sha256": "d5e181c45a5cdb627aa7ccf4cc5958383a88e0a4d0710a0f24728fcb1df638be",
+    "size": [960, 723],
+    "gold": {"hammer": [[157, 124, 310, 513]], "screwdriver": [[826, 269, 879, 515], [302, 599, 598, 651], [150, 641, 452, 702], [625, 627, 773, 678], [813, 523, 868, 670]]},
+    "queries": [
+      {"kind": "name", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "name", "command": "드라이버 종류를 모두 골라 줘", "targets": ["screwdriver"]},
+      {"kind": "use", "command": "못을 박을 때 쓰는 도구를 모두 찾아 줘", "targets": ["hammer"]},
+      {"kind": "use", "command": "나사를 조일 때 쓰는 도구를 모두 찾아 줘", "targets": ["screwdriver"]},
+      {"kind": "pair", "command": "망치 및 드라이버 둘 다 찾아 줘", "targets": ["hammer", "screwdriver"]},
+      {"kind": "pairUse", "command": "못을 박을 때 쓰는 도구와 나사를 조일 때 쓰는 도구를 모두 찾아 줘", "targets": ["hammer", "screwdriver"]},
+      {"kind": "absent", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  },
+  {
+    "key": "wood",
+    "author": "Irhanz",
+    "source": "https://commons.wikimedia.org/wiki/File:Perkakas_Tukang_Kayu.jpg",
+    "jpeg": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7e/Perkakas_Tukang_Kayu.jpg/960px-Perkakas_Tukang_Kayu.jpg",
+    "sha256": "3c0e43dd1e16de60da228339f16bea926b68172a0957d3ecc59ec856338cd542",
+    "size": [960, 1280],
+    "gold": {"hammer": [[160, 479, 413, 584]], "screwdriver": [[171, 1151, 437, 1185], [510, 1149, 760, 1187]]},
+    "queries": [
+      {"kind": "name", "command": "망치 종류를 모두 골라 줘", "targets": ["hammer"]},
+      {"kind": "name", "command": "드라이버 종류를 모두 골라 줘", "targets": ["screwdriver"]},
+      {"kind": "use", "command": "못을 박을 때 쓰는 도구를 모두 찾아 줘", "targets": ["hammer"]},
+      {"kind": "use", "command": "나사를 조일 때 쓰는 도구를 모두 찾아 줘", "targets": ["screwdriver"]},
+      {"kind": "pair", "command": "망치 및 드라이버 둘 다 찾아 줘", "targets": ["hammer", "screwdriver"]},
+      {"kind": "pairUse", "command": "못을 박을 때 쓰는 도구와 나사를 조일 때 쓰는 도구를 모두 찾아 줘", "targets": ["hammer", "screwdriver"]},
+      {"kind": "absent", "command": "머그컵 종류를 모두 골라 줘", "targets": ["mug"]},
+      {"kind": "ambiguous", "command": "아무거나 하나만 골라 줘", "targets": []}
+    ]
+  }
+]
