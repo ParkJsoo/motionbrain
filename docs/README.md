@@ -2,20 +2,29 @@
 
 [프로젝트](../README.md) · [포트폴리오](../PORTFOLIO.md) · [운영](../OPERATIONS.md) · [핀맵](../PIN_MAP.md)
 
-## 관심 있는 결과부터 보기
+## 분야별로 찾기
 
-| 확인할 질문 | 읽을 문서 | 직접 확인할 곳 |
+| 분야 | 설계와 사용법 | 결과와 검증 범위 |
 | --- | --- | --- |
-| 집어 올렸는데 왜 실패했나? | [다섯 번의 실물 시험과 최초 중단 지점](whole-arm-cycle.md) | [공개 영상과 판정 재생](../README.md#관제-화면에서-재생하기) |
-| 기둥이 가운데 있는데 왜 닫지 않았나? | [중심·겹침·시연 범위를 비교한 78쌍](table-perception-replay.md#개발-영상의-판단-결과) | [V2 개발 기록 10건의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) · [반례 검사](../tests/test_table_cycle_audit.py) |
-| 영상이 명령 평균보다 유용했나? | [팔꿈치 예측과 두 기준선](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) | [어깨 하강 배치별 비교](evidence/2026-11-22-offline-episode-comparison.md) |
-| 검출 속도를 높이면 판단에 쓸 수 있나? | [Core ML 정밀도와 장치별 비교](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) | [무구동 실시간 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
-| VLM은 영상과 측정 설명 중 무엇에 반응했나? | [관찰과 상태 판정을 분리한 실험](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) | [저장 영상 비교 도구](../tools/compare_vlm_measurements.py) |
-| 장애가 난 명령의 결과는 어떻게 찾나? | [명령 시간축과 운영 통계](../web/ops/README.md#명령-시간축과-운영-통계) · [운영 API](../services/ops/README.md) | [DB 복원과 경보](../services/ops/DEPLOY.md) · [모의 운전 실측](../services/ops/DEPLOY.md#8시간-모의-운전) |
+| 실물 집기 | [동작 선택과 완료 기준](visual-action-learning.md#탁상-집기-고정-정책-평가-기준) · [관제 화면에서 재생](../web/ops/README.md#공개-기록-재생) | [다섯 개발 시험](whole-arm-cycle.md) · [V2 탁상 기록의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) |
+| 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
+| 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
+| 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
+| 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
+| 웹 관제 | [화면과 명령 시간축](../web/ops/README.md#명령-시간축과-운영-통계) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) | [모의 운전 기록](../services/ops/DEPLOY.md#8시간-모의-운전) · [재시작 시 미결 처리](../services/ops/README.md#일관성과-복구) |
 
-[별도 개발 실험](../PORTFOLIO.md#별도-개발-실험)에서 저장 시연의 순서 판독과 가상 팔 두 대의 작업장·분류 실험을 버전별로 확인할 수 있다. 아래 날짜별 기록은 당시 장치와 구도에서 얻은 결과다.
+**재현 범위** · [장치 없이 실행하는 검사](../OPERATIONS.md#장치-없이-검증하기)에서는 공개 코드와 합성 입력을 사용한다. 실측값을 다시 계산하려면 당시의 촬영 원본·모델·카메라 등록 자료가 필요하다. [날짜별 실험 기록](#날짜별-실험-증거)은 측정 당시의 구성과 한계를 포함한다.
 
-**재현 범위** · 공개 영상으로 시험 단계를 탐색하고 합성 입력으로 판단 로직을 검사할 수 있다. 실측값을 다시 계산하려면 해당 촬영 원본·모델·카메라 등록 자료가 필요하다.
+## 별도 버전의 영상 분석과 가상 작업장
+
+아래 링크는 실험 당시 버전으로 연결한다. 해당 버전의 실행 환경과 입력 조건을 확인해야 한다. 저장 영상 판독과 가상 장치의 결과는 실물 집기 성공률에 합산하지 않는다.
+
+| 실험 | 확인할 내용 |
+| --- | --- |
+| [시연의 들기·하강·열기 판독](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가) · [접근 영상의 OpenCV와 VLM](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#별도-접근-영상에서-opencv와-vlm의-판독-비교) | 같은 개발 시연의 재평가와 별도 접근 장면에서의 밀착·간격 판독을 구분한다. |
+| [가상 팔 두 대의 설비 공유](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
+| [MuJoCo 분류 비교](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
+| [생산 원장 복원](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](https://github.com/ParkJsoo/motionbrain/blob/ef27b3b77ed0a2aede4025dfe598f94f6c8de265/docs/fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
 
 ## 팔 모델·보정과 결과 재생
 

@@ -8,10 +8,27 @@
 
 | 목적 | 준비물과 실행 범위 |
 | --- | --- |
-| [공개 시험 재생](README.md#관제-화면에서-재생하기) | Node.js 22.13 이상, npm, H.264 재생 가능 브라우저. 정적 미리보기에서 영상과 판정을 확인한다. |
+| [공개 시험 재생](web/ops/README.md#공개-기록-재생) | Node.js 22.13 이상, npm, H.264 재생 가능 브라우저. 정적 미리보기에서 영상과 판정을 확인한다. |
 | [실시간 관제](web/ops/README.md#실시간-관제-실행) | Python 3.12와 Docker Compose v2를 추가한다. 중계 서버는 모의 작업과 과거 기록을 조회한다. [배포와 복구](services/ops/DEPLOY.md) |
 | [추론 실행기 비교](services/vision/README.md) | 같은 학습에서 나온 ONNX 모델과 학습 정보를 준비한다. 인증 없는 로컬 API가 한 장씩 처리하며 실물 명령을 보내지 않는다. |
-| [호스트 검사·펌웨어 빌드](#빌드) | 아래 Python·C++ 환경을 준비한다. [기능별 시작점](#목적별-시작점) |
+| [호스트 검사·펌웨어 빌드](#빌드) | Python·C++로 [선택 검사](#장치-없이-검증하기)를 실행한다. 펌웨어는 PlatformIO로 빌드한다. |
+
+## 목적별 시작점
+
+| 하려는 일 | 안내 |
+| --- | --- |
+| 장치 점검과 복구 | [상태 점검](#상태-점검과-진단) · [명령 상태와 복구](#명령-상태와-복구) |
+| 제어 방식별 동작 확인 | [수동 조작](#수동-버튼의-시작유지정지) · [전체 팔 시험](#전체-팔-모델-동작-시험) · [양안 접근](#양안-자율-접근의-출력과-기한) |
+| 가상 팔·저장 평가·모델 지표 확인 | [다섯 도구 실행](docs/robot-visualization.md) |
+| 단발 원본 재처리·구도별 학습·고정 후 평가 | [반복 실험 파이프라인](docs/experiment-pipeline.md) |
+| 두 카메라·부품 윤곽·관측점·실측 M4 실시간 표시 | [읽기 전용 Rerun](docs/live-observation.md) |
+| 실제 동작의 수집·재생·학습 | [수동 수집](docs/manual-data-collection.md) · [감독 수집](docs/supervised-action-collection.md) |
+| 호스트·Pi 소스와 서비스 적용 | [소스 동기화](#소스-동기화와-장치-적용) · [Pi 서비스 설정](#pi-서비스-설정) |
+| 치수·촬영 기준·M4 근사 기준점 확인 | [실물 보정](docs/arm-calibration.md) |
+
+실물 실행은 각 수집기의 범위·저널·중단 절차를 따른다. [유한 출력 프로파일](docs/finite-output-profile.md)은 별도 `esp32dev_m2_finite_trial` 빌드의 기능이며 기본 빌드에서 비활성이다. [무명령 반복성](docs/stationary-repeatability.md)과 실측 조건을 함께 확인한다. 소프트웨어 검사·출력 완료·학습 자료 적격은 각각 별도 결과다.
+
+[M4 장치 목표 가드](docs/m4-device-goal-guard.md)는 기본 비활성이며, 전용 `esp32dev_m4_goal_guard` 빌드에서 HTTP·센서·main loop·드라이버 hard OFF와 별도 호스트 실행 정책을 연결한다. 운전 중 HTTP는 지연되므로 즉시 STOP 채널로 간주하지 않는다. v3는 목표각을 명시하는 UP 전용 개발 정책을 추가하며, 기존 v1/v2와 구분한다. 소프트웨어 검증은 실제 배포·물리 정지거리·모델 기반 전체 완주의 검증과 다르다.
 
 ## 수동 버튼의 시작·유지·정지
 
@@ -290,22 +307,6 @@ M3 재생기의 [수동 열기 대조](docs/relative-action-selection.md#탁상-
 - `points`는 [센서 폴링 시작, 제어 루프에서 기록한 시각, 각도(°), 직전 1구간 속도(°/s), 직전 4구간 속도(°/s)]다. 조회 시 표본 시각 차이로 계산한다. 구간이 10~30ms를 벗어나거나 4구간 합이 60~100ms를 벗어나면 해당 속도는 `null`이다. 차단 전 속도에는 차단 전에 관측까지 끝난 표본만 쓴다.
 - `complete`는 관측의 완전성을 나타낸다. 동작 성공과 기한 준수는 기존 명령 기록에서 판정한다. 출력 구간 누락, 센서 이상, 30ms 초과 공백, 시간 오류, 저장 한도 초과, 관측 중 다른 동작의 출력이 있으면 분석에서 제외한다. [가상 시계 검증](tests/test_bounded_shoulder_native.py)만 수행했으며 실물 지연과 관성 예측 성능은 미검증이다.
 
-## 목적별 시작점
-
-| 하려는 일 | 안내 |
-| --- | --- |
-| 장치 없이 검사·펌웨어 빌드 | [빌드](#빌드) |
-| 가상 팔·저장 평가·모델 지표 확인 | [다섯 도구 실행](docs/robot-visualization.md) |
-| 단발 원본 재처리·구도별 학습·고정 후 평가 | [반복 실험 파이프라인](docs/experiment-pipeline.md) |
-| 두 카메라·부품 윤곽·관측점·실측 M4 실시간 표시 | [읽기 전용 Rerun](docs/live-observation.md) |
-| 실제 동작의 수집·재생·학습 | [수동 수집](docs/manual-data-collection.md) · [감독 수집](docs/supervised-action-collection.md) |
-| 호스트·Pi 소스와 서비스 적용 | [소스 동기화](#소스-동기화와-장치-적용) · [Pi 서비스 설정](#pi-서비스-설정) |
-| 치수·촬영 기준·M4 근사 기준점 확인 | [실물 보정](docs/arm-calibration.md) |
-
-실물 실행은 각 수집기의 범위·저널·중단 절차를 따른다. [유한 출력 프로파일](docs/finite-output-profile.md)은 별도 `esp32dev_m2_finite_trial` 빌드의 기능이며 기본 빌드에서 비활성이다. [무명령 반복성](docs/stationary-repeatability.md)과 실측 조건을 함께 확인한다. 소프트웨어 검사·출력 완료·학습 자료 적격은 각각 별도 결과다.
-
-[M4 장치 목표 가드](docs/m4-device-goal-guard.md)는 기본 비활성이며, 전용 `esp32dev_m4_goal_guard` 빌드에서 HTTP·센서·main loop·드라이버 hard OFF와 별도 호스트 실행 정책을 연결한다. 운전 중 HTTP는 지연되므로 즉시 STOP 채널로 간주하지 않는다. v3는 목표각을 명시하는 UP 전용 개발 정책을 추가하며, 기존 v1/v2와 구분한다. 소프트웨어 검증은 실제 배포·물리 정지거리·모델 기반 전체 완주의 검증과 다르다.
-
 ## 빌드
 
 ESP32는 PlatformIO를 사용한다. 호스트 테스트에는 Python, NumPy, Pillow, OpenCV와 Node.js(CI: Python 3.12·Node.js 22)가 필요하다. 네이티브 C++ 검사에는 C++ 컴파일러가 필요하며, 없으면 해당 검사는 건너뛴다. 아래 명령은 저장소 루트에서 실행한다. `<...>` 자리표시자는 각 환경의 실제 값으로 바꾼다.
@@ -313,8 +314,41 @@ ESP32는 PlatformIO를 사용한다. 호스트 테스트에는 Python, NumPy, Pi
 ```sh
 python3 -m venv .local/venv
 .local/venv/bin/python -m pip install numpy Pillow opencv-python-headless
+```
+
+### 장치 없이 검증하기
+
+위 가상환경을 활성화한 뒤 필요한 검사만 골라 실행한다. 아래 검사는 실제 장치에 연결하지 않는다.
+
+```sh
+. .local/venv/bin/activate
+
+# 가상 부하에서 어깨 제어기와 모터 드라이버 검사
+python3 -m unittest discover -s tests -p 'test_shoulder_dynamics_native.py'
+
+# 정지 이후 도착한 원격조작 유지 요청 처리
+python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
+
+# 합성 관측으로 집게 열림, 물체 위치, 출력 종료 후 영상 시각 검사
+python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
+
+# 들기 전 후보를 전체 주기 성공으로 집계하지 않는지 검사
+python3 -m unittest discover -s tests -p 'test_table_cycle_audit.py'
+
+# 합성 손목 하강 예제에서 평가할 에피소드를 학습에서 제외하고 기준선과 비교
+python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
+```
+
+선택적 PyTorch 검사는 의존성에 따라 건너뛸 수 있다.
+
+[관제 CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ops.yml) · [PlatformIO CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/platformio.yml) · [ROS 2 CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ros2.yml)
+
+### 전체 검사와 펌웨어 빌드
+
+```sh
 .local/venv/bin/python -m unittest discover -s tests
 pio run
+pio run -e esp32dev_whole_arm_policy
 pio run -d firmware/esp32cam
 ```
 
