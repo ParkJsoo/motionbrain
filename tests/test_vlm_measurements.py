@@ -253,6 +253,60 @@ class PanelTest(unittest.TestCase):
                                      (0, 14, 35, 'unknown'), (11, 11, -10, 'unknown')]:
             self.assertEqual(vision.pixel_baseline(dict(leftPx=a, rightPx=b, risePx=rise)), expected)
 
+    def test_combined_panel_sequence_distinguishes_closed_before_and_after_lift(self):
+        samples = []
+        options = dict(extended=True, group_patches=True, jaw_profile=True)
+        for i, (gap, rise) in enumerate([(8, 0), (0, 0), (3, 244), (2, -3), (12, 3)]):
+            image = np.full((795, 320, 3), 230, np.uint8)
+            image[:240] = finger_panel(gap, gap, height=74)[:240]
+            image[605-rise:725-rise, 120:160] = (235, 38, 110)
+            values = vision.measure_rgb(image, self.reference, **options)
+            self.assertEqual(values, vision.measure(png(image), self.reference, **options))
+            samples.append(vision.PanelSample('one', (i, i + .1), (i, i), vision.panel_pose(values)))
+        self.assertEqual([s.pose for s in samples],
+                         ['near_space', 'near_flush', 'above_flush', 'near_flush', 'near_space'])
+        self.assertEqual(vision.cycle_candidates(samples),
+                         ['unknown', 'unknown', 'air_held', 'lowered_closed', 'opened_after_lowering'])
+        for invalid in (image[1:], image.astype(float), image[:, :, 0]):
+            with self.assertRaisesRegex(ValueError, 'RGB'):
+                vision.measure_rgb(invalid, self.reference, **options)
+
+    def test_pose_holds_if_either_feature_is_ambiguous(self):
+        for a, b, rise in [(None, 1, 0), (1, None, 0), (1, 1, None), (0, 1, -4),
+                           (2, 2, 4), (5, 5, 2), (0, 12, -1), (9, 9, 8)]:
+            self.assertEqual(vision.panel_pose(dict(leftPx=a, rightPx=b, risePx=rise)), 'unknown')
+
+    def test_cycle_does_not_skip_a_missing_unclear_or_skewed_slot(self):
+        sample = vision.PanelSample
+        high = sample('one', (0, .15), (0, 0), 'above_flush')
+        low = sample('one', (2, 2), (2, 2), 'near_flush')
+        opened = sample('one', (3, 3), (3, 3), 'near_space')
+        for invalid in (None, sample('one', (1, 1), (1, 1), 'unknown'),
+                        sample('one', (1, 1.16), (1, 1), 'near_flush'),
+                        sample('one', (1, 1), (1, 1.16), 'near_flush')):
+            self.assertEqual(vision.cycle_candidates([high, invalid, low, opened]),
+                             ['air_held', 'unknown', 'unknown', 'unknown'])
+        self.assertEqual(vision.cycle_candidates([high, low, None, opened])[-1], 'unknown')
+        self.assertEqual(vision.cycle_candidates([high, opened])[-1], 'unknown')
+        self.assertEqual(vision.cycle_candidates([None, high, low, opened])[-1], 'opened_after_lowering')
+
+    def test_cycle_skew_includes_deadline_at_host_clock_scale(self):
+        t = 388191.0
+        for end, expected in [(t + .150, 'air_held'), (np.nextafter(t + .150, np.inf), 'unknown')]:
+            for top, side in [((t, end), (t, t)), ((t, t), (t, end))]:
+                sample = vision.PanelSample('one', top, side, 'above_flush')
+                self.assertEqual(vision.cycle_candidates([sample]), [expected])
+
+    def test_cycle_rejects_mixed_or_unordered_sources_across_gaps(self):
+        sample = vision.PanelSample
+        high = sample('one', (1, 1.1), (1, 1), 'above_flush')
+        for invalid in (high, sample('two', (2, 2), (2, 2), 'near_flush'),
+                        sample('one', (1.1, 1.2), (1.2, 1.2), 'near_flush'),
+                        sample('one', (2, 2), (2, 1.9), 'near_flush'),
+                        sample('one', (2, float('nan')), (2, 2), 'near_flush')):
+            with self.assertRaises(ValueError):
+                vision.cycle_candidates([high, None, invalid])
+
 
 class PairingTest(unittest.TestCase):
     def setUp(self):

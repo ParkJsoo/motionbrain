@@ -312,6 +312,30 @@ state = vision.pixel_baseline(values)
 
 12월 촬영별로 11장 중 각각 11·11·11·6장을 맞혔다. 마지막 촬영에서 양쪽 틈이 보이는 5장은 두 턱과 물체가 겹친 구간이 3~4행뿐이었다. 물체 가장자리나 한쪽 턱이 가늘어 4행 연속 근거를 얻지 못했다. 이 장면은 보류로 남겼다. 측면 높이나 접촉을 확인하지 않았으므로 이 평가로 파지·해제 성공 여부를 판단할 수 없다.
 
+#### 두 영상에서 들기·하강·열기 순서를 읽는 방법
+
+같은 높이에서 양턱이 붙어 보이는 장면은 들기 전에도, 내려놓은 뒤에도 나온다. [저장 영상 판독 함수](../learning/vlm_panel_measurements.py)의 `panel_pose`는 이 모습을 `near_flush`로 따로 기록한다. 높이가 8px 이상이고 양턱이 밀착하면 `above_flush`, 높이가 기준에서 ±3px 이내이고 양쪽에 틈이 있으면 `near_space`다. 나머지는 `unknown`으로 둔다. 기존 VLM 비교용 `pixel_baseline`은 계속 `near_flush`에서 보류한다.
+
+시연 한 번에서 연속된 관찰 구간마다 영상 쌍을 하나씩 고른다. 출력 기록은 구간을 나누는 데만 쓴다. 두 시각 범위는 같은 호스트 시계의 초 단위다. 입력 준비 단계에서 같은 구도·배율의 별도 탁상 사진과 두 영상의 출처를 대조한다. 구간에 맞는 쌍이 없으면 그 자리에 `None`을 넣는다.
+
+```python
+from learning import vlm_panel_measurements as vision
+
+reference = vision.rgb(reference_png, (320, 300))
+samples = []
+for pair in windows:
+    if pair is None:
+        samples.append(None)
+        continue
+    episode, top_interval, side_interval, tall_png = pair
+    image = vision.rgb(tall_png, (320, 795))
+    values = vision.measure_rgb(image, reference, extended=True, group_patches=True, jaw_profile=True)
+    samples.append(vision.PanelSample(episode, top_interval, side_interval, vision.panel_pose(values)))
+print(vision.cycle_candidates(samples))
+```
+
+`cycle_candidates`는 높은 위치의 밀착을 공중 파지 후보로 보고, 바로 다음에 낮은 위치의 밀착이 나오면 하강 후보로 기록한다. 이어서 낮은 위치에서 양쪽 틈까지 보여야 해제 후 모습으로 센다. 누락·보류 또는 두 카메라 시각 범위의 가장 먼 끝점 차이가 150ms를 넘으면 연결을 끊는다. 시연이 섞이거나 구간 간 원본 시각이 겹치거나 역전되면 입력을 거부한다. 연속 영상 추적이나 실물 제어에 쓰지 않는다. 실제 접촉·하중 전달·파지력은 확인할 수 없다.
+
 ### 고정 정책과 새 지시 표현의 오프라인 비교
 
 [`evaluate_language_holdout.py`](../tools/evaluate_language_holdout.py)는 같은 장면에서 집기(`PICK`)와 대기(`WAIT`) 지시를 대조한다. 지시 해석 뒤 고정 시각 정책을 선택하는 결합 방식, 집기 목표를 고정한 영상 단독 방식, 영상을 제외한 언어 단독 방식을 같은 분모로 채점한다. 추론이나 장치 출력을 실행하지 않고 저장된 예측을 입력으로 받는다.

@@ -1,5 +1,7 @@
 """Pixel observations for fixed two-camera development panels, offline only."""
+from dataclasses import dataclass
 from io import BytesIO
+from math import isfinite
 from statistics import median
 
 import cv2
@@ -159,8 +161,16 @@ def measure(detail, reference, *, extended=False, group_patches=False, jaw_profi
     field of view can be varied independently on the same saved frame.
     jaw_profile selects the shared visible finger/object band in the top view.
     """
+    image = rgb(detail, (320, 795 if extended else 555))
+    return measure_rgb(image, reference, extended=extended, group_patches=group_patches,
+                       jaw_profile=jaw_profile)
+
+
+def measure_rgb(image, reference, *, extended=False, group_patches=False, jaw_profile=False):
+    """Measure an already decoded RGB panel, excluding PNG decode time."""
     extra = 240 if extended else 0
-    image = rgb(detail, (320, 555 + extra))
+    if image.shape != (555 + extra, 320, 3) or image.dtype != np.uint8:
+        raise ValueError('unexpected RGB panel dimensions or dtype')
     side = image[255:]
     if np.array_equal(reference, side[extra:]):
         raise ValueError('table reference repeated as evaluation input')
@@ -203,13 +213,64 @@ def landmark_panel(detail, table_bottom):
     return out.getvalue()
 
 
-def pixel_baseline(values):
-    """Development comparator only. A near-table closed pose can still be in air."""
+def panel_pose(values):
+    """Describe visible geometry only, including the ambiguous closed low pose."""
     left, right, rise = (values[k] for k in ('leftPx', 'rightPx', 'risePx'))
     if None not in (left, right, rise):
         gap = _gap_class(left, right)
         if gap == 'flush' and rise >= 8:
-            return 'air_held'
-        if gap == 'space' and abs(rise) <= 3:
-            return 'released_standing'
+            return 'above_flush'
+        if abs(rise) <= 3 and gap in ('flush', 'space'):
+            return 'near_' + gap
     return 'unknown'
+
+
+def pixel_baseline(values):
+    """Development comparator only. A near-table closed pose can still be in air."""
+    return {'above_flush': 'air_held', 'near_space': 'released_standing'}.get(
+        panel_pose(values), 'unknown')
+
+
+@dataclass(frozen=True)
+class PanelSample:
+    """One selected pose and the two source time intervals in host seconds."""
+    episode: str
+    top: tuple[float, float]
+    side: tuple[float, float]
+    pose: str
+
+
+def cycle_candidates(samples):
+    """Read one saved episode, one sample per consecutive observation window.
+
+    Preserve missing windows as None. Only adjacent high/low/open observations
+    count. This is neither a continuous tracker nor evidence of physical support.
+    """
+    result = []
+    episode = None
+    last_end = None
+    previous = 'unknown'
+    for sample in samples:
+        candidate = 'unknown'
+        if sample is not None:
+            if not sample.episode or episode not in (None, sample.episode):
+                raise ValueError('expected one episode')
+            episode = sample.episode
+            a, b = sample.top
+            c, d = sample.side
+            if (not all(map(isfinite, (a, b, c, d))) or a > b or c > d
+                    or (last_end is not None and min(a, c) <= last_end)):
+                raise ValueError('expected ordered, non-overlapping source intervals')
+            last_end = max(b, d)
+            # Compare deadlines directly. Subtracting large host timestamps
+            # can push a pair at the inclusive limit just over 150 ms.
+            if b <= c + 0.150 and d <= a + 0.150:
+                if sample.pose == 'above_flush':
+                    candidate = 'air_held'
+                elif sample.pose == 'near_flush' and previous == 'air_held':
+                    candidate = 'lowered_closed'
+                elif sample.pose == 'near_space' and previous == 'lowered_closed':
+                    candidate = 'opened_after_lowering'
+        result.append(candidate)
+        previous = candidate
+    return result
