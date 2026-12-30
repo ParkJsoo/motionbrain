@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Bot, ClipboardList, History, KeyRound, Play, ScanLine } from 'lucide-react'
 import { message, type Board, type Command, type User } from './productionProtocol'
+import { ProductionStats } from './ProductionStats'
 import './production.css'
 
 const labels = { queued: '대기', assigned: '배정', running: '수행 중', cancelling: '취소 요청',
@@ -126,7 +127,7 @@ export function Production() {
   const sorted = [...(owner ? [owner] : []), ...queue, ...orders.filter(o => !active(o) && o.status !== 'queued')]
   const newest = events.slice().reverse()
   const reason = (o: Order) => newest.find(e => e.code === o.code)?.reason
-  return <div className="prod">
+  return <div className="prod" data-cursor={data.cursor}>
     <div className="intro">
       <div>
         <div className="eyebrow">고정 팔 작업장 · {run.slice(0, 8)} · 원장 #{data.cursor}</div>
@@ -156,6 +157,7 @@ export function Production() {
         <Play size={15}/>{owner ? '점유 해제 대기' : '공정 시작'}</button>
     </section>
     {owner?.status === 'unresolved' && <p className="prodWarn">결과 미확인 · 자동 재실행과 설비 반납을 보류했습니다. 관리자가 실행 종료를 확인한 뒤 중단으로 종결할 수 있습니다.</p>}
+    <ProductionStats data={data} reasons={reasons}/>
     <div className="prodGrid">
       <section>
         <div className="panelTitle"><h3><ClipboardList size={17}/>생산 주문</h3><small>{orders.length} / 50건</small></div>
@@ -193,7 +195,7 @@ export function Production() {
         <div className="panelTitle"><h3><History size={17}/>공정 이력</h3><small>최신순</small></div>
         <div className="prodList">
           {!events.length && <p>첫 주문을 기다리고 있습니다.</p>}
-          {newest.map(e => <div className="prodEvent" key={e.cursor}>
+          {newest.map(e => <div className="prodEvent" key={e.cursor} tabIndex={-1} id={'prod-event-' + e.cursor}>
             <small>#{e.cursor} · {new Date(e.recorded_at).toLocaleTimeString('ko-KR', { hour12: false })} · {e.actor}</small>
             <b>{e.code}</b> · {e.step}공정 · {reasons[e.reason] ?? e.reason}
             {e.detail.duration_ms && <small>모의 경과 {e.detail.duration_ms} ms</small>}

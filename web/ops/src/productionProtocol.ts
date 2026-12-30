@@ -27,7 +27,10 @@ export const board = z.object({
   steps: z.array(z.object({ ...step, required_arm: arm.nullable(), state: z.string().nullable(),
     consumed_at: z.string().nullable(), released_at: z.string().nullable() })).max(100),
   events: z.array(z.object({ ...change, cursor: count, step: count, job_id: id.nullable(), actor: z.string(),
-    reason: z.string(), recorded_at: z.string(), detail: z.object({ duration_ms: count.optional() }) })).max(1000),
+    reason: z.string(), recorded_at: z.string(), detail: z.object({
+      duration_ms: count.optional(),
+      transitions: z.object({ prepare: cursor, inspect: cursor, return: cursor, complete: cursor }).optional().catch(undefined),
+    }) })).max(1000),
 }).refine(b => b.events.length === b.cursor && b.events.every((e, i) => e.cursor === i + 1))
 
 export const message = z.discriminatedUnion('type', [

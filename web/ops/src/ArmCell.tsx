@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Factory, FileUp, History, Pause, Play, RotateCcw, Timer } from 'lucide-react'
 import { labels, phases, owners, readCell, targets, type Point, type Trace } from './cell'
 import { loss, normal } from './cellExamples'
+import { cellTimes } from './productionMetrics'
 import './cell.css'
 
 const colors = ['#57d4ff', '#ffba65']
@@ -62,6 +63,7 @@ function Workcell({ point }: { point: Point }) {
 
 function Timeline({ trace }: { trace: Trace }) {
   const { points } = trace
+  const times = cellTimes(trace)
   const end = points.at(-1)!.at
   const [at, set] = useState(trace === normal ? points.find(p => p.phase === 'return_a')!.at : end)
   const [running, play] = useState(false)
@@ -114,6 +116,12 @@ function Timeline({ trace }: { trace: Trace }) {
           owner === 'arm_b' ? 'A가 복귀했습니다. B가 복귀할 때까지 설비 점유를 유지합니다.' :
           point.phase === 'complete' ? '두 팔의 복귀를 확인하고 설비 점유를 해제했습니다.' :
           '두 팔의 자세가 모두 확인되면 다음 공정으로 넘어갑니다.'}</p>
+      </div>
+      <div className="cellDetail">
+        <h3>전체 기록 · 공용 설비</h3>
+        <p>{times.waitB === null ? 'A 점유 미종료 · B 대기 미종료' :
+          'B 대기 ' + seconds(times.waitB) + '초 · A 점유 ' + seconds(times.useA!) + '초 · B 점유 ' + seconds(times.useB!) + '초'}</p>
+        <p>두 팔의 준비가 끝나면 함께 요청합니다. 모의 시각 기준입니다.</p>
       </div>
     </section>
   </div>
