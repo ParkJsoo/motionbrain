@@ -1,19 +1,47 @@
-# 문서·실험 증거 안내
+# MotionBrain 기술 문서와 실험 기록
 
 [프로젝트](../README.md) · [포트폴리오](../PORTFOLIO.md) · [운영](../OPERATIONS.md) · [핀맵](../PIN_MAP.md)
 
-설계·사용법과 날짜별 실측을 구분해 읽을 수 있는 색인이다. 시작은 [프로젝트 개요](../README.md), 구현 판단과 대표 결과는 [포트폴리오](../PORTFOLIO.md), 실행 환경과 운영은 [운영 안내](../OPERATIONS.md)를 따른다. 날짜별 기록은 당시 구성의 결과이며 현재 장치 상태나 새 모델의 성능을 뜻하지 않는다.
+## 분야별로 찾기
 
-**실물 조작부터 보려면** [전체 팔 시험](whole-arm-cycle.md)에서 물체를 들어 내려놓고 빈 팔이 후퇴한 다섯 번째 시험과 앞선 네 번의 종료 이유를 확인할 수 있다.
+| 분야 | 설계와 사용법 | 결과와 검증 범위 |
+| --- | --- | --- |
+| 실물 집기 | [동작 선택과 완료 기준](visual-action-learning.md#탁상-집기-고정-정책-평가-기준) · [관제 화면에서 재생](../web/ops/README.md#공개-기록-재생) | [다섯 개발 시험](whole-arm-cycle.md) · [V2 탁상 기록의 첫 중단 단계](table-perception-replay.md#v2-개발-기록에서-처음-확인이-끊긴-단계) |
+| 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
+| 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
+| 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
+| 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
+| 웹 관제 | [화면과 명령 시간축](../web/ops/README.md#명령-시간축과-운영-통계) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) | [모의 운전 기록](../services/ops/DEPLOY.md#8시간-모의-운전) · [재시작 시 미결 처리](../services/ops/README.md#일관성과-복구) |
 
-## 로봇 관제
+**재현 범위** · [장치 없이 실행하는 검사](../OPERATIONS.md#장치-없이-검증하기)에서는 공개 코드와 합성 입력을 사용한다. 실측값을 다시 계산하려면 당시의 촬영 원본·모델·카메라 등록 자료가 필요하다. [날짜별 실험 기록](#날짜별-실험-증거)은 측정 당시의 구성과 한계를 포함한다.
 
-[관제 화면](../web/ops/README.md) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) · [다중 로봇 시뮬레이션 실행과 관제 설계](fleet-simulation.md)
+## 별도 버전의 영상 분석
+
+아래 링크는 실험 당시 버전으로 연결한다. 해당 버전의 실행 환경과 입력 조건을 확인해야 한다. 저장 영상 판독과 가상 장치의 결과는 실물 집기 성공률에 합산하지 않는다.
+
+| 실험 | 확인할 내용 |
+| --- | --- |
+| [비대칭 간격과 가림 비교](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#비대칭-간격-검사-전후-비교) | 기둥이 한쪽으로 치우친 장면과 턱을 가린 합성 장면에서 허용 간격만 넓혔을 때의 차이를 확인한다. |
+| [시연의 들기·하강·열기 판독](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#배경이-이어진-들기-장면의-재평가) · [접근 영상의 OpenCV와 VLM](https://github.com/ParkJsoo/motionbrain/blob/a5283eff3bfb13364f9182a5bb017984d83004ba/docs/visual-action-learning.md#별도-접근-영상에서-opencv와-vlm의-판독-비교) | 같은 개발 시연의 재평가와 별도 접근 장면에서의 밀착·간격 판독을 구분한다. |
+
+## 가상 작업장
+
+[실행과 설계](fleet-simulation.md) · [팔 작업장 재생](../web/ops/README.md#고정-팔-작업장) · [생산 관리](../web/ops/README.md#생산-관리) · [분류 평가](../web/ops/README.md#분류-평가)
+
+두 고정 팔의 검사 공정과 물체 분류는 모의 환경에서 시험했다. 동일 배치 10개에서 규칙은 7개를 분류하고 3개를 보류했다. 기존 고정 정책은 10개 모두 집게를 닫기 전에 보류했다. 별도 Gazebo 대조 2회는 보유를 확인했지만 해제 구간 접촉 기록이 빠져 최종 분류를 판정할 수 없었다.
+
+| 실험 | 확인할 내용 |
+| --- | --- |
+| [Open-RMF 모의 배차](fleet-simulation.md#8a-office-실행과-기록-검증) · [웹에서 임무 재생](../web/ops/README.md#다중-로봇-기록-재생) | 가상 이동로봇의 배송과 순찰 기록을 고정형 팔의 검사 공정과 구분한다. |
+| [가상 팔 두 대의 설비 공유](fleet-simulation.md#8d-고정-팔-작업장-실행) · [생산 주문과 자원 할당](fleet-simulation.md#8e-생산-작업-관리) | ROS 2 관측 단절 시 설비 점유와 다음 팔의 명령을 어떻게 처리했는지 확인한다. |
+| [MuJoCo 분류 비교](fleet-simulation.md#고정-조건-비교-결과) · [Gazebo 접촉 대조](fleet-simulation.md#gazebo-ros-2-접촉-대조) | 처음 닫을지 판단한 결과와 이후 정해진 궤적의 결과, 해제 중 기록 누락을 구분한다. |
+| [생산 원장 복원](fleet-simulation.md#생산-원장-복원) · [관제 구독 부하 측정](fleet-simulation.md#10분-시험-결과) | 모의 작업 중 재인증, 화면 갱신과 원장 동기화에 걸린 시간을 구간별로 확인한다. |
 
 ## 팔 모델·보정과 결과 재생
 
 | 문서 | 역할 |
 | --- | --- |
+| [Gazebo 정책 검증](gazebo-policy-validation.md) | 가상 영상으로 후보를 고르고 제한된 명령을 확인하는 범위 |
 | [로봇·학습 시각화 도구](robot-visualization.md) | RViz·Gazebo·MuJoCo의 같은 팔 모델 표시, Rerun의 두 카메라 평가 재생, W&B 지표 기록·게시 |
 | [두 카메라 실시간 표시와 부품 검증](live-observation.md#광각-부품-표시-검증) | 수집 프레임의 색·윤곽 표시, 부품별 검출 빈도와 원본 기준점 비교 |
 | [실물 치수와 관절 기준](arm-calibration.md) | 공통 기하 프로필, 사진 자세 근사, 촬영별 첫 프레임 등록·HTTP 사후 감사, M4 읽기 전용 근사 기준점 후보 |
@@ -46,6 +74,9 @@
 
 | 문서 | 역할 |
 | --- | --- |
+| [탁상 관측 재생](table-perception-replay.md) | 두 영상의 변화와 닫기·접근·보류 판단 근거 |
+| [고정 배경 기준 관측](background-normalized-observation.md) | 카메라 구도 변화에 대한 집게 좌표 보정과 오프라인 검증 |
+| [단일 프레임 추론 API](../services/vision/README.md) | 저장 영상 입력, Docker와 Core ML 실행, 검출 일치와 처리 지연 |
 | [유한 출력 프로파일](finite-output-profile.md) | M2 고정 출력 구현·실물 시운전과 계측 거부·불확실성 검토 |
 | [M4 장치 목표 가드](m4-device-goal-guard.md) | 기본 비활성 장치 정지·호스트 연결과 배포·실물 검증 경계 |
 | [무명령 관측 반복성](stationary-repeatability.md) | 관측창·조명 조건 비교와 측정 변동 해석의 한계 |
@@ -81,14 +112,17 @@
 | [2026-11-13 M1 모델 선택 닫기](evidence/2026-11-13-model-selected-m1-close.md) | 수동 9명령과 분리한 모델 닫기 1명령, 예측·기준선·실측 비교와 목표 미도달·후속 지원 한계 |
 | [2026-11-15 준비된 장면의 모델 선택 집기·들기·해제](evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md) | 수동 준비·수집과 구분한 닫기 3·들기 1·내려놓기 1·열기 1의 연결, 약 3.58초 보유 관측과 전체 실패·미시작 분모 |
 | [2026-12-02 정지 관측과 집기 전 접근](evidence/2026-12-02-stationary-approach.md) | 정책이 접근 후 멈춘 두 시험, 다른 배치의 팔꿈치 예측, 감독 손목 시험의 양안 간격 변화 |
+| [2026-12-28 YOLO 검출과 추적](evidence/2026-12-28-yolo-tracking.md) | 보행자 영상에서 검출 주기·추적·추론 엔진에 따른 속도와 위치 오차 |
+| [2026-12-28~29 로봇팔 영상 검출](evidence/2026-12-28-robot-yolo.md) | 기둥·집게 검출, 가림 대조와 실시간 판단 전 전달 여부 |
 
 각 기록에는 조건·실패·분모·재현 한계를 남긴다. 비공개 원본 이미지·실행 응답은 이 공개 저장소에 포함하지 않는다.
 
 ## 공개 미디어
 
+- [관제 화면](assets/ops-replay.png) · [공개 기록 재생 방법](../web/ops/README.md#공개-기록-재생). 5회차에서 물체를 들어 올린 장면과 종료 판정을 함께 표시한다.
 - [전체 팔 자율 시험 장면](assets/whole-arm-cycle.jpg) · [MP4](assets/whole-arm-cycle.mp4). 고정 구도에서 집기부터 해제 후 후퇴까지 진행한 5회차의 공개용 편집본. 자세와 작업 결과는 [실물 판독](whole-arm-cycle.md)을 함께 본다.
-- [프로젝트 개요도](assets/overview.svg) · [English](assets/overview.en.svg): 공개 기하·표시 자세와 수집→예측→제한 실행의 흐름을 표현한 벡터 도식. 실물 사진이나 실시간 연동 화면이 아니다.
-- [원격조작 GIF](assets/demo/motionbrain-demo.gif) · [MP4](assets/demo/motionbrain-demo.mp4): 2026-06-08 고정 태그의 약 54초 편집 시연. 손동작·버튼 원격조작과 조명 동작을 보여주며, 학습 정책의 자율 조작 성과가 아니다. README의 고정 태그 링크와 같은 파일이다.
+- [프로젝트 개요도](assets/overview.svg) · [English](assets/overview.en.svg). 공개 기하·표시 자세와 수집→예측→제한 실행의 흐름을 표현한 벡터 도식. 실물 사진이나 실시간 연동 화면이 아니다.
+- [원격조작 GIF](assets/demo/motionbrain-demo.gif) · [MP4](assets/demo/motionbrain-demo.mp4). 2026-06-08 고정 태그의 약 54초 편집 시연. 손동작·버튼 원격조작과 조명 동작을 보여주며, 학습 정책의 자율 조작 성과가 아니다.
 - 현재 OWI-535 외형 모델을 표시한 [RViz](assets/arm-rviz.png) · [Gazebo](assets/arm-gazebo.png) · [MuJoCo](assets/arm-mujoco.png). 실물 관측과 모델 평가 자료는 [Rerun](assets/arm-rerun.png)과 [W&B](assets/arm-wandb.png)에서 볼 수 있다. [도구별 표시·측정 범위](robot-visualization.md)
 
 영상·그림은 위 범위의 설명 자료이며 현재 장치 연결 상태를 표시하지 않는다.

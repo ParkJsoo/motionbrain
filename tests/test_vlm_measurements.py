@@ -68,11 +68,25 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(prompts['image'], common)
             added = prompts['imageWithPixels'].removeprefix(common)
             self.assertIn('Height above resting position: 42', added)
-            self.assertEqual('well above' in added, protocol == 'described')
+            self.assertEqual('well above' in added, protocol in ('described', 'landmarks', 'observations'))
             for label in vlm.STATES:
                 self.assertNotIn(label, added)
         for value, description in [(None, 'unmeasured'), (-50, 'uncertain'), (2, 'near'), (5, 'uncertain')]:
             self.assertIn(description, paired.describe('risePx', value))
+
+    def test_landmarks_keep_the_same_scale_and_mark_only_the_margins(self):
+        for rise in (0, 40):
+            original = panel(0, 1, rise)
+            image = vision.rgb(vision.landmark_panel(png(original), 229), (480, 576))
+            # The two views are 2x nearest-neighbour crops. The ticks stay
+            # at the fixed table height irrespective of the measured rise.
+            np.testing.assert_array_equal(image[:256:2, 48:432:2], original[44:172, 64:256])
+            np.testing.assert_array_equal(image[272::2, 48:432:2], original[364:516, 64:256])
+            for col in (0, 479):
+                self.assertEqual(np.flatnonzero(image[:, col, 2]).tolist(), list(range(508, 518)))
+        for y in (119, 269):
+            with self.assertRaisesRegex(ValueError, 'reference'):
+                vision.landmark_panel(png(original), y)
 
     def test_bad_reference_or_wrong_layout(self):
         with self.assertRaisesRegex(ValueError, 'table reference'):
@@ -82,6 +96,13 @@ class PanelTest(unittest.TestCase):
             vision.measure(png(im), im[255:])
         with self.assertRaisesRegex(ValueError, 'RGB'):
             vision.measure(png(im[:-1]), self.reference)
+
+    def test_observation_rule_distinguishes_only_unambiguous_combinations(self):
+        outcomes = {('flush', 'above'): 'air_held', ('space', 'near'): 'released_standing'}
+        for sides in ('flush', 'space', 'unclear'):
+            for height in ('above', 'near', 'unclear'):
+                answer = vlm.from_observations(dict(sides=sides, height=height))
+                self.assertEqual(answer['state'], outcomes.get((sides, height), 'unknown'))
 
     def test_agreement_can_only_keep_or_abstain(self):
         for state in (*vlm.STATES, 'unknown'):
@@ -145,6 +166,96 @@ class PairingTest(unittest.TestCase):
             result = paired.run(19538, self.root, self.ref, self.out, model=model,
                                 record_memory=record_memory)
         return result, requests
+
+    def test_landmarks_change_sent_hash_but_not_measurements_or_labels(self):
+        old, originals = paired.prepare(self.root, self.ref, protocol='described')
+        plan, sent = paired.prepare(self.root, self.ref, protocol='landmarks')
+        for before, after in zip(old['cases'], plan['cases'], strict=True):
+            key = after['id']
+            self.assertNotEqual(originals[key], sent[key])
+            self.assertEqual(after['sentSha256'], hashlib.sha256(sent[key]).hexdigest())
+            self.assertEqual(dict(before, sentSha256=after['sentSha256']), after)
+        for row in self.rows:
+            row['className'] = 'table_supported_jaws_closed'
+        self.save()
+        other, again = paired.prepare(self.root, self.ref, protocol='landmarks')
+        self.assertEqual(sent, again)
+        self.assertEqual(other['prompt'], plan['prompt'])
+
+    def test_landmarks_reject_duplicate_crops_even_if_the_detail_differs(self):
+        raw = (self.root / 'inputs/0.png').read_bytes()
+        with Image.open(BytesIO(raw)) as image:
+            image.putpixel((962, 50), (127, 0, 0))
+            image.save(self.root / 'inputs/1.png')
+        self.rows[1]['inputSha256'] = hashlib.sha256((self.root / 'inputs/1.png').read_bytes()).hexdigest()
+        self.save()
+        paired.prepare(self.root, self.ref, protocol='described')
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            paired.prepare(self.root, self.ref, protocol='landmarks')
+
+    @patch.object(vlm, 'request')
+    def test_observations_keep_model_output_and_rule_separate(self, send):
+        tags = {'models': [{'name': vlm.MODEL, 'digest': vlm.DIGEST}]}
+
+        def observation(sides, height):
+            content = json.dumps(dict(sides=sides, height=height))
+            return dict(done=True, done_reason='stop', model=vlm.MODEL,
+                        message=dict(role='assistant', content=content))
+
+        send.side_effect = [tags, {'version': 'test'}, observation('flush', 'near'),
+                            observation('flush', 'above'), observation('flush', 'above'),
+                            observation('space', 'near'), observation('unclear', 'near'),
+                            observation('space', 'near'), tags]
+        result = paired.run(19538, self.root, self.ref, self.out, protocol='observations')
+        self.assertEqual(result['score']['image']['abstained'], 2)
+        self.assertNotIn('inconsistent', result['score']['imageWithPixels'])
+        self.assertEqual(result['score']['imageWithPixels']['correct'], 2)
+        self.assertEqual(result['plan']['stateSource'], 'observationRule')
+        for row in result['rows']:
+            for arm in paired.ARMS:
+                self.assertEqual(set(json.loads(row[arm]['rawContent'])), {'sides', 'height'})
+                self.assertEqual(row[arm]['stateSource'], 'observationRule')
+        self.assertEqual(result['score']['pixelsOnly']['correct'], 2)
+        self.assertEqual(result['score']['withVsWithoutImage'],
+                         dict(sameObservations=2, sameState=2, gained=[], lost=[]))
+        first, second = result['rows']
+        first['pixelsOnly'] = first['image']
+        second['imageWithPixels'] = second['image']
+        self.assertEqual(paired.summarize([first, second])['withVsWithoutImage'],
+                         dict(sameObservations=0, sameState=0, gained=['0'], lost=['1']))
+        for i, j in ((3, 4), (5, 7)):
+            augmented = send.call_args_list[i].args[2]['messages'][0]
+            no_image = send.call_args_list[j].args[2]['messages'][0]
+            self.assertIn('images', augmented)
+            self.assertEqual(no_image, dict(role='user', content=augmented['content']))
+        for call in send.call_args_list[2:8]:
+            data = call.args[2]
+            self.assertEqual(data['format'], result['plan']['format'])
+            self.assertNotIn('secret-marker', json.dumps(data))
+            for state in vlm.STATES:
+                self.assertNotIn(state, json.dumps(data['messages'][0]['content']))
+
+    @patch.object(vlm, 'request')
+    def test_text_only_failure_does_not_publish_a_partial_comparison(self, send):
+        tags = {'models': [{'name': vlm.MODEL, 'digest': vlm.DIGEST}]}
+        answer = dict(done=True, done_reason='stop', model=vlm.MODEL, message=dict(
+            role='assistant', content=json.dumps(dict(sides='flush', height='above'))))
+        send.side_effect = [tags, {'version': 'test'}, answer, answer, TimeoutError()]
+        with self.assertRaises(TimeoutError):
+            paired.run(19538, self.root, self.ref, self.out, protocol='observations')
+        self.assertEqual(send.call_count, 5)
+        self.assertEqual(json.loads((self.out / 'failure.json').read_text())['arm'], 'pixelsOnly')
+        self.assertFalse((self.out / 'evaluation.json').exists())
+        self.assertEqual(len(list(self.out.glob('*-image*.json'))), 2)
+
+    @patch.object(vlm, 'request')
+    def test_observations_reject_state_or_invalid_field(self, send):
+        for data in (dict(sides='flush', height='above', state='air_held'),
+                     dict(sides='open', height='near'), dict(height='unclear')):
+            send.return_value = dict(done=True, done_reason='stop', model=vlm.MODEL,
+                                     message=dict(role='assistant', content=json.dumps(data)))
+            with self.assertRaisesRegex(ValueError, 'invalid answer'):
+                vlm.predict(19538, b'image', paired.OBSERVATIONS, observations=True)
 
     def test_controlled_pairs_counterbalance_and_no_truth_leak(self):
         outputs = ['unknown', 'air_held', 'air_held', 'released_standing']
