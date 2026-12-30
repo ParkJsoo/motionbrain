@@ -39,6 +39,8 @@ The [fixed-arm workcell (Korean)](docs/fleet-simulation.md#8d-고정-팔-작업�
 
 The [production console (Korean)](web/ops/README.md#생산-관리) registers orders and shows priority and arm selection before an operator starts each step. Paired inspection requires a verified simulated return of arm A before arm B can start. Cancelling a running step leaves the result unresolved and the fixture reserved. See [test conditions and limits (Korean)](docs/fleet-simulation.md#8e-생산-작업-관리).
 
+The [sorting viewer (Korean)](web/ops/README.md#분류-평가) shows object contact, transfer and release in a two-arm MuJoCo workcell. Across ten matched layouts, the rule baseline completed seven sorts and held three times. The frozen policy withheld closure on all ten because its external-view observation requirement was unmet. Two [independent Gazebo runs (Korean)](docs/fleet-simulation.md#gazebo-ros-2-접촉-대조) verified retention. Missing contact samples during release prevented final classification in both. All results are simulation-only.
+
 Follow the [build guide](OPERATIONS.en.md#builds) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. If you created the virtual environment in that guide, run `. .local/venv/bin/activate` from the repository root. Run the checks below in the same terminal from that directory.
 
 ```sh

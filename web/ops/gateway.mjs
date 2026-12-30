@@ -40,7 +40,8 @@ export function recorder(directory) {
   return account.token
 }
 
-export function gateway({ production, fleet, token, gatewayKey, apiPort = 18475, container = false, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+export function gateway({ sorting, production, fleet, token, gatewayKey, apiPort = 18475, container = false, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+  if (sorting && (fleet || production || token || simulate || audited || container)) throw Error('분류 기록 전용 모드 필요')
   if ((fleet && production) || ((fleet || production) && (token || simulate || audited || container))) throw Error('기록 전용 모드 필요')
   const base = container ? 'http://api:8000/v1' : 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
   if (audited && !/^[a-f0-9]{64}$/.test(gatewayKey)) throw Error('기록 계정 누락')
@@ -92,10 +93,17 @@ export function gateway({ production, fleet, token, gatewayKey, apiPort = 18475,
       }).catch(() => res.writeHead(503).end())
       return
     }
+    if (sorting && path === '/sorting-report') {
+      if (req.headers['sec-fetch-site'] !== 'same-origin' || req.headers['x-ops-read'] !== 'sorting') {
+        return res.writeHead(403).end()
+      }
+      return res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin' }).end(JSON.stringify(sorting))
+    }
     if (path === '/capabilities') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         'Cross-Origin-Resource-Policy': 'same-origin' })
-      res.end(JSON.stringify({ ...(production && { production: true }), ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
+      res.end(JSON.stringify({ ...(sorting && { sorting: true }), ...(production && { production: true }), ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
       return
     }
     if (path === '/analysis') return void report(req, res)

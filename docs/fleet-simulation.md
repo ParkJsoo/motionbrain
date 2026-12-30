@@ -149,7 +149,7 @@ python -m tools.arm_cell.evaluate_sorting .local/sort-rule
 python -m tools.arm_cell.evaluate_sorting .local/sort-pair --policy "$POLICY_JSON"
 ```
 
-[평가 실행기](../tools/arm_cell/evaluate_sorting.py)는 장면과 정책의 해시를 기록한다. 규칙만 실행해도 된다. 비교에 사용한 기존 비공개 정책의 SHA-256 앞 12자리는 `142ebba30c7b`이다. 해당 파일이 없으면 같은 고정 정책의 결과를 재현할 수 없다. 별도 학습은 하지 않는다.
+[분류 평가 화면](../web/ops/README.md#분류-평가)에서 시드별 관측과 판정을 조회할 수 있다. [평가 실행기](../tools/arm_cell/evaluate_sorting.py)는 장면과 정책의 해시를 기록한다. 규칙만 실행해도 된다. 비교에 사용한 기존 비공개 정책의 SHA-256 앞 12자리는 `142ebba30c7b`이다. 해당 파일이 없으면 같은 고정 정책의 결과를 재현할 수 없다. 별도 학습은 하지 않는다.
 
 - **배치** — 시드 8100~8109마다 초기화한다. 두 베이스는 y = ±250 mm에 고정한다. 한 번에 한 팔만 분홍 기둥 앞에서 집게를 연 채 시작하고 상대 팔은 대기한다. 공급대와 동·서 분류함은 높이 25 mm다. 주문에 따른 목적지를 미리 정한다. 물체 종류를 추론하는 시험은 아니다. 기본 오프셋은 각 축 ±2.5 mm 이내다. 8107은 x = 6 mm로 치우치고 8108·8109는 각각 외부·집게 영상 하나를 검게 가린다.
 - **입력** — 모의 시각 400·440 ms의 외부 1920×1080, 집게 320×240 RGB 두 쌍을 쓴다. 두 조건의 시각·관절·물체 상태·속도·목표가 동일한 경우 각 시각에 한 번 렌더링한 원본을 복사한다. 입력 해시를 대조한다. [규칙](../tools/arm_cell/sorting.py)은 기존 분홍색 마스크의 위치·크기·채움 비율을 확인한다. [고정 정책](../learning/relative_response_policy.py)은 원래 관측기와 응답 모델을 사용한다. 비교 대상은 초기 닫기 결정이다. 두 번 모두 닫기를 선택해야 공통 궤적을 실행한다. 이후 들기·이송·내려놓기·해제·이격은 사전에 정한 동작이다.
@@ -169,7 +169,7 @@ python -m tools.arm_cell.evaluate_sorting .local/sort-pair --policy "$POLICY_JSO
 
 진단용으로 두 번째 집게 영상의 분홍 영역 중심을 알려진 기둥 윗면 높이에 투영했다. 집게 영상이 가려진 1회를 제외한 9회의 평면 위치 오차 중앙값은 0.055 mm, 최대는 0.210 mm였다. 고정된 가상 배치의 진단값이며 정책 입력에 사용하지 않았다.
 
-### Gazebo·ROS 2 접촉 대조
+### Gazebo ROS 2 접촉 대조
 
 [첫 배치 대조](../tools/arm_cell/gazebo_sorting.py)는 같은 URDF, 공급대·분류함, 물체 크기와 초기 오프셋, 두 팔의 시작 관절값, 공통 목표 궤적을 Gazebo에 별도로 구성한다. 이미지 정책을 다시 평가하지 않는다. [8D 이미지](#8d-고정-팔-작업장-실행)와 위의 분류 평가 가상환경에서 `python -m tools.arm_cell.gazebo_sorting`을 실행한다. 외부 네트워크를 끈 컨테이너에서 [초기 자세](../tools/arm_cell/sorting_initial.py)를 첫 물리 단계 전에 적용한다. [ROS 2 감독기](../tools/arm_cell/contact_probe.py)가 양팔의 관절과 시계를 읽고 A에만 지시한다. Gazebo의 물체 접촉 쌍과 자세를 원시각 기준으로 대조한다. 접촉 쌍은 양의 법선력 측정과 구분한다.
 

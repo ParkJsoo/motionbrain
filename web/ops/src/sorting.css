@@ -1,0 +1,40 @@
+.sortView { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; overflow-wrap:anywhere }
+.sortView .intro { margin:0; flex-wrap:wrap }
+.sortView small,.sortDetails p { color:var(--muted); font-size:13px }
+.sortStats,.sortDetails { display:flex; flex-wrap:wrap; gap:12px }
+.sortStats button,.sortDetails>div { flex:1 1 260px; min-width:0 }
+.sortStats button { display:grid; grid-template-columns:auto 1fr; text-align:left; gap:6px 14px; padding:14px 19px; background:var(--panel); border:1px solid var(--line); border-radius:10px }
+.sortStats b { font-size:16px }
+.sortStats strong { font-size:20px; justify-self:end; gap:8px }
+.sortStats button>small { grid-column:1/-1 }
+.sortView button[aria-pressed=true],.sortStages button[aria-current] { color:var(--accent); border-color:#317398; background:#102c40 }
+.sortLayout { display:grid; grid-template-columns:245px minmax(0,1fr); gap:16px; align-items:start }
+.sortCases button { width:100%; padding:13px 20px; display:flex; justify-content:space-between; gap:4px; border-top:1px solid var(--line) }
+.sortCases [data-result] { color:#ffc27d; font-size:13px }
+.sortCases [data-result=sorted] { color:#6bddb3 }
+.sortView button:hover { background:#1a3245 }
+.sortImages { display:grid; grid-template-columns:2fr 1fr; gap:2px; background:#223348 }
+.sortImages figure { margin:0; position:relative; background:black; min-width:0 }
+.sortImages figure:first-child { grid-row:span 2 }
+.sortImages img { width:100%; height:100%; display:block; object-fit:contain; position:absolute }
+.sortImages figure:not(:first-child) { aspect-ratio:16/10 }
+.sortImages figcaption { position:absolute; top:8px; left:8px; padding:3px 7px; font-size:12px; border-radius:5px; background:#091221c9 }
+.sortStages,.sortSample { display:flex; flex-wrap:wrap; padding:12px; gap:5px; border-bottom:1px solid var(--line) }
+.sortStages button { flex:auto; padding:8px 10px; color:#b0c2d5; background:#192636; border:1px solid transparent; border-radius:5px }
+.sortSample { color:#c1d6ed; padding:12px 18px; gap:7px 22px; font-size:13px }
+.sortDetails { padding:16px 18px }
+.sortDetails b { display:block; margin-top:3px; font-size:16px }
+.sortDetails p { margin:4px 0 0 }
+@media(max-width:1050px) {
+  .sortLayout { grid-template-columns:minmax(0,1fr) }
+  .sortCases { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); order:2 }
+  .sortCases .panelTitle { grid-column:1/-1 }
+  .sortCases button { font-size:13px; padding:12px }
+}
+@media(max-width:630px) {
+  .sortImages { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .sortImages figure:first-child { grid-column:1/-1; aspect-ratio:16/9 }
+  .sortImages figcaption { font-size:11px; top:3px; left:3px }
+  .sortViewer .panelTitle { height:auto; padding:12px; flex-wrap:wrap; gap:4px }
+  .sortViewer h3 { font-size:15px }
+}
