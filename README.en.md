@@ -37,6 +37,8 @@ Run the [multi-robot simulation (Korean)](docs/fleet-simulation.md#8a-office-실
 
 The [fixed-arm workcell (Korean)](docs/fleet-simulation.md#8d-고정-팔-작업장-실행) uses ROS 2 joint observations from two stationary MotionBrain arms in Gazebo to coordinate access to one logical inspection resource. Both arms prepared and returned in sequence in one normal run. In one separate test, dropping observations from the first arm blocked the second inspection command. Grasping and collisions remain unverified. Compare both runs in the [workcell viewer (Korean)](web/ops/README.md#고정-팔-작업장).
 
+The [production console (Korean)](web/ops/README.md#생산-관리) registers orders and shows priority and arm selection before an operator starts each step. Paired inspection requires a verified simulated return of arm A before arm B can start. Cancelling a running step leaves the result unresolved and the fixture reserved. See [test conditions and limits (Korean)](docs/fleet-simulation.md#8e-생산-작업-관리).
+
 Follow the [build guide](OPERATIONS.en.md#builds) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. If you created the virtual environment in that guide, run `. .local/venv/bin/activate` from the repository root. Run the checks below in the same terminal from that directory.
 
 ```sh

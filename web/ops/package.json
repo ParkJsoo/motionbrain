@@ -11,6 +11,8 @@
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "build": "npm run media && tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1",
+    "production": "node --experimental-strip-types fleet.mjs --production",
+    "test:production": "npm run build && node --experimental-strip-types --test tests/production.browser.mjs",
     "dispatch": "node --experimental-strip-types fleet.mjs --dispatch",
     "fleet": "node --experimental-strip-types fleet.mjs",
     "console": "node --experimental-strip-types gateway.mjs --console",

@@ -2,7 +2,7 @@ import { request } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import { controlPacket, reply } from './src/dispatchProtocol.ts'
 
-function call(socketPath, token, path, key, body) {
+export function call(socketPath, token, path, key, body, limit = 16384) {
   const headers = { Authorization: 'Bearer ' + token }
   const text = body && JSON.stringify(body)
   if (text) Object.assign(headers, {
@@ -20,7 +20,7 @@ function call(socketPath, token, path, key, body) {
       res.setEncoding('utf8')
       res.on('data', chunk => {
         raw += chunk
-        if (raw.length > 16384) res.destroy(Error('응답 초과'))
+        if (raw.length > limit) res.destroy(Error('응답 초과'))
       })
       res.on('end', () => {
         try { resolve(JSON.parse(raw)) } catch { reject(Error('응답 미확인')) }

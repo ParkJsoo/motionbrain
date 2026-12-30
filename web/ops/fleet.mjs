@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
+import { productionChannel } from './production.mjs'
 import { dispatchChannel } from './dispatch.mjs'
 import { officeView } from './src/dispatchProtocol.ts'
 import { gateway } from './gateway.mjs'
@@ -86,15 +87,19 @@ export function fleetRelay(read, control) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dispatch = process.argv[2] === '--dispatch'
-  const port = Number(process.env.FLEET_PORT ?? (dispatch ? 18483 : 18482))
-  if (process.argv.length !== (dispatch ? 4 : 3) || !Number.isInteger(port) || port < 0 || port > 65535) {
-    throw Error('npm run fleet -- <Office 기록 디렉터리> 및 FLEET_PORT 설정 확인')
+  const production = process.argv[2] === '--production'
+  const port = Number(process.env.FLEET_PORT ?? (production ? 18484 : dispatch ? 18483 : 18482))
+  if (process.argv.length !== (dispatch || production ? 4 : 3) || !Number.isInteger(port) || port < 0 || port > 65535) {
+    throw Error('실행 모드에 맞는 디렉터리와 FLEET_PORT 설정을 확인하세요.')
   }
-  if (!existsSync(new URL('./dist/index.html', import.meta.url))) throw Error('npm run build를 먼저 실행하세요.')
+  const dist = production && process.env.PRODUCTION_DIST ? resolve(process.env.PRODUCTION_DIST)
+    : fileURLToPath(new URL('./dist', import.meta.url))
+  if (!existsSync(join(dist, 'index.html'))) throw Error('npm run build를 먼저 실행하세요.')
   const temp = mkdtempSync(join(tmpdir(), 'mb-fleet-'))
   const socket = join(temp, 'api.sock')
-  const relay = gateway({ fleet: fleetRelay(known => snapshot(socket, known), dispatch ? dispatchChannel(socket) : null) })
-  const api = spawn('python3', ['-B', '-m', dispatch ? 'services.ops.office_api' : 'services.ops.fleet', resolve(process.argv.at(-1)), '--uds', socket],
+  const relay = production ? gateway({ production: productionChannel(socket), dist })
+    : gateway({ fleet: fleetRelay(known => snapshot(socket, known), dispatch ? dispatchChannel(socket) : null) })
+  const api = spawn('python3', ['-B', '-m', production ? 'services.ops.production_worker' : dispatch ? 'services.ops.office_api' : 'services.ops.fleet', resolve(process.argv.at(-1)), '--uds', socket],
     { cwd: fileURLToPath(new URL('../../', import.meta.url)), stdio: 'inherit' })
   let stopping = false
   function stop() {
@@ -112,5 +117,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   })
   relay.server.on('error', error => { console.error(error.message); process.exitCode = 1; stop() })
   relay.server.listen(port, '127.0.0.1', () =>
-    console.log('http://127.0.0.1:' + relay.server.address().port + '/#fleet'))
+    console.log('http://127.0.0.1:' + relay.server.address().port + (production ? '/#production' : '/#fleet')))
 }

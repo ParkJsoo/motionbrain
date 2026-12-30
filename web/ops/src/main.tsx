@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, Factory, Route, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
+  Activity, ClipboardList, Factory, Route, ArrowRight, Bot, Camera, ChevronRight, CircleAlert, CircleHelp,
   CirclePause, Clock3, Crosshair, Eye, Gauge, History, Joystick, LayoutGrid, ListChecks,
   LockKeyhole, Maximize2, Minimize2, Orbit, PanelLeft, Pause, Play, RotateCcw,
   Radio, ScanEye, ShieldCheck, TriangleAlert, X,
@@ -11,6 +11,7 @@ import {
   stageAt, stages, timestamp, trials,
 } from './record'
 import './styles.css'
+import { Production } from './Production'
 import { ArmCell } from './ArmCell'
 import { Fleet } from './Fleet'
 import { Live } from './Live'
@@ -18,7 +19,7 @@ import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
 
-type Services = { dispatch?: boolean, fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
+type Services = { production?: boolean, dispatch?: boolean, fleet?: boolean, live: boolean, control: 'authorized' | 'simulation' | null }
 const offline: Services = { live: false, control: null }
 const ServicesContext = createContext<Services>(offline)
 
@@ -27,8 +28,8 @@ async function capabilities(): Promise<Services> {
   try {
     const response = await fetch('/capabilities', { redirect: 'error', signal: AbortSignal.timeout(3000) })
     if (!response.ok) return offline
-    const { live, control, fleet, dispatch } = await response.json()
-    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, fleet: fleet === true, dispatch: dispatch === true }
+    const { live, control, fleet, dispatch, production } = await response.json()
+    if (typeof live === 'boolean' && [null, 'simulation', 'authorized'].includes(control)) return { live, control, production: production === true, fleet: fleet === true, dispatch: dispatch === true }
   } catch { /* Static record viewers have no gateway. */ }
   return offline
 }
@@ -42,6 +43,7 @@ function ServiceGuide() {
 }
 const pages = [
   { id: 'live', title: '실시간 관제', Icon: Radio },
+  { id: 'production', title: '생산 관리', Icon: ClipboardList },
   { id: 'cell', title: '팔 작업장', Icon: Factory },
   { id: 'fleet', title: '다중 로봇', Icon: Route },
   { id: 'overview', title: '통합 관제', Icon: LayoutGrid },
@@ -79,13 +81,13 @@ function App() {
     <aside>
       <a className="brand" href="#overview" aria-label="MotionBrain 홈"><Orbit size={30}/><span>MotionBrain</span></a>
       <nav aria-label="관제 메뉴">
-        {pages.filter(item => (item.id !== 'live' || services.live) && (item.id !== 'fleet' || services.fleet)).map(({ id, title, Icon }) =>
+        {pages.filter(item => (item.id !== 'live' || services.live) && (item.id !== 'fleet' || services.fleet) && (item.id !== 'production' || services.production)).map(({ id, title, Icon }) =>
           <a href={'#' + (id === 'control' && services.control ? services.control : id)} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
             <Icon size={19}/><span>{title}</span>
           </a>)}
       </nav>
       <div className="sideFoot">
-        <div className="robot"><Bot size={21}/><span>{page.id === 'fleet' ? 'Office · L1' : page.id === 'cell' ? '고정 팔 2대' : '5축 로봇팔'}<small>MotionBrain</small></span></div>
+        <div className="robot"><Bot size={21}/><span>{page.id === 'fleet' ? 'Office · L1' : page.id === 'cell' || page.id === 'production' ? '고정 팔 2대' : '5축 로봇팔'}<small>MotionBrain</small></span></div>
       </div>
     </aside>
     <div className="body">
@@ -93,15 +95,16 @@ function App() {
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
         <h1>{page.title}</h1>
-        {page.id === 'fleet' || page.id === 'cell' ? <span className="mode"><History size={16}/>시뮬레이션 전용</span> : sim ? <a className="mode" href="#control"><History size={16}/>기록 보기</a> :
+        {page.id === 'fleet' || page.id === 'cell' || page.id === 'production' ? <span className="mode"><History size={16}/>시뮬레이션 전용</span> : sim ? <a className="mode" href="#control"><History size={16}/>기록 보기</a> :
         page.id === 'live' ? <span className="mode"><Radio size={16}/>운영 서버</span> :
         <button className="mode" onClick={() => help.current?.showModal()} aria-label="기록 모드 안내">
           <History size={16}/>기록 모드<CircleHelp size={14}/>
         </button>}
-        <span className="lock"><LockKeyhole size={14}/>{sim ? '실물 미연결' : services.dispatch && page.id === 'fleet' ? '모의 배차' : '읽기 전용'}</span>
+        <span className="lock"><LockKeyhole size={14}/>{sim || page.id === 'production' ? '실물 미연결' : services.dispatch && page.id === 'fleet' ? '모의 배차' : '읽기 전용'}</span>
       </header>
       <main>
-        {page.id === 'cell' ? <ArmCell/> : page.id === 'fleet' ? (services.fleet ? <Fleet dispatch={services.dispatch}/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
+        {page.id === 'production' ? (services.production ? <Production/> : <section className="copy">생산 관리 전용 서버에서 접속하세요.</section>) :
+          page.id === 'cell' ? <ArmCell/> : page.id === 'fleet' ? (services.fleet ? <Fleet dispatch={services.dispatch}/> : <section className="copy">Office 기록 전용 서버에서만 재생할 수 있습니다.</section>) :
           (sim && page.id !== services.control) || (page.id === 'live' && !services.live) ? <ServiceGuide/> :
           sim ? <Simulation key={page.id} audited={page.id === 'authorized'}/> : page.id === 'live' ? <Live/> : page.id === 'monitor' ? <Monitor/> : page.id === 'missions' ? <Missions onView={() => setPosition(16)}/> : <>
           <div className="intro">

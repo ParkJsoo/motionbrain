@@ -40,8 +40,8 @@ export function recorder(directory) {
   return account.token
 }
 
-export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container = false, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
-  if (fleet && (token || simulate || audited || container)) throw Error('기록 전용 모드 필요')
+export function gateway({ production, fleet, token, gatewayKey, apiPort = 18475, container = false, simulate = false, audited = false, dist = fileURLToPath(new URL('./dist', import.meta.url)) }) {
+  if ((fleet && production) || ((fleet || production) && (token || simulate || audited || container))) throw Error('기록 전용 모드 필요')
   const base = container ? 'http://api:8000/v1' : 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
   if (audited && !/^[a-f0-9]{64}$/.test(gatewayKey)) throw Error('기록 계정 누락')
   const virtual = audited ? simulator(base, gatewayKey) : simulate ? simulator() : null
@@ -95,7 +95,7 @@ export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container =
     if (path === '/capabilities') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
         'Cross-Origin-Resource-Policy': 'same-origin' })
-      res.end(JSON.stringify({ ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
+      res.end(JSON.stringify({ ...(production && { production: true }), ...(fleet && { fleet: true }), ...(fleet?.control && { dispatch: true }), live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
       return
     }
     if (path === '/analysis') return void report(req, res)
@@ -171,7 +171,7 @@ export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container =
     socket.on('error', () => socket.destroy())
     const sim = req.url === (audited ? '/authorized' : '/simulation') && virtual
     const live = req.url === '/live' && token && subscribers.size < 50
-    const replay = req.url === '/fleet' ? fleet : req.url === '/fleet-control' && fleet?.control
+    const replay = req.url === '/production' ? production : req.url === '/fleet' ? fleet : req.url === '/fleet-control' && fleet?.control
     if ((!sim && !live && !replay) || req.headers.host !== host() || req.headers.origin !== 'http://' + host()) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       return
@@ -206,6 +206,7 @@ export function gateway({ fleet, token, gatewayKey, apiPort = 18475, container =
     server,
     liveCount: () => subscribers.size,
     close() {
+      production?.close()
       fleet?.close()
       virtual?.close()
       for (const ws of subscribers) ws.terminate()
