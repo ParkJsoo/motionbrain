@@ -996,6 +996,12 @@ class _VisualStep:
             self.timing['descentLimits'] = updated_limits(self.previous, self.admission, self.catalog.descent_limits)
         self.feedback = self.control.feedback(
             self.label, self.boundary, self.trace, admitted_pair=self.admission[1], **options)
+        if getattr(self.catalog, 'phase1_m3_pilot', False) is True:
+            try:
+                self.catalog.bind_prediction(self, request)
+            except ValueError as exc:
+                self.timing['finalAdmissionError'] = str(exc)
+                raise
 
     def during(self, request, ack):
         if self.on_active is not None and not self.published:
@@ -1189,6 +1195,12 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     cancelled = set()
     previous = None
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
+    pilot = getattr(catalog, 'phase1_m3_pilot', False) is True
+    if pilot:
+        if (not sequence_v2 or max_actions != 1 or executor.limits is not catalog
+                or gripper_gate is None or not overlap_pose_with_capture
+                or (control.age, control.skew, control.dispatch_reserve) != (.69, .69, .4)):
+            raise ValueError('phase1_m3_context_required')
     if sequence_v2 and (on_active is None or on_off_pose is None or terminal_pick or finish_after):
         raise ValueError('sequence_v2_requires_approach_context')
     if getattr(catalog, 'table_grip', False) is True:
@@ -1202,6 +1214,12 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             overlap_pose_with_capture=overlap_pose_with_capture, refresh_expired_dispatch=refresh_expired_dispatch,
             terminal_pick=terminal_pick, close_id=close_id)
         reason = step.select(previous, cancelled, lift)
+        # 첫 접근 판단만으로는 단발 수집이 끝나지 않는다. 정상 전이와 OFF 이후
+        # 새 관측을 확인한 경우만 구분하며, 사후 라벨 적합성은 별도 검증한다.
+        if pilot and index == max_actions and reason in (None, 'preclose_ready'):
+            if previous and previous['last'] == getattr(off_pose, 'cursor', None):
+                return 'phase1_m3_observed'
+            return 'phase1_m3_output_unverified'
         if (sequence_v2 and getattr(catalog, 'table_grip', False) is True
                 and previous and previous['label'] == 'gripper/close'):
             from learning.table_grip import pre_lift_check

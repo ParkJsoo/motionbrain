@@ -780,7 +780,8 @@ class BoundedActionExecutor:
                     return self._result(cid, "outcome_unknown", "journal_unavailable")
                 return self._save(cid, "not_sent", self._result(cid, "not_sent", type(exc).__name__,
                     **self._m4_preflight_evidence(row['request']['action'])))
-            attempt = _Dispatch(r, baseline, baseline_evidence, rolled_history)
+            # 마지막 검사에서 전송 요청의 변경을 발견해도 원래 예약 ID에 미전송을 기록한다.
+            attempt = _Dispatch(r.copy(), baseline, baseline_evidence, rolled_history)
             try:
                 # Reserve before the last gate. A crash here must never replay the command.
                 self._save(cid, "dispatching", self._result(
@@ -801,6 +802,9 @@ class BoundedActionExecutor:
                             raise ValueError('m3_sample_confirmation_required')
                         # 예약 중 영상 여유가 줄거나 카메라 오류가 도착할 수 있다.
                         motion_feedback.verify_dispatch(r)
+                    fresh()
+                if getattr(self.limits, 'phase1_m3_pilot', False) is True:
+                    self.limits.verify_prediction(r)
                     fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)
