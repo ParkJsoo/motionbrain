@@ -48,7 +48,7 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 
 ## Robot arm console
 
-The [local console (Korean)](web/ops/README.md) shows both cameras alongside five-axis manual controls, shoulder angle, command responses and fault history. Tests with synthetic frames and a simulated controller covered DISARM on loss of either feed. Hardware integration with the new screen remains unverified.
+The [robot console (Korean)](web/ops/README.md) monitors controller state, motor output, shoulder angle and camera freshness without taking control. Operators can review stored commands, investigate incidents and enter a separate dual-camera control view. Browser tests cover incident handling and video loss. Hardware validation of this version is pending.
 
 ## Explore the project
 

@@ -20,7 +20,7 @@ async function subscribe(t, data) {
     notify?.()
   })
   await once(ws,'open')
-  async function exchange(request, accept = packet => packet.type !== 'monitor') {
+  async function exchange(request, accept = packet => packet.type !== 'monitor' && packet.type !== 'metrics') {
     ws.send(JSON.stringify(request))
     while (!queue.some(accept)) await new Promise(resolve => { notify = resolve })
     return queue.splice(queue.findIndex(accept), 1)[0]

@@ -180,11 +180,23 @@ export function operations(base, controller, path) {
     }
   }
 
+  let tick = 0
   const timer = setInterval(() => {
+    // Keep the camera age meaningful between full reports without doing more device I/O.
+    if (++tick % 4 !== 0) {
+      if (current?.feeds.status === 'started') {
+        for (const client of subscribers) {
+          if (client.started && performance.now() - client.verified < 5000) {
+            send(client.ws, { type: 'metrics', now: Date.now(), health: snapshot() })
+          }
+        }
+      }
+      return
+    }
     void poll()
     void refresh()
     for (const client of subscribers) client.tick()
-  }, 1000)
+  }, 250)
 
   return {
     upgrade(req, socket, head) { sockets.handleUpgrade(req, socket, head, connect) },

@@ -44,4 +44,4 @@ I used OpenCV to check gaps at the jaw tips and distinguish both jaws from a dar
 
 The [local console (Korean)](web/ops/README.md) shows both cameras, five-axis controls, shoulder angle, command responses and faults together. The gateway requests DISARM if either video feed stops updating while the arm is enabled. A lost response leaves the outcome unknown. Reconnecting never repeats a movement.
 
-Browser tests covered stalled frames and JPEG decoding failures. Physical integration and stopping time remain unverified.
+The monitoring view does not acquire control. It links incidents to nearby events and keeps operator actions and responses across restarts. Browser tests covered incident handling, stalled frames and JPEG decoding failures. Hardware integration and stopping time for this version remain unverified.

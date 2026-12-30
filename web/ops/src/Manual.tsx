@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { FormEvent, PointerEvent } from 'react'
+import type { PointerEvent, RefObject } from 'react'
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft,
   History, OctagonX, Power, ShieldAlert, Unplug, Video,
@@ -37,7 +37,9 @@ function HistoryPanel({ entries }: { entries: ManualEntry[] }) {
   </section>
 }
 
-export function Manual({ available }: { available: boolean }) {
+type Props = { credential: RefObject<string>, onLock: (value: boolean) => void, storage: boolean }
+
+export function Manual({ credential, onLock, storage }: Props) {
   const socket = useRef<WebSocket | null>(null)
   const held = useRef<Hold | null>(null)
   const stickPointer = useRef<number | null>(null)
@@ -110,12 +112,8 @@ export function Manual({ available }: { available: boolean }) {
     }
   }, [])
 
-  function login(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!available || socket.current || document.hidden) return
-    const field = event.currentTarget.elements.namedItem('credential') as HTMLInputElement
-    let token = field.value
-    field.value = ''
+  function login() {
+    if (!credential.current || socket.current || document.hidden) return
     const ws = new WebSocket('ws://' + location.host + '/manual')
     socket.current = ws
     setConnecting(true)
@@ -129,8 +127,7 @@ export function Manual({ available }: { available: boolean }) {
     }, 100)
     ticket.current = ''
     ws.onopen = () => {
-      if (socket.current === ws) send({ type: 'login', token })
-      token = ''
+      if (socket.current === ws) send({ type: 'login', token: credential.current })
     }
     ws.onmessage = event => {
       if (socket.current !== ws) return
@@ -201,6 +198,10 @@ export function Manual({ available }: { available: boolean }) {
   const reading = view?.reading
   const latestFault = entries.find(row => row.kind === 'fault')
   const mediaKey = view?.cameras === 'started' ? view.mediaKey : undefined
+  useEffect(() => {
+    onLock(busy || connecting)
+    return () => onLock(false)
+  }, [busy, connecting, onLock])
   const warning = view?.cameraFault || (mediaKey && !ready ? '두 영상 확인 전까지 조작 잠금' : '')
   return <div className="manualBoard">
     <div className="manualBar">
@@ -211,7 +212,7 @@ export function Manual({ available }: { available: boolean }) {
         <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
       </div>
       <div className="manualActions">
-        <button className="outline" disabled={!ready || busy || !view} onClick={() => send({ type: 'arm', ticket: ticket.current })}><Power size={16}/>ARM</button>
+        <button className="outline" disabled={!storage || !ready || busy || !view} onClick={() => send({ type: 'arm', ticket: ticket.current })}><Power size={16}/>ARM</button>
         <button className="outline" disabled={!busy || view?.phase === 'recovery' || view?.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</button>
         <button className="manualStop" disabled={!view} onClick={() => interrupt('stop')}><OctagonX size={21}/>STOP</button>
       </div>
@@ -223,13 +224,10 @@ export function Manual({ available }: { available: boolean }) {
         </button>
         <span className={warning ? 'fail' : ''} role="status">{warning || (ready ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '영상 시작 후 두 화면을 확인하세요.')}</span>
         <button className="outline" onClick={() => leave('연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.')}><Unplug size={15}/>연결 종료</button>
-      </> : !available ? <span className="fail" role="status">
-        제어기 미연결 · 현장 서버의 장치 설정을 확인하세요.
-      </span> : <form onSubmit={login}>
-        <input name="credential" aria-label="운영 토큰" placeholder="운영 토큰" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={connecting}/>
-        <button className="outline" disabled={connecting}>제어기 연결</button>
+      </> : <>
+        <button className="outline" disabled={connecting} onClick={login}>제어기 연결</button>
         <span role="status">{message}</span>
-      </form>}
+      </>}
     </div>
     <div className="manualWorkspace">
       <div className="manualFeeds">

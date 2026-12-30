@@ -6,6 +6,12 @@ import { gateway } from '../gateway.mjs'
 import { chromium } from 'playwright-core'
 import { setup, token } from './manualFixture.mjs'
 
+async function enter(page) {
+  await page.getByLabel('운영 토큰').fill(token)
+  await page.getByRole('button',{name:'관제 연결',exact:true}).click()
+  await page.getByRole('navigation').getByRole('button',{name:'수동 조작'}).click()
+}
+
 test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이탈과 재연결', { timeout: 35000 }, async t => {
   const data = await setup(t, { browser: true })
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
@@ -20,7 +26,7 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   const button = name => page.getByRole('button', { name, exact: true })
   const phase = name => page.getByText(name, { exact: true }).waitFor()
   async function login() {
-    await page.getByLabel('운영 토큰').fill(token)
+    await enter(page)
     await button('제어기 연결').click()
     await phase('조작 대기')
     assert.ok(await button('집게 열기').isDisabled())
@@ -34,7 +40,8 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   await page.goto(data.origin + '/#unused')
   await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
   assert.equal(page.url(), data.origin + '/')
-  assert.equal(await page.locator('nav, a, video').count(), 0)
+  assert.equal(await page.locator('nav button').count(), 4)
+  assert.equal(await page.locator('a, video').count(), 0)
   await login()
   const labels = ['집게 열기', '집게 닫기', '손목 올림', '손목 내림', '팔꿈치 올림', '팔꿈치 내림',
     '어깨 올림', '어깨 내림', '베이스 왼쪽', '베이스 오른쪽']
@@ -90,6 +97,7 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   await button('집게 열기').focus()
   await page.keyboard.down('Space')
   await phase('수동 명령 승인')
+  assert.equal(await page.locator('nav button:enabled').count(), 0)
   await page.evaluate(() => { location.hash = '#leave' })
   await page.keyboard.up('Space')
   for (let i = 0; i < 40 && data.calls.at(-1).cmd !== 'disarm'; i++) await delay(25)
@@ -109,7 +117,7 @@ test('현장 홈에서 두 영상과 명령·응답·장애를 확인하고 오�
   await page.goto(data.origin)
   await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
   const button = name => page.getByRole('button', { name, exact: true })
-  await page.getByLabel('운영 토큰').fill(token)
+  await enter(page)
   await button('제어기 연결').click()
   await button('두 카메라 시작').click()
   await page.getByText('영상 수신 중').waitFor()
@@ -140,8 +148,8 @@ test('집게 JPEG 해독 실패만 발생하면 해당 카메라를 장애 원�
   const page = await browser.newPage()
   page.setDefaultTimeout(5000)
   await page.goto(data.origin)
-  await page.getByLabel('운영 토큰').fill(token)
-  await page.getByText('제어기 연결').click()
+  await enter(page)
+  await page.getByRole('button',{name:'제어기 연결'}).click()
   await page.getByText('두 카메라 시작').click()
   await page.getByRole('button', { name: 'ARM', exact: true }).click()
   await page.getByText('방향 입력 대기').waitFor()
@@ -163,10 +171,129 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   page.setDefaultTimeout(4000)
   await page.goto(origin)
   await page.getByText(/제어기 미연결/).waitFor()
-  assert.equal(await page.locator('form, nav, video, canvas:visible, .manualActions button:enabled').count(), 0)
-  assert.equal(await page.locator('.manualFeed').count(), 2)
+  assert.equal(await page.locator('form, video, canvas:visible, .manualActions button:enabled').count(), 0)
+  assert.equal(await page.locator('.hardware>div').count(), 5)
+  assert.equal(await page.locator('nav button:enabled').count(),0)
   for (const path of ['/v1/jobs', '/assets/unused.js', '/manual/external', '/gateway.mjs', '/recording.mp4']) {
     assert.equal((await page.request.get(origin + path)).status(), 404)
   }
   assert.equal((await page.request.post(origin + '/')).status(), 403)
+})
+
+test('관제 홈에서 조회하고 장애를 접수·종결한 뒤 검색과 조치 이력을 확인한다', { timeout: 22000 }, async t => {
+  const data = await setup(t, { browser: true })
+  const browser = await chromium.launch({ channel: 'chrome', headless: true })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+  page.setDefaultTimeout(5000)
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const nav = name => page.getByRole('navigation').getByRole('button', { name }).click()
+  const click = name => page.getByRole('button', { name, exact:true }).click()
+  await page.goto(data.origin)
+  await page.getByLabel('운영 토큰').fill(token)
+  await click('관제 연결')
+  await page.locator('.tiles').getByText('IDLE').waitFor()
+  await page.locator('.trend svg[role=img]').waitFor()
+  await click('상태 확인 시간')
+  assert.deepEqual(data.calls, [])
+  assert.equal(data.failCamera, undefined)
+  const boot = data.bootId
+  data.bootId = 'd'.repeat(32)
+  await page.locator('.digest').getByText('제어기 부팅 ID 변경').first().waitFor()
+  await nav('장애 관리')
+  await page.locator('button.row').first().click()
+  await page.getByLabel('조치 내용').fill('현재 부팅 점검')
+  await click('장애 접수')
+  await page.getByLabel('조치 내용').fill('등록 대조 완료')
+  await page.locator('form.review button').click()
+  await page.getByText(/새 제어기 상태를 확인한 후/).waitFor()
+  data.bootId = boot
+  await page.locator('.banner').waitFor({state:'hidden'})
+  await page.locator('form.review button').click()
+  await page.locator('.inspector .kind').filter({hasText:'처리 완료'}).waitFor()
+  await click('상세 닫기')
+  await page.getByText('조건에 맞는 기록이 없습니다.').waitFor()
+  await nav('운영 이력')
+  await page.locator('button.row').first().waitFor()
+  await page.getByLabel('기록 검색').fill('등록 대조 완료')
+  await click('검색')
+  await page.locator('button.row').getByText('등록 대조 완료').waitFor()
+  await page.setViewportSize({width:375,height:812})
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  await nav('운영 현황')
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  await click('로그아웃')
+  await page.getByLabel('운영 토큰').waitFor()
+  assert.equal(await page.getByLabel('운영 토큰').inputValue(),'')
+  assert.deepEqual(data.calls,[])
+  assert.deepEqual(errors,[])
+})
+
+test('수신 중단 후 이전 출력과 지연된 영상을 현재값으로 표시하지 않는다', { timeout: 12000 }, async t => {
+  const data = await setup(t, { browser: true })
+  const browser = await chromium.launch({ channel: 'chrome', headless: true })
+  t.after(()=>browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(5000)
+  await page.routeWebSocket('**/operations', socket=>{
+    const server = socket.connectToServer()
+    let started = false
+    server.onMessage(raw=>{
+      const packet = JSON.parse(String(raw))
+      if (packet.health?.sample) {
+        if (started) {
+          packet.now = Date.now() - 3000
+          packet.health.sample.at = packet.now
+        }
+        started = true
+        packet.health.cameras.external = { at:packet.now-300, sequence:5, ingress:25 }
+      }
+      socket.send(JSON.stringify(packet))
+    })
+  })
+  await page.goto(data.origin)
+  await page.getByLabel('운영 토큰').fill(token)
+  await page.getByRole('button',{name:'관제 연결'}).click()
+  await page.locator('.tiles').getByText('5축 OFF').waitFor()
+  await page.locator('.hardware .fail').filter({hasText:'지연 #5'}).waitFor({timeout:1300})
+  await page.locator('.tiles').getByText('5축 OFF').waitFor({state:'hidden', timeout:2600})
+  assert.equal(await page.locator('.linkState').innerText(), '관제 연결됨')
+  assert.deepEqual(data.calls,[])
+})
+
+test('출력 전환 중 직전 OFF는 숨기고, 관제 단절 시 조작 종료와 미확인 경고를 남긴다', { timeout: 16000 }, async t => {
+  const data = await setup(t, { browser: true })
+  const browser = await chromium.launch({ channel: 'chrome', headless: true })
+  t.after(()=>browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(5000)
+  let drop, changing = false
+  await page.routeWebSocket('**/operations', socket=>{
+    const server = socket.connectToServer()
+    drop = () => socket.close()
+    server.onMessage(raw=>{
+      const packet = JSON.parse(String(raw))
+      if (changing && packet.health) packet.health.phase='pressing'
+      socket.send(JSON.stringify(packet))
+    })
+  })
+  await page.goto(data.origin)
+  await page.getByLabel('운영 토큰').fill(token)
+  const click = name=>page.getByRole('button',{name,exact:true}).click()
+  await click('관제 연결')
+  await page.locator('.tiles').getByText('5축 OFF').waitFor()
+  changing = true
+  await page.locator('.tiles').getByText('전환 중').waitFor()
+  assert.equal(await page.getByText('5축 OFF').count(),0)
+  changing = false
+  await page.getByRole('navigation').getByText('수동 조작').click()
+  await click('제어기 연결')
+  await click('두 카메라 시작')
+  await click('ARM')
+  await page.getByText('방향 입력 대기').waitFor()
+  await drop()
+  await page.getByText(/DISARM과 5축 출력 OFF/).waitFor()
+  for (let i=0;i<50 && data.calls.at(-1)?.cmd!=='disarm';i++) await delay(25)
+  assert.deepEqual(data.calls.map(c=>c.cmd),['arm','disarm'])
 })
