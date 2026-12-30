@@ -8,7 +8,7 @@
 
 ## 로봇 관제
 
-[관제 화면](../web/ops/README.md) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) · [다중 로봇 시뮬레이션 설계](fleet-simulation.md)
+[관제 화면](../web/ops/README.md) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) · [다중 로봇 시뮬레이션 실행과 관제 설계](fleet-simulation.md)
 
 ## 팔 모델·보정과 결과 재생
 

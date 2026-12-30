@@ -33,6 +33,8 @@ OWI-535에서 각도를 직접 읽을 수 있는 관절은 어깨 하나입니�
 
 ## 장치 없이 검증하기
 
+[다중 로봇 관제 시뮬레이션](docs/fleet-simulation.md#8a-office-실행과-기록-검증)은 저장소 루트에서 `bash tools/fleet_sim/run.sh`로 실행합니다. Docker 안에서 Open-RMF가 Gazebo Office의 이동로봇 2대에 배송과 순찰을 차례로 배정합니다. 최종 구성으로 순차 실행 1회에서 두 임무가 모두 끝나고 하위 프로세스 10개가 정상 종료됐습니다. 동시 배차·웹 관제·팔 인계는 이 시험에 포함되지 않습니다.
+
 [빌드 안내](OPERATIONS.md#빌드)에 따라 Python 3.12, NumPy, Pillow, OpenCV와 C++ 컴파일러를 준비합니다. 안내대로 가상환경을 만들었다면 저장소 루트에서 `. .local/venv/bin/activate`로 활성화한 뒤 같은 터미널에서 아래 검사를 실행합니다.
 
 ```sh

@@ -2,13 +2,71 @@
 
 [관제 화면](../web/ops/README.md) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) · [가상 팔의 검증 범위](gazebo-policy-validation.md)
 
-**설계 단계 · 시뮬레이션 전용.** 아래의 새 화면·경로·테이블과 합격 기준은 구현 제안이다. Office 지도에서 경합 후보를 계산했다. Gazebo와 Open-RMF를 MotionBrain에 연결한 운전 결과는 아직 없다.
+**시뮬레이션 전용.** [8A 실행기](#8a-office-실행과-기록-검증)는 Gazebo Office에서 Open-RMF에 배송과 순찰을 차례로 요청한다. 기체별 이동과 배정 이력은 파일로 남긴다. 관제 웹·DB 연결, 동시 경합, 가상 팔 인계와 복구는 다음 단계의 설계다.
 
 > 운영자는 배송이 늦어졌을 때 어느 로봇이 맡았고, 어디서 누구를 기다렸으며, 팔이 물품을 인수했는지 한 화면에서 설명할 수 있어야 한다. 통신이 돌아와도 이미 실행됐을 수 있는 작업을 다시 보내지 않는다.
 
-첫 범위는 한 층, 동종 자율이동로봇(AMR) 2대, 자동문, 고정 팔 작업대 1곳이다. 배송 한 건과 반대 방향 순찰 한 건을 같은 시계에서 추적한다. 시연의 마지막은 인계 응답을 잃은 뒤 화면을 다시 열어 **최초 차단 사건과 팔 실행 횟수**를 확인하는 장면이다. 이종 이동로봇 간 입찰, 다층 승강기, 실물 제어, 실제 물체를 잡는 성능과 새 모델 학습은 범위 밖이다.
+전체 시연 목표는 한 층, 동종 자율이동로봇(AMR) 2대, 자동문, 고정 팔 작업대 1곳이다. 배송 한 건과 반대 방향 순찰 한 건을 같은 시계에서 추적한다. 시연의 마지막은 인계 응답을 잃은 뒤 화면을 다시 열어 **최초 차단 사건과 팔 실행 횟수**를 확인하는 장면이다. 이종 이동로봇 간 입찰, 다층 승강기, 실물 제어, 실제 물체를 잡는 성능과 새 모델 학습은 범위 밖이다.
 
 [개발 순서와 완료 조건](#개발-순서와-완료-조건) · [고정 시험과 판정표](#고정-시험과-판정표) · [연결 구조](#연결-구조와-책임) · [인계 조건](#팔-인계의-실행-조건) · [운영 API](#운영-api와-저장-구조)
+
+## 8A Office 실행과 기록 검증
+
+Docker가 실행 중인 환경에서 저장소 루트를 기준으로 실행한다. 첫 빌드는 ROS 패키지, [Office 소스](https://github.com/open-rmf/rmf_demos/tree/8635fa8023051be0fe1734a45524928d84e847df)와 모델을 내려받는다. 호스트의 ROS 설치나 장치 연결은 필요 없다.
+
+```bash
+bash tools/fleet_sim/run.sh
+```
+
+첫 줄의 `Office` 뒤에 실행 기록 디렉터리가 표시된다. [실행 스크립트](../tools/fleet_sim/run.sh)는 매번 새 디렉터리만 쓰기용으로 연결한다. 실행 컨테이너는 외부 네트워크·포트 공개·장치 전달 없이 동작한다. 읽기 전용 이미지, 임시 `/tmp`, 실행별 Gazebo 파티션과 ROS 도메인을 사용한다. 기존 관제 서비스나 하드웨어 드라이버를 시작하지 않는다.
+
+[실행기](../tools/fleet_sim/office.py)는 루프백 WebSocket 수신기를 연 뒤 `rmf_demos_gz office.launch.xml`을 화면 없이 시작한다. [공식 예제](https://github.com/open-rmf/rmf_demos/blob/8635fa8023051be0fe1734a45524928d84e847df/README.md#office-world)의 배송과 순찰을 각각 한 번만 발행한다. 사용자가 로봇을 지정하지 않는다.
+
+1. 요청마다 `/clock` 발행자 1개와 모의 시간 3초 이상, L1 지도와 문 3개, 일정 참가자·플릿·최근 위치가 일치하는 `tinyRobot` 2대, 배차 구독자와 WebSocket 연결을 확인한다. 준비 한도는 45초다.
+2. 요청을 디스크에 기록하고 준비와 기한을 다시 확인한다. 15초 안에 요청 ID에 대응하는 성공 응답과 예약 ID를 받아야 한다. 접수 중 응답만 오거나 연결이 끊기면 자동 재전송하지 않는다.
+3. 배차 확정, 실행 중 담당, 기체의 작업 ID와 완료 상태를 대조한다. 담당 기체의 연속된 같은 작업 구간에서 첫 관측점 대비 최대 평면 변위가 1m 이상이어야 한다. 기체가 다른 작업을 보고하면 중단한다. 완료 대기는 임무별 600초다. 대기 한도는 모두 호스트 단조 시계로 잰다.
+4. Gazebo 서버 종료 응답과 프로세스 종료를 확인한 뒤 ROS 실행기를 종료한다. 하위 프로세스 이름과 PID별 정상 종료 기록이 모두 있어야 한다. [종료 보정](../tools/fleet_sim/fix_shutdown.py)은 빌드 이미지 안에서 원본 해시를 대조하고, 시계가 멈춘 뒤의 어댑터 대기와 HTTP 서버 종료 뒤의 ROS 스레드를 정리한다. 화면 없이 실행할 때 쓰지 않는 RViz 표시 노드도 제외한다. 지도·배차·이동 규칙은 그대로 둔다.
+
+### 관측 결과와 한계
+
+Ubuntu 24.04 arm64 컨테이너에서 ROS 2 Jazzy, `rmw_fastrtps_cpp`, Gazebo Harmonic, `rmf_fleet_adapter` 2.7.3과 `rmf_demos_fleet_adapter` 2.4.1을 사용했다. **최종 구성으로 순차 실행 1회, 임무 2/2건 완료, 하위 프로세스 10/10개 정상 종료**를 확인했다. 동시 배차나 반복 성공률은 측정하지 않았다.
+
+| 임무와 설정 | 자동 배정 | 요청 → 완료 관측 시각 | 경과 시간 | 최대 평면 변위 |
+| --- | --- | --- | --- | --- |
+| 배송 `pantry → hardware_2` | `tinyRobot2` | 3.00 → 87.71초 | 84.71초 | 5.315m |
+| 순찰 `coe ↔ lounge`, `rounds=3` | `tinyRobot1` | 87.72 → 423.30초 | 335.58초 | 10.331m |
+
+시간은 모의 시계 기준이다. 변위는 첫 관측점에서 가장 멀리 떨어진 거리다. 수신 기록 7,224건을 호스트에서 다시 검증해 두 임무의 판정이 컨테이너 결과와 일치했다. 일정 등록 메시지 9건을 참가자 번호로 대조했고, `hardware_door`와 `coe_door`에서 각각 배송·순찰 담당의 세션을 확인했다.
+
+개발 중 첫 준비 점검은 비활성 네트워크 인터페이스 때문에 발행 전에 중단됐다. 네트워크 차단은 유지하고 활성 인터페이스가 루프백뿐인지 확인하도록 수정했다. 이후 개발 2회 모두 두 임무가 끝났지만 하위 프로세스 일부가 강제로 종료돼 위 결과에서 제외했다. 종료 처리 수정 후에는 **지도 불일치**도 따로 시험했다. 기대하는 문 목록에 존재하지 않는 문 하나를 추가하자 45초 뒤 준비 실패 1/1회, 발행 0건, 하위 프로세스 정상 종료 10/10개를 확인했다.
+
+최종 배송에서 실행 중 상태는 모의 5.20초, 배차 확정 토픽은 5.93초에 수신했다. 도착 순서대로 상태를 덮어쓰면 실행 중인 임무가 배차 단계로 되돌아갈 수 있다. 다음 관제 화면은 예약 ID로 두 근거를 연결하고 각각의 관측 시각을 표시한다. `/fleet_states`의 기체 `seq`가 계속 0인 경우에도 새 위치와 중복 위치를 구별하려면 `/robot_state`의 원시각을 함께 사용해야 한다.
+
+배송은 `coke_dispenser`와 `coke_ingestor`를 사용했다. 사용하지 않은 `coke_dispenser_2`에는 물품 모델을 찾지 못했다는 경고가 있었다. 가상 물품의 이동은 데모 플러그인이 담당한다. 팔의 파지나 충돌 없는 통행은 여기서 판정할 수 없다. 경합 시험의 순찰은 아래에서 제안한 `patrol_C → coe`로 경로가 다르므로 두 시험의 시간을 합산하거나 같은 기준으로 채점하지 않는다.
+
+### 기록 읽기
+
+`.local/fleet-sim/office.*/`에서 해당 회차만 선택한다. `result.json`은 요청부터 정상 종료까지 기록을 다시 읽어 검증한 결과다. 실행 도중 오류가 나면 `failed.json`, `launch.log`, 빌드 문제는 `build.log`를 확인한다. 시작 전 오류나 강제 중단으로 결과가 없으면 미확인으로 남긴다. 원본 기록은 로컬에만 보관한다.
+
+```bash
+# 실행 첫 줄에 표시된 디렉터리로 교체한다.
+run='.local/fleet-sim/office.XXXXXXXX'
+python3 -B tools/fleet_sim/evidence.py "$run/events.jsonl"
+python3 -B -m unittest discover -s tests -p 'test_fleet_simulation.py'
+```
+
+[기록 검증기](../tools/fleet_sim/evidence.py)는 Python 표준 라이브러리만 사용하며 ROS 발행 경로가 없다. `events.jsonl`에서 `run_id`와 수신 순번 `seq`를 따라 읽는다. `sim_ns`는 수신기가 마지막으로 본 모의 시각이고 `received_ns`는 로컬 단조 시각이다. 기체 위치의 원시각은 `robot.data.stamp`다. `request`는 발행 직전의 의도이며 대응하는 `response`를 확인해야 한다. `graph.yaml`은 해당 회차에서 생성한 주행 그래프다.
+
+| 관측한 연결 | 관측한 QoS | 확인할 내용 |
+| --- | --- | --- |
+| `/clock`, `/robot_state` | RELIABLE · VOLATILE | 시계 1개. 위치 발행자 3개 중 소속이 확인된 2대만 수집한다. 배경 모델 MiR100은 제외한다. |
+| `/map`, `/fleet_states` | RELIABLE · TRANSIENT_LOCAL | 건물·층·문, 플릿별 기체와 작업 ID. 기체의 원본 위치와 따로 기록한다. |
+| `/rmf_traffic/participants`, `/rmf_traffic/itinerary_set` | RELIABLE · TRANSIENT_LOCAL | 참가자 번호와 기체명, 계획별 시각과 경유점. 전체 일정 변경을 복원하려면 후속 일정 미러가 필요하다. |
+| `/door_states`, `/door_supervisor_heartbeat` | RELIABLE · VOLATILE | 문 모드 변경과 세션 요청자. 물리적 통과나 접촉 판정은 별도로 검증해야 한다. |
+| `/task_api_requests`, `/task_api_responses` | RELIABLE · TRANSIENT_LOCAL | 요청은 구독 측 QoS를 조사했다. 응답의 예약 ID로 배차와 담당을 연결한다. |
+| `/dispatch_states` | RELIABLE · VOLATILE | 플릿 배차 확정과 내부 WebSocket의 `task_state_update`를 대조한다. 두 경로의 수신 순서는 바뀔 수 있다. |
+
+[빌드 정의](../tools/fleet_sim/Dockerfile)는 ROS 기반 이미지의 다이제스트를 지정한다. [준비 코드](../tools/fleet_sim/prepare.py)는 데모 소스와 [Open Robotics의 Gazebo Fuel](https://fuel.gazebosim.org/1.0/OpenRobotics/models) 모델 18개([버전과 SHA-256](../tools/fleet_sim/models.lock), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))를 검증한다. [주요 패키지 22개](../tools/fleet_sim/packages.lock)의 릴리스가 다르면 빌드에 실패한다. 배포판 재빌드 번호와 간접 의존성은 달라질 수 있다. 실행별 `image.id`, `packages.tsv`, `assets.sha256`, `run.json`으로 이미지·전체 패키지·지도와 모델·CPU 및 RMW를 대조한다.
 
 ## 운영 사례에서 가져온 결정
 
@@ -132,24 +190,12 @@ flowchart LR
 
 | 순서 · 예상 작업일 | 바꿀 경로와 의존성 | 다음 단계로 넘어갈 근거 |
 | --- | --- | --- |
-| A · 1~2일 | `tools/fleet_sim/`에 의존성 고정, 격리 실행·종료와 기록을 추가한다. 공식 Office만 실행한다. | 두 기체와 시계 1개, 기본 배송·순찰 각 1건에서 요청→배정→종료를 대조한다. 문·일정·기체 관측의 실제 토픽과 QoS를 기록한다. |
+| A · 1~2일 | [Office 실행기](../tools/fleet_sim/)에서 빌드 입력을 검사하고 격리 실행·종료와 기록 검증을 수행한다. | 두 기체와 시계 1개, 기본 배송·순찰 각 1건에서 요청→배정→종료를 대조한다. 문·일정·기체 관측의 실제 토픽과 QoS를 기록한다. |
 | B · 2일 | A의 기록으로 `motionbrain_fleet_sim`과 FastAPI의 읽기 경로와 `web/ops/src/Fleet.tsx`·`fleetProtocol.ts`, Node 구독을 만든다. | 같은 기록을 재생해 지도와 실제 배정, 기체별 신선도, 늦은 메시지 폐기를 확인한다. 재생 중 RMF 발행 0건. |
 | C · 2~3일 | `services/ops/fleet.sql`·`fleet.py`, API와 브리지 발행, 인증된 웹 양식을 연결한다. B의 구독에 실제 임무를 싣는다. | 웹에서 배차 한 건을 끝까지 추적한다. 권한 거부·동시 등록·중복·DB 중단·응답 유실 후 동일 임무의 외부 발행은 최대 1회다. |
 | D · 2~3일 | A~C에 일정 미러, 시설 사건, 경합 시험과 초기 장애 재생을 더한다. | 두 대의 실제 실행 및 경합 조정 근거, 문 통과, 접촉·기한 판정을 확보한다. 한 대만 움직이면 다중 검증은 미완료다. |
 | E · 3~5일 | C·D에 `mb_supply`·`mb_arm_in`과 가상 팔을 연결한다. 모의 응답으로 실패 경계를 먼저 검증한 뒤 Gazebo 팔 실행으로 교체한다. | 정상 인계와 조건 부족·중복·응답 유실을 구분한다. 모의 응답만으로 팔 연동을 완료 처리하지 않는다. |
 | F · 2~3일 | [관제 CI](../.github/workflows/ops.yml)와 ROS 2 빌드·시험 패키지 목록, Docker 복사 허용 목록, 모니터링과 복원 검사를 갱신한다. | 새 설치·기존 DB 이관·별도 복원에서 이전 이력 보존과 발행 차단을 확인한다. 브라우저 회귀, 아래 고정 시험과 측정 조건을 공개 가능한 형태로 요약한다. |
-
-### 첫 실행에서 확인할 것
-
-Jazzy 데모와 모델을 준비한 격리 환경에서 다음 [공식 예시](https://github.com/open-rmf/rmf_demos/blob/8635fa8023051be0fe1734a45524928d84e847df/README.md#office-world)를 기준으로 삼는다. 첫 터미널에서 Office를 띄우고 두 기체와 시계를 확인한다. 두 번째 터미널에서 배송을 요청하고 배송이 끝나면 순찰을 요청한다. 기본 동작 확인 후에는 내부 WebSocket 수신기를 먼저 띄우고 `server_uri`를 지정해 Office를 새로 시작한다. 이때부터 배정·완료 메시지를 대조한다.
-
-```bash
-ros2 launch rmf_demos_gz office.launch.xml
-ros2 run rmf_demos_tasks dispatch_delivery -p pantry -ph coke_dispenser -d hardware_2 -dh coke_ingestor --use_sim_time
-ros2 run rmf_demos_tasks dispatch_patrol -p coe lounge -n 3 --use_sim_time
-```
-
-시계가 진행하지 않거나 모델·지도·기체가 빠지면 발행하지 않는다. 빌드가 막힌 동안에는 합성 사건으로 DB와 화면의 실패 경로를 검증할 수 있다. 실제 RMF 기록과 합성 입력은 구분한다.
 
 ### 고정 시험과 판정표
 
