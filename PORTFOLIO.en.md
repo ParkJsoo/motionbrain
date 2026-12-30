@@ -59,6 +59,12 @@ The object selection demo runs on saved photos. I kept robot control and automat
 
 The [local console (Korean)](web/ops/README.md) pairs a dual-camera control window with a read-only dashboard. The operator opens the dashboard before arming. Both windows share the same observations without polling the controller twice.
 
-During a hardware run, the controller acknowledged the operator’s release of the elbow button. The next output check timed out and the gateway requested DISARM. To trace incidents like this, I recorded command submission, acknowledgement and five-axis output verification separately and linked them to nearby observations. Reconnecting never repeats a movement with an unknown outcome.
+[![Two camera feeds and the shoulder angle graph on the left, with the M4 raise button and command log on the right](docs/assets/robot-console.png)](docs/assets/robot-console.mp4?raw=true)
+
+*[Watch the arm in operation · 13.3 seconds](docs/assets/robot-console.mp4?raw=true) · The incident count includes earlier sessions.*
+
+About nine seconds in, the operator releases the shoulder (M4) raise button. The log on the right shows all five outputs off while the controller remains ARMED. After the operator selects DISARM, the dashboard on the left shows the controller returning to IDLE.
+
+In a separate hardware test, the controller acknowledged the operator’s release of the elbow button. The next output check timed out and the gateway requested DISARM. To trace incidents like this, I recorded command submission, acknowledgement and five-axis output verification separately and linked them to nearby observations. Reconnecting never repeats a movement with an unknown outcome.
 
 I connected the physical controller and both cameras and verified that both windows received new frames. I reproduced [delayed release checks and overlapping commands (Korean)](web/ops/README.md#검증-범위) in isolated tests. After the release update, manual operation logs showed all five outputs off after both elbow releases, one in each direction. I did not measure travel or mechanical stopping time.

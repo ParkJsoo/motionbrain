@@ -48,7 +48,13 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 
 ## Robot arm console
 
-[Start the gateway (Korean)](web/ops/README.md#실행과-종료), then open the [robot console](http://motionbrain.localhost:18479/) in Chrome on the same Mac. The console lets an operator move one axis at a time while watching the external and gripper cameras. A separate read-only window shows all five motor outputs, shoulder angle, frame freshness and incidents without taking control.
+The operator lowers and raises the arm’s shoulder joint (M4) in the **manual control** window on the right. The **dashboard** on the left shows the motion from the external and gripper cameras alongside motor output and a live shoulder angle graph.
+
+[![Two camera feeds and the shoulder angle graph on the left, with the M4 raise button and command log on the right](docs/assets/robot-console.png)](docs/assets/robot-console.mp4?raw=true)
+
+*[Watch the arm in operation · 13.3 seconds](docs/assets/robot-console.mp4?raw=true) · The incident count includes earlier sessions.*
+
+[Start the gateway (Korean)](web/ops/README.md#실행과-종료), then open the [robot console](http://motionbrain.localhost:18479/) in Chrome on the same Mac. The operator controls one axis at a time. The dashboard is read-only.
 
 If a movement stops unexpectedly, the operator can compare the command, controller response and output check in the event history, then review the incident and any actions taken. See [hardware checks and limits (Korean)](web/ops/README.md#검증-범위).
 
