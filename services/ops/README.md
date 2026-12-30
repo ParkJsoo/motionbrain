@@ -6,6 +6,21 @@ React 콘솔을 포함한 Ubuntu 설치와 재시작은 [관제 플랫폼 배포
 
 [다중 로봇 관제 설계](../../docs/fleet-simulation.md)에서 배차 전 임무와 장치별 작업을 연결하는 방안과 복구 시험 계획을 설명한다.
 
+## Office 기록 조회
+
+[8A의 정상 종료 기록](../../docs/fleet-simulation.md#8a-office-실행과-기록-검증)은 별도 [FastAPI 앱](fleet.py)에서 읽는다. 재생은 기본 배포에서 꺼져 있다. 운영 DB 접속이나 ROS 설치 없이 저장소 루트에서 Python 3.12 이상으로 검증할 수 있다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt httpx==0.28.1
+python -m unittest services.ops.test_fleet
+```
+
+서버 시작 시 선택한 디렉터리 한 곳의 `run.json`, `assets.sha256`, `graph.yaml`, `events.jsonl`, `result.json`을 대조한다. 완료·순서·지도 확인에 실패하면 시작하지 않는다. 해시 검사는 파일 혼입을 검출한다. 신뢰할 수 있는 로컬 실행 기록만 사용한다.
+
+전용 유닉스 소켓에서 `GET /v1/fleet/snapshot`만 제공한다. 첫 조회에 모의 시계가 시작되고 시계가 끝에 도달하면 멈춘다. 최초 응답은 그래프·관측·계획·상태 전이 전체를 포함한다. 같은 프로세스에 `?known=<instance>`로 조회하면 시계와 실행·지도 식별자, 사건·위치별 마지막 수신 순번만 돌려준다. 시간은 모의 밀리초이며 `at`은 수신 시각, 위치의 `stamp`는 시뮬레이터 원시각이다. `pose_seq`는 기체별 최신 관측의 기록 순번이다. 이 경로에서는 팔 제어 서비스와 운영 DB 수명 주기를 시작하지 않는다.
+
 ## 시작과 종료
 
 저장소 루트에서 Python 3.12와 Docker Compose v2를 사용한다. 프로젝트 이름과 로컬 포트를 워크트리마다 다르게 지정한다. 아래에서 인증 정보 생성은 처음 한 번만 실행한다.

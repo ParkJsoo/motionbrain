@@ -1,4 +1,5 @@
 """ROS-independent checks shared by the Office runner and its saved-event replay."""
+from contextlib import nullcontext
 import json
 import math
 import re
@@ -151,7 +152,7 @@ def replay(path):
     preflight = False
     finished = False
     run_id = None
-    with Path(path).open() as stream:
+    with (nullcontext(path) if hasattr(path, "read") else Path(path).open()) as stream:
         for seq, line in enumerate(stream, 1):
             e = json.loads(line)
             require(not finished, "event_after_shutdown")
