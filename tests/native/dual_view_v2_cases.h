@@ -53,17 +53,24 @@ static int manualV2(const bounded::Request& action, const char* mode) {
     for (auto bad : {"", "01", "4294967296", "-1", "201", "12x"})
       assert(!manual_control::freshOpsRequest(bad, 200));
     assert(!press());  // Ordinary ARM is reserved for the autonomous executor.
+    assert(!opsManualArmed());
     assert(beforeLegacyCommand(CommandType::DISARM));
     systemState.state = SystemState::IDLE;
     assert(beforeLegacyCommand(CommandType::ARM, true));
     systemState.state = SystemState::ARMED;
+    assert(opsManualArmed());
     assert(submit(action).code != bounded::SubmitCode::Accepted);
     assert(press());
     step(60);
     assert(duty[4]);
     step(750);
     assert(!duty[4] && !leases.anyActive());
+    safetyGate.allowed = false;
+    step(1);
+    assert(opsManualArmed());
+    safetyGate.allowed = true;
     assert(beforeLegacyCommand(CommandType::DISARM));
+    assert(!opsManualArmed());
     systemState.state = SystemState::IDLE;
     assert(beforeLegacyCommand(CommandType::ARM));
     systemState.state = SystemState::ARMED;

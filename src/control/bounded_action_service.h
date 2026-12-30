@@ -28,6 +28,9 @@ enum class CommandType : uint8_t;
 #endif
 
 namespace BoundedActions {
+#if MOTIONBRAIN_OPS_MANUAL
+bool opsManualArmed();
+#endif
 bool beforeLegacyCommand(CommandType type, bool webLease = false);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 bool manualOutputAllowed(uint8_t motor, bool forward);

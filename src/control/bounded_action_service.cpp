@@ -291,6 +291,11 @@ void clearFinishedContext() {
 }
 
 namespace BoundedActions {
+#if MOTIONBRAIN_OPS_MANUAL
+bool opsManualArmed() {
+  return controlOwner == ControlOwner::Manual && systemState.getState() == SystemState::ARMED;
+}
+#endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 static bool manualReady() {
   if (motorControl.driverBlocked()) return false;

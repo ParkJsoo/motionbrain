@@ -44,6 +44,7 @@ export function gateway({ token, gatewayKey, apiPort = 18475, container = false,
   const base = container ? 'http://api:8000/v1' : 'http://127.0.0.1:' + portNumber(apiPort) + '/v1'
   if (audited && !/^[a-f0-9]{64}$/.test(gatewayKey)) throw Error('기록 계정 누락')
   const virtual = audited ? simulator(base, gatewayKey) : simulate ? simulator() : null
+  let manual
   const endpoint = base + '/monitor'
   const assets = sirv(dist, { etag: true, extensions: ['html'] })
   const publicFiles = new Set(['/', '/index.html', '/whole-arm-cycle.mp4', '/motionbrain-preview.gif'])
@@ -96,6 +97,9 @@ export function gateway({ token, gatewayKey, apiPort = 18475, container = false,
         'Cross-Origin-Resource-Policy': 'same-origin' })
       res.end(JSON.stringify({ live: Boolean(token), control: audited ? 'authorized' : simulate ? 'simulation' : null }))
       return
+    }
+    if (path === '/manual' && req.method === 'HEAD') {
+      return res.writeHead(manual ? 204 : 404, { 'Cache-Control': 'no-store' }).end()
     }
     if (path === '/analysis') return void report(req, res)
     if (!publicFiles.has(path) && !/^\/assets\/index-[A-Za-z0-9_-]+\.(js|css)$/.test(path)) {
@@ -168,6 +172,9 @@ export function gateway({ token, gatewayKey, apiPort = 18475, container = false,
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy())
+    if (manual && req.url === '/manual' && req.headers.host === host() && req.headers.origin === 'http://' + host()) {
+      return manual.upgrade(req, socket, head)
+    }
     const sim = req.url === (audited ? '/authorized' : '/simulation') && virtual
     const live = req.url === '/live' && token && subscribers.size < 50
     if ((!sim && !live) || req.headers.host !== host() || req.headers.origin !== 'http://' + host()) {
@@ -201,10 +208,15 @@ export function gateway({ token, gatewayKey, apiPort = 18475, container = false,
   server.on('close', () => clearInterval(ping))
   return {
     server,
+    enableManual(channel) {
+      if (manual || server.listening || container || !token || !audited) throw Error('로컬 통합 콘솔이 필요합니다.')
+      manual = channel
+    },
     liveCount: () => subscribers.size,
     close() {
       virtual?.close()
       for (const ws of subscribers) ws.terminate()
+      manual?.close()
       sockets.close()
       server.close()
     },
@@ -218,12 +230,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const simulate = audited || process.argv.includes('--simulation')
   const port = portNumber(Number(integrated ? process.env.CONSOLE_PORT ?? 18479 :
     simulate ? process.env.SIM_PORT ?? (audited ? 18478 : 18477) : process.env.LIVE_PORT ?? 18476))
+  const apiPort = simulate && !audited ? undefined : portNumber(Number(process.env.OPS_PORT ?? 18475))
   const relay = gateway({
     simulate, audited, container,
     gatewayKey: audited ? recorder(process.env.OPS_SECRETS) : undefined,
     token: simulate && !integrated ? undefined : viewer(process.env.OPS_SECRETS, process.env.OPS_VIEWER ?? 'viewer'),
-    apiPort: simulate && !audited ? undefined : Number(process.env.OPS_PORT ?? 18475),
+    apiPort,
   })
+  if (process.argv.includes('--manual')) {
+    if (!integrated || process.argv.includes('--container')) throw Error('로컬 통합 콘솔이 필요합니다.')
+    const { localManual } = await import('./manual.mjs')
+    relay.enableManual(localManual(process.env.OPS_SECRETS, apiPort))
+  }
   relay.server.listen(port, container ? '0.0.0.0' : '127.0.0.1', () => console.log('http://127.0.0.1:' + port + (integrated || !simulate ? '/#live' : audited ? '/#authorized' : '/#simulation')))
   if (container) {
     // Internal Compose network only. Never include session or job identifiers.

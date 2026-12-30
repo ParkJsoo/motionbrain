@@ -561,7 +561,8 @@ void MotionBrainWebServer::clearManualLease(uint8_t motorId) {
 
 void MotionBrainWebServer::clearAllManualLeases() {
 #if MOTIONBRAIN_OPS_MANUAL
-  opsSession_ = "";
+  // Keep the owner identity for DISARM after a safety interlock revokes motion.
+  opsRevoked_ = true;
 #endif
   DriverLeasePort port(motorControl_);
   manualLeases_.clear(port);
@@ -583,7 +584,9 @@ void MotionBrainWebServer::handleManualLeases() {
   json += ",\"opsAtMs\":";
   json += handlerAt;
   json += ",\"opsManual\":1,\"opsArmed\":";
-  json += opsSession_.length() && systemState_->getState() == SystemState::ARMED ? "true" : "false";
+  json += BoundedActions::opsManualArmed() ? "true" : "false";
+  json += ",\"opsRevoked\":";
+  json += opsRevoked_ ? "true" : "false";
 #endif
   json += ",\"motors\":[";
   for (uint8_t motor = 1; motor <= 5; ++motor) {
@@ -605,6 +608,16 @@ void MotionBrainWebServer::handleManualLeases() {
 }
 
 #if MOTIONBRAIN_OPS_MANUAL
+bool MotionBrainWebServer::validOpsInterrupt() {
+  // Untagged emergency commands remain available. A relay cleaning up a
+  // dropped connection must never interrupt a different owner's new ARM.
+  if (!server_.hasArg("opsSession")) return true;
+  if (server_.arg("expectedBootId") != manualLeases_.bootId()) return false;
+  return systemState_->getState() == SystemState::IDLE ||
+         (BoundedActions::opsManualArmed() && opsSession_.length() == 32 &&
+          server_.arg("opsSession") == opsSession_);
+}
+
 bool MotionBrainWebServer::validOpsRequest(bool arm) {
   const String session = server_.arg("opsSession");
   if (session.length() != 32 || session.length() != strspn(session.c_str(), "0123456789abcdef"))
@@ -615,7 +628,7 @@ bool MotionBrainWebServer::validOpsRequest(bool arm) {
       if (server_.argName(i) == field && ++count > 1) return false;
   }
   if (!manual_control::freshOpsRequest(server_.arg("opsAtMs").c_str(), millis())) return false;
-  if (!arm) return session == opsSession_;
+  if (!arm) return !opsRevoked_ && session == opsSession_;
   // STOP and DISARM invalidate even an ARM still in transit.
   DriverLeasePort port(motorControl_);
   return systemState_->getState() == SystemState::IDLE &&
@@ -1640,6 +1653,12 @@ void MotionBrainWebServer::handleCommand() {
 #endif
   }
   else if (cmd == "disarm") {
+#if MOTIONBRAIN_OPS_MANUAL
+    if (!validOpsInterrupt()) {
+      sendErrorJson(409, "ops_owner_changed");
+      return;
+    }
+#endif
     command.type = CommandType::DISARM;
   }
   else if (cmd == "stop") {
@@ -1656,8 +1675,10 @@ void MotionBrainWebServer::handleCommand() {
   CommandResult result;
   submitCommand(command, result);
 #if MOTIONBRAIN_OPS_MANUAL
-  if (command.type == CommandType::ARM && command.manualLeaseDispatch && result.success)
+  if (command.type == CommandType::ARM && command.manualLeaseDispatch && result.success) {
     opsSession_ = server_.arg("opsSession");
+    opsRevoked_ = opsSession_.length() != 32;
+  }
 #endif
   sendCommandResult(result, String("\"state\":\"") + systemState_->getStateString() + "\"");
 }
@@ -1906,6 +1927,12 @@ void MotionBrainWebServer::handleJoint() {
     submitManualRun(command, motorIdForJoint(command.joint), positive, handlerAt);
     return;
   }
+#if MOTIONBRAIN_OPS_MANUAL
+  if (!validOpsInterrupt()) {
+    sendErrorJson(409, "ops_owner_changed");
+    return;
+  }
+#endif
   if (command.type == CommandType::JOINT_STOP)
     clearManualLease(motorIdForJoint(command.joint));
   else if (command.type == CommandType::JOINT_STOP_ALL)

@@ -104,3 +104,4 @@ jobs:
           google-chrome --version
           node --experimental-strip-types --test tests/simulation.browser.mjs
           node --experimental-strip-types --test tests/live.browser.mjs
+          node --experimental-strip-types --test tests/manual.browser.mjs

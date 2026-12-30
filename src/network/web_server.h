@@ -101,7 +101,9 @@ private:
   manual_control::Leases manualLeases_;
 #if MOTIONBRAIN_OPS_MANUAL
   String opsSession_;
+  bool opsRevoked_ = true;
   bool validOpsRequest(bool arm);
+  bool validOpsInterrupt();
 #endif
 
   // 외부 객체 참조 (상태 조회 및 명령 처리용)

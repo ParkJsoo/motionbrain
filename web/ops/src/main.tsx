@@ -12,6 +12,7 @@ import {
 } from './record'
 import './styles.css'
 import { Live } from './Live'
+import { Manual } from './Manual'
 import { Monitor } from './Monitor'
 import { Simulation } from './Simulation'
 import { axes } from './simProtocol'
@@ -49,6 +50,7 @@ const pages = [
 ]
 
 function currentPage() {
+  if (location.hash === '#manual') return { id: 'manual', title: '실물 수동 조작', Icon: Gauge }
   if (location.hash === '#authorized') return { id: 'authorized', title: '모의 조작', Icon: Joystick }
   if (location.hash === '#simulation') return { id: 'simulation', title: '모의 조작', Icon: Joystick }
   return pages.find(p => '#' + p.id === location.hash) ?? pages.find(p => p.id === 'overview')!
@@ -61,6 +63,13 @@ function App() {
   const [collapsed, setCollapsed] = useState(false)
   const [position, setPosition] = useState(16)
   const help = useRef<HTMLDialogElement>(null)
+  const [manual, setManual] = useState(false)
+  useEffect(() => {
+    if (services.control === 'authorized' && services.live) {
+      fetch('/manual', { method: 'HEAD', redirect: 'error', signal: AbortSignal.timeout(3000) })
+        .then(response => setManual(response.status === 204), () => setManual(false))
+    }
+  }, [services])
   useEffect(() => {
     function navigate() {
       setPage(currentPage())
@@ -79,12 +88,23 @@ function App() {
           <a href={'#' + (id === 'control' && services.control ? services.control : id)} key={id} title={title} aria-current={(sim ? 'control' : page.id) === id ? 'page' : undefined}>
             <Icon size={19}/><span>{title}</span>
           </a>)}
+        {manual && <a href="#manual" title="실물 수동 조작" aria-current={page.id === 'manual' ? 'page' : undefined}>
+          <Gauge size={19}/><span>실물 수동 조작</span>
+        </a>}
       </nav>
       <div className="sideFoot">
         <div className="robot"><Bot size={21}/><span>5축 로봇팔<small>MotionBrain</small></span></div>
       </div>
     </aside>
-    <div className="body">
+    {page.id === 'manual' ? <div className="body">
+      <header>
+        <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
+          onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
+        <h1>{page.title}</h1>
+        <span className="mode"><Joystick size={16}/>현장 전용</span>
+      </header>
+      <main>{manual ? <Manual/> : <section className="copy">이 서버에서는 실물 수동 조작이 꺼져 있습니다.</section>}</main>
+    </div> : <div className="body">
       <header>
         <button className="icon collapse" aria-label="사이드바 전환" aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}><PanelLeft size={18}/></button>
@@ -111,7 +131,7 @@ function App() {
           <Review key={page.id} view={page.id} initial={position} remember={setPosition}/>
         </>}
       </main>
-    </div>
+    </div>}
     <dialog ref={help} aria-labelledby="about">
       <div className="panelTitle"><h3 id="about">기록 안내</h3>
         <button className="icon" aria-label="닫기" onClick={() => help.current?.close()}><X size={19}/></button>

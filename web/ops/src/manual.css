@@ -1,0 +1,34 @@
+.manualBoard,.manualLogin { max-width:940px; margin:0 auto }
+.manualLogin { max-width:470px; padding:26px }
+.manualLogin input { display:block; background:#09121d; border:1px solid #415469; border-radius:6px; width:100%; margin:8px 0 18px; padding:12px; cursor:text }
+.manualLogin p,.manualBoard p { color:#b8c8d8 }
+.manualBar,.manualSummary,.manualOptions,.manualOptions label,.manualDirection,.manualStop { display:flex; align-items:center; gap:12px }
+.manualBar { position:sticky; top:0; z-index:2; background:#0a1018; padding:10px 0 }
+.manualBar h2,.manualSummary button { margin-right:auto }
+.manualSummary { gap:24px; flex-wrap:wrap; margin:14px 0 22px; color:var(--muted) }
+.manualSummary b { margin-left:5px; color:#fff }
+.manualSummary button { margin:0 0 0 auto }
+.manualStop,.manualDirection { min-height:48px; justify-content:center; border-radius:8px; font-weight:680; font-size:16px }
+.manualStop { background:#bd3036; min-width:140px; color:white; letter-spacing:.03em }
+.manualBar .outline { height:48px; justify-content:center; min-width:92px }
+.manualBar button:first-of-type:enabled { color:var(--accent); border-color:var(--accent) }
+.manualOptions { justify-content:space-between; padding:18px 24px }
+.manualOptions input { accent-color:var(--accent); width:min(25vw,230px); margin:0 }
+.manualOptions b { min-width:44px; color:var(--accent) }
+.manualJoint { display:grid; grid-template-columns:1fr 2fr 2fr 1fr; align-items:center; gap:14px; padding:15px 24px; border-top:1px solid var(--line); font-size:16px }
+.manualJoint div:last-child { text-align:right }
+.manualJoint button { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; touch-action:none; background:#1f3041; border:1px solid #405369 }
+.manualJoint button[aria-pressed=true] { color:#06151d; background:var(--accent) }
+.manualStick { grid-column:span 2; position:relative; border-radius:24px; display:flex; justify-content:space-between; align-items:center; height:48px; padding:0 6% }
+.manualStick b { position:absolute; transform:translateX(-50%); width:48px; line-height:42px; border-radius:24px; background:var(--accent); color:#09121d; font-size:14px }
+@media (max-width:760px) {
+  .manualSummary { gap:10px; font-size:12px }
+  .manualBar { display:grid; grid-template-columns:1fr 1fr 1.2fr; gap:6px }
+  .manualBar h2 { grid-column:1/-1; font-size:18px }
+  .manualBar .outline,.manualStop { min-width:0; padding:0 6px; gap:4px }
+  .manualJoint { grid-template-columns:54px 1fr 1fr 39px; gap:6px; padding:10px; font-size:14px }
+  .manualDirection { gap:4px; font-size:14px }
+  .manualOptions { padding:12px; font-size:12px; flex-wrap:wrap }
+  .manualOptions label { gap:6px }
+  .manualOptions input { width:80px }
+}
