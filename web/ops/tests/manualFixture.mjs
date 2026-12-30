@@ -20,7 +20,7 @@ async function listen(t, server) {
   return server.address().port
 }
 
-export async function setup(t, { browser = false } = {}) {
+export async function setup(t, { browser = false, path = ':memory:' } = {}) {
   const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
   t.after(async () => {
     for (const peer of data.peers) {
@@ -149,7 +149,7 @@ export async function setup(t, { browser = false } = {}) {
     const timer = setInterval(produce, 180)
     return () => clearInterval(timer)
   }
-  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview)
+  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path)
   const relay = gateway(channel, browser ? undefined : null)
   const host = '127.0.0.1:' + await listen(t, relay.server)
   t.after(() => relay.close())

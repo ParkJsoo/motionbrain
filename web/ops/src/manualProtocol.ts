@@ -15,7 +15,7 @@ const displayed = z.strictObject({ external: z.uuid().nullable(), gripper: z.uui
 export type Displayed = z.infer<typeof displayed>
 const entry = z.strictObject({
   id: z.int(), at: z.int(), action: z.string(), detail: z.string(),
-  kind: z.enum(['sent', 'accepted', 'verified', 'fault']),
+  kind: z.enum(['sent', 'accepted', 'verified', 'fault', 'session']),
 })
 export type ManualEntry = z.infer<typeof entry>
 

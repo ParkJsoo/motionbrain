@@ -98,6 +98,13 @@ export function cameraSession(start, fault) {
       }
     },
     get status() { return failed ? 'failed' : startupDeadline ? 'started' : 'off' },
+    metrics() {
+      function last(view) {
+        const item = feeds.get(view)
+        return item ? { at: item.sourceMs, sequence: item.sequence, ingress: item.ingressMs } : null
+      }
+      return { external: last('external'), gripper: last('gripper') }
+    },
     get failure() { return failed },
     missing(displayed) {
       for (const view of ['external', 'gripper']) {

@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { once } from 'node:events'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
@@ -109,6 +113,7 @@ for (const failure of ['start', 'renew', 'badLease', 'stopMismatch']) {
     assert.equal(data.calls.filter(p => p.lease === 'start').length, 1)
     assert.equal(data.calls.filter(p => p.cmd === 'disarm').length, 1)
     assert.equal(peer.view.phase, 'failed')
+    if (failure === 'start') assert.equal(peer.entries.filter(r=>r.kind==='fault').length, 1)
     if (failure === 'stopMismatch') assert.equal(peer.view.reading, null)
   })
 }
@@ -303,4 +308,28 @@ test('영상 실패 전 시작한 축 권한 조회가 늦게 끝나도 새 출�
   await peer.closed
   assert.deepEqual(data.calls.map(p => p.cmd), ['arm', 'disarm'])
   assert.ok(peer.entries.some(row => row.detail.includes('외부 카메라')))
+})
+
+test('기록 잠금 중 구동하지 않고 STOP을 즉시 전달한다', { timeout: 6000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'manual-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'history.sqlite')
+  const data = await setup(t, { path })
+  const peer = await armed(t, data)
+  const lock = new DatabaseSync(path)
+  try {
+    lock.exec('PRAGMA busy_timeout=500; BEGIN IMMEDIATE')
+    peer.press()
+    await peer.wait('pressing')
+    await delay(180)
+    assert.deepEqual(data.calls.map(p=>p.cmd), ['arm'])
+    peer.send({ type: 'stop' })
+    await peer.wait('idle')
+    assert.deepEqual(data.calls.map(p=>p.cmd), ['arm','stop'])
+  } finally {
+    lock.close()
+  }
+  await delay(200)
+  assert.equal(data.calls.length, 2)
+  assert.ok(peer.entries.some(row => row.detail.includes('미전송')))
 })

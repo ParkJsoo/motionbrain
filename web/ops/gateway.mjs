@@ -47,8 +47,9 @@ export function gateway(manual, directory = join(import.meta.dirname, 'build')) 
   })
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => socket.destroy())
-    if (manual && req.url === '/manual' && req.headers.host === host() && req.headers.origin === 'http://' + host()) {
-      return manual.upgrade(req, socket, head)
+    if (manual && req.headers.host === host() && req.headers.origin === 'http://' + host()) {
+      if (req.url === '/manual') return manual.upgrade(req, socket, head)
+      if (req.url === '/operations') return manual.operations.upgrade(req, socket, head)
     }
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
   })

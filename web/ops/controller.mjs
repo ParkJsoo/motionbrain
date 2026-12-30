@@ -1,4 +1,5 @@
 // Only the local gateway sees the device credential, boot identity and lease IDs.
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
@@ -67,21 +68,45 @@ export function failureReason(error) {
   return '제어기 통신 또는 응답 해석 실패'
 }
 
-export function controller({ host, token, bootId }) {
-  const history = []
-  let serial = 0
-  function record(kind, action, detail) {
-    history.unshift({ id: ++serial, at: Date.now(), kind, action, detail })
+export function controller(settings, shared = { history: [], serial: 0 }, observe) {
+  const { host, token, bootId } = settings
+  const { history } = shared
+  const recorded = new WeakSet()
+  function record(kind, action, detail, metadata) {
+    const entry = { id: ++shared.serial, at: Date.now(), kind, action, detail }
+    history.unshift(entry)
+    observe?.({ ...entry, ...metadata })
     history.length = Math.min(history.length, 100)
   }
-  async function command(action, path, body, schema, verify) {
-    record('sent', action, '전송 요청')
+  // Persist intent before granting new output. A stop never waits for storage.
+  async function prepare(action) {
+    const request = randomUUID()
+    try {
+      await observe({ kind: 'intent', action, detail: '전송 준비 · 실행 여부 미확인', request })
+    } catch {
+      throw new ControllerError('기록 저장 실패 · 미전송')
+    }
+    return request
+  }
+  function permit(valid, action, request) {
+    if (!valid) {
+      const error = new ControllerError('전송 조건 만료 · 미전송')
+      record('fault', action, error.message, { request })
+      recorded.add(error)
+      throw error
+    }
+  }
+  async function command(action, path, body, schema, verify, requestId = randomUUID()) {
+    const start = performance.now()
+    const resultInfo = () => ({ request: requestId, duration: Math.round(performance.now() - start) })
+    record('sent', action, '전송 요청', { request: requestId })
     try {
       const result = schema.parse(await request(path, body))
       verify?.(result)
-      record('accepted', action, '응답 #' + result.commandId)
+      record('accepted', action, '응답 #' + result.commandId, resultInfo())
     } catch (error) {
-      record('fault', action, failureReason(error))
+      record('fault', action, failureReason(error), resultInfo())
+      recorded.add(error)
       throw error
     }
   }
@@ -135,6 +160,10 @@ export function controller({ host, token, bootId }) {
 
   return {
     history, record,
+    fault(action, error) {
+      if (!recorded.has(error)) record('fault', action, failureReason(error))
+    },
+    scoped: observer => controller(settings, shared, observer),
     async ready() {
       const data = capability.parse(await request('/actions'))
       check(data.bootId === bootId, '제어기 부팅 ID 변경')
@@ -147,12 +176,13 @@ export function controller({ host, token, bootId }) {
     },
     async arm(begin) {
       const { current } = await idle(false)
+      const requestId = await prepare('ARM')
       const opsSession = begin()
-      check(opsSession)
+      permit(opsSession, 'ARM', requestId)
       await command('ARM', '/command', {
         cmd: 'arm', opsSession, opsAtMs: current.opsAtMs,
         expectedBootId: bootId, expectedGeneration: current.motors[0].generation,
-      }, receipt.extend({ state: z.literal('ARMED') }))
+      }, receipt.extend({ state: z.literal('ARMED') }), null, requestId)
       return (await idle(true)).state
     },
     async move(opsSession, gesture, valid) {
@@ -168,11 +198,13 @@ export function controller({ host, token, bootId }) {
         : { lease: 'start', expectedBootId: bootId, expectedGeneration: row.generation }
       check(valid(), '출력 전송 조건 만료')
       const label = gesture.label + ' ' + gesture.percent + '%' + (lease ? ' 유지' : '')
+      const requestId = await prepare(label)
+      permit(valid(), label, requestId)
       gesture.receipt = command(label, '/joint', {
         joint, action, percent: gesture.percent, opsSession, opsAtMs: current.opsAtMs, ...fields,
       }, accepted, result => {
         check(result.leaseBootId === bootId && result.leaseId === leaseId && result.leaseGeneration === generation, '조작권 응답 불일치')
-      })
+      }, requestId)
       await gesture.receipt
       gesture.lease = { generation, seq: lease ? lease.seq + 1 : 0 }
       return read(true, axis)

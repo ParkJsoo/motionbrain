@@ -21,6 +21,7 @@ export async function authenticate(base, packet) {
   }
   const user = await current()
   return {
+    actor: user.actor, role: user.role,
     canControl: user.role === 'admin' || user.role === 'operator',
     async verify() {
       const next = await current()
