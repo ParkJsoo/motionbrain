@@ -5,7 +5,7 @@ import { chromium } from 'playwright-core'
 import { setup, token } from './manualFixture.mjs'
 
 test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이탈과 재연결', { timeout: 35000 }, async t => {
-  const data = await setup(t)
+  const data = await setup(t, { browser: true })
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1260, height: 860 } })

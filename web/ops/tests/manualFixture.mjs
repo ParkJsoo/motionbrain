@@ -20,7 +20,7 @@ async function listen(t, server) {
   return server.address().port
 }
 
-export async function setup(t) {
+export async function setup(t, { browser = false } = {}) {
   const data = { calls: [], reads: [], role: 'operator', stopMismatch: false, bootId }
   const apiPort = await listen(t, createServer((req, res) => {
     assert.equal(req.url, '/v1/me')
@@ -126,7 +126,9 @@ export async function setup(t) {
       leaseId: data.badLease ? 'wrong' : id, leaseGeneration: generation })
   }))
   const device = controller({ host: '127.0.0.1:' + port, token: credential, bootId })
-  const relay = gateway({ token, gatewayKey: 'c'.repeat(64), audited: true, apiPort })
+  // Unit tests only use WebSocket routes and run before Vite creates dist.
+  const relay = gateway({ token, gatewayKey: 'c'.repeat(64), audited: true, apiPort,
+    dist: browser ? undefined : import.meta.dirname })
   relay.enableManual(manualChannel('http://127.0.0.1:' + apiPort + '/v1', device))
   const host = '127.0.0.1:' + await listen(t, relay.server)
   t.after(() => relay.close())
