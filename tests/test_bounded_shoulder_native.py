@@ -48,11 +48,14 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         cls.trace = Path(cls.temp.name) / "trace"
         cls.v2 = Path(cls.temp.name) / "sequence-v2"
         cls.manual = Path(cls.temp.name) / "manual"
-        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2, cls.manual):
+        cls.ops = Path(cls.temp.name) / "ops"
+        for binary in (cls.binary, cls.sequence, cls.trace, cls.v2, cls.manual, cls.ops):
             variant = [] if binary == cls.binary else ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE=1"]
             if binary == cls.manual:
                 variant += ["-DMOTIONBRAIN_MANUAL_ONLY=1"]
-            if binary in (cls.v2, cls.manual):
+            if binary == cls.ops:
+                variant += ["-DMOTIONBRAIN_OPS_MANUAL=1"]
+            if binary in (cls.v2, cls.manual, cls.ops):
                 variant += ["-DMOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2=1", str(ROOT / "src/network/manual_control_lease.cpp")]
             if binary == cls.trace:
                 variant += ["-DMOTIONBRAIN_M4_MOTION_TRACE=1", str(ROOT / "src/control/m4_motion_trace.cpp")]
@@ -65,6 +68,9 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         out = subprocess.run([str(binary or self.v2), 'v2-'+mode], capture_output=True, text=True, timeout=10)
         self.assertEqual(out.returncode, 0, out.stderr)
         return [json.loads(line) for line in out.stdout.splitlines()]
+
+    def test_ops_arm_reserves_manual_until_disarm(self):
+        self.v2_case('ops', self.ops)
 
     def test_manual_only_uses_v2_interlocks_without_action_executor(self):
         status, outputs = self.v2_case('identity', self.manual)

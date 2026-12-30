@@ -99,6 +99,10 @@ private:
   uint16_t port_;       // HTTP 서버 포트
   static const uint8_t MANUAL_LEASE_MOTOR_COUNT = 5;
   manual_control::Leases manualLeases_;
+#if MOTIONBRAIN_OPS_MANUAL
+  String opsSession_;
+  bool validOpsRequest(bool arm);
+#endif
 
   // 외부 객체 참조 (상태 조회 및 명령 처리용)
   SystemStateManager* systemState_;

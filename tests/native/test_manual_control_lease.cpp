@@ -236,8 +236,13 @@ static void malformedAndFailedStart() {
 }
 static void clockWrapAndExhaustion() {
   DriverPort port; manual_control::Leases leases; assert(leases.init(BOOT, port));
+  assert(leases.consumeOpsArm(BOOT, "1", port));
+  assert(!leases.consumeOpsArm(BOOT, "1", port));  // rejected ARM cannot be replayed
+  leases.clear(port);
+  assert(!leases.consumeOpsArm(BOOT, "2", port));
   clockMs = UINT32_MAX - 100;
   assert(run(leases, port, start(leases, port), true));
+  assert(!leases.consumeOpsArm(BOOT, "4", port) && leases.anyActive());
   char id[manual_control::ID_CAPACITY]; strcpy(id, leases.state(1)->leaseId);
   clockMs += 200; assert(run(leases, port, renewal(id, 1), true));
   clockMs += 750; assert(!run(leases, port, renewal(id, 2), false));

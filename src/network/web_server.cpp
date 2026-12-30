@@ -560,6 +560,9 @@ void MotionBrainWebServer::clearManualLease(uint8_t motorId) {
 }
 
 void MotionBrainWebServer::clearAllManualLeases() {
+#if MOTIONBRAIN_OPS_MANUAL
+  opsSession_ = "";
+#endif
   DriverLeasePort port(motorControl_);
   manualLeases_.clear(port);
 }
@@ -576,6 +579,12 @@ void MotionBrainWebServer::handleManualLeases() {
   json += manualLeases_.bootId();
   json += "\",\"ttlMs\":";
   json += MANUAL_COMMAND_LEASE_MS;
+#if MOTIONBRAIN_OPS_MANUAL
+  json += ",\"opsAtMs\":";
+  json += handlerAt;
+  json += ",\"opsManual\":1,\"opsArmed\":";
+  json += opsSession_.length() && systemState_->getState() == SystemState::ARMED ? "true" : "false";
+#endif
   json += ",\"motors\":[";
   for (uint8_t motor = 1; motor <= 5; ++motor) {
     const auto* state = manualLeases_.state(motor);
@@ -595,8 +604,34 @@ void MotionBrainWebServer::handleManualLeases() {
   server_.send(200, "application/json", json);
 }
 
+#if MOTIONBRAIN_OPS_MANUAL
+bool MotionBrainWebServer::validOpsRequest(bool arm) {
+  const String session = server_.arg("opsSession");
+  if (session.length() != 32 || session.length() != strspn(session.c_str(), "0123456789abcdef"))
+    return false;
+  for (const char* field : {"opsSession", "opsAtMs", "expectedBootId", "expectedGeneration"}) {
+    unsigned count = 0;
+    for (int i = 0; i < server_.args(); ++i)
+      if (server_.argName(i) == field && ++count > 1) return false;
+  }
+  if (!manual_control::freshOpsRequest(server_.arg("opsAtMs").c_str(), millis())) return false;
+  if (!arm) return session == opsSession_;
+  // STOP and DISARM invalidate even an ARM still in transit.
+  DriverLeasePort port(motorControl_);
+  return systemState_->getState() == SystemState::IDLE &&
+         manualLeases_.consumeOpsArm(server_.arg("expectedBootId").c_str(),
+                                     server_.arg("expectedGeneration").c_str(), port);
+}
+#endif
+
 bool MotionBrainWebServer::submitManualRun(const Command& command,
                                           uint8_t motorId, bool positive, uint32_t handlerAt) {
+#if MOTIONBRAIN_OPS_MANUAL
+  if (!validOpsRequest(false)) {
+    sendErrorJson(409, "ops_manual_session_or_time");
+    return false;
+  }
+#endif
   // These objects outlive parseRequest: no temporary String::c_str() is retained.
   const String mode = server_.arg("lease");
   const String boot = server_.arg("expectedBootId");
@@ -692,6 +727,10 @@ uint8_t MotionBrainWebServer::motorIdForJoint(MotionJoint joint) const {
  * Step 3: 개선된 UI/UX
  */
 void MotionBrainWebServer::handleRoot() {
+#if MOTIONBRAIN_OPS_MANUAL
+  sendNoStoreHeaders(server_);
+  server_.send(410, "text/plain; charset=utf-8", "MotionBrain 관제 플랫폼의 실물 수동 조작을 사용하세요.");
+#else
   DebugLog::debug("Web Server: GET / requested");
   
   // HTML을 생성하면서 동시에 전송 (스트리밍 방식)
@@ -1140,6 +1179,7 @@ function manualLease(map, key, motor, action, percent, clear, stopUrl, refresh, 
   server_.sendContent("</script></body></html>");
   
   DebugLog::info("Web Server: HTML sent successfully (tracked capture mode)");
+#endif
 }
 
 /**
@@ -1588,6 +1628,16 @@ void MotionBrainWebServer::handleCommand() {
   command.source = CommandSource::WEB_INPUT;
   if (cmd == "arm") {
     command.type = CommandType::ARM;
+#if MOTIONBRAIN_OPS_MANUAL
+    // Untagged ARM remains available to the V2 autonomous executor only.
+    if (server_.hasArg("opsSession") || server_.hasArg("opsAtMs")) {
+      if (!validOpsRequest(true)) {
+        sendErrorJson(409, "ops_arm_snapshot_invalid");
+        return;
+      }
+      command.manualLeaseDispatch = true;
+    }
+#endif
   }
   else if (cmd == "disarm") {
     command.type = CommandType::DISARM;
@@ -1605,6 +1655,10 @@ void MotionBrainWebServer::handleCommand() {
     clearAllManualLeases();
   CommandResult result;
   submitCommand(command, result);
+#if MOTIONBRAIN_OPS_MANUAL
+  if (command.type == CommandType::ARM && command.manualLeaseDispatch && result.success)
+    opsSession_ = server_.arg("opsSession");
+#endif
   sendCommandResult(result, String("\"state\":\"") + systemState_->getStateString() + "\"");
 }
 

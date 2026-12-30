@@ -40,6 +40,12 @@ bool tokenText(const char* text) {
 }
 }
 
+bool freshOpsRequest(const char* sampledAt, uint32_t now) {
+  uint32_t at = 0;
+  if (!sampledAt || (strcmp(sampledAt, "0") && !decimal(sampledAt, at))) return false;
+  return uint32_t(now - at) < 350;
+}
+
 Request::Request()
     : start(false), motor(0), forward(false), percent(0), boot{0},
       generation(0), leaseId{0}, sequence(0) {}
@@ -116,6 +122,16 @@ void Leases::invalidate(uint8_t motor, Port& port) {
   if (motor < 1 || motor > 5) return;
   revoke(motor - 1);
   states_[motor - 1].observedEpoch = port.controlEpoch(motor);
+}
+
+bool Leases::consumeOpsArm(const char* boot, const char* generation, Port& port) {
+  synchronize(port);
+  uint32_t expected = 0;
+  if (!bootText(boot) || strcmp(boot_, boot) || !decimal(generation, expected) ||
+      anyActive() || expected == UINT32_MAX || states_[0].generation != expected) return false;
+  // Consume before dispatch, even if a transient safety check rejects ARM.
+  invalidate(1, port);
+  return true;
 }
 
 void Leases::clear(Port& port) {

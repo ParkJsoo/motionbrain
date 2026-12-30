@@ -322,6 +322,10 @@ bool beforeLegacyCommand(CommandType type, bool webLease) {
     if (!manualReady() ||
         systemState.getState() != SystemState::IDLE || !port.idle()) return false;
     webServer.clearManualControlLeases();
+#if MOTIONBRAIN_OPS_MANUAL
+    // Reserve the manual path before the first press, including the idle gap after ARM.
+    if (webLease) controlOwner = ControlOwner::Manual;
+#endif
     return true;
   }
   if (webLease && (type == CommandType::MOTOR_RUN || type == CommandType::JOINT_RUN)) {
@@ -329,6 +333,9 @@ bool beforeLegacyCommand(CommandType type, bool webLease) {
       cancel(bounded::Reason::OperatorOverride);
       return false;
     }
+#if MOTIONBRAIN_OPS_MANUAL
+    if (controlOwner != ControlOwner::Manual) return false;
+#endif
     if (!manualReady() || controlOwner == ControlOwner::Sequence ||
         systemState.getState() != SystemState::ARMED || !port.allowed() ||
         commandBus.hasPendingControlCommand() || teleopAdapter.isControlActive() ||

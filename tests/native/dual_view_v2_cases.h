@@ -45,6 +45,32 @@ static int manualV2(const bounded::Request& action, const char* mode) {
     BoundedActions::tick();
     motorControl.update();
   };
+#if MOTIONBRAIN_OPS_MANUAL
+  if (named(mode, "ops")) {
+    assert(manual_control::freshOpsRequest("0", 349));
+    assert(!manual_control::freshOpsRequest("0", 350));
+    assert(manual_control::freshOpsRequest("4294967295", 20));
+    for (auto bad : {"", "01", "4294967296", "-1", "201", "12x"})
+      assert(!manual_control::freshOpsRequest(bad, 200));
+    assert(!press());  // Ordinary ARM is reserved for the autonomous executor.
+    assert(beforeLegacyCommand(CommandType::DISARM));
+    systemState.state = SystemState::IDLE;
+    assert(beforeLegacyCommand(CommandType::ARM, true));
+    systemState.state = SystemState::ARMED;
+    assert(submit(action).code != bounded::SubmitCode::Accepted);
+    assert(press());
+    step(60);
+    assert(duty[4]);
+    step(750);
+    assert(!duty[4] && !leases.anyActive());
+    assert(beforeLegacyCommand(CommandType::DISARM));
+    systemState.state = SystemState::IDLE;
+    assert(beforeLegacyCommand(CommandType::ARM));
+    systemState.state = SystemState::ARMED;
+    assert(!press());
+    return 0;
+  }
+#endif
   if (!std::strncmp(mode, "driver-", 7)) {
     auto report = []() {
       String json("{");
@@ -500,6 +526,9 @@ static int sequenceV2(const char* mode) {
   r.motor = 3;
   r.pwm = -178;
   r.durationMs = 1200;
+#if MOTIONBRAIN_OPS_MANUAL
+  if (is("ops")) return manualV2(r, mode);
+#endif
 #if MOTIONBRAIN_MANUAL_ONLY
   assert(!executor && !BoundedActions::enabled() && !BoundedActions::active());
   assert(std::strlen(r.bootId) == 32);
