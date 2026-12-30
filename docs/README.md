@@ -6,6 +6,10 @@
 
 **실물 조작부터 보려면** [전체 팔 시험](whole-arm-cycle.md)에서 물체를 들어 내려놓고 빈 팔이 후퇴한 다섯 번째 시험과 앞선 네 번의 종료 이유를 확인할 수 있다.
 
+## 로봇 관제
+
+[관제 화면](../web/ops/README.md) · [운영 API](../services/ops/README.md) · [배포와 복구](../services/ops/DEPLOY.md) · [다중 로봇 시뮬레이션 설계](fleet-simulation.md)
+
 ## 팔 모델·보정과 결과 재생
 
 | 문서 | 역할 |
