@@ -96,10 +96,18 @@ export function parseSorting(raw: unknown): Report {
       if (t.outcome === 'sorted') {
         const end = t.frames[8]
         const x = item.destination === 'west' ? -.12 : .12
-        check(end && Math.abs(end.xyz[0]-x) <= .045 && Math.abs(end.xyz[1]) <= .045 &&
-          Math.abs(end.bottom-.025) <= .002 && t.frames.slice(3,6).every(f =>
-            ['gripper_jaw_link', 'gripper_opposing_jaw_link'].every(link =>
-              f.contacts.some(c => c.startsWith(item.arm+'/'+link+'_visual_')))))
+        // The report omits orientation. Even the smallest possible half-extent is 10 mm.
+        const clearance = .045 - .010 + 1e-9
+        check(end && Math.abs(end.xyz[0]-x) <= clearance && Math.abs(end.xyz[1]) <= clearance &&
+          Math.abs(end.bottom-.025) <= .002)
+        const jaws = ['gripper_jaw_link', 'gripper_opposing_jaw_link'].map(link =>
+          [0, 2].map(n => item.arm + '/' + link + '_visual_' + n))
+        for (const { stage, contacts } of t.frames.slice(3, 7)) {
+          check(jaws.every(parts => parts.some(name => contacts.includes(name))))
+          if (stage === 'lower') check(contacts.includes(item.destination))
+          check(contacts.every(name => jaws.some(parts => parts.includes(name)) ||
+            (stage === 'lower' && (name === item.destination || name.startsWith(item.destination + '_wall_')))))
+        }
         check(t.executed && t.frames.length === 9 && t.lifted && t.released && t.withdrawn && !t.dropped &&
           t.collisions.length === 0 && t.landed === item.destination && t.metrics?.sampledHoldSatisfied &&
           t.metrics.maximumBottomRiseMeters >= .01 && t.metrics.longestObservedHoldSeconds >= 3 && t.frames[8].contacts.join() === item.destination)

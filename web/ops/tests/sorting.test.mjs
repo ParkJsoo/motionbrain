@@ -55,3 +55,38 @@ test('규칙 단독 실행과 입력 불일치, 판정 불가를 구분한다', 
   delete source.stats.fixed
   assert.equal(parseSorting(source).policy, null)
 })
+
+test('분류 완료는 보유·안착 접촉과 물체 최소 폭에 맞아야 한다', () => {
+  const source = report()
+  const t = source.rows[0].results.rule
+  Object.assign(source.stats.rule, { executed:1, outcomes:{held:9, sorted:1} })
+  Object.assign(t, { executed:true, outcome:'sorted', lifted:true, released:true, withdrawn:true,
+    dropped:false, landed:'west', metrics:{ ...t.metrics, sampledHoldSatisfied:true,
+      longestObservedHoldSeconds:4, maximumBottomRiseMeters:.055 } })
+  for (const decision of t.decisions) decision.action = 'gripper/close'
+  const jaws = ['arm_a/gripper_jaw_link_visual_2','arm_a/gripper_opposing_jaw_link_visual_2']
+  for (const stage of ['close','lift','retain','transfer','lower','release','withdraw']) {
+    const inAir = ['lift','retain','transfer'].includes(stage)
+    const destination = !['close','lift','retain'].includes(stage)
+    const contacts = ['release','withdraw'].includes(stage) ? [] : [...jaws]
+    if (!inAir) contacts.push(destination ? 'west' : 'supply')
+    const bottom = inAir ? .078 : .025
+    t.frames.push({ ...t.frames[0], stage, at:t.frames.length, bottom, contacts,
+      xyz:[destination ? -.12 : 0, 0, bottom + .032] })
+  }
+  assert.equal(parseSorting(source).valid, true)
+  for (const change of [
+    frames => { frames[6].contacts = [] },
+    frames => { frames[6].contacts = jaws },
+    frames => { frames[6].contacts = [jaws[0],'west'] },
+    frames => { frames[6].contacts = [...jaws,'east'] },
+    frames => { frames[4].contacts.push('supply') },
+    frames => { frames[3].contacts.push('arm_b/gripper_jaw_link_visual_2') },
+    frames => { frames[8].xyz[0] = -.080 },
+    frames => { frames[8].xyz[1] = -.040 },
+  ]) {
+    const copy = structuredClone(source)
+    change(copy.rows[0].results.rule.frames)
+    assert.throws(() => parseSorting(copy))
+  }
+})
