@@ -133,9 +133,6 @@ export async function setup(t, { browser = false } = {}) {
       leaseId: data.badLease ? 'wrong' : id, leaseGeneration: generation })
   }))
   const device = controller({ host: '127.0.0.1:' + port, token: credential, bootId })
-  // Unit tests only use WebSocket routes and run before Vite creates dist.
-  const relay = gateway({ token, gatewayKey: 'c'.repeat(64), audited: true, apiPort,
-    dist: browser ? undefined : import.meta.dirname })
   const jpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
   function preview(receive, fail) {
     const sequences = {}
@@ -152,7 +149,8 @@ export async function setup(t, { browser = false } = {}) {
     const timer = setInterval(produce, 180)
     return () => clearInterval(timer)
   }
-  relay.enableManual(manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview))
+  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview)
+  const relay = gateway(channel, browser ? undefined : null)
   const host = '127.0.0.1:' + await listen(t, relay.server)
   t.after(() => relay.close())
   Object.assign(data, { origin: 'http://' + host, url: 'ws://' + host + '/manual' })

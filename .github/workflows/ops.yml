@@ -17,8 +17,6 @@ on:
       - 'web/ops/**'
       - 'learning/**'
       - 'ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/**'
-      - 'docs/assets/whole-arm-cycle.mp4'
-      - 'docs/assets/motionbrain-preview.gif'
   pull_request:
     paths:
       - '.github/workflows/ops.yml'
@@ -34,8 +32,6 @@ on:
       - 'web/ops/**'
       - 'learning/**'
       - 'ros2_ws/src/motionbrain_ros_bridge/motionbrain_ros_bridge/**'
-      - 'docs/assets/whole-arm-cycle.mp4'
-      - 'docs/assets/motionbrain-preview.gif'
   workflow_dispatch:
 
 permissions:
@@ -43,7 +39,7 @@ permissions:
 
 jobs:
   operations:
-    name: 운영 DB와 기록 복구
+    name: 운영자 인증과 활성 서버 검사
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -53,22 +49,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: 테스트 의존성 설치
-        run: python -m pip install -r services/ops/requirements-test.txt
-      - name: Office 기록·배차 원장과 고정 팔 공정 검사
-        run: |
-          python -m pip install -r services/ops/requirements-fleet.txt
-          python -m unittest -v tests.test_ros2_workspace_contract tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_production services.ops.test_production_restore services.ops.test_office_worker.Stream
-      - name: 가상 팔 분류와 접촉 판정
-        run: |
-          python -m pip install -r tools/arm_cell/requirements-sorting.txt
-          python -c "import mujoco"
-          python -m unittest -v tests.test_arm_sorting
-      - name: 이전 DB 업그레이드와 감사·장애 복구 검증
-        run: python -m unittest -v services.ops.test_reconcile services.ops.test_stack
+      - run: python -m unittest -v services.ops.test_access
 
-  deployment:
-    name: 배포·복원과 모니터링
+  robotics:
+    name: ROS 2와 작업장 검사
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -78,10 +62,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -r services/ops/requirements-test.txt
-      - run: python -m unittest -v services.ops.test_deploy services.ops.test_monitor services.ops.test_soak
-      - name: 모의 운전 경로 단기 검사
-        run: python -m services.ops.soak --seconds 60
+      - run: |
+          python -m pip install PyYAML==6.0.3 -r tools/arm_cell/requirements-sorting.txt
+          python -c "import mujoco"
+          python -m unittest -v tests.test_ros2_workspace_contract tests.test_arm_cell tests.test_fleet_simulation tests.test_arm_sorting
 
   vision:
     name: 추론 API와 관측 기록
@@ -98,10 +82,9 @@ jobs:
         run: |
           python -m pip install -r services/vision/requirements-test.txt
           python -m unittest -v services.vision.test_api services.vision.test_compare
-          python web/ops/tests/check_pairs.py
 
   console:
-    name: 관제 화면과 모의 조작
+    name: 조작 화면과 영상 중단 처리
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -111,9 +94,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -122,13 +102,5 @@ jobs:
           npm ci
           npm test
           npm run build
-      - name: Chrome에서 모의 조작과 운영 서버 연동 검증
-        run: |
-          google-chrome --version
-          python -m pip install -r ../../services/ops/requirements-fleet.txt
-          node --experimental-strip-types --test tests/production.browser.mjs
-          node --experimental-strip-types --test tests/production-load.browser.mjs
-          node --experimental-strip-types --test tests/cell.browser.mjs
-          node --experimental-strip-types --test tests/simulation.browser.mjs
-          node --experimental-strip-types --test tests/live.browser.mjs
-          node --experimental-strip-types --test tests/manual.browser.mjs
+      - name: Chrome에서 영상과 조작 확인
+        run: npm run test:browser

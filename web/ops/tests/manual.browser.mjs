@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { once } from 'node:events'
+import { gateway } from '../gateway.mjs'
 import { chromium } from 'playwright-core'
 import { setup, token } from './manualFixture.mjs'
 
@@ -19,7 +21,7 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   const phase = name => page.getByText(name, { exact: true }).waitFor()
   async function login() {
     await page.getByLabel('운영 토큰').fill(token)
-    await button('실물 조작 연결').click()
+    await button('제어기 연결').click()
     await phase('조작 대기')
     assert.ok(await button('집게 열기').isDisabled())
     assert.ok(await button('ARM').isDisabled())
@@ -29,8 +31,10 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
     await button('ARM').click()
     await phase('방향 입력 대기')
   }
-  await page.goto(data.origin + '/#control')
-  await page.getByRole('link', { name: '실물 수동 조작' }).click()
+  await page.goto(data.origin + '/#unused')
+  await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
+  assert.equal(page.url(), data.origin + '/')
+  assert.equal(await page.locator('nav, a, video').count(), 0)
   await login()
   const labels = ['집게 열기', '집게 닫기', '손목 올림', '손목 내림', '팔꿈치 올림', '팔꿈치 내림',
     '어깨 올림', '어깨 내림', '베이스 왼쪽', '베이스 오른쪽']
@@ -86,11 +90,11 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   await button('집게 열기').focus()
   await page.keyboard.down('Space')
   await phase('수동 명령 승인')
-  await page.evaluate(() => { location.hash = '#overview' })
+  await page.evaluate(() => { location.hash = '#leave' })
   await page.keyboard.up('Space')
   for (let i = 0; i < 40 && data.calls.at(-1).cmd !== 'disarm'; i++) await delay(25)
   assert.equal(data.calls.at(-1).cmd, 'disarm')
-  await page.goto(data.origin + '/#manual')
+  await page.goto(data.origin)
   await page.getByLabel('운영 토큰').waitFor()
   assert.equal(await page.getByLabel('운영 토큰').inputValue(), '')
   assert.deepEqual(errors, [])
@@ -103,10 +107,10 @@ test('현장 홈에서 두 영상과 명령·응답·장애를 확인하고 오�
   const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
   page.setDefaultTimeout(4000)
   await page.goto(data.origin)
-  await page.getByRole('heading', { name: '실물 로봇 관제' }).waitFor()
+  await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
   const button = name => page.getByRole('button', { name, exact: true })
   await page.getByLabel('운영 토큰').fill(token)
-  await button('실물 조작 연결').click()
+  await button('제어기 연결').click()
   await button('두 카메라 시작').click()
   await page.getByText('영상 수신 중').waitFor()
   assert.equal(await page.locator('canvas:visible').count(), 2)
@@ -135,9 +139,9 @@ test('집게 JPEG 해독 실패만 발생하면 해당 카메라를 장애 원�
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(5000)
-  await page.goto(data.origin + '/#manual')
+  await page.goto(data.origin)
   await page.getByLabel('운영 토큰').fill(token)
-  await page.getByText('실물 조작 연결').click()
+  await page.getByText('제어기 연결').click()
   await page.getByText('두 카메라 시작').click()
   await page.getByRole('button', { name: 'ARM', exact: true }).click()
   await page.getByText('방향 입력 대기').waitFor()
@@ -145,4 +149,24 @@ test('집게 JPEG 해독 실패만 발생하면 해당 카메라를 장애 원�
   await page.locator('.manualIncident').getByText(/집게 위 카메라/).waitFor()
   await page.getByText('요청 실패 · IDLE 및 5축 OFF 확인').waitFor()
   assert.deepEqual(data.calls.map(row => row.cmd), ['arm', 'disarm'])
+})
+
+test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과 API는 제공하지 않는다', async t => {
+  const relay = gateway(null)
+  t.after(relay.close)
+  relay.server.listen(0, '127.0.0.1')
+  await once(relay.server, 'listening')
+  const origin = 'http://127.0.0.1:' + relay.server.address().port
+  const browser = await chromium.launch({ channel: 'chrome', headless: true })
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(4000)
+  await page.goto(origin)
+  await page.getByText(/제어기 미연결/).waitFor()
+  assert.equal(await page.locator('form, nav, video, canvas:visible, .manualActions button:enabled').count(), 0)
+  assert.equal(await page.locator('.manualFeed').count(), 2)
+  for (const path of ['/v1/jobs', '/assets/unused.js', '/manual/external', '/gateway.mjs', '/recording.mp4']) {
+    assert.equal((await page.request.get(origin + path)).status(), 404)
+  }
+  assert.equal((await page.request.post(origin + '/')).status(), 403)
 })

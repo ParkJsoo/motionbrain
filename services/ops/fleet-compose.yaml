@@ -1,9 +1,0 @@
-# Override for a new simulation project. Start only db, never the operations API.
-services:
-  db:
-    ports: ["127.0.0.1::5432"]
-    volumes:
-      - ./fleet.sql:/docker-entrypoint-initdb.d/20-fleet.sql:ro
-    networks: [fleet_db]
-networks:
-  fleet_db: {}

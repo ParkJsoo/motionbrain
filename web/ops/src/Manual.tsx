@@ -37,7 +37,7 @@ function HistoryPanel({ entries }: { entries: ManualEntry[] }) {
   </section>
 }
 
-export function Manual() {
+export function Manual({ available }: { available: boolean }) {
   const socket = useRef<WebSocket | null>(null)
   const held = useRef<Hold | null>(null)
   const stickPointer = useRef<number | null>(null)
@@ -92,11 +92,17 @@ export function Manual() {
       if (event.key === 'Escape' && !event.repeat) interrupt('stop')
     }
     window.addEventListener('blur', close)
+    const navigate = () => {
+      close()
+      history.replaceState(null, '', location.pathname)
+    }
+    window.addEventListener('hashchange', navigate)
     window.addEventListener('pagehide', close)
     window.addEventListener('keydown', escape)
     document.addEventListener('visibilitychange', hidden)
     return () => {
       window.removeEventListener('blur', close)
+      window.removeEventListener('hashchange', navigate)
       window.removeEventListener('pagehide', close)
       window.removeEventListener('keydown', escape)
       document.removeEventListener('visibilitychange', hidden)
@@ -106,7 +112,7 @@ export function Manual() {
 
   function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (socket.current || document.hidden) return
+    if (!available || socket.current || document.hidden) return
     const field = event.currentTarget.elements.namedItem('credential') as HTMLInputElement
     let token = field.value
     field.value = ''
@@ -130,7 +136,7 @@ export function Manual() {
       if (socket.current !== ws) return
       try {
         const data = manualView.parse(JSON.parse(event.data))
-        if (document.hidden || (location.hash && location.hash !== '#manual') || (ticket.current && performance.now() - received >= 400)) {
+        if (document.hidden || location.hash || (ticket.current && performance.now() - received >= 400)) {
           return leave('상태 갱신 지연 · 출력 미확인')
         }
         received = performance.now()
@@ -217,9 +223,11 @@ export function Manual() {
         </button>
         <span className={warning ? 'fail' : ''} role="status">{warning || (ready ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '영상 시작 후 두 화면을 확인하세요.')}</span>
         <button className="outline" onClick={() => leave('연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.')}><Unplug size={15}/>연결 종료</button>
-      </> : <form onSubmit={login}>
+      </> : !available ? <span className="fail" role="status">
+        제어기 미연결 · 현장 서버의 장치 설정을 확인하세요.
+      </span> : <form onSubmit={login}>
         <input name="credential" aria-label="운영 토큰" placeholder="운영 토큰" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={connecting}/>
-        <button className="outline" disabled={connecting}>실물 조작 연결</button>
+        <button className="outline" disabled={connecting}>제어기 연결</button>
         <span role="status">{message}</span>
       </form>}
     </div>
@@ -229,64 +237,64 @@ export function Manual() {
           view={camera} mediaKey={mediaKey} acknowledge={acknowledge}/>)}
       </div>
       <section className="manualControls">
-      <div className="manualOptions">
-        <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!!press || !(armed || !busy)}
-          onChange={event => setStick(event.target.value === 'stick')}>
-          <option value="buttons">방향 버튼</option><option value="stick">조이스틱</option>
-        </select>
-        {stick ? <small>중앙에서 원하는 방향으로 미세요. 중립이나 반대 방향에서 멈춥니다.</small> :
-          <label>출력 설정<input type="range" min="1" max="100" value={speed} disabled={!!press}
-            onChange={event => setSpeed(Number(event.target.value))}/><b>{speed}%</b></label>}
-      </div>
-      {joints.map(({ joint, name, labels }, index) => {
-        const axis = index + 1
-        const selected = press?.axis === axis
-        const disabled = !selected && (!armed || !!press)
-        const icons = axis === 1 ? [ChevronsLeftRight, ChevronsRightLeft] : axis === 5 ? [ArrowLeft, ArrowRight] : [ArrowUp, ArrowDown]
-        const pointerEvents = {
-          onPointerMove: (e: PointerEvent<HTMLButtonElement>) => {
-            if (!(e.buttons & 1)) {
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId)
-              up(e.pointerId)
-            } else if (stick) slide(e, axis)
-          },
-          onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
-          onPointerUp: (e: PointerEvent) => up(e.pointerId),
-          onPointerCancel: (e: PointerEvent) => up(e.pointerId),
-          onLostPointerCapture: (e: PointerEvent) => up(e.pointerId),
-        }
-        return <div key={joint} className="manualJoint">
-          <div><small>M{axis}</small><b>{name}</b></div>
-          {stick ? <button className="manualStick" disabled={disabled} aria-label={name + ' 조이스틱'}
-            {...pointerEvents} onPointerDown={event => {
-              if (!armed || held.current || stickPointer.current !== null || event.button !== 0) return
-              stickPointer.current = event.pointerId
-              event.currentTarget.setPointerCapture(event.pointerId)
-              slide(event, axis)
-            }}>
-            <span>{labels[0]}</span><span>{labels[1]}</span>
-            <b style={{ left: 50 + (selected ? (press.side ? 1 : -1) * press.percent * .4 : 0) + '%' }}>{selected ? press.percent : 0}%</b>
-          </button> : labels.map((label, side) => {
-            const Icon = icons[side]
-            return <button className="manualDirection" key={side} disabled={disabled || (selected && press.side !== side)}
-              aria-label={name + ' ' + label} aria-pressed={selected && press.side === side}
-              {...pointerEvents} onPointerDown={event => {
-                if (!armed || held.current || event.button !== 0) return
-                event.currentTarget.setPointerCapture(event.pointerId)
-                start(axis, side, event.pointerId, speed)
-              }} onKeyDown={event => {
-                if (event.key === ' ' || event.key === 'Enter') {
-                  event.preventDefault()
-                  if (!event.repeat) start(axis, side, event.key, speed)
-                }
-              }} onKeyUp={event => up(event.key)} onBlur={() => {
-                if (typeof held.current?.source === 'string') up(held.current.source)
-              }}><Icon size={18}/>{label}</button>
-          })}
-          <div><small>PWM</small><b>{reading?.pwm[index] ?? '—'}</b></div>
+        <div className="manualOptions">
+          <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!view || !!press || (busy && !armed)}
+            onChange={event => setStick(event.target.value === 'stick')}>
+            <option value="buttons">방향 버튼</option><option value="stick">조이스틱</option>
+          </select>
+          {stick ? <small>중앙에서 원하는 방향으로 미세요. 중립이나 반대 방향에서 멈춥니다.</small> :
+            <label>출력 설정<input type="range" min="1" max="100" value={speed} disabled={!view || !!press}
+              onChange={event => setSpeed(Number(event.target.value))}/><b>{speed}%</b></label>}
         </div>
-      })}
-      <p>한 축씩 누르는 동안만 구동 · 전체 정지 Esc<br/>5축 OFF 후 기계 정지와 장면 안정은 현장에서 확인하세요.</p>
+        {joints.map(({ joint, name, labels }, index) => {
+          const axis = index + 1
+          const selected = press?.axis === axis
+          const disabled = !selected && (!armed || !!press)
+          const icons = axis === 1 ? [ChevronsLeftRight, ChevronsRightLeft] : axis === 5 ? [ArrowLeft, ArrowRight] : [ArrowUp, ArrowDown]
+          const pointerEvents = {
+            onPointerMove: (e: PointerEvent<HTMLButtonElement>) => {
+              if (!(e.buttons & 1)) {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId)
+                up(e.pointerId)
+              } else if (stick) slide(e, axis)
+            },
+            onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
+            onPointerUp: (e: PointerEvent) => up(e.pointerId),
+            onPointerCancel: (e: PointerEvent) => up(e.pointerId),
+            onLostPointerCapture: (e: PointerEvent) => up(e.pointerId),
+          }
+          return <div key={joint} className="manualJoint">
+            <div><small>M{axis}</small><b>{name}</b></div>
+            {stick ? <button className="manualStick" disabled={disabled} aria-label={name + ' 조이스틱'}
+              {...pointerEvents} onPointerDown={event => {
+                if (!armed || held.current || stickPointer.current !== null || event.button !== 0) return
+                stickPointer.current = event.pointerId
+                event.currentTarget.setPointerCapture(event.pointerId)
+                slide(event, axis)
+              }}>
+              <span>{labels[0]}</span><span>{labels[1]}</span>
+              <b style={{ left: 50 + (selected ? (press.side ? 1 : -1) * press.percent * .4 : 0) + '%' }}>{selected ? press.percent : 0}%</b>
+            </button> : labels.map((label, side) => {
+              const Icon = icons[side]
+              return <button className="manualDirection" key={side} disabled={disabled || (selected && press.side !== side)}
+                aria-label={name + ' ' + label} aria-pressed={selected && press.side === side}
+                {...pointerEvents} onPointerDown={event => {
+                  if (!armed || held.current || event.button !== 0) return
+                  event.currentTarget.setPointerCapture(event.pointerId)
+                  start(axis, side, event.pointerId, speed)
+                }} onKeyDown={event => {
+                  if (event.key === ' ' || event.key === 'Enter') {
+                    event.preventDefault()
+                    if (!event.repeat) start(axis, side, event.key, speed)
+                  }
+                }} onKeyUp={event => up(event.key)} onBlur={() => {
+                  if (typeof held.current?.source === 'string') up(held.current.source)
+                }}><Icon size={18}/>{label}</button>
+            })}
+            <div><small>PWM</small><b>{reading?.pwm[index] ?? '—'}</b></div>
+          </div>
+        })}
+        <p>한 축씩 누르는 동안만 구동 · 전체 정지 Esc<br/>5축 OFF 후 기계 정지와 장면 안정은 현장에서 확인하세요.</p>
       </section>
       <div className="manualRecords">
         <div className="manualIncident" data-fault={!!latestFault}>

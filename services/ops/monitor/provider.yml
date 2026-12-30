@@ -1,7 +1,0 @@
-apiVersion: 1
-providers:
-  - name: MotionBrain
-    type: file
-    disableDeletion: true
-    options:
-      path: /etc/motionbrain

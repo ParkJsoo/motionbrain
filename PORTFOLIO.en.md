@@ -2,7 +2,7 @@
 
 [한국어](PORTFOLIO.md) · [90-second introduction](docs/assets/motionbrain-90s-en.mp4?raw=true) · [Project overview](README.en.md)
 
-For this independent project on a five-axis OWI-535 arm, I designed and built **the motor firmware, software for analyzing motion from two cameras, and a web console for reviewing trials**.
+For this independent project on a five-axis OWI-535 arm, I designed and built **the motor firmware, software for analyzing motion from two cameras, and a web console for operating the arm and checking command responses**.
 
 ## The arm set the block down. Why did the trial fail?
 
@@ -12,9 +12,7 @@ A person prepared the starting pose. The arm followed a preset sequence, compari
 
 I **checked release and retreat separately**. The external view showed the block back at table height. The gripper view showed a gap on both sides. But when the policy decided to end the retreat, the shoulder angle was 1.67° short of the required threshold. The recording ended too soon to establish whether the block stayed upright.
 
-I built a replay view that shows **the shoulder angle at the retreat decision alongside the final reading**. A reviewer can watch the retreat and see why the trial failed even though the last frame looks convincing.
-
-[Trial record (Korean)](docs/whole-arm-cycle.md) · [Release logic](learning/whole_arm_release.py) · [Try the console](README.en.md#replay-the-trials)
+[Trial record (Korean)](docs/whole-arm-cycle.md) · [Release logic](learning/whole_arm_release.py)
 
 ## Control | Measuring motion after motor cutoff
 
@@ -44,8 +42,6 @@ I used OpenCV to check gaps at the jaw tips and distinguish both jaws from a dar
 
 ## Operations | Recovering without repeating a command
 
-The console replays physical trials. I tested command dispatch and recovery on virtual devices. I used FastAPI and PostgreSQL to commit job state, attempts, incidents and audit events in one transaction. A restart leaves running attempts unresolved. Node.js relays snapshots over WebSocket to React. When updates stop, the console marks the last snapshot as historical until a fresh one arrives.
+The [local console (Korean)](web/ops/README.md) shows both cameras, five-axis controls, shoulder angle, command responses and faults together. The gateway requests DISARM if either video feed stops updating while the arm is enabled. A lost response leaves the outcome unknown. Reconnecting never repeats a movement.
 
-In a separate Gazebo workcell, two virtual arms shared one inspection station. When I cut the feed of joint observations from the first arm, the station stayed reserved and the second arm received no inspection command. This test verified how the supervisor handled dispatch.
-
-[Command timeline (Korean)](web/ops/README.md#명령-시간축과-운영-통계) · [Recovery design (Korean)](services/ops/README.md#일관성과-복구) · [Deployment and monitoring (Korean)](services/ops/DEPLOY.md) · [Workcell experiments (Korean)](docs/README.md#가상-작업장)
+Browser tests covered stalled frames and JPEG decoding failures. Physical integration and stopping time remain unverified.
