@@ -42,6 +42,8 @@ I used OpenCV to check gaps at the jaw tips and distinguish both jaws from a dar
 
 ## Operations | Recovering without repeating a command
 
-The [local console (Korean)](web/ops/README.md) shows both cameras, five-axis controls, shoulder angle, command responses and faults together. The gateway requests DISARM if either video feed stops updating while the arm is enabled. A lost response leaves the outcome unknown. Reconnecting never repeats a movement.
+The [local console (Korean)](web/ops/README.md) pairs a dual-camera control window with a read-only dashboard. The operator opens the dashboard before arming. Both windows share the same observations without polling the controller twice.
 
-The monitoring view does not acquire control. It links incidents to nearby events and keeps operator actions and responses across restarts. Browser tests covered incident handling, stalled frames and JPEG decoding failures. Hardware integration and stopping time for this version remain unverified.
+During a hardware run, the controller acknowledged the operator’s release of the elbow button. The next output check timed out and the gateway requested DISARM. To trace incidents like this, I recorded command submission, acknowledgement and five-axis output verification separately and linked them to nearby observations. Reconnecting never repeats a movement with an unknown outcome.
+
+I connected the physical controller and both cameras and verified that both windows received new frames. I reproduced [delayed release checks and overlapping commands (Korean)](web/ops/README.md#검증-범위) in isolated tests. Motion on the revised build and mechanical stopping time remain unverified.

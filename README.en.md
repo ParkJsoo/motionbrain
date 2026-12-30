@@ -48,7 +48,9 @@ Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.m
 
 ## Robot arm console
 
-The [robot console (Korean)](web/ops/README.md) monitors controller state, motor output, shoulder angle and camera freshness without taking control. Operators can review stored commands, investigate incidents and enter a separate dual-camera control view. Browser tests cover incident handling and video loss. Hardware validation of this version is pending.
+The [robot console (Korean)](web/ops/README.md) lets an operator move one axis at a time while watching the external and gripper cameras. A separate read-only window shows all five motor outputs, shoulder angle, frame freshness and incidents without taking control.
+
+If a movement stops unexpectedly, the operator can compare the command, controller response and output check in the event history, then review the incident and any actions taken. See [hardware checks and limits (Korean)](web/ops/README.md#검증-범위).
 
 ## Explore the project
 
