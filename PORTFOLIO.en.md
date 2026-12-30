@@ -65,6 +65,8 @@ I recorded three shoulder descents in one setup and seven in another under the s
 
 Adding pose information reduced error in the external view. The command mean performed better in the gripper view. Ten sequential actions from two setups leave grasp performance in new environments untested. [Evaluation and exclusions (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md)
 
+In a separate elbow experiment, I compared ridge regression with two baselines on the 33 of 37 evaluation actions the model supported. Relative to the command mean, endpoint error fell by 4.49% in the external view and 16.14% in the gripper view. Both fell short of the 20% target. Performance on a fresh setup remains unverified. [Elbow predictions and baselines (Korean)](docs/visual-action-learning.md#팔꿈치-이동-예측과-두-기준선)
+
 **Imitation learning** predicted the joint and direction at button press. I held out one demonstration at a time in a development evaluation. Of 22 actions, 19 had usable inputs. Behavior cloning matched 10 and the most frequent action matched eight. The model proposed closing three times when the operator chose something else. The baseline did so zero times. I have yet to test the behavior cloning model on independent demonstrations. The physical whole-arm trial used a demonstration-pose policy. [Evaluation scope (Korean)](docs/visual-action-learning.md)
 
 <details>
