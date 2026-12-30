@@ -1,4 +1,4 @@
-"""Pixel observations for the fixed 320x555 two-camera development panel only."""
+"""Pixel observations for fixed two-camera development panels, offline only."""
 from io import BytesIO
 from statistics import median
 
@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from learning.pink_prism_height import _pink_mask, open_scene_prism_candidate
+from learning.pink_prism_height import _pink_mask, open_scene_prism_candidate, pink_prism_in_crop
 
 
 def rgb(raw, size):
@@ -16,13 +16,20 @@ def rgb(raw, size):
         return np.asarray(image)
 
 
-def reference_bottom(reference):
+def _reference_box(reference):
     """A separate, unobstructed upright prism in the same side crop."""
+    if reference.shape != (300, 320, 3) or reference.dtype != np.uint8:
+        raise ValueError('expected a 320x300 RGB table reference')
     box = open_scene_prism_candidate(reference)
     if (box is None or not (90 <= box[3] <= 150 and 24 <= box[2] <= 60)
             or component(reference, top=False) is None):
         raise ValueError('ambiguous or missing table reference')
-    return box[1] + box[3] - 1
+    return box
+
+
+def reference_bottom(reference):
+    _, y, _, h = _reference_box(reference)
+    return y + h - 1
 
 
 def component(image, *, top):
@@ -73,14 +80,32 @@ def jaw_clearances(top):
     return tuple(median(values) for values in zip(*distances))
 
 
-def measure(detail, reference):
-    image = rgb(detail, (320, 555))
+def measure(detail, reference, *, extended=False, group_patches=False):
+    """Optionally prepend 240 rows to the side view, keeping the bottom and scale fixed.
+
+    The reference always covers the original bottom 300 rows. Grouping and
+    field of view can be varied independently on the same saved frame.
+    """
+    extra = 240 if extended else 0
+    image = rgb(detail, (320, 555 + extra))
     side = image[255:]
-    if np.array_equal(reference, side):
+    if np.array_equal(reference, side[extra:]):
         raise ValueError('table reference repeated as evaluation input')
     left, right = jaw_clearances(image[:240])
-    obj = component(side, top=False)
-    rise = None if obj is None else reference_bottom(reference) - (obj[1] + obj[2] - 1)
+    if group_patches:
+        _, y, _, h = _reference_box(reference)
+        box = pink_prism_in_crop(side, h)
+        rise = None
+        if box is not None:
+            x, top, width, height = box
+            end = top + height
+            # Retain the legacy lower-fragment veto even for patches too
+            # small to enter the full-height grouping.
+            if not np.any(np.count_nonzero(_pink_mask(side)[end:, x:x+width], axis=1) >= 8):
+                rise = extra + y + h - end
+    else:
+        obj = component(side, top=False)
+        rise = None if obj is None else extra + reference_bottom(reference) - (obj[1] + obj[2] - 1)
     return {'leftPx': left, 'rightPx': right, 'risePx': rise}
 
 

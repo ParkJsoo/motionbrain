@@ -215,6 +215,26 @@ done
 
 따라서 현 OpenCV 규칙에 더해 확인된 차이는 **영상만 받은 7B의 큰 높이 변화 판독**에 한정된다. 3B의 추가 정답 10건을 해제 판독 능력으로 해석하지 않았다. 두 조건을 결합한 정책은 검증하지 않았고 실물 제어나 학습에는 사용하지 않았다.
 
+#### 측면 시야와 분홍 영역 검출을 분리한 비교
+
+앞서 높은 들기 장면에서 OpenCV가 보류한 원인은 두 가지였다. 물체가 측면 입력 위로 벗어났고 집게에 가린 물체가 작은 영역으로 나뉘었다. [저장 영상 측정 함수](../learning/vlm_panel_measurements.py)의 두 옵션으로 각각의 영향을 비교했다. 기본 판독과 실물 제어에서는 이 옵션을 사용하지 않는다.
+
+- `extended=True`는 측면 시야 위쪽에 같은 배율로 240행을 더한 320×795 PNG를 받는다. 기존 집게 위 영상과 여백 아래에 외부 원본의 `[120:930, 485:965]` 영역을 320×540으로 줄여 붙였다. 아래 300행은 기존 입력과 같게 유지했다. 별도 탁상 사진은 기존 320×300 크기 그대로 사용하고 높이 차이에서 원점 이동을 보정했다.
+- `group_patches=True`는 [기존 기둥 검출기](../learning/pink_prism_height.py)의 가로 겹침과 세로 간격 조건으로 분홍 영역을 묶는다. 전체 높이가 기준의 94~108%이고 폭이 기준 높이의 18~85%인 경계 안쪽 후보가 하나여야 한다. 아래에 남은 분홍 조각을 검사하고 양턱 간격과 상태 판정 기준은 그대로 뒀다. 조각이 나뉜 원인은 이 조건만으로 확인할 수 없다.
+
+```python
+from learning import vlm_panel_measurements as vision
+
+# narrow_png와 tall_png는 같은 장면에서 만든 두 크기의 PNG 바이트다.
+reference = vision.rgb(reference_png, (320, 300))
+for extended, panel in ((False, narrow_png), (True, tall_png)):
+    for grouped in (False, True):
+        values = vision.measure(panel, reference, extended=extended, group_patches=grouped)
+        print(extended, grouped, values, vision.pixel_baseline(values))
+```
+
+앞의 26쌍은 이 변경을 설계할 때 봤으므로 이제 개발 자료다. **시야만 넓히거나 영역만 묶으면 높이 든 7쌍을 전부 보류했다. 두 변경을 함께 적용하면 7쌍 모두 공중 파지 후보로 판독했다.** 반면 기존에 맞힌 낮은 들기 2쌍 중 1쌍은 전체 높이 조건을 충족하지 못해 보류했다. 전체 정답 / 오답 / 보류는 기존 2 / 0 / 24에서 8 / 0 / 18로 바뀌었다. 별도로 대조한 하강 후 7장에서는 모두 탁상 근처(−1~1px)로 측정했고 닫힌 상태여서 상태 판정은 보류했다.
+
 ### 고정 정책과 새 지시 표현의 오프라인 비교
 
 [`evaluate_language_holdout.py`](../tools/evaluate_language_holdout.py)는 같은 장면에서 집기(`PICK`)와 대기(`WAIT`) 지시를 대조한다. 지시 해석 뒤 고정 시각 정책을 선택하는 결합 방식, 집기 목표를 고정한 영상 단독 방식, 영상을 제외한 언어 단독 방식을 같은 분모로 채점한다. 추론이나 장치 출력을 실행하지 않고 저장된 예측을 입력으로 받는다.

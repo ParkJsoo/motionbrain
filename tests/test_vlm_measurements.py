@@ -61,6 +61,52 @@ class PanelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'reference'):
             vision.reference_bottom(im[255:])
 
+    def test_extended_view_preserves_scale_and_recovers_a_high_lift(self):
+        for rise in (-2, 0, 40, 244):
+            im = np.full((795, 320, 3), 230, np.uint8)
+            im[:240] = panel(1, 2, 0)[:240]
+            im[605-rise:725-rise, 120:160] = (235, 38, 110)
+            small = np.concatenate((im[:255], im[495:]))
+            for group in (False, True):
+                with self.subTest(rise=rise, grouped=group):
+                    self.assertEqual(vision.measure(png(im), self.reference, extended=True,
+                                                    group_patches=group),
+                                     {'leftPx': 1, 'rightPx': 2, 'risePx': rise})
+                    self.assertEqual(vision.measure(png(small), self.reference,
+                                                    group_patches=group)['risePx'],
+                                     None if rise == 244 else rise)
+
+    def test_grouping_requires_a_single_complete_prism_and_a_visible_base(self):
+        im = panel(0, 0, 27)
+        im[388:402, 120:160] = 30
+        self.assertIsNone(vision.measure(png(im), self.reference)['risePx'])
+
+        def grouped(image):
+            return vision.measure(png(image), self.reference, group_patches=True)
+
+        self.assertEqual(grouped(im)['risePx'], 27)
+        for name, rows, cols in [('second', slice(365, 485), slice(210, 250)),
+                                 ('fragment', slice(485, 487), slice(125, 136))]:
+            other = im.copy()
+            other[rows, cols] = (235, 38, 110)
+            with self.subTest(name=name):
+                self.assertIsNone(grouped(other)['risePx'])
+        im[436:] = 230
+        self.assertIsNone(grouped(im)['risePx'])
+
+    def test_extended_rejects_clipping_repeated_reference_and_wrong_layout(self):
+        im = np.full((795, 320, 3), 230, np.uint8)
+        im[255:375, 120:160] = (235, 38, 110)
+        self.assertIsNone(vision.measure(png(im), self.reference, extended=True,
+                                         group_patches=True)['risePx'])
+        with self.assertRaisesRegex(ValueError, 'RGB'):
+            vision.measure(png(im), self.reference)
+        with self.assertRaisesRegex(ValueError, 'reference'):
+            vision.measure(png(im), self.reference[:-1], extended=True, group_patches=True)
+        im[495:] = self.reference
+        with self.assertRaisesRegex(ValueError, 'repeated'):
+            vision.measure(png(im), self.reference, extended=True, group_patches=True)
+
     def test_only_augmented_prompt_gets_values_or_relative_descriptions(self):
         values = dict(leftPx=0, rightPx=4, risePx=42)
         for protocol, common in paired.PROTOCOLS.items():
