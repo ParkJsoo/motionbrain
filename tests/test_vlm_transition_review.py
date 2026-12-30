@@ -1,6 +1,8 @@
+import base64
+import json
 import unittest
 from io import BytesIO
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from PIL import Image
 
@@ -62,12 +64,44 @@ class TransitionReviewTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 review.consistent_changes(self.answer, dict(self.answer, **change))
 
+    @patch.object(review.vlm, 'request')
+    def test_comparison_model_identity_and_unchanged_inputs(self, request):
+        model = 'gemma3:4b-it-q4_K_M'
+        tag = {'name': model, 'digest': review.vlm.pinned_digest(model)}
+        response = dict(model=model, done=True, done_reason='stop',
+                        message=dict(role='assistant', content=json.dumps(self.answer)))
+        request.side_effect = [{'models': [tag]}, response, {'models': [tag]}]
+        answer, _ = review.review(1234, self.side, self.top, model=model)
+        self.assertEqual(answer, self.answer)
+        payload = request.call_args_list[1].args[2]
+        self.assertEqual(payload['model'], model)
+        self.assertEqual(payload['format'], review.schema(review.FIELDS))
+        self.assertEqual(payload['options'], review.vlm.OPTIONS)
+        message, = payload['messages']
+        self.assertEqual(message['content'], review.PROMPT)
+        self.assertEqual(base64.b64decode(message['images'][0]), review.panel(self.side, self.top))
+        changed = dict(tag, digest='unexpected')
+        request.side_effect = [{'models': [tag]}, response, {'models': [changed]}]
+        with self.assertRaisesRegex(ValueError, 'digest'):
+            review.review(1234, self.side, self.top, model=model)
+
+    @patch.object(review.vlm, 'request')
+    def test_no_inference_with_unknown_or_changed_model(self, request):
+        with self.assertRaisesRegex(ValueError, 'unsupported'):
+            review.review(1234, self.side, model='gemma3:latest')
+        request.assert_not_called()
+        model = 'gemma3:4b-it-q4_K_M'
+        request.return_value = {'models': [dict(name=model, digest='unexpected')]}
+        with self.assertRaisesRegex(ValueError, 'digest'):
+            review.review(1234, self.side, model=model)
+        request.assert_called_once_with(1234, '/api/tags')
+
     @patch.object(review.vlm, 'check_model')
     @patch.object(review.vlm, 'structured_chat')
     def test_local_model_and_separate_target_question(self, chat, check):
         chat.return_value = (self.answer, '', 10)
         self.assertEqual(review.review(1234, self.side), (self.answer, 10))
-        check.assert_called_once_with(1234, review.MODEL)
+        self.assertEqual(check.call_args_list, [call(1234, review.MODEL)] * 2)
         self.assertEqual(chat.call_args.args[2], review.PROMPT)
         target = dict(rose='yes', reached='no', evidence='Below mark.')
         chat.return_value = (target, '', 20)

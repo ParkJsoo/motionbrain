@@ -72,13 +72,14 @@ def validate(answer, fields):
         raise ValueError('invalid transition response')
 
 
-def review(port, side, top=None, *, target_y=None):
+def review(port, side, top=None, *, target_y=None, model=MODEL):
     """로컬 모델에 한 번 묻는다. evidence는 검수 전 모델 원문이다."""
     raw = panel(side, top, target_y=target_y)
     question, fields = (PROMPT, FIELDS) if target_y is None else (TARGET_PROMPT, TARGET_FIELDS)
-    vlm.check_model(port, MODEL)
-    answer, _, ms = vlm.structured_chat(port, raw, question, model=MODEL,
+    vlm.check_model(port, model)
+    answer, _, ms = vlm.structured_chat(port, raw, question, model=model,
                                         schema=schema(fields), timeout=120)
+    vlm.check_model(port, model)
     validate(answer, fields)
     return answer, ms
 

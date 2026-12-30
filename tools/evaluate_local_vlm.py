@@ -18,6 +18,7 @@ DIGEST = 'fb90415cde1ef08aa669ae74b082d49b158729b6db1ab183c941417d507e71a1'
 MODEL_DIGESTS = {
     MODEL: DIGEST,
     'qwen2.5vl:7b': '5ced39dfa4bac325dc183dd1e4febaa1c46b3ea28bce48896c8e69c1e79611cc',
+    'gemma3:4b-it-q4_K_M': '68ceab7e468a31c988b44d5a4984a0e21f58c4f7158c6ce29c1804babac38df7',
 }
 CLUES = {
     'air_held': ('closed', 'gap'),
