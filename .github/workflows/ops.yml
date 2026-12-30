@@ -11,6 +11,7 @@ on:
       - 'tests/test_arm_cell.py'
       - 'tests/test_arm_sorting.py'
       - 'tests/test_fleet_simulation.py'
+      - 'tests/test_ros2_workspace_contract.py'
       - 'ros2_ws/src/motionbrain_fleet_sim/**'
       - 'services/vision/**'
       - 'web/ops/**'
@@ -27,6 +28,7 @@ on:
       - 'tests/test_arm_cell.py'
       - 'tests/test_arm_sorting.py'
       - 'tests/test_fleet_simulation.py'
+      - 'tests/test_ros2_workspace_contract.py'
       - 'ros2_ws/src/motionbrain_fleet_sim/**'
       - 'services/vision/**'
       - 'web/ops/**'
@@ -56,7 +58,7 @@ jobs:
       - name: Office 기록·배차 원장과 고정 팔 공정 검사
         run: |
           python -m pip install -r services/ops/requirements-fleet.txt
-          python -m unittest -v tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_production services.ops.test_production_restore services.ops.test_office_worker.Stream
+          python -m unittest -v tests.test_ros2_workspace_contract tests.test_arm_cell tests.test_fleet_simulation services.ops.test_fleet services.ops.test_dispatch services.ops.test_production services.ops.test_production_restore services.ops.test_office_worker.Stream
       - name: 가상 팔 분류와 접촉 판정
         run: |
           python -m pip install -r tools/arm_cell/requirements-sorting.txt

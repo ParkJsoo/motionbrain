@@ -9,6 +9,7 @@ ROS2_SRC = REPO_ROOT / "ros2_ws" / "src"
 
 EXPECTED_PACKAGES = {
     "motionbrain_msgs",
+    "motionbrain_fleet_sim",
     "motionbrain_control",
     "motionbrain_hardware_interface",
     "motionbrain_mission",
@@ -60,6 +61,7 @@ EXPECTED_ACTION_FILES = {
 }
 
 EXPECTED_PACKAGE_TEST_FILES = {
+    "motionbrain_fleet_sim/test/test_replay.py",
     "motionbrain_control/test/test_control_guard_logic.cpp",
     "motionbrain_control/test/test_control_guard_lifecycle.py",
     "motionbrain_hardware_interface/test/test_m4_measured_state_launch.py",

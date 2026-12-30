@@ -58,6 +58,7 @@ jobs:
           colcon build \
             --packages-select \
               motionbrain_msgs \
+              motionbrain_fleet_sim \
               motionbrain_control \
               motionbrain_hardware_interface \
               motionbrain_mission \
@@ -75,6 +76,7 @@ jobs:
           colcon test \
             --packages-select \
               motionbrain_msgs \
+              motionbrain_fleet_sim \
               motionbrain_control \
               motionbrain_hardware_interface \
               motionbrain_mission \

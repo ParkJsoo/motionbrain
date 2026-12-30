@@ -9,6 +9,7 @@ setup(
         ("share/ament_index/resource_index/packages", ["resource/" + name]),
         ("share/" + name, ["package.xml"]),
     ],
+    tests_require=["pytest"],
     install_requires=["setuptools"],
     maintainer="Jeongsoo Park",
     maintainer_email="ParkJsoo@users.noreply.github.com",

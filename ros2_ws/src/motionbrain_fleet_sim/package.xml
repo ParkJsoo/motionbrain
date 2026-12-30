@@ -6,5 +6,6 @@
   <maintainer email="ParkJsoo@users.noreply.github.com">Jeongsoo Park</maintainer>
   <license>MIT</license>
   <buildtool_depend>ament_python</buildtool_depend>
+  <test_depend>python3-pytest</test_depend>
   <export><build_type>ament_python</build_type></export>
 </package>
