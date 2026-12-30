@@ -34,7 +34,11 @@ from learning.supervised_transport import SequencePort
 
 
 def live_catalog(plan, profiles, *, policy=None):
-    if 'tableGrip' in plan:
+    if 'phase1M3Pilot' in plan:
+        from learning.phase1_m3 import M3PilotCatalog
+        policy = policy or load_policy(plan)
+        catalog = M3PilotCatalog(plan, profiles, policy)
+    elif 'tableGrip' in plan:
         from learning.table_grip import REGRIP, TableGripCatalog
         if profiles != plan['profiles']:
             raise ValueError('table_grip_contract_mismatch')
@@ -236,6 +240,8 @@ def main(argv=None):
     parser.add_argument('--allow-observation-stop', action='store_true',
                         help='allow an empty stop-observation file in this capture directory to finish --observe')
     parser.add_argument('--confirm-plan-sha256')
+    parser.add_argument('--phase1-m3-pilot', action='store_true',
+                        help='고정 V2 접근 정책의 M3 하강 단발 수집 검사 전용')
     parser.add_argument('--measure-shoulder-entry', action='store_true',
                         help='use the separately gated single shoulder calibration step')
     parser.add_argument('--measure-powered-elbow', action='store_true',
@@ -264,6 +270,11 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if (args.phase1_m3_pilot != ('phase1M3Pilot' in p)
+            or args.phase1_m3_pilot and (args.measure_powered_elbow or args.measure_shoulder_entry
+                                         or args.measure_wrist_response or args.measure_elbow_response
+                                         or args.replay_commands or args.replay_approach)):
+        parser.error('phase1_m3_requires_explicit_mode_and_plan')
     if p.get('controllerProfile') == SEQUENCE_V2:
         reason = instruction_hold(p.get('taskInstruction'), p.get('profiles'))
         if reason:
@@ -407,6 +418,9 @@ def main(argv=None):
         for label, reasons in violations.items():
             blocked.setdefault(label, reasons[0])
         output = dict(limits=ordinary_output_limits(), directions=checks, compatible=not violations)
+    if args.phase1_m3_pilot:
+        from learning.phase1_m3 import TARGET
+        blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != TARGET})
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,
@@ -646,6 +660,8 @@ def main(argv=None):
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
         if args.execute and controller_profile == SEQUENCE_V2:
+            if args.phase1_m3_pilot:
+                return int(viewer_failed or outcome != 'phase1_m3_observed')
             if grip:
                 expected = 'table_released' if catalog.label == 'gripper/open' else 'grasp_candidate'
                 return int(viewer_failed or outcome != expected)

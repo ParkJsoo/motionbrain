@@ -3,6 +3,8 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,9 +13,12 @@ from learning.action_execution import (BoundedActionExecutor, SEQUENCE_V2, V2_CL
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.m3_sequence_maintenance import append_maintenance, check_entry, _progress
-from learning.dual_view_policy import _stop_reason
+from learning.dual_view_policy import GripperDispatchGate, VisualControl, _stop_reason, run_actions
+from learning.phase1_m3 import TARGET
+from learning.pick_approach_audit import policy_digest
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from tests.test_autonomous_output import profile
+from tests.test_dual_view_policy import pair
 from tests.test_m3_sequence_maintenance import BOOT, evidence, recovered
 from tools.run_dual_view_policy import live_catalog
 
@@ -56,12 +61,13 @@ class SequencePort(FakePort):
         rows = self.logbook['entries']
         for i, motor in enumerate([rec['motor'], 1, 2, 3, 4, 5]):
             rows.append(dict(sequence=len(rows)+1, actionOrdinal=rec['ordinal'], motor=motor,
-                             pwm=0 if i else -10, reason='forced_off' if i else 'driver_write',
+                             pwm=0 if i else (10 if rec['requestedPwm'] > 0 else -10),
+                             reason='forced_off' if i else 'driver_write',
                              atMs=100050 if not i else rec['endedAtMs']))
         return deepcopy(self.logbook)
 
 
-class SequenceTest(unittest.TestCase):
+class SequenceFixture(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         clock = FakeClock()
@@ -83,6 +89,166 @@ class SequenceTest(unittest.TestCase):
             t.monotonic.side_effect = [10., 10.3]
             append_maintenance(db, prior, reader, motor_disconnected=True, devices_connected=True)
 
+
+class M3PilotTest(SequenceFixture):
+    def setUp(self):
+        super().setUp()
+        self.profiles = {TARGET: profile(TARGET, 178, 1100), 'elbow/up': profile('elbow/up', 178)}
+        fixed = dict(PLAN, maxActions=1, controllerBootId=BOOT, profiles=self.profiles)
+        self.plan = dict(fixed, phase1M3Pilot=True)
+        self.enterContext(patch('learning.phase1_m3.POLICY', policy_digest(fixed)))
+        self.policy = Mock()
+        self.policy.decide.return_value = dict(action=TARGET, reason='direction')
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+        self.clock = self.core.clock
+        self.gate = GripperDispatchGate(threading.Event(), threading.Event(), paused_at=SimpleNamespace(value=0.))
+        self.features = dict(sx=0, sy=-55, nx=0, ny=10, width=50, height=150, gap=130,
+                             leftMargin=20, rightMargin=30, sideTracking='paired_markers',
+                             sideBox=[500, 500, 50, 150], distalDepth=None)
+
+    def pilot(self, change=None, label=TARGET, *, after='progress'):
+        def sample(i, boundary):
+            vote = dict(pair(label, boundary+i*.1, i + 3*len(self.port.posts)),
+                        features=self.features.copy(), reason='direction',
+                        candidateVerifiedOffAt=boundary, eligibleActions=sorted(self.profiles), modelAction=label,
+                        unsafeMotionCommandId=None)
+            if self.port.posts and after == 'progress':
+                vote['features']['sy'] += 10
+            if label == 'hold':
+                vote.update(reason='preclose_ready', profile='observed_deep')
+            return vote
+
+        def publish(menu, boundary):
+            if self.port.posts and after == 'missing':
+                return
+            self.current = dict(sample(2, boundary), previousPair=sample(1, boundary))
+
+        def active(req, vote, ack):
+            if req:
+                self.clock.sleep(.1)
+                self.current = dict(pair('hold', self.clock.monotonic(), 3), modelAction='hold',
+                                    motionDecision='planned_stop', reason='visual_brake', lastUnsafeHold=0.,
+                                    activeCommandId=req['commandId'], activeAcknowledgedAt=ack)
+
+        def record(row):
+            rows.append(row)
+            if row['executionState'] == 'known_terminal':
+                pose.cursor = row['action']['outputSequenceBounds']['last']
+
+        def pose():
+            if self.gate.requested.is_set():
+                self.gate.paused.set()
+                self.gate.paused_at.value = self.clock.monotonic()
+            return 210., self.clock.monotonic()
+        pose.cursor = 5
+
+        lookup = self.lookup = LookupWorkerFixture(None)
+        if change:
+            lookup.check_ready = lambda _: change()
+        control = VisualControl(lambda: deepcopy(self.current), .69, .69,
+                                clock=self.clock.monotonic, dispatch_reserve=.4)
+        rows = []
+        self.outcome = run_actions(control, self.menu, self.core, BOOT, pose, 1, record, sleep=self.clock.sleep,
+                                   gripper_gate=self.gate, overlap_pose_with_capture=True, on_active=active,
+                                   on_off_pose=publish, lookup_worker=lookup, refresh_expired_dispatch=True)
+        self.assertFalse(self.gate.requested.is_set())
+        if label == 'hold':
+            self.assertFalse(rows)
+            return
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_single_completed_action_and_new_observations(self):
+        row = self.pilot()
+        self.assertEqual(row['executionState'], 'known_terminal')
+        self.assertTrue(row['plannedStopConfirmed'])
+        self.assertEqual(self.port.posts, [row['phase1M3Pilot']['request']])
+        self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_initial_preclose_does_not_complete_pilot(self):
+        self.pilot(label='hold')
+        self.assertFalse(self.port.posts)
+        self.assertEqual(self.outcome, 'preclose_ready')
+
+    def test_no_new_pair_after_off(self):
+        self.pilot(after='missing')
+        self.assertEqual(len(self.port.posts), 1)
+        self.assertEqual(self.outcome, 'scene_unstable_or_unobserved')
+
+    def test_no_visual_progress_after_off(self):
+        self.pilot(after='unchanged')
+        self.assertEqual(self.outcome, 'visual_progress_unverified')
+
+    def test_only_target_once_even_when_submit_reply_lost(self):
+        self.port.failure = 'submit'
+        row = self.pilot()
+        proof = row['phase1M3Pilot']
+        self.assertEqual(proof['pairs'], row['admissionPairs'])
+        self.assertEqual(self.port.posts, [proof['request']])
+        self.assertLessEqual(proof['predictedAt'], proof['verifiedAt'])
+        self.assertFalse(proof['evaluationEligible'])
+        self.assertEqual(self.policy.decide.call_count, 2)
+        self.assertEqual(self.policy.decide.call_args.kwargs['eligible'], sorted(self.profiles))
+        with self.assertRaisesRegex(ValueError, 'prediction_required'):
+            self.menu.verify_prediction(proof['request'])
+
+    def assert_blocked(self, reason, change=None):
+        row = self.pilot(change)
+        self.assertEqual(row['executionState'], 'not_sent')
+        self.assertFalse(row['dispatchAttempted'])
+        self.assertFalse(self.port.posts)
+        self.assertEqual(row['finalAdmissionError'], reason)
+
+    def test_first_camera_id_changed_after_prediction(self):
+        self.assert_blocked('phase1_m3_prediction_changed',
+                            lambda: self.current['previousPair'].update(frameId='replaced'))
+
+    def test_second_near_id_changed_after_prediction(self):
+        self.assert_blocked('phase1_m3_prediction_changed', lambda: self.current.update(nearFrameId='other'))
+
+    def test_feature_change_with_identical_ids(self):
+        self.assert_blocked('phase1_m3_prediction_changed', lambda: self.current['features'].update(sy=-56))
+
+    def test_lost_camera_pause(self):
+        self.assert_blocked('phase1_m3_prediction_changed', self.gate.paused.clear)
+
+    def test_changed_command_id_after_prediction(self):
+        self.assert_blocked('phase1_m3_prediction_changed',
+                            lambda: self.lookup.request.update(commandId='seq-v2-' + 'd'*32))
+
+    def test_prediction_cost_consumes_reserve_without_refresh(self):
+        self.assert_blocked('insufficient_visual_time_before_submit', lambda: self.clock.sleep(.31))
+
+    def test_expired_first_frame(self):
+        self.assert_blocked('phase1_m3_prediction_changed', lambda: self.clock.sleep(.60))
+
+    def test_separation_required(self):
+        self.features.update(sy=-34)
+        self.assert_blocked('phase1_m3_start_unverified')
+
+    def test_changed_direction_prediction(self):
+        self.policy.decide.return_value = dict(action='elbow/up', reason='direction')
+        self.assert_blocked('phase1_m3_prediction_mismatch')
+
+    def test_other_direction_is_never_replaced(self):
+        self.assertEqual(self.pilot(label='elbow/up')['reason'], 'phase1_m3_target_required')
+        self.assertFalse(self.port.posts)
+
+    def test_plan_changes_and_unbound_dispatch(self):
+        for change in (dict(maxActions=2), dict(phase1M3Pilot=False), dict(pickTrial={}), dict(maxAge=.68)):
+            with self.assertRaisesRegex(ValueError, 'phase1_m3_policy_mismatch'):
+                live_catalog(dict(self.plan, **change), self.profiles, policy=self.policy)
+        cid = self.menu.command_id(TARGET, 'b'*32)
+        req = self.menu.request(TARGET, 210., BOOT, cid)
+        self.core.propose(req)
+        result = self.core.confirm(cid, confirmed_request=req, dispatch_guard=lambda _: None,
+                                   lookup_worker=LookupWorkerFixture(None), motion_feedback=lambda *_: 'planned_stop',
+                                   feedback_deadline=lambda: 101.)
+        self.assertEqual(result['executionState'], 'not_sent')
+        self.assertFalse(self.port.posts)
+
+
+class SequenceTest(SequenceFixture):
     def step(self, n, decision='planned_stop', **options):
         cid = self.menu.command_id('elbow/up', f'{n:032x}')
         request = self.menu.request('elbow/up', 220, BOOT, cid)
