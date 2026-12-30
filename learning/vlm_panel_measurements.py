@@ -84,6 +84,27 @@ def measure(detail, reference):
     return {'leftPx': left, 'rightPx': right, 'risePx': rise}
 
 
+def landmark_panel(detail, table_bottom):
+    """Magnify fixed ROIs with two external ticks at the reference height.
+
+    No object detector, current-frame measurement or state label positions the
+    markers. Both camera views retain the same scale. Only for this rig.
+    """
+    image = rgb(detail, (320, 555))
+    if not 120 <= table_bottom <= 268:
+        raise ValueError('table reference outside landmark layout')
+    top = image[44:172, 64:256]
+    y = 255 + table_bottom
+    side = image[y-120:y+32, 64:256]
+    canvas = np.zeros((288, 240, 3), dtype=np.uint8)
+    canvas[:128, 24:216] = top
+    canvas[136:, 24:216] = side
+    canvas[254:259, :24] = canvas[254:259, 216:] = (0, 160, 255)
+    out = BytesIO()
+    Image.fromarray(canvas).resize((480, 576), Image.Resampling.NEAREST).save(out, format='PNG')
+    return out.getvalue()
+
+
 def pixel_baseline(values):
     """Development comparator only. A near-table closed pose can still be in air."""
     left, right, rise = (values[k] for k in ('leftPx', 'rightPx', 'risePx'))

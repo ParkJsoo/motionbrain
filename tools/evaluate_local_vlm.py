@@ -50,6 +50,15 @@ FORMAT = {
     'required': ['jaws', 'base', 'state'],
     'additionalProperties': False,
 }
+OBSERVATION_FORMAT = {
+    'type': 'object',
+    'properties': {
+        'sides': {'type': 'string', 'enum': ['flush', 'space', 'unclear']},
+        'height': {'type': 'string', 'enum': ['above', 'near', 'unclear']},
+    },
+    'required': ['sides', 'height'],
+    'additionalProperties': False,
+}
 OPTIONS = {'temperature': 0, 'seed': 42, 'num_ctx': 4096, 'num_predict': 160}
 
 
@@ -139,12 +148,26 @@ def detail_panel(raw):
         return out.getvalue()
 
 
-def predict(port, raw, prompt=PROMPT, *, model=MODEL):
+def from_observations(answer):
+    # Visible geometry only. A closed grip near resting height cannot
+    # distinguish a supported block from a small lift.
+    jaws = {'flush': 'closed', 'space': 'open', 'unclear': 'unclear'}[answer['sides']]
+    base = {'above': 'gap', 'near': 'on_table', 'unclear': 'unclear'}[answer['height']]
+    state = {('closed', 'gap'): 'air_held', ('open', 'on_table'): 'released_standing'}.get(
+        (jaws, base), 'unknown')
+    return dict(answer, jaws=jaws, base=base, state=state, stateSource='observationRule')
+
+
+def predict(port, raw, prompt=PROMPT, *, model=MODEL, observations=False):
     pinned_digest(model)
-    message = {'role': 'user', 'content': prompt,
-               'images': [base64.b64encode(raw).decode('ascii')]}
+    message = {'role': 'user', 'content': prompt}
+    if raw is not None:
+        message['images'] = [base64.b64encode(raw).decode('ascii')]
+    elif not observations:
+        raise ValueError('image required for state prediction')
+    schema = OBSERVATION_FORMAT if observations else FORMAT
     payload = {'model': model, 'stream': False, 'messages': [message],
-               'format': FORMAT, 'options': OPTIONS, 'keep_alive': '30s'}
+               'format': schema, 'options': OPTIONS, 'keep_alive': '30s'}
     start = time.monotonic()
     result = request(port, '/api/chat', payload)
     elapsed = round((time.monotonic() - start) * 1000, 2)
@@ -154,9 +177,11 @@ def predict(port, raw, prompt=PROMPT, *, model=MODEL):
                          f"tokens={result.get('eval_count')}, chars={len(result['message']['content'])})")
     content = result['message']['content']
     answer = decode_json(content)
-    fields = FORMAT['properties']
+    fields = schema['properties']
     if answer.keys() != fields.keys() or any(answer[k] not in spec['enum'] for k, spec in fields.items()):
         raise ValueError('invalid answer')
+    if observations:
+        answer = from_observations(answer)
     clues = CLUES.get(answer['state'])
     consistent = None if clues is None else clues == (answer['jaws'], answer['base'])
     return {**answer, 'cluesConsistent': consistent, 'requestMs': elapsed, 'rawContent': content}

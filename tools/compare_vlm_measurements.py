@@ -44,7 +44,25 @@ Report air_held for a raised block between closed jaws, released_standing for
 an upright block on the table with open jaws, unknown for uncertain cases
 including closed jaws near the tabletop where support cannot be determined.
 Return jaws, base and state."""
-PROTOCOLS = {'distances': QUESTION, 'examples': COMPACT, 'described': DESCRIBED}
+LANDMARKS = """Inspect two close-ups of the pink block. Prefer measured geometry if given.
+Top: black bars flush with both pink edges = closed. Wide clear spaces on
+BOTH sides = open. Ignore the empty area above and below the jaws.
+Bottom: imagine a horizontal line connecting the two blue ticks.
+The bottom pink edge far above the line = gap. At the line = on_table.
+Use unclear for missing evidence. Choose state from your two observations:
+closed and gap -> air_held
+open and on_table -> released_standing
+closed and on_table -> unknown (support is invisible)
+any other combination -> unknown. Return jaws, base and state."""
+OBSERVATIONS = """Read two independent geometric features of the pink block.
+Use the OpenCV descriptions when supplied, otherwise inspect the image.
+sides (top view): flush if both black jaw tips are flush with the pink edges;
+space if there is free space on both sides. Otherwise unclear.
+height (bottom view): above if the bottom is well above resting height;
+near if the bottom is near resting height. Otherwise unclear.
+Use unclear for missing or ambiguous observations. Return sides and height."""
+PROTOCOLS = {'distances': QUESTION, 'examples': COMPACT, 'described': DESCRIBED,
+             'landmarks': LANDMARKS, 'observations': OBSERVATIONS}
 SUFFIX = """
 OpenCV measurements (pixels):
 Left jaw to block: {leftPx}
@@ -70,9 +88,12 @@ def describe(key, value):
 def prompts(values, protocol='distances'):
     question = PROTOCOLS[protocol]
     numbers = {key: 'null' if value is None else f'{value:g}' for key, value in values.items()}
-    if protocol == 'described':
+    if protocol in ('described', 'landmarks', 'observations'):
         numbers = {k: f'{numbers[k]} ({describe(k, v)})' for k, v in values.items()}
-    return {'image': question, 'imageWithPixels': question + SUFFIX.format(**numbers)}
+    questions = {'image': question, 'imageWithPixels': question + SUFFIX.format(**numbers)}
+    if protocol == 'observations':
+        questions['pixelsOnly'] = questions['imageWithPixels']
+    return questions
 
 
 def loaded_model(port, model):
@@ -100,20 +121,27 @@ def prepare(dataset, reference, *, protocol='distances', model=vlm.MODEL):
             'protocol': protocol, 'prompt': PROTOCOLS[protocol],
             'measurementSuffix': SUFFIX, 'cases': [],
             'controlEligible': False, 'trainingEligible': False}
+    if protocol == 'observations':
+        plan.update(format=vlm.OBSERVATION_FORMAT, stateSource='observationRule',
+                    schema='motionbrain.paired_observations.v1')
     panels = {}
     seen = set()
     for i, (name, truth, source_sha, panel) in enumerate(cases):
         detail = vlm.detail_panel(panel)
-        digest = hashlib.sha256(detail).hexdigest()
+        sent = vision.landmark_panel(detail, plan['tableBottomY']) if protocol == 'landmarks' else detail
+        digest = hashlib.sha256(sent).hexdigest()
         if digest in seen:
             raise ValueError('duplicate detail image')
         seen.add(digest)
         values = vision.measure(detail, ref)
-        panels[name] = detail
+        panels[name] = sent
+        order = list(ARMS if i % 2 == 0 else reversed(ARMS))
+        if protocol == 'observations':
+            order.append('pixelsOnly')
         plan['cases'].append({'id': name, 'inputSha256': source_sha, 'sentSha256': digest,
                               'expected': truth, 'measurements': values,
                               'addedText': prompts(values, protocol)['imageWithPixels'][len(plan['prompt']):],
-                              'order': list(ARMS if i % 2 == 0 else reversed(ARMS))})
+                              'order': order})
     return plan, panels
 
 
@@ -126,9 +154,13 @@ def agreement_only(answer, pixel_rule):
 
 def summarize(rows):
     scores = {}
-    for arm in ARMS:
+    arms = (*ARMS, 'pixelsOnly') if 'pixelsOnly' in rows[0] else ARMS
+    for arm in arms:
         answers = [dict(row[arm], expected=row['expected']) for row in rows]
         scores[arm] = dict(vlm.score(answers), medianRequestMs=median(r['requestMs'] for r in answers))
+        if answers[0].get('stateSource') == 'observationRule':
+            # No state in the raw response, so internal contradictions do not apply.
+            del scores[arm]['inconsistent']
     for key in ('pixelRule', 'agreementOnly'):
         correct = sum(r[key] == r['expected'] for r in rows)
         held = sum(r[key] == 'unknown' for r in rows)
@@ -138,6 +170,17 @@ def summarize(rows):
                         if r['image']['state'] != r['expected'] == r['imageWithPixels']['state']]
     scores['lost'] = [r['id'] for r in rows
                       if r['image']['state'] == r['expected'] != r['imageWithPixels']['state']]
+    if 'pixelsOnly' in scores:
+        # Hold the measurement text fixed and vary only the presence of the image.
+        scores['withVsWithoutImage'] = {
+            'sameObservations': sum(all(r['imageWithPixels'][k] == r['pixelsOnly'][k]
+                                        for k in ('sides', 'height')) for r in rows),
+            'sameState': sum(r['imageWithPixels']['state'] == r['pixelsOnly']['state'] for r in rows),
+            'gained': [r['id'] for r in rows
+                       if r['pixelsOnly']['state'] != r['expected'] == r['imageWithPixels']['state']],
+            'lost': [r['id'] for r in rows
+                     if r['pixelsOnly']['state'] == r['expected'] != r['imageWithPixels']['state']],
+        }
     scores['missingMeasurements'] = sum(None in r['measurements'].values() for r in rows)
     return scores
 
@@ -159,7 +202,9 @@ def run(port, dataset, reference, output, *, protocol='distances', model=vlm.MOD
         row = dict(case, pixelRule=vision.pixel_baseline(case['measurements']))
         for arm in case['order']:
             try:
-                row[arm] = vlm.predict(port, panels[name], questions[arm], model=model)
+                image = None if arm == 'pixelsOnly' else panels[name]
+                row[arm] = vlm.predict(port, image, questions[arm], model=model,
+                                       observations=protocol == 'observations')
                 vlm.write_new(output / f'{name}-{arm}.json', row[arm])
             except (OSError, HTTPException, KeyError, TypeError, ValueError) as exc:
                 vlm.write_new(output / 'failure.json', {'id': name, 'arm': arm, 'error': type(exc).__name__,
