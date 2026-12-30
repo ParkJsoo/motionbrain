@@ -1,66 +1,77 @@
 # MotionBrain
 
-[한국어](README.md) · [Engineering portfolio](PORTFOLIO.en.md) · [Build and operations](OPERATIONS.en.md) · [Technical notes (Korean)](docs/README.md)
+[한국어](README.md) · [90-second introduction](docs/assets/motionbrain-90s-en.mp4?raw=true) · [Try the replay](#replay-the-trials) · [Engineering portfolio](PORTFOLIO.en.md)
 
-**I built the motor controller, teleoperation device, ROS 2 interface and two-camera action prediction software for a five-axis DC robot arm.**
+**MotionBrain is a personal robotics project that uses two cameras to guide a five-axis arm as it picks up a block and sets it back down.**
 
-[![Two views of the arm lifting a pink block, setting it down, opening the jaws and retreating](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-en.mp4?raw=true)
+Only the shoulder of this OWI-535 tabletop arm has an angle sensor. Without adding sensors to the other joints, how can you tell where the gripper is and whether it has let go?
 
-MP4 downloads · **[90-second project demo · English captions](docs/assets/motionbrain-90s-en.mp4?raw=true)** · [35.5-second external view · real time](docs/assets/whole-arm-cycle.mp4?raw=true)
+[![Two views of the arm lifting a pink block, setting it down and moving away](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-en.mp4?raw=true)
 
-*The GIF shows trial 5 at 4× speed. External camera on the left, gripper camera on the right.*
+*Physical trial 5 at 4× speed · External camera on the left, gripper camera on the right · [Watch at normal speed](docs/assets/whole-arm-cycle.mp4?raw=true)*
 
-A person positioned the object and arm for [trial 5 (Korean)](docs/whole-arm-cycle.md). The policy compared both views and the shoulder angle with demonstration poses, then drove the shoulder and gripper in sequence. The arm lifted the object, lowered it, opened the jaws and retreated without joint-button input. **It chose to end the retreat 1.67° short of the threshold, so the trial failed.** Stability over the next three seconds and repeatability under a fixed policy remain unverified.
+A person positioned the arm and block. From there the arm lifted the block, set it upright and opened the gripper without further button presses. The host computer decided to end the retreat before the shoulder reached the required angle, so [the trial counted as a failure (Korean)](docs/whole-arm-cycle.md). The control logic changed between trials, so these runs cannot establish a success rate for a fixed policy.
 
-## Measured results
+## One motion from two angles
 
-Only the shoulder on the OWI-535 has direct angle feedback. I used that sensor to measure where the arm settled and the two cameras to track the gripper and object.
+Even at the same shoulder angle, bending the elbow or wrist changes where the fingertips end up. MotionBrain tracks **the gap between the jaws and the block** from two viewpoints.
 
-| Experiment | Result | Conditions |
-| --- | --- | --- |
-| [Shoulder position control](docs/evidence/2026-06-28-m4-shoulder-closed-loop.en.md) | Reached target **11/11 unloaded** and **11/11 with 23.10g** | Fixed mount, 230–245° range. Mean absolute error from settled sensor readings was 0.132° and 0.155°, respectively |
-| [ROS 2 on hardware](docs/evidence/2026-07-13-m4-physical-ros2-control.en.md) | Target **250.00°**, stopped at **249.96°** | One operator-confirmed shoulder target. Duplicate confirmation and an idle-state request were both blocked |
-| [Visual motion prediction (Korean)](docs/evidence/2026-11-22-offline-episode-comparison.md) | Mean side-view displacement vector error **4.74 → 3.23px** | Offline comparison of 10 shoulder descents in two setups. The command mean performed better in the gripper view |
+![The external view highlights the arm and block. The gripper view shows the gaps on either side of the block.](docs/assets/rerun-wide-arm-pair.jpg)
 
-## System design
+*Recorded images with [overlays in Rerun (Korean)](docs/robot-visualization.md). [How the overlays work and where they fail (Korean)](docs/live-observation.md#광각-부품-표시-검증)*
 
-![Motor control, observation capture, action prediction and outcome checks](docs/assets/overview.en.svg)
+During release, the **external camera** shows whether the bottom of the block is back at table height. The **gripper camera** shows whether a gap has opened on each side. Together they reveal the difference between the jaws opening and both jaws clearing the block.
 
-- **Embedded control** · The STM32 reads IMU and button inputs. The ESP32 controls motor output and stopping. An AS5600 tracks shoulder travel after power to the motor cuts out. [Pin map](PIN_MAP.en.md) · [Shoulder controller](src/control/shoulder_angle_controller.cpp)
-- **ROS 2** · A Raspberry Pi bridges status messages. The `ros2_control` plugin separates virtual five-axis control, measured shoulder state and physical target proposals. [Hardware interface](ros2_ws/src/motionbrain_hardware_interface/README.en.md)
-- **Observation and learning** · I aligned operator input with motor output intervals. The predictor uses pre-action images and the planned command. Fresh observations after the stop establish the outcome. [Demonstrations (Korean)](docs/manual-data-collection.md) · [Learning and evaluation (Korean)](docs/visual-action-learning.md)
-- **Action selection** · I evaluated [joint models choosing between motion and stopping (Korean)](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md) separately from [the whole-arm trial using demonstration poses and stage rules (Korean)](docs/whole-arm-cycle.md).
+## How the arm moves in the demo
 
-## Checks without hardware
-
-Follow the [build guide](OPERATIONS.en.md#builds) for Python 3.12, NumPy, Pillow, OpenCV and a C++ compiler. If you created the virtual environment in that guide, run `. .local/venv/bin/activate` from the repository root. Run the checks below in the same terminal from that directory.
-
-```sh
-# Exercise the shoulder controller and motor driver under simulated loads
-python3 -m unittest discover -s tests -p 'test_shoulder_dynamics_native.py'
-
-# Handle teleoperation renewals arriving after a stop
-python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
-
-# Check jaw opening, object position and post-output timestamps on synthetic observations
-python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
-
-# Hold out the evaluation episode and compare baselines on synthetic wrist descents
-python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
+```mermaid
+flowchart LR
+    accTitle: Control loop in the physical trial
+    accDescr: The host reads both camera views and the shoulder angle, sends commands to the ESP32 and observes the arm as the controller drives the shoulder and gripper in sequence.
+    arm("Arm") -->|Views and angle| host("Host")
+    host -->|Commands| board("ESP32")
+    board -->|Shoulder and gripper| arm
 ```
 
-The full host suite also requires Node.js. Optional PyTorch tests may skip depending on installed dependencies. Firmware builds use PlatformIO.
+The host compares the current pose with a human demonstration. It moves the shoulder and gripper in sequence to **approach → grasp → lift → lower → release → retreat**. During each movement it checks both camera views and the shoulder angle to decide whether to continue. If the host stops renewing a command, [the ESP32 cuts motor output](src/control/whole_arm_service.cpp) when the command expires.
+
+For [teleoperation](docs/assets/demo/motionbrain-demo.mp4?raw=true), the STM32 reads hand movements and button presses. Separately, the [ROS 2 interface](ros2_ws/src/motionbrain_hardware_interface/README.en.md) on a Raspberry Pi proposes a shoulder angle. A dedicated executor sends the target to the ESP32 after operator confirmation.
+
+## Predicting motion from images
+
+**Does the same elbow command always move the gripper the same distance?** In a separate experiment, I trained a model to predict where the gripper would end up relative to the block. It uses the relative positions in both camera views before the move and the planned command.
+
+Of [37 elbow movements in the evaluation (Korean)](docs/visual-action-learning.md#팔꿈치-이동-예측과-두-기준선), four started outside the model’s range. On the remaining 33, the model had a lower average position error in both views than a baseline that used the mean displacement for each command.
+
+- [Object detection (Korean)](services/vision/README.md) uses YOLO and OpenCV to locate the block and gripper in individual frames from a recorded external view.
+- [Behavior cloning (Korean)](docs/visual-action-learning.md#수동-시연에서-다음-행동-예측) uses images from just before a button press to predict which joint and direction the operator chose.
+
+## Simulated jobs and fault handling
+
+In simulation mode, operators control a single virtual arm. In live monitoring mode, the [React console (Korean)](web/ops/README.md) receives job updates over WebSocket. The [FastAPI backend (Korean)](services/ops/README.md) stores command attempts and incidents together in PostgreSQL. A [simulation test (Korean)](docs/fleet-simulation.md#10분-시험-결과) measured how long it took disconnected browser tabs to reconnect and catch up on job records.
+
+In the [Gazebo workcell (Korean)](docs/README.md#가상-작업장), two arms shared an inspection station. When the supervisor lost joint updates from arm A, it could no longer confirm the arm’s return. It kept the station reserved and held back arm B’s inspection command. In MuJoCo, I compared two ways to decide whether to close the gripper before moving an object to its assigned bin.
+
+## Replay the trials
+
+![The web console displays the physical trial video alongside its stages.](docs/assets/ops-replay.png)
+
+Explore **physical trials and virtual workcell recordings** without a robot or database. Use Node.js 22.13+, npm and a browser with H.264 support. Run this from the repository root.
 
 ```sh
-python3 -m unittest discover -s tests
-pio run                                      # Default controller
-pio run -e esp32dev_whole_arm_policy          # Whole-arm policy controller
-pio run -d firmware/esp32cam                  # Gripper camera
+(cd web/ops && npm ci && npm run build && npm run preview -- --port 4377 --strictPort)
 ```
 
-The public code supports checks of the control and decision logic. Recomputing physical measurements requires private recordings, models and camera registration data. The whole-arm trial also used a local host runner.
+- [Open the physical trial](http://127.0.0.1:4377/#overview), select **판정 근거 보기** (review the verdict), then **후퇴 시작으로 이동** (jump to retreat). Compare the shoulder angle at the stop decision with the final reading in trial 5.
+- [Open the virtual workcell](http://127.0.0.1:4377/#cell) and select **A 관측 단절** (loss of observations from arm A). Watch how the station stays reserved for arm A while arm B waits.
 
-[PlatformIO CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/platformio.yml) · [ROS 2 CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ros2.yml) · [Simulation and replay (Korean)](docs/robot-visualization.md) · [Research notes (Korean)](docs/research/visual-action-learning.md)
+The [five trial summaries (Korean)](web/ops/README.md#공개-기록-재생) and [virtual workcell recordings (Korean)](web/ops/README.md#고정-팔-작업장) are read-only. Press Ctrl+C to exit the preview.
+
+## Explore the project
+
+- The [engineering portfolio](PORTFOLIO.en.md) explains how I investigated stopping errors and vision failures.
+- The [technical notes and experiment records (Korean)](docs/README.md) cover implementation details and test conditions.
+- To run the software, see [checks without hardware](OPERATIONS.en.md#checks-without-hardware), [firmware builds and operations](OPERATIONS.en.md) and [wiring and pin assignments](PIN_MAP.en.md). Reproducing the physical demo requires the private demonstration recordings and the on-site host runner.
 
 ## License
 

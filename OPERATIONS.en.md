@@ -4,7 +4,35 @@
 
 These are general repository reproduction steps. Device addresses, credentials and joint calibration belong to each installation. Passing builds/tests does not upload firmware or actuate motors.
 
+## Running without the arm
+
+| Goal | Requirements and scope |
+| --- | --- |
+| [Replay public trials (Korean)](web/ops/README.md#공개-기록-재생) | Node.js 22.13+, npm and an H.264 browser. The static preview includes the trial video and verdicts. |
+| [Run live monitoring (Korean)](web/ops/README.md#실시간-관제-실행) | Add Python 3.12 and Docker Compose v2. The relay reads simulations and historical records. [Deployment and recovery (Korean)](services/ops/DEPLOY.md) |
+| [Compare inference engines (Korean)](services/vision/README.md) | Supply a matched ONNX model and training metadata. This local, unauthenticated API processes one image at a time and cannot command hardware. |
+| [Run host tests or build firmware](#builds) | [Run selected tests](#checks-without-hardware) with Python and a C++ compiler. Use PlatformIO for firmware. |
+
+## Choose an entry point
+
+| Task | Guide |
+| --- | --- |
+| Check or recover a device | [Health checks](#health-checks-and-diagnostics) · [Command status and recovery](#command-states-and-recovery) |
+| Review control paths | [Manual operation](#starting-holding-and-releasing-a-manual-control) · [Whole-arm trial](#whole-arm-model-trial) · [Dual-view approach](#output-and-deadlines-for-autonomous-dual-view-approach) |
+| Inspect virtual arms, saved evaluations and model metrics | [Five-tool setup (Korean)](docs/robot-visualization.md) |
+| Reprocess single-action sources, train by context and evaluate frozen models | [Repeatable experiment pipeline (Korean)](docs/experiment-pipeline.md) |
+| Preview both cameras, part contours, landmarks and the measured M4 angle live | [Read-only Rerun preview (Korean)](docs/live-observation.md) |
+| Collect, replay and learn from physical actions | [Manual collection (Korean)](docs/manual-data-collection.md) · [Supervised collection (Korean)](docs/supervised-action-collection.md) |
+| Synchronize host/Pi sources and apply services | [Source synchronization](#source-synchronization-and-device-application) · [Pi services](#pi-service-configuration) |
+| Inspect dimensions, recording references and a coarse M4 anchor | [Physical calibration (Korean)](docs/arm-calibration.md) |
+
+Physical execution follows each collector's scope, journal and stop procedure. [Finite output profiles (Korean)](docs/finite-output-profile.md) belong to the separate `esp32dev_m2_finite_trial` build and remain disabled in default builds. Read the measurement conditions alongside [stationary repeatability (Korean)](docs/stationary-repeatability.md). Software checks, completed outputs and training-data eligibility are separate results.
+
+The [M4 device goal guard (Korean)](docs/m4-device-goal-guard.md) is disabled by default. The opt-in `esp32dev_m4_goal_guard` build connects HTTP, sensor, main-loop and driver hard-OFF handling to a distinct host execution policy. HTTP is deferred during motion and must not be treated as an immediate STOP channel. The separate v3 development policy adds explicit UP goals while preserving v1/v2. Software validation is distinct from firmware deployment, physical stopping distance and completion of a fully model-selected task cycle.
+
 ## Starting, holding and releasing a manual control
+
+**For manual control from the console**, use the V2-based `esp32dev_ops_manual` build with the [local console setup (Korean)](web/ops/README.md#실물-수동-조작으로-전환). With this build, the old controller page returns HTTP 410. Start the local console with `--manual` and sign in as an operator or administrator to control one axis at a time. After a controller reboot, verify the boot ID and V2 registration again. Tests covered commands and disconnects with a simulated controller. Physical output and stopping time remain unverified.
 
 Build the manual-only firmware with `pio run -e esp32dev_manual_only`. On `GET /actions`, `profile=manual_only_v1` and `enabled=false` indicate that the autonomous executor is absent. `manualReady=true` indicates initialization of the manual timer and PWM scale. Motion still requires ARM and a valid manual lease. This build retains the V2 renewal deadline of 750 ms, five-axis stop checks and output history. It omits detailed M1 pin diagnostics. Serial M4 samples and `/m4_diagnostics` are unavailable. Read the M4 angle from `/status`. Autonomous operation requires installing the V2 firmware and verifying the new boot.
 
@@ -26,7 +54,7 @@ On press, the UI reads the controller boot ID and the axis generation from `GET 
 
 When opening M1 manually in V2, PWM changes by at most 10 per step. The minimum interval after each completed write starts at 50 ms and drops to 25 ms once the controller accepts the first renewal of that hold. The controller skips missed steps and applies no startup boost above the requested percentage. Each new hold starts at 50 ms. In a [virtual clock test](tests/test_bounded_shoulder_native.py) with a 1 ms loop and renewals every 250 ms, the time from the first PWM of 10 to the 80% target of 204 fell from 1,000 ms to 625 ms. Manual closing still took 1,000 ms. The onset of physical jaw motion needs separate verification.
 
-Reload the control page after updating the firmware. Direct clients must also identify starts and renewals explicitly. STOP can be sent without a lease ID. Moving the joystick to neutral or reversing direction stops the axis. Release it and start a new drag to move again.
+For builds with an embedded control page, reload it after updating the firmware. Direct clients must also identify starts and renewals explicitly. STOP can be sent without a lease ID. Moving the joystick to neutral or reversing direction stops the axis. Release it and start a new drag to move again.
 
 ## Whole-arm model trial
 
@@ -209,7 +237,7 @@ A late cancellation request still ends the V2 session. A new session may count t
 
 If the pulse timer wins a planned stop race, the matching response must include both `cancelApplied=false` and `completed/duration_elapsed`. The stop is recorded as unapplied. Driver history, five outputs OFF, observation deadlines, two fresh stationary pairs and observed progress are still required. For a previously unresolved pulse, two matching same-boot checks of timer completion and output history are retained separately from the original row. Missing or contradictory evidence blocks continuation.
 
-In V2, reload the control page and press ARM to use the motor buttons, joystick and joint buttons. Manual and autonomous percentages both use a scale of 255. Manual commands require authentication and a 750 ms renewable lease. Their output records use ordinal zero. Wired teleoperation remains disabled.
+On the standard V2 build, reload the embedded control page and press ARM to use the motor buttons, joystick and joint buttons. Manual and autonomous percentages both use a scale of 255. Manual commands require authentication and a 750 ms renewable lease. Their output records use ordinal zero. Wired teleoperation remains disabled.
 
 Each ARM session uses one control path. A manual start during an autonomous movement cancels the movement and rejects manual output. STOP and DISARM remain available. After manual use, DISARM and call [`append_manual_checkpoint`](learning/m3_sequence_maintenance.py) on the host to verify continuous output history and five outputs OFF on the same boot before switching to autonomous control. Missing history blocks re-entry. Use fresh images and separate authorization for the next run.
 
@@ -281,31 +309,48 @@ Once recording ends and the controller is `IDLE` with outputs off, request `GET 
 - Each entry in `points` gives [sensor poll start, control loop observation time, angle (°), one-interval velocity (°/s), four-interval velocity (°/s)]. Velocities use actual poll intervals at retrieval. An interval outside 10–30 ms or a four-interval span outside 60–100 ms yields `null` for the affected estimate. Use only samples observed before cutoff for pre-cut velocity.
 - `complete` describes observation coverage. Check the action record for success and deadlines. Exclude records with missing output intervals, sensor faults, gaps over 30 ms, timing errors, storage overflow or intervening output from another action. Only [simulated clock tests](tests/test_bounded_shoulder_native.py) have been run. Device timing and inertia prediction remain unverified.
 
-## Choose an entry point
-
-| Task | Guide |
-| --- | --- |
-| Test and build firmware without devices | [Builds](#builds) |
-| Inspect virtual arms, saved evaluations and model metrics | [Five-tool setup (Korean)](docs/robot-visualization.md) |
-| Reprocess single-action sources, train by context and evaluate frozen models | [Repeatable experiment pipeline (Korean)](docs/experiment-pipeline.md) |
-| Preview both cameras, part contours, landmarks and the measured M4 angle live | [Read-only Rerun preview (Korean)](docs/live-observation.md) |
-| Collect, replay and learn from physical actions | [Manual collection (Korean)](docs/manual-data-collection.md) · [Supervised collection (Korean)](docs/supervised-action-collection.md) |
-| Synchronize host/Pi sources and apply services | [Source synchronization](#source-synchronization-and-device-application) · [Pi services](#pi-service-configuration) |
-| Inspect dimensions, recording references and a coarse M4 anchor | [Physical calibration (Korean)](docs/arm-calibration.md) |
-
-Physical execution follows each collector's scope, journal and stop procedure. [Finite output profiles (Korean)](docs/finite-output-profile.md) belong to the separate `esp32dev_m2_finite_trial` build and remain disabled in default builds. Read the measurement conditions alongside [stationary repeatability (Korean)](docs/stationary-repeatability.md). Software checks, completed outputs and training-data eligibility are separate results.
-
-The [M4 device goal guard (Korean)](docs/m4-device-goal-guard.md) is disabled by default. The opt-in `esp32dev_m4_goal_guard` build connects HTTP, sensor, main-loop and driver hard-OFF handling to a distinct host execution policy. HTTP is deferred during motion and must not be treated as an immediate STOP channel. The separate v3 development policy adds explicit UP goals while preserving v1/v2. Software validation is distinct from firmware deployment, physical stopping distance and completion of a fully model-selected task cycle.
-
 ## Builds
 
-ESP32 uses PlatformIO. Host tests require Python, NumPy, Pillow, OpenCV and Node.js (CI: Python 3.12 and Node.js 22). Native C++ checks require a C++ compiler and are skipped when it is unavailable. Replace `<...>` placeholders with installation-specific values. Run from the repository root:
+ESP32 uses PlatformIO. Host tests require Python, NumPy, Pillow, OpenCV and Node.js (CI: Python 3.12 and Node.js 22). Native C++ checks require a C++ compiler and are skipped when it is unavailable. Replace `<...>` placeholders with installation-specific values. Run these commands from the repository root.
 
 ```sh
 python3 -m venv .local/venv
 .local/venv/bin/python -m pip install numpy Pillow opencv-python-headless
+```
+
+### Checks without hardware
+
+The checks below use simulated or saved inputs. Activate the environment above and run the checks you need.
+
+```sh
+. .local/venv/bin/activate
+
+# Exercise the shoulder controller and motor driver under simulated loads
+python3 -m unittest discover -s tests -p 'test_shoulder_dynamics_native.py'
+
+# Handle teleoperation renewals arriving after a stop
+python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
+
+# Check jaw opening, object position and post-output timestamps on synthetic observations
+python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
+
+# Verify that pre-lift evidence cannot count as a completed cycle
+python3 -m unittest discover -s tests -p 'test_table_cycle_audit.py'
+
+# Hold out the evaluation episode and compare baselines on synthetic wrist descents
+python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
+```
+
+Optional PyTorch checks may skip if dependencies are missing.
+
+[Operations CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ops.yml) · [PlatformIO CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/platformio.yml) · [ROS 2 CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ros2.yml)
+
+### Full suite and firmware builds
+
+```sh
 .local/venv/bin/python -m unittest discover -s tests
 pio run
+pio run -e esp32dev_whole_arm_policy
 pio run -d firmware/esp32cam
 ```
 

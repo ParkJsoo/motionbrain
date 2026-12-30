@@ -1,0 +1,9 @@
+# Fresh, isolated workcell database only. No Office schema or operations server.
+services:
+  db:
+    ports: ["127.0.0.1::5432"]
+    volumes:
+      - ./production.sql:/docker-entrypoint-initdb.d/20-production.sql:ro
+    networks: [cell_db]
+networks:
+  cell_db: {}

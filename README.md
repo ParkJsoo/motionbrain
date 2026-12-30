@@ -1,66 +1,77 @@
 # MotionBrain
 
-[English](README.en.md) · [개발 포트폴리오](PORTFOLIO.md) · [빌드·운영](OPERATIONS.md) · [기술 문서](docs/README.md)
+[English](README.en.md) · [90초 소개 영상](docs/assets/motionbrain-90s-ko.mp4?raw=true) · [직접 체험하기](#관제-화면에서-재생하기) · [개발 포트폴리오](PORTFOLIO.md)
 
-**5축 DC 로봇팔의 모터 제어기와 원격조작 장치, ROS 2 인터페이스, 두 카메라를 이용한 행동 예측 소프트웨어를 만든 개인 프로젝트입니다.**
+**MotionBrain은 두 카메라의 영상으로 5축 로봇팔을 제어해 탁상 위 물체를 집고 내려놓는 개인 프로젝트입니다.**
 
-[![왼쪽은 로봇팔이 분홍 기둥을 들어 올리고 내려놓는 모습, 오른쪽은 집게가 물체를 잡고 놓는 모습](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-ko.mp4?raw=true)
+이 로봇팔(OWI-535)에서 각도를 직접 읽을 수 있는 관절은 어깨뿐입니다. 다른 관절에 센서를 달지 않고도 집게가 어디에 있는지, 물체를 놓았는지 어떻게 알 수 있을까요?
 
-MP4 다운로드 · **[90초 프로젝트 소개 · 한국어 자막](docs/assets/motionbrain-90s-ko.mp4?raw=true)** · [35.5초 외부 카메라 영상 · 실제 속도](docs/assets/whole-arm-cycle.mp4?raw=true)
+[![두 카메라로 본 로봇팔이 분홍 기둥을 집어 들고 내려놓은 뒤 물러나는 과정](docs/assets/motionbrain-preview.gif)](docs/assets/motionbrain-90s-ko.mp4?raw=true)
 
-*위 GIF는 개발 시험 5회차의 4배속 영상입니다. 왼쪽은 외부 카메라, 오른쪽은 집게 위 카메라입니다.*
+*실물 개발 시험 5회차 · 왼쪽은 외부 카메라, 오른쪽은 집게 위 카메라 · 4배속 · [실제 속도로 보기](docs/assets/whole-arm-cycle.mp4?raw=true)*
 
-[5회차](docs/whole-arm-cycle.md)에서 사람이 물체와 팔의 시작 자세를 준비했습니다. 정책은 두 영상과 어깨각을 시연 자세와 비교해 어깨와 집게를 순차 구동했습니다. 관절 버튼 입력 없이 물체를 들어 올리고 내려놓은 뒤 집게를 열고 물러났습니다. **후퇴 종료를 결정한 각도가 기준에 1.67° 못 미쳐 당시 판정은 실패였습니다.** 이후 3초간의 안정성과 고정 정책의 반복 성공률은 확인하지 못했습니다.
+사람이 팔과 물체를 배치한 뒤에는 관절 버튼을 누르지 않았습니다. 팔은 분홍 기둥을 들어 올렸다가 다시 세워 놓고 집게를 열었습니다. 컴퓨터가 후퇴를 끝내기로 결정한 순간에는 어깨각이 기준에 못 미쳐 [이 시험은 실패로 기록했습니다](docs/whole-arm-cycle.md). 시험마다 제어 방식이 달라 같은 방식으로 반복했을 때의 성공률은 알 수 없습니다.
 
-## 실험 결과
+## 두 카메라로 보는 한 동작
 
-OWI-535에서 각도를 직접 읽을 수 있는 관절은 어깨 하나입니다. 어깨가 목표에 멈췄는지는 센서로, 집게와 물체가 어떻게 움직였는지는 두 영상으로 확인했습니다.
+어깨각이 같아도 팔꿈치나 손목이 굽은 정도에 따라 집게 끝의 위치가 달라집니다. MotionBrain은 영상에서 **집게와 물체 사이의 간격**을 두 방향으로 살핍니다.
 
-| 검증한 기능 | 결과 | 실험 조건 |
-| --- | --- | --- |
-| [어깨 목표각 제어](docs/evidence/2026-06-28-m4-shoulder-closed-loop.md) | 무부하 **11/11회**, 23.10g 하중 **11/11회** 목표 도달 | 고정 장착, 230–245° 범위. 정착 후 센서값의 평균 절대오차는 각각 0.132°와 0.155° |
-| [ROS 2 실물 연동](docs/evidence/2026-07-13-m4-physical-ros2-control.md) | 목표 **250.00°**, 정지 **249.96°** | 작업자가 확인한 어깨 단일 목표 1회. 중복 확인과 비활성 상태에서는 전송 차단 |
-| [영상 기반 이동 예측](docs/evidence/2026-11-22-offline-episode-comparison.md) | 측면 이동 벡터 평균 오차 **4.74 → 3.23px** | 두 배치의 어깨 하강 10건을 오프라인 비교. 집게 영상에서는 명령별 평균이 더 정확 |
+![외부 영상에는 팔의 각 부위와 분홍 기둥이, 집게 위 영상에는 기둥과 양쪽 턱 사이의 틈이 표시된 모습](docs/assets/rerun-wide-arm-pair.jpg)
 
-## 시스템 구성
+*저장 영상을 분석해 [Rerun에 표시한 예](docs/robot-visualization.md)입니다. [부위별 표시 방법과 한계](docs/live-observation.md#광각-부품-표시-검증)*
 
-![모터 제어, 관측 수집, 행동 예측과 결과 확인의 관계](docs/assets/overview.svg)
+물체를 놓을 때 **외부 카메라**로는 기둥 아래쪽이 탁상 높이로 돌아왔는지 봅니다. **집게 위 카메라**로는 양쪽 턱과 기둥 사이에 틈이 생겼는지 봅니다. 두 장면을 함께 보면 집게가 열린 순간과 물체에서 떨어진 순간을 구분할 수 있습니다.
 
-- **임베디드 제어** · STM32가 IMU와 버튼 입력을 읽고 ESP32가 모터 출력과 정지를 담당합니다. 어깨는 AS5600으로 출력 차단 뒤의 이동까지 확인합니다. [핀맵](PIN_MAP.md) · [어깨 제어기](src/control/shoulder_angle_controller.cpp)
-- **ROS 2** · Raspberry Pi에서 상태를 전달합니다. `ros2_control`은 가상 5축 제어, 어깨 실측 조회, 실물 목표 제안을 구분합니다. [하드웨어 인터페이스](ros2_ws/src/motionbrain_hardware_interface/README.md)
-- **관측과 학습** · 조작 시점과 실제 출력 구간을 대조합니다. 명령 전 영상과 예정 명령으로 변화를 예측하고, 정지 후 새 영상에서 결과를 확인합니다. [시연 수집](docs/manual-data-collection.md) · [학습과 평가](docs/visual-action-learning.md)
-- **행동 선택** · [관절별 모델이 명령과 정지를 비교한 시험](docs/evidence/2026-11-15-prepared-scene-model-grasp-lift-release.md)과 [시연 자세와 단계별 규칙으로 진행한 전체 팔 시험](docs/whole-arm-cycle.md)을 따로 평가했습니다.
+## 실물 시연에서 팔을 움직이는 방법
 
-## 장치 없이 검증하기
-
-[빌드 안내](OPERATIONS.md#빌드)에 따라 Python 3.12, NumPy, Pillow, OpenCV와 C++ 컴파일러를 준비합니다. 안내대로 가상환경을 만들었다면 저장소 루트에서 `. .local/venv/bin/activate`로 활성화한 뒤 같은 터미널에서 아래 검사를 실행합니다.
-
-```sh
-# 가상 부하에서 어깨 제어기와 모터 드라이버 검사
-python3 -m unittest discover -s tests -p 'test_shoulder_dynamics_native.py'
-
-# 정지 이후 도착한 원격조작 유지 요청 처리
-python3 -m unittest discover -s tests -p 'test_manual_control_lease_native.py'
-
-# 합성 관측으로 집게 열림, 물체 위치, 출력 종료 후 영상 시각 검사
-python3 -m unittest discover -s tests -p 'test_whole_arm_release.py'
-
-# 합성 손목 하강 예제에서 평가할 에피소드를 학습에서 제외하고 기준선과 비교
-python3 -m unittest tests.test_stationary_action_outcome.OutcomeTests.test_grouped_comparison_keeps_baselines_on_the_same_examples
+```mermaid
+flowchart LR
+    accTitle: 실물 시험의 제어 흐름
+    accDescr: 컴퓨터가 두 영상과 어깨각을 읽고 ESP32에 명령을 보냅니다. 제어기가 어깨와 집게를 차례로 움직이면 컴퓨터가 변화를 다시 관측합니다.
+    arm("로봇팔") -->|영상과 어깨각| host("컴퓨터")
+    host -->|동작 명령| board("ESP32")
+    board -->|어깨와 집게 구동| arm
 ```
 
-전체 호스트 검사에는 Node.js도 필요합니다. 선택적 PyTorch 검사는 의존성에 따라 건너뜁니다. 펌웨어는 PlatformIO로 빌드합니다.
+컴퓨터는 현재 모습과 사람이 시연한 자세를 비교하며 **접근 → 잡기 → 들기 → 내리기 → 열기 → 후퇴** 순서로 어깨와 집게를 한 번에 한 축씩 움직입니다. 동작 중에도 새 영상과 어깨각을 확인해 동작을 이어갈지 결정합니다. 유지 요청이 기한 안에 오지 않으면 [ESP32가 모터 출력을 끕니다](src/control/whole_arm_service.cpp).
+
+[원격조작](docs/assets/demo/motionbrain-demo.mp4?raw=true)에서는 STM32가 손동작과 버튼 입력을 읽습니다. 별도로 Raspberry Pi의 [ROS 2 인터페이스](ros2_ws/src/motionbrain_hardware_interface/README.md)가 어깨 목표각을 제안하면 작업자 확인을 거쳐 전용 실행기가 ESP32에 전송합니다.
+
+## 영상으로 움직임을 예측하기
+
+**팔꿈치에 같은 명령을 보내면 집게도 같은 만큼 움직일까요?** 위 시연과 별도로 집게와 물체의 상대 위치가 어떻게 바뀔지 예측하는 모델을 학습했습니다. 모델에는 움직이기 전 두 영상에서 읽은 위치와 실행할 명령을 입력했습니다.
+
+[팔꿈치 동작을 평가한 37건](docs/visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) 중 시작 자세가 모델의 범위를 벗어난 4건을 제외했습니다. 나머지 33건에서는 두 영상 모두 명령별 평균 이동량만 썼을 때보다 평균 위치 오차가 작았습니다.
+
+- [물체와 집게 검출](services/vision/README.md)에서는 저장한 외부 카메라 영상을 한 장씩 읽어 YOLO와 OpenCV로 두 대상을 찾습니다.
+- [행동 복제 실험](docs/visual-action-learning.md#수동-시연에서-다음-행동-예측)에서는 버튼을 누르기 직전의 영상으로 사람이 어느 관절을 어느 방향으로 움직였는지 예측합니다.
+
+## 모의 작업과 장애 대응
+
+[웹 관제](web/ops/README.md)의 모의 조작 모드에서는 가상 팔 한 대를 제어합니다. 실시간 관제 모드에서는 React 화면이 WebSocket으로 작업 상태를 받습니다. [FastAPI 서버](services/ops/README.md)는 명령 시도와 장애 이력을 PostgreSQL에 함께 저장합니다. [모의 운전 시험](docs/fleet-simulation.md#10분-시험-결과)에서는 브라우저가 재접속해 작업 기록을 동기화하는 시간도 측정했습니다.
+
+Gazebo의 [가상 작업장](docs/README.md#가상-작업장)에서는 팔 두 대가 검사 설비 하나를 공유합니다. 관제 시스템이 첫 번째 팔의 관절 정보를 받지 못하자 복귀 여부를 확인할 수 없어 두 번째 팔의 검사 명령을 보류했습니다. MuJoCo에서는 물체를 지정된 분류함으로 옮기기 전에 집게를 닫을지 판단하는 두 방식을 비교했습니다.
+
+## 관제 화면에서 재생하기
+
+![실물 시험 영상을 작업 단계와 함께 보여 주는 웹 관제 화면](docs/assets/ops-replay.png)
+
+로봇이나 데이터베이스 없이 **실물 시험과 가상 작업장 기록**을 둘러볼 수 있습니다. Node.js 22.13 이상, npm, H.264를 재생할 수 있는 브라우저를 준비하고 저장소 루트에서 실행하세요.
 
 ```sh
-python3 -m unittest discover -s tests
-pio run                                      # 기본 제어기
-pio run -e esp32dev_whole_arm_policy          # 전체 팔 정책용 제어기
-pio run -d firmware/esp32cam                  # 집게 카메라
+(cd web/ops && npm ci && npm run build && npm run preview -- --port 4377 --strictPort)
 ```
 
-공개 코드로 제어와 판정 로직을 검사할 수 있습니다. 실측값을 다시 계산하려면 비공개 촬영 원본·모델·카메라 등록 자료가 필요합니다. 전체 팔 시험에는 로컬 호스트 실행기도 사용했습니다.
+- [실물 시험 열기](http://127.0.0.1:4377/#overview) → **판정 근거 보기** → **후퇴 시작으로 이동**을 선택하세요. 5회차 영상에서 후퇴 종료를 결정한 순간의 어깨각과 마지막 측정값을 비교할 수 있습니다.
+- [가상 작업장 열기](http://127.0.0.1:4377/#cell) → **A 관측 단절**을 선택하세요. A가 검사 설비를 점유한 채 B가 대기하는 상황을 볼 수 있습니다.
 
-[PlatformIO CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/platformio.yml) · [ROS 2 CI](https://github.com/ParkJsoo/motionbrain/actions/workflows/ros2.yml) · [시뮬레이션과 실험 재생](docs/robot-visualization.md) · [연구 근거](docs/research/visual-action-learning.md)
+[실물 시험 5건의 요약](web/ops/README.md#공개-기록-재생)과 [가상 팔의 작업 기록](web/ops/README.md#고정-팔-작업장)은 읽기 전용입니다. 미리보기는 Ctrl+C로 종료합니다.
+
+## 더 살펴보기
+
+- [개발 포트폴리오](PORTFOLIO.md)에서 정지 오차와 영상 판독 실패를 어떻게 분석했는지 볼 수 있습니다.
+- [기술 문서와 실험 기록](docs/README.md)에서 분야별 구현과 측정 조건을 확인할 수 있습니다.
+- 직접 실행하려면 [장치 없이 검증하기](OPERATIONS.md#장치-없이-검증하기) · [펌웨어 빌드와 운영](OPERATIONS.md) · [배선과 핀맵](PIN_MAP.md)을 참고하세요. 실물 시연을 그대로 재현하려면 비공개 시연 원본과 현장 실행기가 필요합니다.
 
 ## 라이선스
 

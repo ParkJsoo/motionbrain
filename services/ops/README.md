@@ -4,6 +4,23 @@ FastAPI와 PostgreSQL 16으로 모의 작업과 과거 기록을 관리한다. A
 
 React 콘솔을 포함한 Ubuntu 설치와 재시작은 [관제 플랫폼 배포와 복구](DEPLOY.md)를 따른다.
 
+[다중 로봇 관제 설계](../../docs/fleet-simulation.md)에서 Office 모의 배차의 검증 범위와 고정형 로봇팔 작업장의 점유·복구 시험 계획을 설명한다.
+
+## Office 기록 조회
+
+[8A의 정상 종료 기록](../../docs/fleet-simulation.md#8a-office-실행과-기록-검증)은 별도 [FastAPI 앱](fleet.py)에서 읽는다. 재생은 기본 배포에서 꺼져 있다. 운영 DB 접속이나 ROS 설치 없이 저장소 루트에서 Python 3.12 이상으로 검증할 수 있다.
+
+```sh
+python3 -m venv .local/fleet-venv
+. .local/fleet-venv/bin/activate
+python -m pip install -r services/ops/requirements-fleet.txt httpx==0.28.1
+python -m unittest services.ops.test_fleet
+```
+
+서버 시작 시 선택한 디렉터리 한 곳의 `run.json`, `assets.sha256`, `graph.yaml`, `events.jsonl`, `result.json`을 대조한다. 완료·순서·지도 확인에 실패하면 시작하지 않는다. 해시 검사는 파일 혼입을 검출한다. 신뢰할 수 있는 로컬 실행 기록만 사용한다.
+
+전용 유닉스 소켓에서 `GET /v1/fleet/snapshot`만 제공한다. 첫 조회에 모의 시계가 시작되고 시계가 끝에 도달하면 멈춘다. 최초 응답은 그래프·관측·계획·상태 전이 전체를 포함한다. 같은 프로세스에 `?known=<instance>`로 조회하면 시계와 실행·지도 식별자, 사건·위치별 마지막 수신 순번만 돌려준다. 시간은 모의 밀리초이며 `at`은 수신 시각, 위치의 `stamp`는 시뮬레이터 원시각이다. `pose_seq`는 기체별 최신 관측의 기록 순번이다. 이 경로에서는 팔 제어 서비스와 운영 DB 수명 주기를 시작하지 않는다.
+
 ## 시작과 종료
 
 저장소 루트에서 Python 3.12와 Docker Compose v2를 사용한다. 프로젝트 이름과 로컬 포트를 워크트리마다 다르게 지정한다. 아래에서 인증 정보 생성은 처음 한 번만 실행한다.
@@ -144,3 +161,38 @@ docker compose -f services/ops/compose.yaml up --build -d --wait
 - 장치와 검출 모델 통계는 모의 작업과 과거 기록을 분리한다. 할당 한 번이 한 시도다. 재시도는 새 할당부터 별도 시도로 세고 대기 작업 수는 따로 표시한다. 성공·실패·중단·미시작·보류·미결·진행 중의 합이 전체 시도 수다. 보류·미결 이력과 상태 전환에 `intervention: true`가 명시된 시도는 중복 가능한 보조 집계다. 재할당 요청(`retry`)의 개입 값은 요청 이력에만 남긴다. 그 외 전환 중 한 번이라도 참이면 해당 시도의 `manual`은 참이고, 거짓만 명시하면 거짓, 모두 생략하면 null이다. `intervention_unreported`는 모두 생략된 시도 수다. 미기재와 개별 전환의 거짓은 시도 전체의 무개입을 입증하지 않는다.
 - `success_without_output`은 성공으로 등록됐지만 출력 기록이 없는 시도 수다. `has_output`은 출력 기록 존재 여부만 나타낸다. 운영자가 기록한 성공이나 출력 기록만으로 실물 동작·파지 성공을 확정할 수 없다.
 - 같은 시도에서 외부 관측의 검출 모델 SHA-256이 한 종류면 해당 모델에, 여러 종류면 `multiple`, 없으면 `none`에 한 번만 집계한다. 모델별 수치는 검출 기록이 포함된 시도의 운영 결과이며 제어 모델 정확도나 고정 정책 평가 점수가 아니다.
+
+## Office 모의 배차 원장
+
+[별도 Compose 설정](fleet-compose.yaml)은 기존 DB 초기화 뒤 [임무 원장](fleet.sql)을 설치한다. 실행마다 새 프로젝트와 PostgreSQL 볼륨을 사용한다. 전용 앱은 운영 DB 주소를 받지 않으며 로컬 임시 포트로 해당 DB에만 접속한다. 실행 디렉터리가 이미 있다면 기존 원장의 실행 번호를 대조한다. 운영 API와 장치 작업은 이 프로젝트에서 시작하지 않는다.
+
+[등록과 상태 전이](dispatch.py)는 한 실행에서 배송 또는 순찰 한 건을 허용한다. 등록은 허용된 시나리오와 실행 번호, 요청 키를 받는다. 동일한 사용자가 같은 키·본문을 다시 보내면 처음 저장한 영수증을 돌려준다. 별도 키로 같은 실행에 등록하거나 다른 사용자가 키를 재사용하면 거절한다. 상세 감사 기록을 포함하는 `GET /v1/fleet/missions`는 인증된 계정에만 열고 등록과 취소는 operator와 admin, 미결 중단 종결은 admin에게만 허용한다.
+
+준비 확인 후 브리지에서 발행권 소진과 외부 요청 ID를 먼저 커밋한다. 송신 직전의 중단도 가능하므로 소진은 발행 성공을 의미하지 않는다. API 재시작 시 대기 중이던 건은 보류, 소진 뒤의 진행 건은 미결로 남긴다. 미결을 자동 재개하거나 같은 임무에 새 발행권을 주지 않는다. 취소는 버전을 대조하며 소진 전만 즉시 확정한다.
+
+앞의 가상환경에서 `python -m unittest services.ops.test_dispatch`를 실행하면 Docker에서 일회성 테스트 DB를 만들고 권한·중복·경합·취소·DB 중단과 복구를 확인한 뒤 테스트 볼륨을 정리한다.
+
+[전용 앱](office_api.py)은 [웹 중계](../../web/ops/README.md#office-모의-배차)가 소유한 비공개 유닉스 소켓에만 바인딩한다. 로컬 화면의 읽기 전용 구독은 `/v1/fleet/snapshot`의 임무·전이 요약과 지도만 보여준다. 제어 채널은 계정 확인 후 등록·취소·중단 종결만 전달한다. [실행기](office_worker.py)는 격리한 Office의 표준 입출력으로만 명령과 사건을 주고받는다. 지도 검증 실패 시 원장은 계속 조회할 수 있다.
+
+가상환경과 Docker가 준비된 상태에서 아래 명령으로 발행 확인 유실·응답 유실·발행 직후 DB 중단·실행 중 취소를 재현한다. 각 시험은 별도 DB와 시뮬레이터를 사용한다. CI에서는 이미지 실행을 제외한 기록·원장·사건 검사를 수행한다.
+
+```sh
+docker build --iidfile .local/office-test.id tools/fleet_sim
+FLEET_TEST_IMAGE="$(cat .local/office-test.id)" python -m unittest -v services.ops.test_office_worker
+```
+
+## 고정 팔 생산 원장
+
+[생산 작업 API](production.py)는 작업장마다 [새 PostgreSQL 볼륨](production-compose.yaml)과 별도 계정을 만든다. 기존 `ops.devices`, `jobs`, `attempts`, `events`를 재사용하고 [주문·공정·점유·요청 영수증](production.sql)을 연결한다. Office와 운영 DB 양쪽에서 독립된 모의 작업장이다.
+
+- 한 작업장은 이력까지 주문 50건을 보관한다. 표준 검사는 누적 배정 수가 적은 팔을 선택하고 동률이면 A가 먼저다. 연속 검사는 A 복귀가 확인된 뒤 B 공정을 대기열에 넣는다. 긴급 주문, 최초 등록 순으로 다음 공정을 추천한다.
+- 인증한 `GET /v1/production`은 작업장·API 세대·마지막 순번과 주문, 공정, 전이 이력, 다음 배정 후보를 돌려준다. `POST /v1/production`은 동일 주체·요청 키·본문에 처음 영수증을 돌려준다. 주문 번호는 작업장 안에서 재사용할 수 없다.
+- `operator`와 `admin`이 등록·다음 공정 시작·취소를 요청한다. 시작은 화면에서 확인한 순번과 추천 주문을 대조하고 취소는 주문 버전을 대조한다. 거래 하나에서 팔과 공용 검사 설비를 함께 확보한다. 발행권을 소진한 뒤의 취소와 실행 결과 유실은 미결로 남긴다. 관리자 중단 종결은 실행 종료를 확인할 수 있는 경우에만 허용한다. 미결을 완료로 바꾸거나 자동 재시도하지 않는다.
+
+[생산 원장 복원](../../docs/fleet-simulation.md#생산-원장-복원)은 저장소 루트에서 `python -m unittest -v services.ops.test_production_restore`로 검사한다. 첫 공정만 실제 Gazebo로 수행하려면 기존 모의 이미지가 있는 환경에서 `CELL_GAZEBO_TEST=1`을 지정한다. 시험에서 새로 만든 원본과 복원 볼륨만 정리한다.
+
+앞의 Office 기록 조회 가상환경에서 `python -m unittest -v services.ops.test_production services.ops.test_dispatch`로 두 원장을 검증한다. 시험 전용 DB에서 요청 경합, 중복, 취소, 세대 교체와 DB 중단·복구를 재현한다.
+
+[실행 감독기](production_worker.py)는 공정 하나마다 별도의 Gazebo 월드를 시작한다. 두 팔의 초기 자세를 관측한 뒤 배정한 팔에만 준비·검사·복귀 목표를 보낸다. 각 단계의 허가 기록을 먼저 커밋하고 작업 ID·점유 세대·취소 여부를 다시 대조한다. 허가 기록만으로 ROS 발행이나 기계적 정지를 확정하지 않는다. 프로세스가 정상 종료된 뒤 관절 기록과 결과 파일을 대조해 공정 전이를 다시 계산한다. 각 공정의 모의 시계는 독립적이다.
+
+[기존 Gazebo 이미지](../../docs/fleet-simulation.md#8d-고정-팔-작업장-실행)가 있으면 저장소 루트에서 `CELL_GAZEBO_TEST=1 python -m unittest -v services.ops.test_production_worker`로 가상 팔 연속 검사와 취소 경합을 시험할 수 있다. 원본은 시험별 비공개 디렉터리에 남으며 시험 DB 볼륨만 정리한다.

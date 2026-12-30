@@ -4,6 +4,8 @@
 
 Target control was evaluated on the AS5600-equipped M4 shoulder only. These measurements use the fixed mount from that date, not the current pose or the other four joints. The validated range is 230–245°; wider firmware soft limits are not established as safe by this test.
 
+The controller tested here allowed a limited number of corrections after settling. The later [dual-view V2 shoulder controller](../../src/control/shoulder_angle_controller.cpp) returns `TARGET_MISSED` without restarting the motor if the settled error exceeds tolerance. The repeated trials below apply only to the earlier controller.
+
 ## Setup
 
 - AS5600 I2C address `0x36`, SDA `GPIO0`, SCL `GPIO15`. [Pin map](../../PIN_MAP.en.md)

@@ -102,6 +102,8 @@ test('두 콘솔의 모의 조작, 중단, 응답 유실과 재접속', { timeou
   assert.equal(await a.evaluate(() => window.moves), 2)
   await click(a, '수동')
   await click(a, 'ARM')
+  // B must see A's acquisition before its next empty state can prove release.
+  await metric(b, 'ARM')
   await a.getByText('기록 보기', { exact: true }).click()
   await metric(b, '비어 있음')
   await count(b, 6)
