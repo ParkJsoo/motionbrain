@@ -13,6 +13,7 @@
     "preview": "vite preview --host 127.0.0.1",
     "sorting": "node --experimental-strip-types sorting.mjs",
     "production": "node --experimental-strip-types fleet.mjs --production",
+    "test:production-load": "npm run build && node --experimental-strip-types --test tests/production-load.browser.mjs",
     "test:production": "npm run build && node --experimental-strip-types --test tests/production.browser.mjs",
     "dispatch": "node --experimental-strip-types fleet.mjs --dispatch",
     "fleet": "node --experimental-strip-types fleet.mjs",

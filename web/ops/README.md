@@ -56,6 +56,8 @@ npm run production -- ../../.local/production-01
 
 주문과 공정 이력 위의 **생산 지표**에서 설비별 시간을 펼친다. **미결 이력 → 최초 차단 찾기**에서 사건을 선택하면 실행 중 취소 요청 또는 최초 미결 기록으로 이동한다. 관리자가 중단 종결해도 기록은 남는다. [집계 기준](../../docs/fleet-simulation.md#8g-운영-검증)을 참고한다.
 
+[구독 부하 측정](../../docs/fleet-simulation.md#구독-부하-측정)은 같은 환경의 `web/ops`에서 실행한다. `npm run test:production-load`는 단기 검사다. `CELL_GAZEBO_TEST=1 npm run test:production-load`는 가상 팔 두 대와 조회 탭 10개로 10분간 실행한다. 별도 작업장과 시험 DB를 쓰며 기존 서버를 재사용하지 않는다.
+
 Chrome에서 `npm run test:production`은 별도 임시 DB로 권한·우선순위·재인증을 시험한다. `CELL_GAZEBO_TEST=1 npm run test:production`은 실제 모의 공정과 실행 도중 취소까지 확인한다. [공정별 기록과 미결 기준](../../docs/fleet-simulation.md#8e-생산-작업-관리)을 참고한다.
 
 ## 다중 로봇 기록 재생

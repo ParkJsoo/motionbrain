@@ -124,6 +124,7 @@ jobs:
           google-chrome --version
           python -m pip install -r ../../services/ops/requirements-fleet.txt
           node --experimental-strip-types --test tests/production.browser.mjs
+          node --experimental-strip-types --test tests/production-load.browser.mjs
           node --experimental-strip-types --test tests/cell.browser.mjs
           node --experimental-strip-types --test tests/simulation.browser.mjs
           node --experimental-strip-types --test tests/live.browser.mjs

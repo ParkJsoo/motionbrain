@@ -2,7 +2,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { call } from './dispatch.mjs'
 import { board, packet, message } from './src/productionProtocol.ts'
 
-export function productionChannel(socketPath) {
+export function productionChannel(socketPath, read = call) {
   const server = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 2048 })
   return {
     upgrade(req, socket, head) {
@@ -28,7 +28,7 @@ export function productionChannel(socketPath) {
         // One sequential reader per authenticated session. Never replay a write.
         async function poll() {
           try {
-            const data = board.parse(await call(socketPath, token, '/v1/production', null, null, 1000000))
+            const data = board.parse(await read(socketPath, token, '/v1/production', null, null, 1000000))
             if (ws.readyState !== WebSocket.OPEN) return
             const { run, epoch, cursor } = data
             if (previous && (run !== previous.run || epoch !== previous.epoch || cursor < previous.cursor)) {
