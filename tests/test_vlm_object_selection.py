@@ -3,6 +3,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from tools import evaluate_local_vlm as vlm
 from tools import select_vlm_objects as selection
+from tools import yolo_selection as yolo
 
 
 class SelectionTest(unittest.TestCase):
@@ -39,6 +41,134 @@ class SelectionTest(unittest.TestCase):
                         message=dict(role='assistant', content=json.dumps(value)))
 
         return patch.object(vlm, 'request', side_effect=request)
+
+    def detection(self, name, score, x=30, y=20, w=40, h=200):
+        return SimpleNamespace(label=name, confidence=score, x=x, y=y, width=w, height=h,
+                               frame_width=400, frame_height=300)
+
+    def hybrid(self, batches, queries, answers):
+        calls = []
+        path = self.path.with_suffix('.onnx')
+        path.write_bytes(b'model')
+        with (patch.dict(yolo.replay.MODELS, {yolo.replay.digest(b'model'): 'yolov5s'}),
+              patch.object(yolo.cv2.dnn, 'readNetFromONNX'),
+              patch.object(yolo, '_detect', side_effect=batches) as detect,
+              self.simulate(answers, calls)):
+            result = selection.run(self.path, queries, yolo_model=path)
+        self.assertFalse(result['controlEligible'])
+        self.assertEqual(detect.call_count, len(batches))
+        return result, calls
+
+    def test_policy_boundaries_and_exclusions(self):
+        cases = [('cup', .70, 'direct'), ('scissors', .699, 'confirm'), ('cup', .2, 'confirm'),
+                 ('vase', .499, 'excluded'), ('vase', .5, 'review'), ('vase', .70, 'excluded'),
+                 ('bottle', .6, 'excluded'), ('remote', .65, 'excluded'), ('cell phone', .55, 'excluded')]
+        for name, score, route in cases:
+            with self.subTest(name=name, score=score):
+                self.assertEqual(yolo.route(name, score), route)
+
+    def test_screen_rejected_and_direct_class_never_reclassified(self):
+        rows = [self.detection('cup', .9, 260, 40, 100, 110), self.detection('tv', .55)]
+        result, calls = self.hybrid([rows], ['커피 담을 컵', '아무거나 하나', '뭐든 골라줘'],
+                                    [{'targets': ['mug']}])
+        self.assertEqual([r['ids'] for r in result['results']], [[2], [], []])
+        self.assertEqual(result['objects'][0]['requestMs'], None)
+        self.assertFalse(result['detector']['mirrored'])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('images', calls[0])
+
+    @patch.object(vlm, 'check_model')
+    def test_screen_containing_cup_excludes_both_before_any_request(self, check):
+        rows = [self.detection('cup', .99), self.detection('laptop', .6, 10, 10, 200, 260)]
+        result, calls = self.hybrid([rows], ['컵'], [])
+        self.assertEqual(result['results'][0]['reason'], 'no_eligible_candidates')
+        self.assertEqual([r['route'] for r in result['detector']['candidates']], ['overlap'] * 2)
+        self.assertFalse(calls)
+        check.assert_not_called()
+
+    def test_mirrored_detection_maps_back_and_confirms_original_crop(self):
+        rows = [self.detection('cup', .36, 330.25, 20.25, 39.5, 199.5)]
+        result, calls = self.hybrid([[], rows], ['컵'], [{'label': 'mug'}, {'targets': ['mug']}])
+        self.assertTrue(result['detector']['mirrored'])
+        self.assertEqual(result['objects'][0]['xyxy'], [30, 20, 70, 220])
+        self.assertEqual(result['results'][0]['ids'], [1])
+        im = Image.open(BytesIO(base64.b64decode(calls[0]['images'][0])))
+        self.assertEqual(im.getpixel((im.width//2, im.height//2)), (255, 0, 0))
+
+    def test_higher_scoring_cup_cannot_suppress_screen_in_decoder(self):
+        path = self.path.with_suffix('.onnx')
+        path.write_bytes(b'model')
+        labels = yolo.replay.load_labels(str(yolo.replay.LABELS))
+        raw = np.zeros((1, 25200, 85), dtype=np.float32)
+        for i, (name, width, score) in enumerate([('cup', 288, .95), ('tv', 320, .80),
+                                                    ('cup', 286, .90)]):
+            raw[0, i, :5] = (320, 320, width, width, score)
+            raw[0, i, 5 + labels.index(name)] = 1.
+        with (patch.dict(yolo.replay.MODELS, {yolo.replay.digest(b'model'): 'yolov5s'}),
+              patch.object(yolo.cv2.dnn, 'readNetFromONNX') as load,
+              self.simulate([{'targets': ['mug']}], [])):
+            load.return_value.forward.return_value = raw
+            result = selection.run(self.path, ['컵'], yolo_model=path)
+        self.assertEqual(result['results'][0]['ids'], [])
+        self.assertEqual([c['route'] for c in result['detector']['candidates']], ['overlap'] * 2)
+        load.return_value.forward.assert_called_once()
+
+    def test_suppressed_screen_still_masks_cup_at_far_edge(self):
+        path = self.path.with_suffix('.onnx')
+        path.write_bytes(b'model')
+        labels = yolo.replay.load_labels(str(yolo.replay.LABELS))
+        raw = np.zeros((1, 25200, 85), dtype=np.float32)
+        rows = [('tv', .9, 140, 140, 200, 200), ('laptop', .8, 200, 140, 200, 200),
+                ('cup', .95, 270, 125, 40, 50)]
+        for i, (name, score, cx, cy, w, h) in enumerate(rows):
+            raw[0, i, :5] = (cx*1.6, cy*1.6 + 80, w*1.6, h*1.6, score)
+            raw[0, i, 5 + labels.index(name)] = 1.
+        with (patch.dict(yolo.replay.MODELS, {yolo.replay.digest(b'model'): 'yolov5s'}),
+              patch.object(yolo.cv2.dnn, 'readNetFromONNX') as load,
+              self.simulate([{'targets': ['mug']}], [])):
+            load.return_value.forward.return_value = raw
+            result = selection.run(self.path, ['컵'], yolo_model=path)
+        self.assertEqual(result['results'][0]['ids'], [])
+        self.assertEqual([c['route'] for c in result['detector']['candidates']], ['excluded', 'overlap'])
+
+    def test_low_score_disagreement_holds_and_review_only_sees_pixels(self):
+        for name, expected in [('cup', []), ('toilet', [1])]:
+            result, calls = self.hybrid([[self.detection(name, .61)]], ['연필', '컵'],
+                                        [{'label': 'pencil'}, {'targets': ['pencil']}, {'targets': ['mug']}])
+            self.assertEqual(result['results'][0]['ids'], expected)
+            self.assertEqual(calls[0]['content'], selection.CLASSIFY)
+            self.assertEqual(len(calls), 3)
+            if not expected:
+                self.assertEqual(result['results'][1]['reason'], 'uncertain_scene')
+
+    def test_ambiguous_full_vocabulary_response_holds(self):
+        result, _ = self.hybrid([[self.detection('cup', .85)]], ['하나만'],
+                                [{'targets': list(selection.CLASSES)}])
+        self.assertEqual(result['results'][0]['reason'], 'unsupported_request')
+
+    def test_empty_scene_flips_only_once_and_detector_failure_does_not_flip(self):
+        result, _ = self.hybrid([[], []], ['컵'], [])
+        self.assertEqual(result['results'][0]['reason'], 'no_candidates')
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            self.hybrid([ValueError('failed')], ['컵'], [])
+
+    def test_invalid_candidate_does_not_trigger_vlm(self):
+        for rows in [[self.detection('cup', float('nan'))], [self.detection('cup', .8, w=0)],
+                     [self.detection('cup', .9, x=10 + 35*i, w=20) for i in range(9)]]:
+            with self.assertRaises(ValueError):
+                self.hybrid([rows], ['컵'], [])
+
+    @patch.object(vlm, 'request')
+    def test_hybrid_jpeg_and_image_limits_and_wrong_weights(self, request):
+        jpg = self.path.with_suffix('.jpg')
+        self.image.save(jpg)
+        self.assertEqual(yolo.read_image(jpg)[1].size, self.image.size)
+        with self.assertRaisesRegex(ValueError, 'pinned'):
+            selection.run(jpg, ['컵'], yolo_model=jpg)
+        Image.new('RGB', (1920, 1081)).save(self.path)
+        with self.assertRaisesRegex(ValueError, '2073600'):
+            yolo.read_image(self.path)
+        request.assert_not_called()
 
     def test_classify_once_then_change_query_without_disclosing_scene(self):
         calls = []

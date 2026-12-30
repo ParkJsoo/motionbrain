@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match instructions to objects on a plain tabletop. Saved PNGs only, no robot I/O."""
+"""Match instructions to objects in a saved photo. No camera or robot I/O."""
 import argparse
 from http.client import HTTPException
 from io import BytesIO
@@ -135,13 +135,54 @@ def match(objects, targets):
     return {'status': 'hold', 'reason': reason, 'ids': []}
 
 
-def run(image_path, instructions, *, port=11434, model=vlm.MODEL):
+def hybrid(image_path, instructions, port, model, yolo_model):
+    from tools import yolo_selection as yolo
+
+    sha, image = yolo.read_image(image_path)
+    detector = yolo.proposals(image, yolo_model)
+    candidates = detector['candidates']
+    boxes = [item['xyxy'] for item in candidates]
+    active = [(i, item) for i, item in enumerate(candidates, 1)
+              if item['route'] in ('direct', 'confirm', 'review')]
+    objects, results = [], []
+    if active:
+        vlm.check_model(port, model)
+    for i, item in active:
+        label = yolo.DIRECT.get(item['yoloLabel'])
+        ms = None
+        if item['route'] != 'direct':
+            bounds = crop_bounds(image, item['xyxy'], boxes)
+            answer, ms = classify(image, bounds, port, model)
+            item['vlmLabel'] = answer
+            label = answer if label is None or answer == label else 'unknown'
+        objects.append(dict(id=i, xyxy=item['xyxy'], label=label, requestMs=ms))
+    for text in instructions:
+        compact = ''.join(text.split())
+        ambiguous = any(word in compact for word in ('아무거', '아무꺼', '아무물건', '아무것',
+                                                     '뭐든', '무작위', '랜덤'))
+        targets, ms = ([], None) if not active or ambiguous else interpret(text, port, model)
+        if len(targets) == len(CLASSES):
+            targets = []
+        decision = match(objects, targets)
+        if candidates and not active:
+            decision['reason'] = 'no_eligible_candidates'
+        results.append(dict(instruction=text, targets=targets, requestMs=ms, **decision))
+    if active:
+        vlm.check_model(port, model)
+    return dict(schema='motionbrain.yolo_selection.v1', controlEligible=False,
+                inputSha256=sha, model=model, modelDigest=vlm.pinned_digest(model),
+                detector=detector, objects=objects, results=results)
+
+
+def run(image_path, instructions, *, port=11434, model=vlm.MODEL, yolo_model=None):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('invalid local port')
     if (not isinstance(instructions, list) or not 1 <= len(instructions) <= 32
             or not all(isinstance(s, str) and s.strip() and len(s) <= 256 for s in instructions)):
         raise ValueError('expected 1 to 32 nonempty instructions up to 256 characters each')
     digest = vlm.pinned_digest(model)
+    if yolo_model is not None:
+        return hybrid(image_path, instructions, port, model, yolo_model)
     sha, raw = vlm.panel(image_path)
     with Image.open(BytesIO(raw)) as source:
         if source.mode != 'RGB' or 'transparency' in source.info or source.getexif().get(274, 1) != 1:
@@ -168,13 +209,14 @@ def run(image_path, instructions, *, port=11434, model=vlm.MODEL):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', required=True, type=Path)
+    parser.add_argument('--yolo-model', type=Path, help='opt in to hybrid selection with pinned YOLOv5s ONNX')
     parser.add_argument('--instruction', required=True, action='append')
     parser.add_argument('--model', choices=vlm.MODEL_DIGESTS, default=vlm.MODEL)
     parser.add_argument('--port', type=int, default=11434)
     args = parser.parse_args()
     try:
-        result = run(args.image, args.instruction, port=args.port, model=args.model)
-    except (ValueError, KeyError, TypeError, OSError, HTTPException, Image.DecompressionBombError) as exc:
+        result = run(args.image, args.instruction, port=args.port, model=args.model, yolo_model=args.yolo_model)
+    except (ValueError, KeyError, TypeError, OSError, HTTPException, Image.DecompressionBombError, cv2.error) as exc:
         print(f'Selection incomplete: {exc}', file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
