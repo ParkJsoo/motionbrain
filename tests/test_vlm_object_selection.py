@@ -59,14 +59,17 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(detect.call_count, len(batches))
         return result, calls
 
-    def dino(self, rows, texts, replies, screens=()):
+    def dino(self, rows, texts, replies, screens=(), joint=None):
         messages = []
         with (patch('tools.grounding_dino.load_dino') as load, self.simulate(replies, messages)):
-            load.return_value.side_effect = [{'dino': rows}, list(screens)]
+            load.return_value.side_effect = [{'dino': rows}, list(screens), joint]
             out = selection.run(self.path, texts, dino_dir=Path('pinned'))
-            self.assertEqual(load.return_value.call_count, 2 if rows else 1)
+            self.assertEqual(load.return_value.call_count, 1 + bool(rows) + (joint is not None))
             if rows:
-                self.assertTrue(load.return_value.call_args.kwargs['screens'])
+                self.assertTrue(load.return_value.call_args_list[1].kwargs['screens'])
+            if joint is not None:
+                self.assertTrue(load.return_value.call_args.kwargs['cup_check'])
+                self.assertEqual(out['detector']['cupScreenDetections'], joint)
         self.assertFalse(out['controlEligible'])
         self.assertEqual(out['schema'], 'motionbrain.dino_selection.v1')
         return out, messages
@@ -95,6 +98,91 @@ class SelectionTest(unittest.TestCase):
             out, calls = self.dino(rows, ['머그컵'], [], screens=[[69, 200, 100, 230]])
             self.assertEqual(out['results'][0]['status'], 'hold')
             self.assertEqual((out['objects'], calls), ([], []))
+
+    def test_dino_rechecks_paper_once_then_confirms_each_requested_crop(self):
+        rows = [self.row('pencil pen', score=.40), self.row('eraser', (260, 40, 360, 150))]
+        screen = [15, 15, 375, 250]
+        out, calls = self.dino(rows, ['가위', '볼펜과 지우개', '볼펜'],
+                               [{'targets': ['scissors']}, {'targets': ['pen', 'eraser']},
+                                {'surface': 'paper'}, {'label': 'pen'}, {'label': 'eraser'},
+                                {'targets': ['pen']}], screens=[screen])
+        self.assertEqual([r['ids'] for r in out['results']], [[], [1, 2], [1]])
+        self.assertEqual(out['detector']['screens'], [screen])
+        checks = out['detector']['screenChecks']
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0]['bounds'], [0, 0, 400, 300])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(base64.b64decode(calls[2]['images'][0]),
+                         selection.crop_png(self.image, checks[0]['bounds']))
+        self.assertEqual(base64.b64decode(calls[3]['images'][0]),
+                         selection.crop_png(self.image, rows[0]['xyxy']))
+
+    def test_dino_never_releases_an_unconfirmed_or_nested_screen_cup(self):
+        box = [30, 20, 70, 220]
+        for joint in ([], [self.row('mug', score=.69)], [self.row('mug', (31, 20, 60, 220))],
+                      [self.row('mug'), self.row('phone screen')], [self.row('mug phone')]):
+            out, calls = self.dino([self.row('mug')], ['머그컵'], [{'targets': ['mug']}],
+                                   screens=[box], joint=joint)
+            self.assertEqual(out['results'][0]['ids'], [])
+            self.assertEqual(out['detector']['candidates'][0]['route'], 'screen')
+            self.assertFalse(any('images' in call for call in calls))
+        for screens in ([box, [0, 0, 400, 300]], [[0, 0, 400, 300]]):
+            out, calls = self.dino([self.row('mug')], ['컵'], [], screens=screens)
+            self.assertEqual((out['results'][0]['ids'], calls), ([], []))
+        for label in ('unknown', 'mug', 'pen'):
+            out, calls = self.dino([self.row('mug')], ['머그컵', '컵'],
+                                   [{'targets': ['mug']}, {'label': label}, {'targets': ['mug']}],
+                                   screens=[box], joint=[self.row('mug')])
+            self.assertEqual([r['ids'] for r in out['results']], [[1], [1]] if label == 'mug' else [[], []])
+            self.assertEqual(len(calls), 3)
+
+    def test_dino_shifted_cup_must_clear_all_other_masks(self):
+        mug = self.row('mug')
+        shifted = self.row('mug', (34, 20, 74, 220))
+        edge = self.row('phone screen', (70, 20, 110, 220))
+        for screens, joint in (([mug['xyxy']], [shifted, edge]),
+                               ([mug['xyxy'], edge['xyxy']], [shifted])):
+            out, _ = self.dino([mug], ['컵'], [{'targets': ['mug']}, {'label': 'mug'}],
+                               screens=screens, joint=joint)
+            self.assertEqual(out['results'][0]['ids'], [])
+
+    def test_dino_joint_screen_also_blocks_the_other_direct_cup(self):
+        first = self.row('mug')
+        other = self.row('mug', (260, 40, 360, 150))
+        for review, direct in ((first, other), (other, first)):
+            joint = [self.row('phone screen', direct['xyxy'])]
+            out, _ = self.dino([first, other], ['컵', '커피잔'], [{'targets': ['mug']}] * 2,
+                               screens=[review['xyxy']], joint=joint)
+            self.assertEqual([r['ids'] for r in out['results']], [[], []])
+
+    def test_dino_all_masks_must_agree_and_no_screen_fallback_on_failure(self):
+        screens = [[0, 0, 380, 240], [10, 10, 380, 255]]
+        out, calls = self.dino([self.row('pen')], ['볼펜', '볼펜'],
+                               [{'targets': ['pen']}, {'surface': 'paper'}, {'surface': 'display'},
+                                {'targets': ['pen']}], screens=screens)
+        self.assertEqual([r['ids'] for r in out['results']], [[], []])
+        self.assertEqual(len(calls), 4)
+        with self.assertRaisesRegex(ValueError, 'invalid screen check'):
+            self.dino([self.row('pen')], ['볼펜'],
+                      [{'targets': ['pen']}, {'surface': 'notebook'}], screens=screens)
+
+    def test_dino_duplicate_screen_coordinates_count_once_but_remain_in_output(self):
+        mask = [0, 0, 380, 240]
+        rows = [self.row('pen', score=.4)]
+        out, calls = self.dino(rows, ['볼펜'], [{'targets': ['pen']}, {'surface': 'paper'}, {'label': 'pen'}],
+                               screens=[mask] * 9)
+        self.assertEqual(out['results'][0]['ids'], [1])
+        self.assertEqual(out['detector']['screens'], [mask] * 9)
+        self.assertEqual(len(out['detector']['screenChecks']), 1)
+        self.assertEqual(len(calls), 3)
+        out, calls = self.dino(rows, ['볼펜'], [], screens=[[x, 0, 380, 240] for x in range(9)])
+        self.assertEqual((out['results'][0]['ids'], calls), ([], []))
+
+    def test_dino_skips_unsupported_screen_reviews(self):
+        for row in (self.row('mug', score=.69), self.row('hammer'), self.row('pen', score=.39),
+                    self.row('pen screwdriver')):
+            out, calls = self.dino([row], ['전부'], [], screens=[row['xyxy']])
+            self.assertEqual((out['results'][0]['ids'], calls), ([], []))
 
     def test_dino_does_not_replace_class_or_pick_partial_pair(self):
         rows = [self.row('mug'), self.row('pencil', (260, 40, 360, 150), .69)]

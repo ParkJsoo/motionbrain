@@ -5,6 +5,7 @@ import math
 from tools.select_vlm_objects import CLASSES
 
 SCREEN_PROMPT = 'computer monitor. laptop. phone screen. television.'
+CUP_SCREEN_PROMPT = SCREEN_PROMPT + ' mug.'
 REVISION = 'a2bb814dd30d776dcf7e30523b00659f4f141c71'
 WEIGHTS_SHA = '1a2412ef99bd74bcd3c2a246fa1e48581f8889a1300c9051974741314fc042f3'
 CONFIG_FILES = ('added_tokens.json', 'config.json', 'preprocessor_config.json', 'special_tokens_map.json',
@@ -67,15 +68,17 @@ def load_dino(folder):
         folder, local_files_only=True, use_safetensors=True, trust_remote_code=False).eval()
 
     @torch.inference_mode()
-    def detect(image, *, screens=False):
-        inputs = processor(images=image, text=SCREEN_PROMPT if screens else PROMPT, return_tensors='pt')
+    def detect(image, *, screens=False, cup_check=False):
+        prompt = CUP_SCREEN_PROMPT if cup_check else SCREEN_PROMPT if screens else PROMPT
+        inputs = processor(images=image, text=prompt, return_tensors='pt')
         output = model(**inputs)
-        if screens:
+        if screens or cup_check:
             # Keep every screen mask, including ones a higher-scoring box would suppress.
             row, = processor.post_process_grounded_object_detection(
                 output, inputs.input_ids, threshold=.40, text_threshold=.30,
                 target_sizes=[(image.height, image.width)])
-            return [o['xyxy'] for o in reduce_boxes(row, image.size, suppress=False)]
+            boxes = reduce_boxes(row, image.size, suppress=False)
+            return boxes if cup_check else [o['xyxy'] for o in boxes]
         results = {}
         for key, (box, text) in SETTINGS.items():
             row, = processor.post_process_grounded_object_detection(
