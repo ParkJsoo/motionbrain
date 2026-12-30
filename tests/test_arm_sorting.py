@@ -1,9 +1,14 @@
 """Run the real solver without a display or any policy artifact."""
+from importlib.util import find_spec
 import unittest
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+
+# The general ROS and firmware suites do not install the optional physics runtime.
+if find_spec("mujoco") is None:
+    raise unittest.SkipTest("MuJoCo is required for the sorting simulation")
 
 import mujoco as mj
 import numpy as np
