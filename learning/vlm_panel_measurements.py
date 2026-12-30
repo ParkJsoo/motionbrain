@@ -231,6 +231,81 @@ def pixel_baseline(values):
         panel_pose(values), 'unknown')
 
 
+def _solid_edge(rows, min_width):
+    """First of four consecutive rows with a single wide run, scanning inward."""
+    count = 0
+    for i, row in enumerate(rows):
+        cols = np.flatnonzero(row)
+        if len(cols) >= min_width and cols[-1] - cols[0] + 1 == len(cols):
+            count += 1
+            if count == 4:
+                return i - 3
+        else:
+            count = 0
+    return None
+
+
+def _tips_separated(top):
+    """Check horizontal separation at the top edge without estimating row gaps."""
+    obj = component(top, top=True, profile=True)
+    if obj is None:
+        return False
+    pink, y, height = obj
+    band = _profile_band(top, pink, y, height)
+    if band is None:
+        return False
+    _, roots = band
+    offset = _solid_edge(pink[y:y+8], 20)
+    if offset is None:
+        return False
+    block_start = y + offset
+    # Compare the exclusive ends with the first pink row. A remote block
+    # centered below open fingers is not evidence of a release.
+    ends = []
+    edges = []
+    for side in (1, 2):
+        ys, xs = np.nonzero(roots == side)
+        end = int(ys.max()) + 1
+        terminal = roots[end-8:end] == side
+        taper = _solid_edge(terminal[::-1], 8)
+        if taper is None or end - y > 8 or end - taper < block_start - 3:
+            return False
+        ends.append(end - taper)
+        edges.append(int(xs.max()) + 1 if side == 1 else int(xs.min()))
+        for row in terminal:
+            cols = np.flatnonzero(row)
+            if not 1 <= len(cols) <= 40 or cols[-1] - cols[0] + 1 != len(cols):
+                return False
+    if abs(ends[0] - ends[1]) > 3:
+        return False
+    # Use the full silhouettes, not just the narrow, rounded endpoints.
+    left, right = edges
+    columns = np.flatnonzero(pink.any(axis=0))
+    if not (8 <= columns[0] - left <= 60 and 8 <= right - columns[-1] - 1 <= 60):
+        return False
+    # A thin detached edge, reflection or extra pink patch must not be
+    # counted as empty space between either jaw and the block.
+    roi = np.s_[min(ends)-8:y+height, left:right]
+    occupied = (top[roi].max(axis=2) < 100) | (_pink_mask(top[roi]) != 0)
+    return not np.any(occupied & ~pink[roi])
+
+
+def measure_cycle_panel(image, reference):
+    """Return measurements and a pose for one decoded 320x795 offline panel.
+
+    A separate silhouette check can establish visible space near the table.
+    When common rows are insufficient, both numerical clearances stay missing.
+    """
+    values = measure_rgb(image, reference, extended=True, group_patches=True, jaw_profile=True)
+    pose = panel_pose(values)
+    rise = values['risePx']
+    if (rise is not None and abs(rise) <= 3
+            and values['leftPx'] is None and values['rightPx'] is None
+            and _tips_separated(image[:240])):
+        pose = 'near_space'
+    return values, pose
+
+
 @dataclass(frozen=True)
 class PanelSample:
     """One selected pose and the two source time intervals in host seconds."""

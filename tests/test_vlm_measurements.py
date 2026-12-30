@@ -257,9 +257,7 @@ class PanelTest(unittest.TestCase):
         samples = []
         options = dict(extended=True, group_patches=True, jaw_profile=True)
         for i, (gap, rise) in enumerate([(8, 0), (0, 0), (3, 244), (2, -3), (12, 3)]):
-            image = np.full((795, 320, 3), 230, np.uint8)
-            image[:240] = finger_panel(gap, gap, height=74)[:240]
-            image[605-rise:725-rise, 120:160] = (235, 38, 110)
+            image = self.cycle_image(finger_panel(gap, gap, height=74), rise)
             values = vision.measure_rgb(image, self.reference, **options)
             self.assertEqual(values, vision.measure(png(image), self.reference, **options))
             samples.append(vision.PanelSample('one', (i, i + .1), (i, i), vision.panel_pose(values)))
@@ -275,6 +273,76 @@ class PanelTest(unittest.TestCase):
         for a, b, rise in [(None, 1, 0), (1, None, 0), (1, 1, None), (0, 1, -4),
                            (2, 2, 4), (5, 5, 2), (0, 12, -1), (9, 9, 8)]:
             self.assertEqual(vision.panel_pose(dict(leftPx=a, rightPx=b, risePx=rise)), 'unknown')
+
+    def cycle_image(self, top, rise=0):
+        image = np.full((795, 320, 3), 230, np.uint8)
+        image[:240] = top[:240]
+        image[605-rise:725-rise, 120:160] = (235, 38, 110)
+        return image
+
+    def test_short_overlap_can_show_space_but_cannot_supply_row_distances(self):
+        for tip in (97, 100, 103):
+            image = self.cycle_image(finger_panel(8, 18, tip=tip), rise=3)
+            values, pose = vision.measure_cycle_panel(image, self.reference)
+            self.assertEqual(values, dict(leftPx=None, rightPx=None, risePx=3))
+            self.assertEqual(pose, 'near_space')
+            self.assertEqual(vision.pixel_baseline(values), 'unknown')
+            self.assertEqual(vision.cycle_candidates([
+                vision.PanelSample('a', (0, 0), (0, 0), pose)]), ['unknown'])
+
+    def test_opening_needs_the_two_preceding_observations_even_with_tip_evidence(self):
+        samples = []
+        for i, (gap, tip, rise) in enumerate([(1, 120, 32), (2, 120, 0), (20, 100, 0)]):
+            image = self.cycle_image(finger_panel(gap, gap, tip=tip), rise)
+            _, pose = vision.measure_cycle_panel(image, self.reference)
+            samples.append(vision.PanelSample('a', (i, i), (i, i), pose))
+        self.assertEqual(vision.cycle_candidates(samples)[-1], 'opened_after_lowering')
+        self.assertEqual(vision.cycle_candidates(samples[1:])[-1], 'unknown')
+
+    def test_short_overlap_requires_both_tips_close_to_the_object_top(self):
+        for left, right, tip in [(8, 8, 96), (7, 30, 100), (25, 1, 101), (0, 0, 103)]:
+            image = self.cycle_image(finger_panel(left, right, tip=tip))
+            self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+        for rise in (4, -4, 40):
+            image = self.cycle_image(finger_panel(20, 20, tip=100), rise=rise)
+            self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+        missing = self.cycle_image(finger_panel(20, 20, tip=100))
+        missing[255:] = 230
+        self.assertEqual(vision.measure_cycle_panel(missing, self.reference)[1], 'unknown')
+
+    def test_thin_extensions_cannot_bridge_a_vertical_gap(self):
+        for tip, extend_block, extend_jaws in [(93, True, False), (93, False, True),
+                                               (89, True, True), (96, True, True)]:
+            image = self.cycle_image(finger_panel(20, 20, tip=tip))
+            if extend_block:
+                image[96:100, 150] = (235, 38, 110)
+            if extend_jaws:
+                image[tip:tip+4, 100] = image[tip:tip+4, 212] = 30
+            with self.subTest(tip=tip, block=extend_block, jaws=extend_jaws):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_short_overlap_rejects_spurious_tips_and_obstructions(self):
+        for name, rows, cols, color in [
+                ('detached', slice(55, 60), slice(90, 125), 230),
+                ('uneven', slice(100, 104), slice(200, 220), 30),
+                ('thin', slice(85, 100), slice(100, 115), 230),
+                ('split tip', slice(94, 100), slice(108, 110), 230),
+                ('dark sliver', slice(99, 112), slice(135, 137), 30),
+                ('pink sliver', slice(102, 117), slice(190, 194), (235, 38, 110)),
+                ('extra block', slice(110, 150), slice(240, 280), (235, 38, 110)),
+                ('upper link', slice(74, 89), slice(120, 139), 30)]:
+            image = self.cycle_image(finger_panel(20, 20, tip=100))
+            image[rows, cols] = color
+            with self.subTest(name=name):
+                self.assertEqual(vision.measure_cycle_panel(image, self.reference)[1], 'unknown')
+
+    def test_cycle_prefers_measured_rows_and_does_not_reinterpret_ambiguous_gaps(self):
+        for gap, expected in [(0, 'near_flush'), (6, 'unknown'), (9, 'near_space')]:
+            image = self.cycle_image(finger_panel(gap, gap))
+            with patch.object(vision, '_tips_separated', side_effect=AssertionError):
+                values, pose = vision.measure_cycle_panel(image, self.reference)
+            self.assertEqual(pose, expected)
+            self.assertEqual(values['leftPx'], gap)
 
     def test_cycle_does_not_skip_a_missing_unclear_or_skewed_slot(self):
         sample = vision.PanelSample
