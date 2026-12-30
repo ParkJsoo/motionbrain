@@ -64,7 +64,7 @@ class Trial:
         self.first_pose = None
         self.last_stamp = 0
         self.fleet_match = False
-        self.tracking = False
+        self.owned_since = None
         self.times = {}
         self.distance = 0.0
 
@@ -117,19 +117,24 @@ class Trial:
             require(data["name"] == FLEET and (not owners or owners == [self.robot])
                     and len(reports) == 1 and reports[0] in ("", self.booking),
                     "fleet_owner_mismatch")
-            self.tracking = bool(owners)
-            if self.tracking:
+            if owners:
                 self.fleet_match = True
+                if self.owned_since is None:
+                    self.owned_since = sim
             else:
+                self.owned_since = None
                 # The adapter may clear its task before the final WebSocket update.
                 # Never count displacement across a gap in task ownership.
                 self.first_pose = None
-        elif (event["type"] == "robot" and self.tracking and self.robot == data["name"]
+        elif (event["type"] == "robot" and self.owned_since is not None and self.robot == data["name"]
               and not self.completed):
             require(data["stamp"] > self.last_stamp and data["level"] == "L1"
                     and -SECOND // 4 <= sim - data["stamp"] <= 2 * SECOND
                     and all(math.isfinite(x) for x in data["pose"]), "invalid_pose")
             self.last_stamp = data["stamp"]
+            # Transport freshness alone cannot place a sample inside this ownership interval.
+            if not self.owned_since <= self.last_stamp <= sim:
+                return
             pos = data["pose"][:2]
             if self.first_pose is None:
                 self.first_pose = pos

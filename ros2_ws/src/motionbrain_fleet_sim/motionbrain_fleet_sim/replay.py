@@ -38,7 +38,7 @@ def project(rows, graph, tasks):
     members, versions, modes, sessions, status = {}, {}, {}, {}, {}
     booking = {task["booking_id"]: task for task in tasks}
     request = {task["request_id"]: task for task in tasks}
-    confirmed, accepted = set(), set()
+    requested, accepted, confirmed = set(), set(), set()
     mapped = False
     dropped = 0
 
@@ -93,8 +93,9 @@ def project(rows, graph, tasks):
                                        owners=[o.split("/")[1] for o in owners]))
                 sessions[door] = owners
         elif kind == "request":
+            requested.add(data["request_id"])
             events.append(dict(**common, type="requested", mission=request[data["request_id"]]["kind"]))
-        elif kind == "response" and data["request_id"] in request and data["type"] == 2:
+        elif kind == "response" and data["request_id"] in requested and data["type"] == 2:
             task = request[data["request_id"]]
             if task["booking_id"] in accepted:
                 dropped += 1
@@ -102,12 +103,12 @@ def project(rows, graph, tasks):
             accepted.add(task["booking_id"])
             events.append(dict(**common, type="accepted", mission=task["kind"],
                                booking=task["booking_id"]))
-        elif kind == "dispatch" and data["status"] == 3 and data["task_id"] in booking:
+        elif kind == "dispatch" and data["status"] == 3 and data["task_id"] in accepted:
             ident = data["task_id"]
             if ident not in confirmed:
                 confirmed.add(ident)
                 events.append(dict(**common, type="dispatched", mission=booking[ident]["kind"]))
-        elif kind == "task" and data["booking"]["id"] in booking:
+        elif kind == "task" and data["booking"]["id"] in accepted:
             ident = data["booking"]["id"]
             state = data["status"]
             if state not in ("queued", "underway", "standby", "completed", "canceled", "failed"):

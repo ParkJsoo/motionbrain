@@ -142,6 +142,35 @@ class OfficeEvidence(unittest.TestCase):
                 last["type"] = "other"
                 self.read()
 
+    def test_pose_stamp_must_be_within_continuous_ownership(self):
+        # Delivery starts at 5s, ownership begins at 7s. Both samples pass freshness.
+        self.data("robot")["stamp"] = 6 * SECOND
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.read()
+        self.rows = recording()
+        self.data("robot", 1)["stamp"] += SECOND // 10
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.read()
+        self.rows = recording()
+        fleet = self.rows[6]
+        repeated = dict(fleet, sim_ns=8 * SECOND, received_ns=8 * SECOND)
+        self.rows.insert(8, repeated)
+        for i, row in enumerate(self.rows, 1):
+            row["seq"] = i
+        self.data("robot")["stamp"] = 7 * SECOND
+        self.assertTrue(self.read()[0]["verified"])
+
+    def test_reacquired_task_excludes_old_pose_even_if_fresh(self):
+        fleet = self.rows[6]
+        switch = dict(fleet, sim_ns=8 * SECOND, received_ns=8 * SECOND)
+        gap = dict(switch, data=dict(name=FLEET, robots=[dict(name="tinyRobot2", task_id="")]))
+        self.rows[7:7] = [gap, switch]
+        for i, row in enumerate(self.rows, 1):
+            row["seq"] = i
+        self.data("robot")["stamp"] = 7 * SECOND
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.read()
+
     def test_stale_or_stationary_robot(self):
         self.data("robot", 1)["stamp"] = self.data("robot")["stamp"]
         with self.assertRaisesRegex(ValueError, "invalid_pose"):

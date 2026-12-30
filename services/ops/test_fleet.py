@@ -109,6 +109,23 @@ class FleetReplay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "result_mismatch"):
             load(self.root)
 
+    def test_projection_never_backfills_pre_booking_observations(self):
+        request, response, task, dispatch = self.rows[5], self.rows[7], self.rows[8], self.rows[9]
+        def early(row):
+            return dict(row, sim_ns=request["sim_ns"], received_ns=request["received_ns"])
+
+        self.rows[6:6] = [early(dispatch), early(dict(task, data=dict(task["data"], status="canceled")))]
+        self.rows.insert(5, early(response))
+        for i, row in enumerate(self.rows, 1):
+            row["seq"] = i
+        (self.root / "events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in self.rows))
+        _, _, result = load(self.root)
+        events = [(e["type"], e["seq"]) for e in result["events"] if e.get("mission") == "delivery"]
+        self.assertEqual(events, [("requested", request["seq"]), ("accepted", response["seq"]),
+                                  ("underway", task["seq"]), ("dispatched", dispatch["seq"]),
+                                  ("completed", self.rows[16]["seq"])])
+
     def test_late_task_and_response_cannot_reopen_completed_delivery(self):
         completed = self.rows[13]
         late = dict(completed["data"], status="standby")
