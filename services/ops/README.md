@@ -4,7 +4,7 @@ FastAPI와 PostgreSQL 16으로 모의 작업과 과거 기록을 관리한다. A
 
 React 콘솔을 포함한 Ubuntu 설치와 재시작은 [관제 플랫폼 배포와 복구](DEPLOY.md)를 따른다.
 
-[다중 로봇 관제 설계](../../docs/fleet-simulation.md)에서 배차 전 임무와 장치별 작업을 연결하는 방안과 복구 시험 계획을 설명한다.
+[다중 로봇 관제 설계](../../docs/fleet-simulation.md)에서 Office 모의 배차의 검증 범위와 고정형 로봇팔 작업장의 점유·복구 시험 계획을 설명한다.
 
 ## Office 기록 조회
 
