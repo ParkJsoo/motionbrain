@@ -71,6 +71,49 @@ class VisionTests(unittest.TestCase):
         self.assertGreater(second['timingMs']['total'], 0)
         self.assertEqual(self.client.post('/actions').status_code, 404)
 
+    def test_preview_geometry_and_explicit_profile(self):
+        headers = {'X-Frame-Profile': 'external-preview-v1', 'Content-Type': 'image/jpeg'}
+        raw = image((640, 480), 'JPEG')
+        self.assertEqual(self.client.get('/v1/model').json()['previewSize'], [640, 480])
+        self.assertEqual(self.post(raw, **{'Content-Type': 'image/jpeg'}).status_code, 422)
+        self.assertEqual(self.post(image(fmt='JPEG'), **headers).status_code, 422)
+        self.assertEqual(self.post(raw, **{'X-Frame-Profile': 'unknown'}).status_code, 400)
+        result = self.post(raw, **headers).json()
+        self.assertEqual(result['imageSize'], [640, 480])
+        self.assertEqual(result['imageSha256'], yolo.sha(raw))
+        self.assertFalse(result['controlEligible'])
+        self.assertEqual(result['boxes'][0]['xywh'], [300, 90, 40, 100])
+        self.assertEqual(result['boxes'][1]['xywh'], [200, 0, 80, 50])
+        rows = np.zeros((1, 25200, 7), dtype=np.float32)
+        rows[0, :2] = [[320, 20, 40, 20, 1, .91, .01], [240, 550, 80, 60, 1, .1, .99]]
+        with patch.object(self.engine, 'forward', return_value=rows) as forward:
+            result = self.post(raw, **headers).json()
+        tensor = forward.call_args.args[0]
+        self.assertTrue(np.allclose(tensor[0, :, :80], 114/255))
+        self.assertTrue(np.allclose(tensor[0, :, 560:], 114/255))
+        self.assertFalse(np.allclose(tensor[0, :, 80:560], 114/255))
+        self.assertEqual(result['pillarSource'], 'missing')
+        self.assertEqual(len(result['boxes']), 1)
+        self.assertEqual(result['boxes'][0]['xywh'], [200, 440, 80, 40])
+
+    def test_preview_truncated_pillar_is_only_a_candidate(self):
+        for top in (0, 190, 380):
+            with self.subTest(top=top):
+                img = Image.new('RGB', (640, 480))
+                img.paste((200, 30, 107), (300, top, 340, top+100))
+                out = io.BytesIO()
+                img.save(out, 'PNG')
+                rows = np.zeros((1, 25200, 7), dtype=np.float32)
+                rows[0, 0] = [320, 80+top+50, 40, 100, 1, .91, .01]
+                with patch.object(self.engine, 'forward', return_value=rows):
+                    result = self.post(out.getvalue(), **{'X-Frame-Profile': 'external-preview-v1'}).json()
+                self.assertEqual(result['boxes'][0]['xywh'], [300, top, 40, 100])
+                if top == 190:
+                    self.assertEqual(result['pillar'], result['boxes'][0])
+                else:
+                    self.assertIsNone(result['pillar'])
+                    self.assertEqual(result['pillarSource'], 'ambiguous_or_rejected')
+
     def test_bad_upload_and_recovery(self):
         self.assertEqual(self.post(b'').status_code, 400)
         self.assertEqual(self.post(b'not png').status_code, 422)

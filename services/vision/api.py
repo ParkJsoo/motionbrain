@@ -82,8 +82,12 @@ def create_app(loader=load_engine):
         'required': True, 'content': {mime: {'schema': {'type': 'string', 'format': 'binary'}}
                                        for mime in ('image/png', 'image/jpeg')}}})
     async def detect(request: Request, x_frame_id: Annotated[str, Header(
-            min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:-]+$')]):
+            min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:-]+$')],
+            x_frame_profile: Annotated[str | None, Header()] = None):
         engine = ready_engine()
+        if (len(request.headers.getlist('x-frame-profile')) > 1
+                or x_frame_profile not in (None, 'external-preview-v1')):
+            raise HTTPException(400, 'invalid_frame_profile')
         mime = request.headers.get('content-type', '').lower()
         if mime not in ('image/png', 'image/jpeg'):
             raise HTTPException(415, 'expected_png_or_jpeg')
@@ -94,7 +98,8 @@ def create_app(loader=load_engine):
         app.state.busy = True
         try:
             raw = await read_image(request)
-            future = asyncio.get_running_loop().run_in_executor(None, engine.predict, raw, mime, x_frame_id)
+            future = asyncio.get_running_loop().run_in_executor(
+                None, engine.predict, raw, mime, x_frame_id, x_frame_profile is not None)
         except BaseException:
             app.state.busy = False
             raise
