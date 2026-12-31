@@ -34,7 +34,8 @@ class MotionTests(unittest.TestCase):
         for ends in (None, [[1, 2], [1, 2]], [[1, 2], [1920, 20]]):
             self.assertEqual(classify('down', lk=track(1), corr=track(1), ends=ends,
                                       tip_x=90), Decisions('flag', 'hold', 'hold'))
-        for t in (None, {}, track(float('nan')), track(2, jitter=1.51), track(True), track(10**400)):
+        for t in (None, {}, track(float('nan')), track(2, jitter=1.51), track(True),
+                  track(10**400), track(-10**308)):
             self.assertEqual(self.decide(t, track(2)), HOLD)
 
     def test_rotation_and_direction(self):

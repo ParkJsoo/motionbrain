@@ -41,6 +41,8 @@ def _in_frame(point):
 def _valid(track):
     return (isinstance(track, dict)
             and all(_number(track.get(k)) for k in ('along', 'cross', 'arc', 'jitter'))
+            # 두 점의 상대 변위도 화면 대각선 두 배를 넘을 수 없다.
+            and all(abs(track[k]) <= 2 * hypot(1920, 1080) for k in ('along', 'cross', 'arc'))
             and 0 <= track['jitter'] <= CUT)
 
 
