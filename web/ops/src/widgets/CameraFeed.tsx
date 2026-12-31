@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState } from 'react'
-import { VideoOff, Video } from 'lucide-react'
+import { Button } from '../shared/ui/controls'
+import { type DetectionInput, useDetection } from './useDetection'
+import { DetectionPanel } from './DetectionPanel'
+import { useEffectEvent, useEffect, useRef, useState } from 'react'
+import { ScanLine, VideoOff, Video } from 'lucide-react'
 import { cameraLimitMs, cameraNames, type Camera } from '../../contracts/manual'
 
 type Props = {
+  detector?: ReturnType<typeof useDetection>
   view: Camera
   mediaKey?: string
   acknowledge?: (view: Camera, frameKey: string | null) => void
 }
 
-export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
+function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
+  const detectionRequested = useEffectEvent(() => detector?.available() ?? false)
+  const analyze = useEffectEvent((frame: DetectionInput) => detector?.analyze(frame))
+  const clearDetection = useEffectEvent(() => detector?.clear())
   const canvas = useRef<HTMLCanvasElement>(null)
   const [sample, setSample] = useState<{ source: number; ingress: number; sequence: number } | null>(null)
   const [problem, setProblem] = useState('')
@@ -34,6 +41,7 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
     let poll: number
     function clear(reason: string) {
       source = 0
+      clearDetection()
       acknowledge?.(view, null)
       context.clearRect(0, 0, target.width, target.height)
       setSample(null)
@@ -48,9 +56,12 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
 
     async function next() {
       try {
+        const headers = { [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key }
+        const detect = detectionRequested()
         const response = await fetch('/manual/' + view, {
           headers: {
-            [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key,
+            ...headers,
+            ...(detect ? { 'X-Detect': '1' } : {}),
             'X-Last-Sequence': String(latest),
           },
           redirect: 'error',
@@ -68,7 +79,8 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
           await response.body?.cancel()
           return
         }
-        const frame = await createImageBitmap(await response.blob())
+        const blob = await response.blob()
+        const frame = await createImageBitmap(blob)
         try {
           if (stopped) return
           const elapsed = Date.now() - at
@@ -82,6 +94,7 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
           setSample({ source, ingress, sequence })
           setAge(elapsed)
           acknowledge?.(view, frameKey)
+          if (detect) void analyze({ response: response.headers, headers, blob, sequence, source, expires })
         } finally {
           frame.close()
         }
@@ -108,6 +121,18 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
           <Video size={17} />
           {cameraNames[view]}
         </h3>
+        {detector && mediaKey && (
+          <Button
+            className="detectToggle"
+            aria-label="외부 영상 객체 검출"
+            aria-pressed={detector.enabled}
+            onClick={detector.toggle}
+            title="같은 Mac의 추론 서버에서 외부 영상을 분석합니다"
+          >
+            <ScanLine size={14} />
+            검출
+          </Button>
+        )}
         <span className={sample ? 'off' : problem ? 'fail' : ''}>
           {sample ? age + ' ms 전' : problem || (mediaKey ? '수신 대기' : '꺼짐')}
         </span>
@@ -125,12 +150,22 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
   )
 }
 
-export function ObserverFeeds({ access }: { access: string }) {
+export function CameraFeeds({
+  mediaKey,
+  acknowledge,
+  visible = true,
+}: Pick<Props, 'mediaKey' | 'acknowledge'> & { visible?: boolean }) {
+  const detector = useDetection(!!mediaKey && visible)
   return (
-    <div className="manualFeeds observerFeeds">
-      {(['external', 'gripper'] as const).map((view) => (
-        <CameraFeed key={view + access} view={view} mediaKey={access} />
-      ))}
-    </div>
+    <>
+      <div className={acknowledge ? 'manualFeeds' : 'manualFeeds observerFeeds'}>
+        <CameraFeed view="external" mediaKey={mediaKey} acknowledge={acknowledge} detector={detector} />
+        <CameraFeed view="gripper" mediaKey={mediaKey} acknowledge={acknowledge} />
+      </div>
+      {detector.enabled && <DetectionPanel state={detector.state} />}
+    </>
   )
+}
+export function ObserverFeeds({ access }: { access: string }) {
+  return <CameraFeeds key={access} mediaKey={access} />
 }

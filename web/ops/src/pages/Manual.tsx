@@ -1,7 +1,7 @@
 import { Button } from '../shared/ui/controls'
 import type { RefObject } from 'react'
 import { ShieldAlert, Unplug, Video } from 'lucide-react'
-import { CameraFeed, ObserverFeeds } from '../widgets/CameraFeed'
+import { CameraFeeds, ObserverFeeds } from '../widgets/CameraFeed'
 import { LivePanel } from '../widgets/Telemetry'
 import type { Monitor } from '../../contracts/operations'
 import { time } from '../shared/time'
@@ -108,11 +108,7 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
         )}
       </div>
       <div className="manualWorkspace" hidden={!showFeeds}>
-        <div className="manualFeeds">
-          {(['external', 'gripper'] as const).map((camera) => (
-            <CameraFeed key={camera + mediaKey} view={camera} mediaKey={mediaKey} acknowledge={acknowledge} />
-          ))}
-        </div>
+        <CameraFeeds key={mediaKey} mediaKey={mediaKey} acknowledge={acknowledge} visible={showFeeds} />
         {active && (
           <JointControls
             view={view}

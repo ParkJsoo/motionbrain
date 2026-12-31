@@ -1,0 +1,138 @@
+.feedTitle .detectToggle {
+  height: 27px;
+  margin-left: auto;
+  font-size: var(--text-caption);
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
+}
+.feedTitle .detectToggle[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--selected);
+}
+.detectionPanel {
+  grid-column: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(215px, 1fr);
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background: var(--panel);
+  margin-bottom: var(--space-2);
+}
+.detectionPanel .pillar {
+  color: var(--detection-pillar);
+}
+.detectionPanel .gripper {
+  color: var(--accent);
+}
+.matchedFrame,
+.detectionPlaceholder {
+  height: clamp(174px, 24dvh, 310px);
+  position: relative;
+  background: var(--media);
+}
+.matchedFrame canvas,
+.matchedFrame svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.matchedFrame text {
+  font-size: 20px;
+  font-weight: 700;
+  fill: var(--on-accent);
+}
+.detectionPlaceholder {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.detectionSummary {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+.detectionSummary h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-body);
+}
+.detectionSummary small {
+  font-weight: 500;
+  color: var(--muted);
+  font-size: var(--text-caption);
+}
+.detectionSummary output {
+  color: var(--muted);
+}
+.detectionSummary dl {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-1) 0;
+}
+.detectionSummary dl div {
+  display: flex;
+  justify-content: space-between;
+}
+.detectionSummary dt::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: currentColor;
+  margin-right: var(--space-2);
+}
+.detectionSummary dd {
+  color: var(--text);
+  font-weight: 650;
+  margin: 0;
+}
+.detectionStamp,
+.detectorInfo {
+  color: var(--muted);
+  font-size: var(--text-small);
+}
+@media (min-width: 821px) {
+  .manualWorkspace:has(.detectionPanel) .manualControls {
+    grid-row: 1 / 4;
+    align-self: start;
+  }
+}
+@media (max-width: 1150px) {
+  .feedTitle .detectToggle svg {
+    display: none;
+  }
+  .detectionSummary {
+    padding: var(--space-2-5);
+  }
+}
+@media (max-width: 600px) {
+  .feedTitle .detectToggle {
+    padding: 0 var(--space-1);
+    height: 25px;
+  }
+  .detectionPanel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .detectionSummary {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    min-height: 122px;
+    gap: var(--space-1-5);
+  }
+  .detectionSummary dl,
+  .detectionSummary output,
+  .detectorInfo {
+    grid-column: 1 / -1;
+  }
+}

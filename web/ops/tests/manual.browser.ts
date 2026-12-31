@@ -640,3 +640,107 @@ test(
     }
   },
 )
+
+test(
+  '외부 영상 검출은 선택한 동안만 켜지고 원본 크기·응답 오류와 추론 지연은 조작과 분리된다',
+  { timeout: 18000 },
+  async (t) => {
+    let mode: 'ready' | 'unavailable' | 'empty' | 'invalid' | 'slow' = 'ready'
+    let calls = 0
+    const data = await setup(t, {
+      browser: true,
+      detect: async () => {
+        calls++
+        if (mode === 'unavailable') return { status: 'unavailable' }
+        if (mode === 'slow') await delay(560)
+        const pillar = {
+          label: 'pink_pillar' as const,
+          score: 0.96,
+          xywh: [120, 80, 52, 100] as [number, number, number, number],
+        }
+        return {
+          status: 'ready',
+          provider: 'CPUExecutionProvider',
+          result: {
+            modelSha256: 'a'.repeat(64),
+            imageSize: mode === 'invalid' ? [1920, 1080] : [640, 480],
+            controlEligible: false,
+            boxes:
+              mode === 'empty' ? [] : [pillar, { label: 'gripper', score: 0.89, xywh: [210, 100, 100, 45] }],
+            pillar: mode === 'empty' ? null : pillar,
+            pillarSource: mode === 'empty' ? 'missing' : 'yolo',
+            timingMs: { total: 35, inference: 22 },
+          },
+        }
+      },
+    })
+    const browser = await chromium.launch({ channel: 'chrome', headless: true })
+    t.after(() => browser.close())
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } })
+    const errors: string[] = []
+    page.on('pageerror', (e) => errors.push(e.message))
+    page.setDefaultTimeout(3500)
+    await page.goto(data.origin)
+    data.externalSize = [640, 480]
+    data.frames = {
+      external: await page.evaluate(() => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 640
+        canvas.height = 480
+        return canvas.toDataURL('image/jpeg').split(',')[1]
+      }),
+    }
+    await enter(page)
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
+    await button('제어기·카메라 연결').click()
+    await page.getByText('영상 수신 중').waitFor()
+    assert.equal(calls, 0)
+    const toggle = button('외부 영상 객체 검출')
+    await toggle.click()
+    const panel = page.getByRole('region', { name: '외부 영상 객체 검출' })
+    await panel.getByText('96%', { exact: true }).waitFor()
+    await panel.getByText('89%', { exact: true }).waitFor()
+    assert.equal(await panel.locator('svg g').count(), 2)
+    assert.equal(await panel.locator('svg g.pillar rect').first().getAttribute('y'), '80')
+    assert.equal(await page.locator('.manualFeeds canvas:visible').count(), 2)
+    await page.evaluate(() => {
+      const original = CanvasRenderingContext2D.prototype.drawImage
+      CanvasRenderingContext2D.prototype.drawImage = new Proxy(original, {
+        apply(target, self, args) {
+          if (self.canvas.closest('.matchedFrame') && !document.body.dataset.restored)
+            throw Error('검출 캔버스 실패')
+          return Reflect.apply(target, self, args)
+        },
+      })
+    })
+    await panel.getByText('분석 영상 표시 불가').waitFor()
+    assert.equal(await panel.locator('svg g,dd').count(), 0)
+    assert.equal(await page.locator('.manualFeeds canvas:visible').count(), 2)
+    await page.evaluate(() => {
+      document.body.dataset.restored = 'true'
+    })
+    mode = 'empty'
+    await panel.getByText('미검출').first().waitFor()
+    assert.equal(await panel.locator('svg g').count(), 0)
+    mode = 'invalid'
+    await panel.getByText('검출 결과 불일치').waitFor()
+    mode = 'unavailable'
+    await panel.getByText('추론 서버 연결 확인 필요').waitFor()
+    mode = 'slow'
+    await panel.getByText('검출 기한 초과').waitFor()
+    assert.ok(await button('ARM').isEnabled())
+    mode = 'ready'
+    await panel.getByText('96%', { exact: true }).waitFor()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await panel.getByText('96%', { exact: true }).waitFor()
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    await toggle.click()
+    await panel.waitFor({ state: 'detached' })
+    await delay(250)
+    const after = calls
+    await delay(420)
+    assert.equal(calls, after)
+    assert.equal(data.calls.length, 0)
+    assert.deepEqual(errors, [])
+  },
+)
