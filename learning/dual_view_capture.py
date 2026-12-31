@@ -623,6 +623,12 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+    if 'vlmStart' in plan:
+        from learning.vlm_start import load_screen, screen_start, validate
+        model_dir = validate(plan)
+        if (side_ready is None or candidate_mailbox is None or live_observation
+                or measure_m3 or advice_buffer is not None or side_ready.is_set()):
+            raise ValueError('vlm_start_requires_new_off_handshake')
     if advice_buffer is not None:
         if (not sequence_v2 or gripper_gate is not None or live_observation or measure_m3
                 or 'tableGrip' in plan or 'responsePolicy' not in plan):
@@ -656,6 +662,14 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
     camera = gripper = None
     emitted = 0
     try:
+        if 'vlmStart' in plan:
+            def cancelled():
+                return stopping.is_set() or (allow_observation_stop and observation_stop_requested(root))
+            if cancelled():
+                return
+            detect = load_screen(model_dir)
+            if cancelled():
+                return
         uart = GripperUart(plan['gripperSerial'], plan['gripperBootId']) if 'gripperSerial' in plan else None
         policy = None if measure_m3 else load_policy(plan)
         observer = WidePhaseObserver(plan) if 'phaseObserver' in plan and 'developmentPick' not in plan else None
@@ -671,12 +685,22 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             recorder = LiveRecorder
             (root/'observation-only.json').write_text(json.dumps(dict(
                 livePipeVersion=1, trainingEligible=False, controlEligible=False)))
+        if 'vlmStart' in plan and cancelled():
+            return
         camera = recorder(root/'external-stream', helper, dict(
             deviceId=config['deviceUniqueId'], viewId=config['viewConfigurationId'], sessionId=session,
             maxFrames=frames, seconds=duration, sampleFps=fps, maxBytes=frames*(1920*1080*4+65536)))
         until = time.monotonic()+duration
         camera.start()
         camera.wait_ready()
+        if 'vlmStart' in plan:
+            # 진입 검사에서만 추론한다. 실패 시 ready를 올리지 않고 양안 투표도 게시하지 않는다.
+            if not screen_start(plan, root, camera, stopping, until, side_image, detect,
+                                executing=gripper_gate is not None, cancelled=cancelled):
+                return
+            camera.check()
+            if cancelled():
+                return
         if live_observation:
             camera.watch(publish_fault)
         initial_after = None

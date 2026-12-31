@@ -281,6 +281,12 @@ def main(argv=None):
             print(json.dumps(dict(planSha256=digest, action='hold', reason=reason, commissioned=[],
                                   controlEligible=False)), flush=True)
             return 1
+    screened = 'vlmStart' in p
+    if screened:
+        from learning.vlm_start import validate
+        validate(p)
+        if args.replay_approach or args.replay_commands or args.live_observation or args.yolo_observer:
+            parser.error('vlmStart requires a new session with the disk recorder')
     if args.replay_approach or args.replay_commands:
         from learning.approach_replay import replay_approach, replay_commands, observed_changes
         if (p.get('poseAwareCandidates') is not True or 'responsePolicy' not in p
@@ -462,7 +468,7 @@ def main(argv=None):
         active_context = ctx.Array('c', 8192) if use_response else None
         candidate_context = ctx.Array('c', 8192) if pose_aware else None
         side_ready = (_CaptureStop(ctx) if controller_profile == SEQUENCE_V2 and pose_aware
-                      and ack_aligned_capture and 'gripperSerial' not in p else None)
+                      and ack_aligned_capture and (screened or 'gripperSerial' not in p) else None)
         def on_off_pose(labels, verified_off_at, *, alignment_history=None):
             publish_candidates(candidate_context, session, p['controllerBootId'], labels, verified_off_at,
                                alignment_history=alignment_history)
@@ -560,6 +566,8 @@ def main(argv=None):
             if args.observe:
                 if side_ready is not None:
                     wait_for_side()
+                    if screened:
+                        angle, checked_at = read_pose()
                     publish_observation_pose(catalog, angle, checked_at, on_off_pose)
                 # Allow the full requested recording plus camera startup and recorder teardown.
                 child.join(timeout=p['seconds'] + 30)
@@ -637,7 +645,8 @@ def main(argv=None):
             viewer_failed = ((viewer is not None and viewer.poll() is not None)
                              or (trace_viewer is not None and trace_viewer.poll() is not None))
         except _SideNotReady:
-            outcome = 'external_camera_not_ready'
+            outcome = ('vlm_start_held' if screened and (root/'vlm-start.json').exists()
+                       else 'external_camera_not_ready')
             viewer_failed = False
         finally:
             with ExitStack() as cleanup:
