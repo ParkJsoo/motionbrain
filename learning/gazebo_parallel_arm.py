@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 from learning.parallel_arm import (COUNT, DIRECTIONS, HORIZON, JOINTS, OFFSETS,
                                    experiment, read_policy, validate)
 from learning.arm_windows import Windows
+from learning.m3_replay import Replay, batch_count
 
 TICKS = 4
 DT = .1
@@ -72,10 +73,10 @@ def world_xml(model=None):
 
 
 def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, stress_seed=0,
-               windows=None, observer=None, timing=None):
-    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing)
+               windows=None, observer=None, timing=None, motion_replay=None):
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing, motion_replay)
     output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         temp = Path(directory)
         inputs = temp / 'inputs'
@@ -95,8 +96,14 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, s
             (inputs / 'policy.json').write_bytes(Path(policy).read_bytes())
             read_policy(inputs / 'policy.json', contract)
             config['policy'] = '/inputs/policy.json'
+        if motion_replay is not None:
+            (inputs / 'motion.json').write_bytes(Path(motion_replay).read_bytes())
+            Replay.load(inputs / 'motion.json')
+            config['motion_replay'] = '/inputs/motion.json'
         (inputs / 'config.json').write_text(json.dumps(config))
-        ticks = rounds * HORIZON * TICKS + 2
+        output.mkdir(exist_ok=False)
+        batches = batch_count(rounds, motion_replay)
+        ticks = batches * HORIZON * TICKS + 2
         subprocess.run([
             'docker', 'run', '--rm', '--init', '--network', 'none', '--pull', 'never',
             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -107,7 +114,7 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, s
             '--entrypoint', '/bin/bash', 'motionbrain-visual-tools:jazzy', '-ec',
             'source /opt/ros/jazzy/setup.bash; '
             'export PYTHONPATH=/code:/code/learning:$PYTHONPATH; '
-            f'timeout {60 + rounds * 5} gz sim -s -r -v 2 --iterations {ticks} /inputs/arms.sdf'
+            f'timeout {60 + batches * 5} gz sim -s -r -v 2 --iterations {ticks} /inputs/arms.sdf'
         ], check=True)
         run = results / 'run'
         metrics = json.loads((run / 'result.json').read_bytes())

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import m3_replay
 from .arm_windows import OBSERVERS, Observer, Windows
 from .shoulder_profile import ShoulderProfile
 
@@ -187,7 +188,7 @@ class Stress:
 
 
 def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=None, observer=None,
-             timing=None):
+             timing=None, motion_replay=None):
     if timing is not None and (timing not in ('settled', 'rolling') or mode not in ('evaluate', 'greedy')
                                or observer not in ('window', 'filtered')):
         raise ValueError('timing requires five-frame evaluation')
@@ -206,12 +207,17 @@ def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=Non
         raise ValueError('provide a frozen policy only for evaluation')
     if type(rounds) is not int or type(seed) is not int or not 1 <= rounds <= 2000 or not 0 <= seed < 2**32:
         raise ValueError('invalid rounds or seed')
+    if motion_replay is not None and (mode != 'evaluate' or observer != 'filtered'
+                                      or timing != 'settled' or windows is None
+                                      or m3_replay.batch_count(rounds, motion_replay) > 2000):
+        raise ValueError('M3 replay requires frozen filtered settled evaluation and <=498 rounds')
 
 
 def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, stress_seed=0,
-               windows=None, observer=None, timing=None):
+               windows=None, observer=None, timing=None, motion_replay=None):
     """두 엔진이 공통으로 사용하는 동기식 학습 루프. 매 결정 후 엔진에서 절대각을 받는다."""
-    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing)
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing, motion_replay)
+    replay = m3_replay.Replay.load(motion_replay) if motion_replay is not None else None
     training = mode == 'train'
     bank = Windows.load(windows, training, timed=bool(timing)) if windows is not None else None
     contract = bank.contract() if bank and observer == 'filtered' else None
@@ -221,10 +227,20 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
     rng = np.random.default_rng([seed, 2])
     trace = []
     outcomes = []
-    for episode in range(rounds):
+    for batch in range(m3_replay.batch_count(rounds, replay)):
+        episode = batch
+        if replay:
+            gate, scenario = divmod(batch, rounds + 2)
+            episode = min(scenario, rounds)  # 두 소폭 조건은 같은 시작 난수 사용
         state, goal, gain = scenarios(seed, episode, training)
         noise = Stress(stress, stress_seed, episode, training) if stress else None
         camera = Observer(bank, observer, stress_seed, episode, training, HORIZON, COUNT) if bank else None
+        if replay:
+            noise.misses[:] = False  # 기존 모의 무응답을 중복 주입하지 않는다.
+            if scenario >= rounds:
+                state[:] = [212., 39.]
+                goal[:] = [195., 34.5]
+            draws = np.random.default_rng([seed, 99, episode]).random((HORIZON, COUNT))
         if camera:
             observed = camera.observe(state, 0)
         if timing:
@@ -245,8 +261,17 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
                          np.where(active, wait, 0.), decision, finish)
             delta = displacement(state, action, gain)
             stalled = np.zeros(COUNT, dtype=bool)
+            if replay:
+                sample, kind = replay.sample(action, draws[step])
+                # 이동이 없으면 직전 이동 방향을 덮어쓰지 않는다.
+                delta[kind == 0] = 0.
             if noise:
                 delta, stalled, adjustment = noise.apply(action, delta, step)
+            if replay:
+                # 픽셀을 관절각으로 환산하지 않고 응답 크기만 가정한다.
+                small = 1. if scenario == rounds + 1 else .25
+                delta[kind == 1] *= small
+                adjustment[kind == 1] *= small
             angles = np.zeros((COUNT, 4))
             angles[:, 1:3] = (state - ORIGIN) * SIGN
             axis = AXES[action]
@@ -264,6 +289,10 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
             outside = ((after < [187.82, 32.]) | (after > [219.46, 40.])).any(axis=1)
             stopped = action == 0
             success = stopped & (error <= TOL).all(axis=1) & ~outside
+            if replay:
+                # 현재 동작의 엔진 결과를 받은 뒤에만 영상 판정으로 후속 행동을 차단한다.
+                verdict = replay.verdict(sample, gate)
+                stalled = verdict != 0
             done = stopped | outside | stalled | (step == HORIZON - 1)
             progress = ((np.abs(goal - state) - error) / TOL).sum(axis=1)
             reward = np.where(success, 10., np.where(done, -8., progress - .25))
@@ -280,10 +309,12 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
                 update(q, observed[active], goal[active], action[active], reward[active],
                        next_observed[active], done[active], .4 / (1. + 7 * episode / rounds))
             # 대기 행은 active=0으로 표시하고 학습과 전이 수에서 제외한다.
-            row = (np.full(COUNT, episode), np.arange(COUNT), np.full(COUNT, step),
+            row = (np.full(COUNT, batch), np.arange(COUNT), np.full(COUNT, step),
                    state, goal, gain, action, np.where(active, reward, 0.), after, active, done)
             if noise:
                 row += (observed[:, 1], stalled, adjustment)
+            if replay:
+                row += (sample, kind, verdict)
             if timing:
                 row += clock
             trace.append(np.column_stack(row))
@@ -310,6 +341,10 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
     if bank:
         metrics.update(observer=observer, bias_deg=bank.bias, fit_sha256=bank.fingerprint,
                        windows=len(bank.residuals))
+    if replay:
+        columns += ' sample kind verdict'
+        metrics.update(motion_sha256=replay.fingerprint, batches=len(results),
+                       comparison=m3_replay.summarize(history, columns.split(), results, rounds))
     if timing:
         columns += ' window_s wait_s decision_s finish_s'
         final = history[mask & (history[:, :, 14] == 1), -1]
@@ -377,6 +412,7 @@ def main():
     parser.add_argument('--windows', type=Path, help='연속 구간별 M3 관측 오차 다섯 장 묶음')
     parser.add_argument('--observer', choices=OBSERVERS, help='M3 관측 처리 방식')
     parser.add_argument('--timing', choices=('settled', 'rolling'), help='5장 수집 시점과 대기 시간 반영')
+    parser.add_argument('--motion-replay', type=Path, help='M3 명령별 측정값과 응답 가정 JSON')
     args = vars(parser.parse_args())
     engine = args.pop('engine')
     model = args.pop('model')

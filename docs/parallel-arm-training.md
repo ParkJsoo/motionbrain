@@ -171,3 +171,42 @@ done
 | 동작과 1.07초 수집 중첩 | 747 | 8.24초 | 756 | 8.38초 |
 
 정지 후 수집에서는 시간 제한 없이 최대 열 번 결정하므로 대기만 길어져도 행동과 성공 판정은 그대로다. 이 비교는 다섯 장을 기다리는 비용과 움직임이 섞인 관측의 영향을 구분한다.
+
+## 저장된 M3 이동 판정을 고정 정책과 비교하기
+
+`--motion-replay`는 실물 장치에 연결하지 않는 평가 옵션이다. 한 동작의 모의 결과를 엔진에서 받은 뒤 해당 기록의 이동 판정을 적용한다. 계속 진행할 때는 정지 후 다섯 장과 직전 명령으로 관측값을 갱신하고 고정된 정책이 다음 행동을 다시 선택한다. 전완의 영상 투영각을 M3 정책 좌표로 넣지 않는다.
+
+### 입력과 실행
+
+위의 `offsets_s`가 포함된 관측 오차 파일과 기존 정책이 필요하다. 별도로 준비하는 `motion.json`은 외부 카메라 측정값의 배열이다. M3 출력 60%에서 상승·하강과 350·450ms의 네 조합을 모두 포함한다. 아래 예시는 형식 확인용 합성 입력을 만든다. 실제 평가에서는 영상 원시각과 수신 시각을 대조해 명령 전에 확보한 세 장과 출력 종료 후 1초가 지난 세 장을 선별하고, 중복·시간 순서·다른 명령 개입을 검사한 측정값을 사용한다. 이 모듈은 이미 선별된 수치를 입력받으므로 영상 시각이나 출처를 검증하지 않는다.
+
+```sh
+python3 - <<'PY'
+import json
+from pathlib import Path
+track = dict(along=1.2, cross=0., arc=1., jitter=.1)
+motion = dict(lk=track, corr=track, ends=[[1200, 400], [800, 400]], tip_x=600)
+rows = [dict(direction=d, duration_ms=t, percent=60, response='small', motion=motion)
+        for d in ('up', 'down') for t in (350, 450)]
+with Path('.local/parallel-arm/motion.json').open('x') as f:
+    json.dump(rows, f)
+PY
+for engine in mujoco gazebo
+do
+  dir=".local/parallel-arm/$engine"
+  python3 -m learning.parallel_arm evaluate --engine "$engine" --rounds 10 \
+    --seed 20270101 --stress combined --stress-seed 7 --timing settled \
+    --observer filtered --windows .local/parallel-arm/windows.json \
+    --policy "$dir/robust/policy.json" --motion-replay .local/parallel-arm/motion.json \
+    --output "$dir/motion-eval"
+done
+```
+
+### 판정과 해석
+
+- [이동 판별기](../learning/m3_motion.py)는 1920×1080 측면 영상의 광류(`lk`)와 국소 정합(`corr`)을 비교한다. 단위는 픽셀이다. `along`은 명령 방향으로 잰 손목 이동, `arc`는 팔꿈치 대비 상대 이동, `cross`는 전완 축 성분, `jitter`는 동작 전 또는 후 세 장 안에서 가장 큰 손목 흔들림이다. 추적 누락은 `null`로 표시한다. 큰 이동의 재정합 자료 `center`와 `plate`는 선택 항목이다. 각각 두 추적값에 팔꿈치 이동 거리 `pivot`과 손목 이동 거리 `shift`가 추가된다.
+- 두 변위가 모두 1.5px 미만이면 동작 전 팔꿈치·손목 좌표 `ends`와 마지막 집게 끝 `tip_x`로 회전 반경을 보정한다. 손목 판정이 엇갈리면 환산값 둘 다 기준 이상이고 `direct`의 윤곽·국소 정합이 고정 베이스의 흔들림을 뺀 뒤 전후 9쌍 모두 기준 이상일 때만 이동으로 판정한다. [테스트의 evidence 예제](../tests/test_m3_motion.py)에 여섯 좌표와 쌍별 정합 값의 형식이 있다.
+- 모의 응답 가정 `response`와 판별기 입력 `motion`을 같은 행에서 뽑는다. `unconfirmed`는 이동량 0으로 두고 반전 이력을 유지한다. `normal`은 모의 이동량 전체를 쓴다. `small`은 일반 목표와 `up25`에서는 25%, `up100`에서는 100%를 쓴다. 실제 이동 거리나 무응답 빈도를 측정하는 평가가 아니다. 기존의 무작위 무응답 교란은 중복 적용하지 않는다.
+- `result.json`의 `comparison`에서 무차단(`shadow`), 손목(`wrist`), 반경 보정(`radius`), 직접 판독 추가(`tip`) 순으로 비교한다. 각 방식은 `ordinary`에서 일반 목표를 `rounds`회씩 100대에 적용하고, 추가 두 조건에서는 동일한 시작점 (212°, 39°)과 목표 (195°, 34.5°)를 100대에 적용한다. 따라서 10회 지정 시 총 4,800회이며 일반 목표의 방식별 분모는 1,000이다. 허용 범위는 1~498회다.
+- `gain`과 `lost`는 직전 방식 대비 같은 목표에서 새로 성공하거나 성공을 잃은 회차 수다. `unconfirmed`와 `later`는 각각 모의 무응답이 발생한 회차와 그 뒤 다른 구동 명령이 나온 회차 수다. `small`과 `small_stop`은 소폭 이동 동작 수와 그중 판정으로 종료된 동작 수다.
+- `episodes.npz`에서 `sample`은 입력 배열의 0부터 시작하는 행 번호, `kind`는 무응답·소폭·일반 순으로 0·1·2다. M3 이외의 행동에서는 둘 다 −1이다. `verdict`는 통과 0, 경고 1, 보류 2다. 경고와 보류는 모두 해당 팔의 회차를 종료하며 이 모드의 `stalled`와 종료 코드 5는 이 두 판정을 합산한다. 모의 시간에는 직접 판독용 세 장을 기다리고 처리하는 지연이 포함되지 않는다.
