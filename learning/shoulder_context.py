@@ -69,13 +69,7 @@ class ContextModel:
         return replace(self.base, seconds_per_degree=tuple(density)), tuple(map(bool, valid))
 
 
-def fit_context(base: ShoulderProfile, records):
-    """동일 축·출력·방향의 (사전 영상 조건, 시작각, 명령 초, 정지각)으로 적합한다.
-
-    각 동작의 실측 각도 구간에 기준 모델이 필요로 하는 시간과 명령의
-    유효 시간 비율을 사용한다. 기준 모델의 평균 속도와 지연은 따로
-    재적합하지 않는다. 영상 항목은 관측 범위로 정규화하고 릿지 회귀한다.
-    """
+def _calibration(base, records, *, use_projection=True):
     features, targets = [], []
     knots = np.asarray(base.degrees)
     for scene, start, duration, final in records:
@@ -88,13 +82,96 @@ def fit_context(base: ShoulderProfile, records):
                            duration, base.delay, base.tail, base.ramp)[0]
         delta = _integrals(knots, final) - _integrals(knots, start)
         travel = base.direction * (delta @ base.seconds_per_degree)
-        features.append(scene.features())
+        values = scene.features()
+        if not use_projection:
+            # 상수 열은 전역 보정에서도 비활성화된다.
+            values[1:] = 0.
+        features.append(values)
         targets.append(np.log(travel / effective))
     if len(targets) < 4 or not np.isfinite(features).all():
         raise ValueError("need at least four complete calibration movements")
-    x = np.stack(features)
+    return np.stack(features), np.asarray(targets)
+
+
+def _fit_global(base, x, targets):
     low, high = x.min(axis=0), x.max(axis=0)
     center = np.clip(x.mean(axis=0), low, high)
     design = np.divide(x - center, high - low, out=np.zeros_like(x), where=high > low)
     weights = np.linalg.solve(design.T @ design + np.eye(3), design.T @ targets)
     return ContextModel(base, tuple(center), tuple(low), tuple(high), tuple(weights))
+
+
+def fit_context(base: ShoulderProfile, records):
+    """동일 축·출력·방향의 (사전 영상 조건, 시작각, 명령 초, 정지각)으로 적합한다.
+
+    각 동작의 실측 각도 구간에 기준 모델이 필요로 하는 시간과 명령의
+    유효 시간 비율을 사용한다. 기준 모델의 평균 속도와 지연은 따로
+    재적합하지 않는다. 영상 항목은 관측 범위로 정규화하고 릿지 회귀한다.
+    """
+    return _fit_global(base, *_calibration(base, records))
+
+
+def _pose(start, features, use_projection):
+    if not use_projection:
+        return np.array([start])
+    # 영상의 수평 투영 비율을 0~90도 기울기로 환산한다. 실제 관절각은 아니다.
+    return np.r_[start, np.degrees(np.arccos(features[1:]))]
+
+
+@dataclass(frozen=True)
+class PoseRateModel:
+    """같은 촬영 구도에서만 사용하는 구동 전 자세별 속도 보정."""
+    context: ContextModel
+    radius_deg: float
+    # 집게 사이 물체 관측, 시작각과 두 영상 기울기, 기준 속도 대비 로그 배율
+    samples: tuple
+    use_projection: bool
+
+    def condition_at(self, start_deg, scene: ShoulderContext):
+        """기존 영상 조건 모델에 가까운 표본을 가중해 프로필, 기존 적용 마스크, 표본 수를 반환한다."""
+        if not np.isfinite(start_deg) or not 0 <= start_deg < 360:
+            raise ValueError("invalid start angle")
+        prior, mask = self.context.condition(scene)
+        features = scene.features()
+        if (scene.object_between_jaws is None
+                or (self.use_projection and not np.isfinite(features).all())):
+            return prior, mask, 0
+        pose = _pose(start_deg, features, self.use_projection)
+        base = self.context.base
+        # 기존 예측에 표본 한 개의 가중치를 두고, 반경 경계까지 부드럽게 줄인다.
+        total = 1.
+        log_gain = np.log(base.seconds_per_degree[0] / prior.seconds_per_degree[0])
+        count = 0
+        for held, reference, gain in self.samples:
+            if held != scene.object_between_jaws:
+                continue
+            distance = np.linalg.norm(pose - reference)
+            if distance >= self.radius_deg:
+                continue
+            weight = (1. - (distance / self.radius_deg) ** 2) ** 2
+            log_gain += weight * gain
+            total += weight
+            count += 1
+        if not count:
+            return prior, mask, 0
+        scale = np.exp(np.clip(log_gain / total, -np.log(1.25), np.log(1.25)))
+        density = np.asarray(base.seconds_per_degree) / scale
+        return replace(base, seconds_per_degree=tuple(density)), mask, count
+
+
+def fit_pose_rates(base: ShoulderProfile, records, *, radius_deg, use_projection=True):
+    """fit_context와 같은 입력을 사용한다. 구도·장착·출력이 다른 기록은 분리한다.
+
+    집게 상태가 같은 표본 중 시작각과 두 영상 기울기의 유클리드 거리가
+    radius_deg 미만인 표본을 쓴다. use_projection=False이면 전역·근접 보정
+    모두 영상 기울기를 제외하고, 시작각만으로 거리를 구한다.
+    """
+    if type(use_projection) is not bool:
+        raise ValueError("invalid projection mode")
+    if not np.isfinite(radius_deg) or radius_deg <= 0:
+        raise ValueError("invalid pose radius")
+    records = list(records)
+    features, targets = _calibration(base, records, use_projection=use_projection)
+    samples = tuple((scene.object_between_jaws, tuple(_pose(start, x, use_projection)), float(target))
+                    for (scene, start, _, _), x, target in zip(records, features, targets))
+    return PoseRateModel(_fit_global(base, features, targets), radius_deg, samples, use_projection)

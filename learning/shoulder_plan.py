@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from .shoulder_context import ContextModel, ShoulderContext
+from .shoulder_context import ContextModel, PoseRateModel, ShoulderContext
 from .shoulder_profile import _clock, _integrals
 from .shoulder_rolling import _project
 
@@ -88,6 +88,7 @@ class HoldEstimate:
     stop_deg: float
     outside: bool
     context_used: tuple[bool, bool, bool]
+    nearby_samples: int = 0
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,7 @@ def fit_hold_band(model: ContextModel, scene: ShoulderContext, entry_deg, times,
     return replace(model, base=calibrated), trend
 
 
-def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_seconds, times,
+def plan_hold(model: ContextModel | PoseRateModel, start_deg, scene: ShoulderContext, planned_seconds, times,
               *, trend: EdgeTrend | None = None):
     """모델을 적합한 수동 속도 설정에서 가정한 누름 시간으로 궤적과 종점을 예측한다.
 
@@ -199,7 +200,11 @@ def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_se
     if (not np.isfinite(start_deg) or not 0 <= start_deg < 360
             or not np.isfinite(planned_seconds) or planned_seconds <= 0):
         raise ValueError("invalid hold plan")
-    profile, used = model.condition(scene)
+    if isinstance(model, PoseRateModel):
+        profile, used, nearby = model.condition_at(start_deg, scene)
+    else:
+        profile, used = model.condition(scene)
+        nearby = 0
     t = np.asarray(times, dtype=float)
     if not np.isfinite(t).all():
         raise ValueError("invalid sample times")
@@ -231,4 +236,4 @@ def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_se
         offset = direction * (origin - knots[edge])
         distance = trend.distance(elapsed, speed[edge], offset, span)
     angle[beyond] = origin + direction * distance
-    return HoldEstimate(angle[:-1].reshape(t.shape), float(angle[-1]), bool(outside[-1]), used)
+    return HoldEstimate(angle[:-1].reshape(t.shape), float(angle[-1]), bool(outside[-1]), used, nearby)
