@@ -78,6 +78,35 @@ def simulate(model, initial_deg, axis, seconds, delta_deg, *, workers=4):
     고정 베이스, 회전 관절 네 개와 같은 순서의 단위 기어 속도 구동기,
     무중력·무접촉 모델을 사용한다. 추정한 변화량은 명령의 적분 목표다.
     """
+    start, speed, steps = trajectories(
+        initial_deg, axis, seconds, delta_deg, model.opt.timestep
+    )
+    active = np.arange(steps.max() + 10) < steps[:, None]
+    control = active[:, :, None] * speed[:, None, :]
+    changes = _rollout(model, start, control, workers)
+    # 각 행의 구동 종료 후 10스텝으로 맞춰 다른 행의 길이에 의존하지 않는다.
+    return changes[np.arange(len(start)), steps + 9]
+
+
+def simulate_paths(model, initial_deg, axis, paths_deg, *, workers=4):
+    """단일축 누적 변화량을 속도로 바꾸고 각 스텝 종료 시 4축 변화량을 읽는다.
+
+    각 행은 같은 길이이며 첫 열은 시작 후 한 스텝 시점이다. 정지 구간이
+    필요하면 마지막 값을 반복한다. 경과 시간의 단위는 모델의 timestep이다.
+    """
+    paths = np.asarray(paths_deg, dtype=float)
+    if (paths.ndim != 2 or not 1 <= paths.shape[1] <= 10000
+            or not np.isfinite(paths).all()):
+        raise ValueError("invalid paths")
+    n, steps = paths.shape
+    dt = model.opt.timestep
+    start, _, _ = trajectories(initial_deg, axis, np.full(n, dt), np.zeros(n), dt)
+    control = np.zeros((n, steps, 4))
+    control[np.arange(n), :, axis] = np.radians(np.diff(paths, prepend=0., axis=1)) / dt
+    return _rollout(model, start, control, workers)
+
+
+def _rollout(model, start, control, workers):
     import mujoco as mj
     from mujoco import rollout
 
@@ -93,19 +122,13 @@ def simulate(model, initial_deg, axis, seconds, delta_deg, *, workers=4):
             or np.any(model.actuator_biasprm[:, :2]) or np.any(model.opt.gravity)
             or type(workers) is not int or workers < 1):
         raise ValueError("expected four velocity-controlled hinges")
-    start, speed, steps = trajectories(
-        initial_deg, axis, seconds, delta_deg, model.opt.timestep
-    )
     n = len(start)
     count = min(n, workers)
     data = [mj.MjData(model) for _ in range(count)]
     state = np.zeros((n, mj.mj_stateSize(model, mj.mjtState.mjSTATE_FULLPHYSICS)))
     state[:, 1:5] = start
-    active = np.arange(steps.max() + 10) < steps[:, None]
-    control = active[:, :, None] * speed[:, None, :]
     with rollout.Rollout(nthread=count) as runner:
         history, _ = runner.rollout(model, data, state, control)
     if not np.isfinite(history).all() or not (np.diff(history[:, :, 0], axis=1) > 0).all():
         raise RuntimeError("invalid rollout")
-    # 각 행의 구동 종료 후 10스텝으로 맞춰 다른 행의 길이에 의존하지 않는다.
-    return np.degrees(history[np.arange(n), steps + 9, 1:5] - start)
+    return np.degrees(history[:, :, 1:5] - start[:, None, :])

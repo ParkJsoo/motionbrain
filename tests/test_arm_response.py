@@ -2,7 +2,7 @@ import unittest
 
 try:
     import numpy as np
-    from learning.arm_response import calibrate, profiles, simulate, trajectories
+    from learning.arm_response import calibrate, profiles, simulate, simulate_paths, trajectories
 except ModuleNotFoundError as exc:
     if exc.name != "numpy":
         raise
@@ -51,6 +51,13 @@ class ResponseTests(unittest.TestCase):
         initial = [[0, -20, 30, 0]]*100
         result = simulate(model, initial, [1, 2]*50, [.1, .2]*50, [-3, 2]*50)
         np.testing.assert_allclose(result, [[0, -3, 0, 0], [0, 0, 2, 0]]*50, atol=1e-5)
+        paths = np.array([[0.] * 5 + [1., 2.] + [2.] * 10,
+                          [0.] * 8 + [-1.] + [-1.] * 8])
+        traces = simulate_paths(model, initial[:2], [2, 1], paths)
+        np.testing.assert_allclose(traces[:, :5], 0., atol=1e-9)
+        np.testing.assert_allclose(traces[:, -1], [[0, 0, 2, 0], [0, -1, 0, 0]], atol=1e-5)
+        with self.assertRaises(ValueError):
+            simulate_paths(model, initial, [1] * 100, paths)
         model.actuator_gainprm[:, 0] = .01
         model.actuator_biasprm[:, 2] = -.01
         short = simulate(model, initial[:2], [1, 2], [.1, .1], [-3, 2])
