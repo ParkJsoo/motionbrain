@@ -95,6 +95,10 @@ class ShoulderProfile:
         if not np.isfinite(start) or not np.isfinite(times).all():
             raise ValueError("invalid observation")
         area, gain, acceleration = _clock(times, duration, self.delay, self.tail, self.ramp)
+        return self._trajectory(start, duration, area, gain, acceleration)
+
+    def _trajectory(self, start, duration, area, gain, acceleration):
+        """유효 구동 시간과 그 미분값을 각도·속도·가속도로 변환한다."""
         x = np.asarray(self.degrees)
         s = np.asarray(self.seconds_per_degree)
         clock = _integrals(x, x) @ s
