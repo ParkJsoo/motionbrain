@@ -4,7 +4,7 @@
 펄스의 관측 종점과 버튼을 일정 시간 누른다는 가정의 예측을 분리한다.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -137,6 +137,54 @@ class EdgeTrend:
             return target * elapsed
         remaining = np.log(target / initial) / k
         return _project(elapsed, initial, target, remaining)[0]
+
+
+def fit_hold_band(model: ContextModel, scene: ShoulderContext, entry_deg, times, angles):
+    """일정 출력으로 경계를 통과한 한 기록에서 별도 모델과 경계 밖 추세를 구한다.
+
+    시간은 센서 측정 시각(초), 각도는 도 단위다. 호출자가 장착·출력·사전 자세,
+    표본 연속성, 가감속과 정지 표본 제외를 확인한다. 같은 기록을 독립 평가에
+    쓰지 않는다. 반환한 모델과 추세를 함께 plan_hold에 전달한다.
+    """
+    base = model.base
+    sign = base.direction
+    knots = sign * np.asarray(base.degrees)[::sign]
+    density = np.asarray(base.seconds_per_degree)[::sign]
+    t = np.asarray(times, dtype=float)
+    a = sign * np.asarray(angles, dtype=float)
+    entry = sign * entry_deg
+    edge = knots[-1]
+    if (t.ndim != 1 or a.shape != t.shape or len(t) == 0
+            or not np.isfinite([t, a]).all() or np.any(np.diff(t) <= 0)
+            or np.any((sign * a < 0) | (sign * a >= 360)) or np.any(np.diff(a) < .5)
+            or not knots[0] < entry < edge or a[0] > entry):
+        raise ValueError("invalid band sweep")
+    after = a > edge
+    trend = EdgeTrend.from_sweep(base, t[after], sign * a[after])
+    inside = (a >= entry) & (a <= edge)
+    if inside.sum() < 3:
+        raise ValueError("insufficient band samples")
+
+    # 진입 속도는 원래 곡선에서, 출구 속도는 경계를 완전히 지난 첫 구간에서 얻는다.
+    # 영상 조건에 따른 배율은 예측 시 한 번만 적용하도록 기준 밀도로 환산한다.
+    conditioned, _ = model.condition(scene)
+    gain = base.seconds_per_degree[0] / conditioned.seconds_per_degree[0]
+    elapsed = np.interp(edge, a, t) - np.interp(entry, a, t)
+    exit_density = np.diff(t[after][:2])[0] / np.diff(a[after][:2])[0]
+    mid = (a[inside][1:] + a[inside][:-1]) / 2
+    x = np.r_[entry, mid, edge]
+    s = np.r_[np.interp(entry, knots, density),
+              gain * np.diff(t[inside]) / np.diff(a[inside]), gain * exit_density]
+    # 양 끝의 속도를 유지하면서 시간 밀도의 적분을 실측 통과 시간에 맞춘다.
+    weights = _integrals(x, edge)
+    available = gain * elapsed - weights[0] * s[0] - weights[-1] * s[-1]
+    if available <= 0:
+        raise ValueError("incompatible boundary speeds")
+    s[1:-1] *= available / (weights[1:-1] @ s[1:-1])
+    keep = knots < entry
+    calibrated = replace(base, degrees=tuple(sign * np.r_[knots[keep], x][::sign]),
+                         seconds_per_degree=tuple(np.r_[density[keep], s][::sign]))
+    return replace(model, base=calibrated), trend
 
 
 def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_seconds, times,

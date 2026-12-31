@@ -3,7 +3,7 @@ import unittest
 try:
     import numpy as np
     from learning.shoulder_context import ContextModel, ShoulderContext
-    from learning.shoulder_plan import EdgeTrend, Pulse, fit_pulses, plan_hold
+    from learning.shoulder_plan import EdgeTrend, Pulse, fit_hold_band, fit_pulses, plan_hold
     from learning.shoulder_profile import ShoulderProfile
 except ModuleNotFoundError as exc:
     if exc.name != "numpy":
@@ -131,3 +131,47 @@ class ShoulderPlanTests(unittest.TestCase):
         for trend in (EdgeTrend(-1, 210., 1.), EdgeTrend(1, 211., 1.)):
             with self.assertRaises(ValueError):
                 plan_hold(model, 200., ShoulderContext(), 4., [], trend=trend)
+
+    def test_hold_band_matches_crossing_and_exit_in_both_directions(self):
+        scene = ShoulderContext(True, .25, .75)
+        t = np.array([0., 1., 2., 4., 5., 6., 7., 8., 9., 10., 11., 12.])
+        delta = np.array([-2., 0., 2., 5., 7., 9., 11., 14., 17., 20., 23., 26.])
+        for sign in (1, -1):
+            model = self.model(sign)
+            # 시작·종료 경계는 각각 센서 시각 1초와 6.5초에 통과한다.
+            fitted, trend = fit_hold_band(model, scene, 200., t, 200. + sign * delta)
+            self.assertIsNot(fitted, model)
+            self.assertEqual(model.base.degrees, (190., 200., 210.))
+            self.assertEqual(fitted.base.duration_range, model.base.duration_range)
+            self.assertEqual(trend.slope, 0.)
+            result = plan_hold(fitted, 200., scene, 8., [6., 7.], trend=trend)
+            np.testing.assert_allclose(result.trajectory, 200. + sign * np.array([10., 13.]))
+            self.assertTrue(result.outside)
+            start = 200. - sign * 5.
+            grid = np.arange(0., 4., .01)
+            ref = plan_hold(model, start, scene, 5., grid)
+            adjusted = plan_hold(fitted, start, scene, 5., grid, trend=trend)
+            before = sign * (ref.trajectory - 200.) <= 0
+            np.testing.assert_allclose(adjusted.trajectory[before], ref.trajectory[before])
+
+    def test_hold_band_interpolates_entry_between_knots(self):
+        model = self.model()
+        a = np.arange(193., 225., 2.)
+        t = (a - a[0]) / 2
+        fitted, trend = fit_hold_band(model, ShoulderContext(), 196., t, a)
+        self.assertAlmostEqual(fitted.base.seconds_per_degree[1], .44)
+        result = plan_hold(fitted, 196., ShoulderContext(), 8., [7.5], trend=trend)
+        self.assertAlmostEqual(result.trajectory[0], 210.)
+
+    def test_hold_band_rejects_incomplete_or_inconsistent_recordings(self):
+        model = self.model()
+        a = np.arange(198., 224., 2.)
+        t = np.arange(len(a), dtype=float)
+        for entry, times, angles in [
+                (190., t, a), (210., t, a), (200., [], []), (200., t, a[1:]),
+                (200., t[2:], a[2:]), (200., t[:-1], a[:-1]),
+                (200., t, a[::-1]), (200., t, np.r_[np.nan, a[1:]]),
+                (200., np.r_[0., 0., t[2:]], a), (208., t, a),
+                (200., t * .001, a)]:
+            with self.assertRaises(ValueError):
+                fit_hold_band(model, ShoulderContext(), entry, times, angles)
