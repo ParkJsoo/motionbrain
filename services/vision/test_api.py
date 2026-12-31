@@ -27,9 +27,19 @@ def image(size=(640, 640), fmt='PNG'):
     return out.getvalue()
 
 
-def graph(root):
+def crowded_output():
+    # The last candidate lives in preview padding but is visible on full frames.
     rows = np.zeros((1, 25200, 7), dtype=np.float32)
-    rows[0, :2] = [[320, 220, 40, 100, 1, .91, .01], [240, 100, 80, 60, 1, .1, .99]]
+    for i in range(64):
+        rows[0, i] = [30 + 60*(i % 10), 110 + 60*(i // 10), 20, 20, 1, .01, .98]
+    rows[0, 64] = [30, 20, 20, 20, 1, .01, .98]
+    return rows
+
+
+def graph(root, rows=None):
+    if rows is None:
+        rows = np.zeros((1, 25200, 7), dtype=np.float32)
+        rows[0, :2] = [[320, 220, 40, 100, 1, .91, .01], [240, 100, 80, 60, 1, .1, .99]]
     node = helper.make_node('Constant', [], ['output0'], value=numpy_helper.from_array(rows))
     net = helper.make_graph([node], 'fixture',
                             [helper.make_tensor_value_info('images', TensorProto.FLOAT, [1, 3, 640, 640])],
@@ -114,6 +124,27 @@ class VisionTests(unittest.TestCase):
                     self.assertIsNone(result['pillar'])
                     self.assertEqual(result['pillarSource'], 'ambiguous_or_rejected')
 
+    def test_response_contracts(self):
+        schema = self.client.get('/openapi.json').json()
+        for path, verb in [('/healthz', 'get'), ('/readyz', 'get'), ('/v1/model', 'get'), ('/v1/detect', 'post')]:
+            response = schema['paths'][path][verb]['responses']['200']
+            self.assertIn('$ref', response['content']['application/json']['schema'])
+        detection = schema['components']['schemas']['Detection']
+        self.assertEqual(detection['properties']['boxes']['maxItems'], 64)
+        self.assertEqual(detection['properties']['controlEligible']['const'], False)
+        self.assertEqual(self.post(image(), **{'X-Frame-Id': 'a'*121}).status_code, 422)
+
+    def test_too_many_boxes_rejects_only_that_frame(self):
+        rows = crowded_output()
+        with patch.object(self.engine, 'forward', return_value=rows):
+            rejected = self.post(image())
+            self.assertEqual(rejected.status_code, 422)
+            self.assertEqual(rejected.json()['detail'], 'too_many_detections')
+            self.assertEqual(self.client.get('/readyz').json(), {'ready': True, 'busy': False})
+            result = self.post(image((640, 480)), **{'X-Frame-Profile': 'external-preview-v1'})
+            self.assertEqual(len(result.json()['boxes']), 64)
+        self.assertEqual(self.post(image()).status_code, 200)
+
     def test_bad_upload_and_recovery(self):
         self.assertEqual(self.post(b'').status_code, 400)
         self.assertEqual(self.post(b'not png').status_code, 422)
@@ -161,17 +192,20 @@ class BackpressureTests(unittest.IsolatedAsyncioTestCase):
     async def test_disconnected_request_does_not_release_running_model(self):
         entered, finish = threading.Event(), threading.Event()
 
-        class Blocked:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        graph(root)
+
+        class Blocked(Engine):
             def predict(self, *args):
                 entered.set()
                 finish.wait(3)
-                return {}
+                return super().predict(*args)
 
-        app = api.create_app(Blocked)
+        app = api.create_app(lambda: Blocked(root, 'ort-cpu'))
         async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             async def submit():
-                return await client.post('/v1/detect', headers=HEADERS, content=b'frame')
+                return await client.post('/v1/detect', headers=HEADERS, content=image())
 
             task = asyncio.create_task(submit())
             try:

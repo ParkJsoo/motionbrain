@@ -13,11 +13,17 @@ from learning import robot_yolo as yolo
 from learning.robot_yolo_tracking import CUTOFF, select_pillar
 from learning.yolo_runtime import COREML, float_model
 
+from .contracts import MAX_BOXES, Detection, ModelInfo
+
 EXTERNAL = (1920, 1080)
 CROP = (yolo.SIZE, yolo.SIZE)
 PREVIEW = (640, 480)
 PREVIEW_PAD = (yolo.SIZE - PREVIEW[1]) // 2
 PROVIDERS = {'ort-cpu': 'CPUExecutionProvider', 'coreml': COREML}
+
+
+class TooManyDetections(ValueError):
+    pass
 
 
 class InvalidImage(ValueError):
@@ -101,7 +107,7 @@ class Engine:
         if self.session.get_providers()[0] != provider:
             raise RuntimeError('provider fallback')
         yolo.decode(self.forward(np.zeros((1, 3, *CROP), dtype=np.float32)))
-        self.info = dict(modelSha256=receipt['sha256'], graphSha256=yolo.sha(graph), provider=provider,
+        self.info = ModelInfo(modelSha256=receipt['sha256'], graphSha256=yolo.sha(graph), provider=provider,
                          runtime=ort.__version__, opencv=cv2.__version__, classes=yolo.CLASSES,
                          externalSize=EXTERNAL, previewSize=PREVIEW, cropXYXY=yolo.CROP, inputSize=CROP, cutoff=CUTOFF,
                          nms=yolo.NMS, pipeline='single-frame-v1', controlEligible=False)
@@ -119,17 +125,19 @@ class Engine:
         boxes = yolo.filter_boxes(yolo.decode(output), CUTOFF)
         if preview:
             boxes = [box for box in boxes if project(box, size) is not None]
+        if len(boxes) > MAX_BOXES:
+            raise TooManyDetections
         pillar, source = select_pillar(image, [b for b in boxes if b.label == yolo.CLASSES[0]], True)
         if (preview and pillar and (pillar.y <= PREVIEW_PAD
                                     or pillar.y + pillar.h >= PREVIEW_PAD + PREVIEW[1])):
             pillar, source = None, 'ambiguous_or_rejected'
         result = dict(sourceFrameId=frame_id, detectionSourceFrameId=frame_id,
                       imageSha256=yolo.sha(raw), cropSha256=yolo.sha(image.tobytes()),
-                      imageSize=size, modelSha256=self.info['modelSha256'],
+                      imageSize=size, modelSha256=self.info.modelSha256,
                       boxes=[project(b, size) for b in boxes],
                       pillarSource=source, pillar=project(pillar, size) if pillar else None,
                       controlEligible=False)
         done = time.perf_counter_ns()
         result['timingMs'] = dict(preprocess=elapsed(start, prepared), inference=elapsed(prepared, inferred),
                                   postprocess=elapsed(inferred, done), total=elapsed(start, done))
-        return result
+        return Detection(**result)

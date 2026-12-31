@@ -81,7 +81,14 @@ jobs:
       - name: 합성 모델과 관측 대조 검사
         run: |
           python -m pip install -r services/vision/requirements-test.txt
-          python -m unittest -v services.vision.test_api services.vision.test_compare
+          python -m unittest discover -v -s services/vision
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 관제 TypeScript 클라이언트와 추론 API 계약 검사
+        run: |
+          npm ci --prefix web/ops --omit=dev --ignore-scripts
+          python -m services.vision.console_contract
 
   console:
     name: 조작 화면과 영상 중단 처리

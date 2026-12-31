@@ -9,7 +9,8 @@ from typing import Annotated
 from fastapi import FastAPI, Header, HTTPException, Request
 from starlette.requests import ClientDisconnect
 
-from .engine import Engine, InvalidImage
+from .contracts import Detection, FrameId, Health, ModelInfo, Readiness
+from .engine import Engine, InvalidImage, TooManyDetections
 
 MAX_BYTES = 8 * 1024 * 1024
 READ_TIMEOUT = 5
@@ -65,24 +66,23 @@ def create_app(loader=load_engine):
             raise HTTPException(503, 'model_unavailable')
         return app.state.engine
 
-    @app.get('/healthz')
+    @app.get('/healthz', response_model=Health)
     async def health():
         return {'alive': True}
 
-    @app.get('/readyz')
+    @app.get('/readyz', response_model=Readiness)
     async def ready():
         ready_engine()
         return {'ready': True, 'busy': app.state.busy}
 
-    @app.get('/v1/model')
+    @app.get('/v1/model', response_model=ModelInfo)
     async def model():
         return ready_engine().info
 
-    @app.post('/v1/detect', openapi_extra={'requestBody': {
+    @app.post('/v1/detect', response_model=Detection, openapi_extra={'requestBody': {
         'required': True, 'content': {mime: {'schema': {'type': 'string', 'format': 'binary'}}
                                        for mime in ('image/png', 'image/jpeg')}}})
-    async def detect(request: Request, x_frame_id: Annotated[str, Header(
-            min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:-]+$')],
+    async def detect(request: Request, x_frame_id: Annotated[FrameId, Header()],
             x_frame_profile: Annotated[str | None, Header()] = None):
         engine = ready_engine()
         if (len(request.headers.getlist('x-frame-profile')) > 1
@@ -107,13 +107,15 @@ def create_app(loader=load_engine):
         def release(done):
             # Cancellation of the HTTP task cannot interrupt native inference.
             app.state.busy = False
-            if not done.cancelled() and (exc := done.exception()) and not isinstance(exc, InvalidImage):
+            if not done.cancelled() and (exc := done.exception()) and not isinstance(exc, (InvalidImage, TooManyDetections)):
                 app.state.engine = None
                 log.error('Vision inference failed (%s)', type(exc).__name__)
 
         future.add_done_callback(release)
         try:
             return await asyncio.shield(future)
+        except TooManyDetections:
+            raise HTTPException(422, 'too_many_detections') from None
         except InvalidImage:
             raise HTTPException(422, 'invalid_frame') from None
         except Exception:

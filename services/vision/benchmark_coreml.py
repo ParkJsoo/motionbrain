@@ -134,7 +134,7 @@ def run(directory, dataset):
     groups, source = yolo.dataset(dataset)
     frames = [row for split in yolo.TEST_SPLITS for row in groups[split]]
     engine = Engine(directory, 'coreml')
-    if engine.info['modelSha256'] != V4:
+    if engine.info.modelSha256 != V4:
         raise ValueError('reference model changed')
     forward = {'ortCoreML': engine.forward}
     plans = {}
@@ -159,7 +159,7 @@ def run(directory, dataset):
         for key in order:
             measurements[key]['vsOrtCoreML'] = agreement(outputs['ortCoreML'], outputs[key])
         rounds.append(dict(order=order, results=measurements))
-    return dict(reference=engine.info, coremltools=ct.__version__, manifestSha256=source['manifestSha256'],
+    return dict(reference=engine.info.model_dump(), coremltools=ct.__version__, manifestSha256=source['manifestSha256'],
                 frameOrder={k: [row[0] for row in groups[k]] for k in yolo.TEST_SPLITS},
                 preferredDevices=plans,
                 rounds=rounds, controlEligible=False)
