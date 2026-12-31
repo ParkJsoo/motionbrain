@@ -3,7 +3,7 @@ import unittest
 try:
     import numpy as np
     from learning.shoulder_context import ContextModel, ShoulderContext
-    from learning.shoulder_plan import Pulse, fit_pulses, plan_hold
+    from learning.shoulder_plan import EdgeTrend, Pulse, fit_pulses, plan_hold
     from learning.shoulder_profile import ShoulderProfile
 except ModuleNotFoundError as exc:
     if exc.name != "numpy":
@@ -88,3 +88,46 @@ class ShoulderPlanTests(unittest.TestCase):
                 self.assertTrue(np.all((diff > 0) & (diff < .05)))
                 for e in estimates:
                     self.assertAlmostEqual(e.stop_deg, e.trajectory[-1])
+
+    def test_sweep_trend_only_after_crossing(self):
+        scene = ShoulderContext()
+        for sign in (1, -1):
+            model = self.model(sign, (.5,) * 3)
+            edge = 200. + sign * 10.
+            # 구간별 속도 1, 2, 4, 8, 16. 중점 간 기울기는 2/3이다.
+            angles = edge + sign * (2. ** np.arange(6))
+            trend = EdgeTrend.from_sweep(model.base, range(6), angles)
+            self.assertAlmostEqual(trend.slope, 2. / 3.)
+            start = edge - sign * 4.
+            t = np.linspace(0, 14, 141)
+            ref = plan_hold(model, start, scene, 12., t)
+            new = plan_hold(model, start, scene, 12., t, trend=trend)
+            inside = sign * (ref.trajectory - edge) <= 0
+            np.testing.assert_array_equal(new.trajectory[inside], ref.trajectory[inside])
+            self.assertTrue(new.outside)
+            self.assertGreater(sign * (new.stop_deg - ref.stop_deg), 0.)
+            self.assertEqual(new.stop_deg, new.trajectory[-1])
+            self.assertAlmostEqual(sign * (new.trajectory[90] - new.trajectory[80]), 4.)
+            # 이미 제한 속도에 도달한 각도에서 시작해도 가속을 반복하지 않는다.
+            far = plan_hold(model, edge + sign * 5., scene, 3., [], trend=trend)
+            self.assertAlmostEqual(sign * (far.stop_deg - edge), 5. + 4. * 2.8)
+
+    def test_edge_deceleration_and_constant_speed(self):
+        model = self.model(1, (.5,) * 3)
+        for k, speed in [(-1., 1.), (0., 2.), (1e-19, 2.)]:
+            result = plan_hold(model, 210., ShoulderContext(), 8., [4., 5.],
+                               trend=EdgeTrend(1, 210., k))
+            self.assertAlmostEqual(np.diff(result.trajectory)[0], speed)
+            self.assertTrue(result.outside)
+
+    def test_invalid_sweep_and_mismatched_trend(self):
+        model = self.model()
+        t, a = list(range(6)), list(range(211, 217))
+        for times, angles in [(t[:5], a[:5]), (t, a[:-1]), (t, a[::-1]), (t, [210.] + a[1:]),
+                              (t, a[:-1] + [215.1]), (t, a[:-1] + [np.nan]),
+                              (t[:-1] + [4], a), (t[:-1] + [np.inf], a)]:
+            with self.assertRaises(ValueError):
+                EdgeTrend.from_sweep(model.base, times, angles)
+        for trend in (EdgeTrend(-1, 210., 1.), EdgeTrend(1, 211., 1.)):
+            with self.assertRaises(ValueError):
+                plan_hold(model, 200., ShoulderContext(), 4., [], trend=trend)

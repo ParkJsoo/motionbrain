@@ -90,11 +90,62 @@ class HoldEstimate:
     context_used: tuple[bool, bool, bool]
 
 
-def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_seconds, times):
+@dataclass(frozen=True)
+class EdgeTrend:
+    """같은 장착·출력에서 얻은 경계 밖 속도 변화율. 방향 기준 각도당 속도 변화다."""
+    direction: int
+    edge: float
+    slope: float
+
+    def __post_init__(self):
+        if (self.direction not in (-1, 1) or not 0 <= self.edge < 360
+                or not np.isfinite(self.slope)):
+            raise ValueError("invalid edge trend")
+
+    @classmethod
+    def from_sweep(cls, profile, times, angles):
+        """기존 측정 범위를 지난 단일축 정속 출력 구간만 쓴다.
+
+        호출자가 센서와 출력 이력, 표본 연속성을 확인하고 가감속·정지와
+        평가 구간을 제외한다. 시간은 센서 측정 시각(초), 각도는 도 단위다.
+        """
+        sign = profile.direction
+        edge = profile.degrees[-1 if sign > 0 else 0]
+        t, a = np.asarray(times, dtype=float), np.asarray(angles, dtype=float)
+        if (t.ndim != 1 or a.shape != t.shape or len(t) < 6
+                or not np.isfinite([t, a]).all() or np.any(np.diff(t) <= 0)
+                or np.any((a < 0) | (a >= 360)) or sign * (a[0] - edge) <= 0
+                or np.any(sign * np.diff(a) < .5)):
+            raise ValueError("invalid out-of-range sweep")
+        # 시간별 속도의 절대값은 옮기지 않는다. 구간 중점 사이 기울기의
+        # 중앙값으로 같은 출력에서도 자세에 따라 달라지는 속도를 근사한다.
+        speed = sign * np.diff(a) / np.diff(t)
+        mid = sign * (a[1:] + a[:-1]) / 2
+        i, j = np.triu_indices(len(mid), 1)
+        slope = np.median((speed[j] - speed[i]) / (mid[j] - mid[i]))
+        return cls(sign, edge, float(slope))
+
+    def distance(self, elapsed, speed, offset, span):
+        # dv/d각도 = slope. 처음 한계 배율에 도달한 뒤에는 그 속도를 유지한다.
+        # 경계 밖에서 시작할 때도 같은 각도에서 같은 속도로 이어진다.
+        k = self.slope
+        if k == 0:
+            return speed * elapsed
+        target = speed * np.exp(np.clip(k * span, -np.log(2.), np.log(2.)))
+        initial = speed + k * offset
+        if (initial - target) * np.sign(k) >= -1e-12 * speed:
+            return target * elapsed
+        remaining = np.log(target / initial) / k
+        return _project(elapsed, initial, target, remaining)[0]
+
+
+def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_seconds, times,
+              *, trend: EdgeTrend | None = None):
     """모델을 적합한 수동 속도 설정에서 가정한 누름 시간으로 궤적과 종점을 예측한다.
 
     구동 후 수신값을 사용하지 않는다. 보정 범위를 지나면 훈련된 각도별 속도의
-    전체 기울기를 적용한다. 외삽 시간은 훈련 명령의 최대 길이까지, 속도 변화는
+    전체 기울기 또는 미리 지정한 경계 밖 추세를 적용한다. 추세를 사용해도 경계 밖은
+    외삽으로 표시한다. 가감속은 훈련 명령의 최대 길이까지, 속도 변화는
     경계 속도의 0.5~2배로 제한한다. 실제 관절 한계나 정지 보장은 제공하지 않는다.
     """
     if (not np.isfinite(start_deg) or not 0 <= start_deg < 360
@@ -117,12 +168,19 @@ def plan_hold(model: ContextModel, start_deg, scene: ShoulderContext, planned_se
     origin = start_deg if direction * (start_deg - knots[edge]) > 0 else knots[edge]
     crossing = direction * ((_integrals(knots, origin) - _integrals(knots, start_deg))
                             @ density)
-    x = direction * (knots - knots.mean())
     speed = 1. / density
-    slope = (x @ (speed - speed.mean())) / (x @ x)
     span = profile.duration_range[1]
-    ratio = np.exp(np.clip(slope * span, -np.log(2.), np.log(2.)))
     beyond = area > crossing
-    distance, _, _ = _project(area[beyond] - crossing, speed[edge], speed[edge] * ratio, span)
+    elapsed = area[beyond] - crossing
+    if trend is None:
+        x = direction * (knots - knots.mean())
+        slope = (x @ (speed - speed.mean())) / (x @ x)
+        ratio = np.exp(np.clip(slope * span, -np.log(2.), np.log(2.)))
+        distance, _, _ = _project(elapsed, speed[edge], speed[edge] * ratio, span)
+    else:
+        if trend.direction != direction or trend.edge != knots[edge]:
+            raise ValueError("trend does not match profile")
+        offset = direction * (origin - knots[edge])
+        distance = trend.distance(elapsed, speed[edge], offset, span)
     angle[beyond] = origin + direction * distance
     return HoldEstimate(angle[:-1].reshape(t.shape), float(angle[-1]), bool(outside[-1]), used)
