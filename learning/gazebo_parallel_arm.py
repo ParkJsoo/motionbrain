@@ -72,8 +72,8 @@ def world_xml(model=None):
 
 
 def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, stress_seed=0,
-               windows=None, observer=None):
-    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer)
+               windows=None, observer=None, timing=None):
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -87,10 +87,10 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, s
         contract = None
         if windows is not None:
             (inputs / 'windows.json').write_bytes(Path(windows).read_bytes())
-            bank = Windows.load(inputs / 'windows.json', mode == 'train')
+            bank = Windows.load(inputs / 'windows.json', mode == 'train', timed=bool(timing))
             if observer == 'filtered':
                 contract = bank.contract()
-            config.update(windows='/inputs/windows.json', observer=observer)
+            config.update(windows='/inputs/windows.json', observer=observer, timing=timing)
         if policy is not None:
             (inputs / 'policy.json').write_bytes(Path(policy).read_bytes())
             read_policy(inputs / 'policy.json', contract)

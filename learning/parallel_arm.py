@@ -32,6 +32,29 @@ ELBOW = np.array([2.522768 * .35, -1.444258 * .35, 4.587259 * .45, -2.522069 * .
 NOMINAL = np.r_[0., 10., -2.4, -9., ELBOW]
 
 
+# 명령 시작부터 보정 모델의 정지점까지 걸리는 시간(초). M4는 감속 램프까지 포함한다.
+SETTLE = np.array([0., 4.5 + UP.tail + UP.ramp / 2, .7 + DOWN.tail + DOWN.ramp / 2,
+                   1.8 + DOWN.tail + DOWN.ramp / 2, .35 + .275, .35 + .225,
+                   .45 + .325, .45 + .20])
+M3_ONSET = np.array([0., 0., 0., 0., .35, .40, .35, .425])
+
+
+def capture(timing, offsets, previous_action, previous_delta):
+    """직전 동작 종료 이후 더 기다릴 시간과 다섯 장 각각의 M3 종점 대비 차이."""
+    span = offsets[:, -1]
+    if timing == 'settled':
+        return span, None
+    # 첫 관측 또는 짧은 동작에서도 이전 결정 전에 찍은 프레임은 사용하지 않는다.
+    duration = SETTLE[previous_action]
+    wait = np.maximum(span - duration, 0.)
+    times = offsets + np.maximum(duration - span, 0.)[:, None]
+    onset = M3_ONSET[previous_action]
+    remaining = np.clip((duration[:, None] - times)
+                        / np.maximum(duration - onset, 1e-9)[:, None], 0., 1.)
+    change = np.where(AXES[previous_action] == 2, previous_delta, 0.)
+    return wait, -remaining * change[:, None]
+
+
 def scenarios(seed, episode, training):
     """학습과 평가의 난수 계열을 분리한다. 초기 상태에서 두 축 모두 이동해야 한다."""
     rng = np.random.default_rng([seed, int(training), episode])
@@ -161,7 +184,11 @@ class Stress:
         return np.where(stalled, 0., delta + adjustment), stalled, adjustment
 
 
-def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=None, observer=None):
+def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=None, observer=None,
+             timing=None):
+    if timing is not None and (timing not in ('settled', 'rolling') or mode not in ('evaluate', 'greedy')
+                               or observer not in ('window', 'filtered')):
+        raise ValueError('timing requires five-frame evaluation')
     if windows is not None:
         if stress != 'combined' or mode not in ('train', 'evaluate', 'greedy') or observer not in OBSERVERS:
             raise ValueError('choose a combined stress observer for M3 windows')
@@ -180,11 +207,11 @@ def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=Non
 
 
 def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, stress_seed=0,
-               windows=None, observer=None):
+               windows=None, observer=None, timing=None):
     """두 엔진이 공통으로 사용하는 동기식 학습 루프. 매 결정 후 엔진에서 절대각을 받는다."""
-    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer)
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer, timing)
     training = mode == 'train'
-    bank = Windows.load(windows, training) if windows is not None else None
+    bank = Windows.load(windows, training, timed=bool(timing)) if windows is not None else None
     contract = bank.contract() if bank and observer == 'filtered' else None
     output = Path(output)
     q = read_policy(policy, contract) if policy is not None else np.zeros(SHAPE)
@@ -198,6 +225,9 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
         camera = Observer(bank, observer, stress_seed, episode, training, HORIZON, COUNT) if bank else None
         if camera:
             observed = camera.observe(state, 0)
+        if timing:
+            finish = np.zeros(COUNT)
+            wait = camera.offsets[0, :, -1]
         active = np.ones(COUNT, dtype=bool)
         status = np.zeros(COUNT, dtype=np.int8)
         epsilon = max(.05, .9 * (1 - episode / rounds)) if training else 1.
@@ -206,6 +236,11 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
                 observed = noise.observe(state, step) if noise else state
             action = choose(q, observed, goal, mode, rng, epsilon)
             action[~active] = 0
+            if timing:
+                decision = finish + np.where(active, wait, 0.)
+                finish = decision + SETTLE[action]
+                clock = (np.where(active, camera.offsets[step, :, -1], 0.),
+                         np.where(active, wait, 0.), decision, finish)
             delta = displacement(state, action, gain)
             stalled = np.zeros(COUNT, dtype=bool)
             if noise:
@@ -234,7 +269,11 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
             next_observed = after
             if camera and step + 1 < HORIZON:
                 predicted = np.where(axis == 2, NOMINAL[action], 0.)
-                next_observed = camera.observe(after, step + 1, observed, predicted)
+                shift = None
+                if timing:
+                    wait, shift = capture(timing, camera.offsets[step + 1], action,
+                                          after[:, 1] - state[:, 1])
+                next_observed = camera.observe(after, step + 1, observed, predicted, shift)
             if training:
                 update(q, observed[active], goal[active], action[active], reward[active],
                        next_observed[active], done[active], .4 / (1. + 7 * episode / rounds))
@@ -243,6 +282,8 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
                    state, goal, gain, action, np.where(active, reward, 0.), after, active, done)
             if noise:
                 row += (observed[:, 1], stalled, adjustment)
+            if timing:
+                row += clock
             trace.append(np.column_stack(row))
             status[active & done] = np.select(
                 [stalled, success, outside, stopped], [5, 1, 2, 3], default=4)[active & done]
@@ -267,6 +308,11 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
     if bank:
         metrics.update(observer=observer, bias_deg=bank.bias, fit_sha256=bank.fingerprint,
                        windows=len(bank.residuals))
+    if timing:
+        columns += ' window_s wait_s decision_s finish_s'
+        final = history[mask & (history[:, :, 14] == 1), -1]
+        metrics.update(timing=timing, mean_wait_s=float(history[:, :, -3].sum() / results.size),
+                       mean_elapsed_s=float(final.mean()), p90_elapsed_s=float(np.percentile(final, 90)))
     np.savez_compressed(output / 'episodes.npz', trace=history, outcomes=results,
                         columns=columns.split())
     if training:
@@ -328,6 +374,7 @@ def main():
     parser.add_argument('--stress-seed', type=int, default=0, help='목표와 분리한 교란 난수 시드')
     parser.add_argument('--windows', type=Path, help='연속 구간별 M3 관측 오차 다섯 장 묶음')
     parser.add_argument('--observer', choices=OBSERVERS, help='M3 관측 처리 방식')
+    parser.add_argument('--timing', choices=('settled', 'rolling'), help='5장 수집 시점과 대기 시간 반영')
     args = vars(parser.parse_args())
     engine = args.pop('engine')
     model = args.pop('model')

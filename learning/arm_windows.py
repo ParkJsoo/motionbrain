@@ -28,9 +28,10 @@ class Windows:
     residuals: np.ndarray
     bias: float
     fingerprint: str
+    offsets: np.ndarray | None = None
 
     @classmethod
-    def load(cls, path, training):
+    def load(cls, path, training, *, timed=False):
         data = json.loads(Path(path).read_bytes())
         if not isinstance(data, dict) or 'fit' not in data:
             raise ValueError('missing calibration groups')
@@ -47,7 +48,21 @@ class Windows:
             raise ValueError('missing evaluation groups')
         if set(held).intersection(fit):
             raise ValueError('M3 calibration and evaluation groups overlap')
-        return cls(_groups(held), bias, fingerprint)
+        residuals = _groups(held)
+        offsets = None
+        if timed:
+            times = data.get('offsets_s')
+            if not isinstance(times, dict) or times.keys() != held.keys():
+                raise ValueError('missing capture offsets for evaluation groups')
+            blocks = []
+            for name in sorted(held):
+                block = np.asarray(times[name], dtype=float)
+                if (block.shape != (len(held[name]), 5) or not np.isfinite(block).all()
+                        or np.any(block[:, 0] != 0) or np.any(np.diff(block, axis=1) <= 0)):
+                    raise ValueError('expected five increasing capture offsets from zero')
+                blocks.append(block)
+            offsets = np.concatenate(blocks)
+        return cls(residuals, bias, fingerprint, offsets)
 
     def contract(self):
         return dict(method='m3-five-filtered-v1', bias_deg=self.bias, fit_sha256=self.fingerprint)
@@ -79,11 +94,14 @@ class Observer:
         rng = np.random.default_rng([seed, 5 if training else 4, episode])
         indices = rng.integers(len(bank.residuals), size=(steps, count))
         self.errors = bank.residuals[indices]
+        self.offsets = None if bank.offsets is None else bank.offsets[indices]
         self.bias = bank.bias
         self.method = method
 
-    def observe(self, state, step, previous=None, predicted_change=None):
+    def observe(self, state, step, previous=None, predicted_change=None, frame_shift=None):
         frames = state[:, 1, None] + self.errors[step]
+        if frame_shift is not None:
+            frames += frame_shift
         prior = None if previous is None else previous[:, 1] + predicted_change
         observed = np.array(state, dtype=float, copy=True)
         observed[:, 1] = estimate(frames, self.method, self.bias, prior, predicted_change != 0)

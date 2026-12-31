@@ -254,6 +254,64 @@ class ParallelTests(unittest.TestCase):
                 np.testing.assert_array_equal(call.args[5][continuing, 1],
                                               trace[step + 1, active, 15][continuing])
 
+    def test_capture_requires_aligned_increasing_times(self):
+        path = self.base / 'windows.json'
+        row = [0., .125, .25, .375, .5]
+        data = dict(fit={'a': [[.1]*5]}, evaluation={'b': [[.3]*5]})
+        for offsets in [None, {'a': [row]}, {'b': [row, row]}, {'b': [row[:4]]},
+                        {'b': [[.1] + row[1:]]}, {'b': [[0]*5]}, {'b': [row[:4] + [np.nan]]}]:
+            path.write_text(json.dumps(dict(data, offsets_s=offsets)))
+            with self.assertRaises(ValueError):
+                Windows.load(path, False, timed=True)
+        for mode, obs in [('train', 'filtered'), ('greedy', 'raw')]:
+            with self.assertRaises(ValueError):
+                ideal(mode, self.base / 'invalid', stress='combined', windows=path,
+                      observer=obs, timing='settled')
+
+    def test_frame_positions_and_overlap(self):
+        times = np.array([[0, .2, .35, .4875, .625], [0, .4, .5, .625, 1.],
+                          [0, .1, .3, .4, .5]])
+        actions = np.array([4, 5, 1])
+        delta = np.array([1., -.7, 0.])
+        wait, shift = arm.capture('rolling', times, actions, delta)
+        np.testing.assert_allclose(wait, [0., .425, 0.])
+        np.testing.assert_allclose(shift[0], [-1., -1., -1., -.5, 0.], atol=1e-12)
+        np.testing.assert_allclose(shift[1], [.7, .7, .3, 0., 0.], atol=1e-12)
+        np.testing.assert_array_equal(shift[2], 0.)
+        wait, shift = arm.capture('settled', times, actions, delta)
+        np.testing.assert_array_equal(wait, times[:, -1])
+        self.assertIsNone(shift)
+
+    def test_timed_replay_counts_active_decisions_only(self):
+        path = self.base / 'windows.json'
+        data = dict(fit={'a': [[.1]*5]}, evaluation={'b': [[.2]*5, [.3]*5]},
+                    offsets_s={'b': [[0., .1, .2, .3, .4], [0., .2, .4, .6, .8]]})
+        path.write_text(json.dumps(data))
+        opts = dict(stress='combined', windows=path, observer='window')
+        ideal('greedy', self.base / 'base', **opts)
+        with np.load(self.base / 'base/episodes.npz') as f:
+            baseline = f['trace']
+        for timing in ('settled', 'rolling'):
+            result = ideal('greedy', self.base / timing, timing=timing, **opts)
+            with np.load(self.base / timing / 'episodes.npz') as f:
+                t = f['trace']
+            active = t[:, :, 13] == 1
+            span, wait, decision, finish = t[:, :, -4:].transpose(2, 0, 1)
+            np.testing.assert_array_equal(span[~active], 0.)
+            np.testing.assert_array_equal(wait[~active], 0.)
+            np.testing.assert_allclose(decision[0], span[0])
+            np.testing.assert_allclose(decision[1:], finish[:-1] + wait[1:])
+            np.testing.assert_allclose(finish, decision + arm.SETTLE[t[:, :, 9].astype(int)])
+            self.assertAlmostEqual(result['mean_elapsed_s'], finish[-1].mean())
+            self.assertAlmostEqual(result['mean_wait_s'], wait.sum() / arm.COUNT)
+            if timing == 'settled':
+                np.testing.assert_array_equal(t[:, :, :18], baseline)
+                np.testing.assert_array_equal(span, wait)
+                np.testing.assert_allclose(span[active], 4 * (baseline[active, 15] - baseline[active, 4]))
+            else:
+                self.assertTrue((wait < span).any())
+                self.assertFalse(np.array_equal(t[:, :, :18], baseline))
+
     def test_gazebo_world(self):
         dest = self.base / 'arms.sdf'
         dest.write_bytes(world_xml())
