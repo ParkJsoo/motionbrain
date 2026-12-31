@@ -1,3 +1,5 @@
+import { vision } from './infrastructure/vision.ts'
+import type { Detect } from './domain/ports.ts'
 import type { Controller, Preview } from './domain/ports.ts'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -18,13 +20,20 @@ export function localManual(directory: string | undefined, apiPort: number) {
     device,
     startPreview,
     join(data, 'operations.sqlite'),
+    vision(Number(process.env.OPS_VISION_PORT ?? 18473)),
   )
 }
 
-export function manualChannel(base: string, controller: Controller, preview: Preview, path: string) {
+export function manualChannel(
+  base: string,
+  controller: Controller,
+  preview: Preview,
+  path: string,
+  detect?: Detect,
+) {
   const login = (packet: unknown) => authenticate(base, packet)
   const storage = journal(path)
   const state = observations(controller, storage)
   const ops = operations(login, state, storage)
-  return controlSocket(login, preview, ops)
+  return controlSocket(login, preview, ops, detect)
 }

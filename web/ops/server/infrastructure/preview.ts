@@ -1,3 +1,4 @@
+import { imageSize } from '../../contracts/detection.ts'
 import type { Preview } from '../domain/ports.ts'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -17,6 +18,7 @@ const failures: Record<string, string> = {
 }
 
 const frame = z.strictObject({
+  size: imageSize.optional().catch(undefined),
   sequence: z.int().nonnegative(),
   sourceMs: z.int().positive(),
   ingressMs: z.int().nonnegative(),

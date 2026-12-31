@@ -51,8 +51,12 @@ export function gateway(
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     const path = req.url.split('?')[0]
-    if (manual && (path === '/manual/external' || path === '/manual/gripper')) {
+    if (
+      manual &&
+      (path === '/manual/external' || path === '/manual/gripper' || path === '/manual/detection')
+    ) {
       if (req.method !== 'GET') return res.writeHead(405, { Allow: 'GET' }).end()
+      if (path === '/manual/detection') return manual.frame('detection', req, res)
       return manual.frame(path === '/manual/external' ? 'external' : 'gripper', req, res)
     }
     if (path === '/manual' && req.method === 'HEAD') return res.writeHead(manual ? 204 : 503).end()

@@ -879,3 +879,44 @@ test('축 해제와 DISARM의 출력 확인은 각각 해당 명령에만 연결
     )
   }
 })
+
+test('영상 권한과 검출 ID는 구분하며 외부 추론 대기 중에도 STOP은 독립 처리한다', async (t) => {
+  const blocked = Promise.withResolvers<void>()
+  let calls = 0
+  const data = await setup(t, {
+    detect: async () => {
+      calls++
+      await blocked.promise
+      return { status: 'busy' }
+    },
+  })
+  data.externalSize = [1920, 1080]
+  const peer = await armed(t, data)
+  const headers = {
+    'sec-fetch-site': 'same-origin',
+    'x-preview-session': peer.view.mediaKey,
+    'x-detect': '1',
+  }
+  await data.request('/manual/gripper', { headers })
+  assert.equal(calls, 0)
+  const response = await data.request('/manual/external', { headers })
+  const id = response.headers['x-detection-id']
+  assert.ok(typeof id === 'string')
+  assert.notEqual(id, response.headers['x-frame-key'])
+  assert.equal(calls, 1)
+  const path = '/manual/detection'
+  assert.equal(
+    (await data.request(path, { headers: { 'sec-fetch-site': 'same-origin', 'x-detection-id': id } }))
+      .statusCode,
+    403,
+  )
+  assert.equal((await data.request(path, { headers })).statusCode, 204)
+  const pending = data.request(path, { headers: { ...headers, 'x-detection-id': id } })
+  peer.send({ type: 'stop' })
+  await peer.wait('idle')
+  assert.equal(data.calls.at(-1)?.cmd, 'stop')
+  peer.ws.close()
+  await peer.closed
+  blocked.resolve()
+  assert.equal((await pending).statusCode, 403)
+})

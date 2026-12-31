@@ -1,3 +1,4 @@
+import type { DetectionState, ImageSize } from '../../contracts/detection.ts'
 import type { Camera, ManualEntry, ManualView } from '../../contracts/manual.ts'
 import type { IncidentCode } from '../../contracts/incident.ts'
 import type { EventRow, Monitor, Report } from '../../contracts/operations.ts'
@@ -45,7 +46,16 @@ export interface Controller {
   end(cmd: 'stop' | 'disarm', session: string | null, valid: Check, request: string): Promise<Reading>
 }
 
+export type DetectionFrame = {
+  deadline: number
+  sequence: number
+  sourceMs: number
+  bytes: Buffer
+  size?: ImageSize
+}
+export type Detect = (id: string, frame: DetectionFrame, signal: AbortSignal) => Promise<DetectionState>
 export type PreviewFrame = {
+  size?: ImageSize
   view: Camera
   sequence: number
   sourceMs: number

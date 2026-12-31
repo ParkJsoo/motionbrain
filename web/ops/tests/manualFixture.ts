@@ -1,3 +1,4 @@
+import type { Detect, PreviewFrame } from '../server/domain/ports.ts'
 import type { TestContext } from 'node:test'
 import type { Server, IncomingMessage } from 'node:http'
 import type { Preview } from '../server/domain/ports.ts'
@@ -46,6 +47,7 @@ export interface Fixture {
   badLease?: boolean
   failCamera?(reason: string): void
   freeze?: Camera
+  externalSize?: PreviewFrame['size']
   frames?: Partial<Record<Camera, string>>
   origin: string
   url: string
@@ -60,7 +62,7 @@ export const token = 'a'.repeat(64)
 const bootId = 'b'.repeat(32)
 const credential = 'fixture-device-key'
 
-async function listen(t: TestContext, server: Server) {
+export async function listen(t: TestContext, server: Server) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => {
@@ -72,7 +74,10 @@ async function listen(t: TestContext, server: Server) {
   return address.port
 }
 
-export async function setup(t: TestContext, { browser = false, path = ':memory:' } = {}) {
+export async function setup(
+  t: TestContext,
+  { browser = false, path = ':memory:', detect }: { browser?: boolean; path?: string; detect?: Detect } = {},
+) {
   const data: Fixture = {
     origin: '',
     url: '',
@@ -311,6 +316,7 @@ export async function setup(t: TestContext, { browser = false, path = ':memory:'
           sequence,
           sourceMs: Date.now() - 30,
           ingressMs: 20,
+          size: view === 'external' ? data.externalSize : undefined,
           jpeg: data.frames?.[view] ?? jpeg,
         })
       }
@@ -319,7 +325,7 @@ export async function setup(t: TestContext, { browser = false, path = ':memory:'
     const timer = setInterval(produce, 180)
     return () => clearInterval(timer)
   }
-  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path)
+  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path, detect)
   const relay = gateway(channel, browser ? undefined : null)
   const relayPort = await listen(t, relay.server)
   t.after(() => relay.close())

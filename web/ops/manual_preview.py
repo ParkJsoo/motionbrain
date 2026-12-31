@@ -30,7 +30,7 @@ def publish(packet):
         print(json.dumps(packet), flush=True)
 
 
-def emit(view, sequence, source, received, jpeg):
+def emit(view, sequence, source, received, jpeg, size=None):
     # Both cameras use host monotonic time. The local browser needs elapsed
     # time including encoding, pipe transit and HTTP transfer.
     wall = time.time()
@@ -38,7 +38,7 @@ def emit(view, sequence, source, received, jpeg):
     require(source <= received <= now, 'invalid_frame_time')
     publish(dict(view=view, sequence=sequence, sourceMs=int((wall - (now-source))*1000),
                  ingressMs=round((received-source)*1000),
-                 jpeg=base64.b64encode(jpeg).decode('ascii')))
+                 size=size, jpeg=base64.b64encode(jpeg).decode('ascii')))
 
 
 def external(stream, expected, offset, stop):
@@ -50,7 +50,7 @@ def external(stream, expected, offset, stop):
         image = Image.frombytes('RGBA', (header['width'], header['height']), pixels, 'raw', 'BGRA')
         jpeg = io.BytesIO()
         image.convert('RGB').save(jpeg, format='JPEG', quality=85)
-        emit('external', previous, source, received, jpeg.getvalue())
+        emit('external', previous, source, received, jpeg.getvalue(), image.size)
 
 
 def gripper(config, session, stop):

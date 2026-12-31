@@ -9,6 +9,7 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
   const feeds = new Map<
     Camera,
     {
+      size?: PreviewFrame['size']
       frameKey: string
       sequence: number
       sourceMs: number
@@ -29,7 +30,7 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
     fault(reason)
   }
 
-  function receive({ view, sequence, sourceMs, ingressMs, jpeg }: PreviewFrame) {
+  function receive({ view, sequence, sourceMs, ingressMs, jpeg, size }: PreviewFrame) {
     if (closed || failed) return
     const previous = feeds.get(view)
     const age = Date.now() - sourceMs
@@ -47,7 +48,15 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
       const first = times.keys().next()
       if (!first.done) times.delete(first.value)
     }
-    feeds.set(view, { frameKey, sequence, sourceMs, ingressMs, times, bytes: Buffer.from(jpeg, 'base64') })
+    feeds.set(view, {
+      size,
+      frameKey,
+      sequence,
+      sourceMs,
+      ingressMs,
+      times,
+      bytes: Buffer.from(jpeg, 'base64'),
+    })
   }
 
   return {
@@ -92,15 +101,18 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
     },
     nextFrame(view: Camera, lastSequence?: string | string[]) {
       const item = feeds.get(view)
+      const deadline = item?.times.get(item.frameKey)?.deadline
       if (
         !item ||
-        performance.now() >= (item.times.get(item.frameKey)?.deadline ?? 0) ||
+        !deadline ||
+        performance.now() >= deadline ||
+        Date.now() < item.sourceMs ||
         Date.now() - item.sourceMs >= cameraLimitMs
       )
         return null
       if (lastSequence === String(item.sequence)) return null
       const { frameKey, sequence, sourceMs, ingressMs, bytes } = item
-      return { frameKey, sequence, sourceMs, ingressMs, bytes }
+      return { deadline, frameKey, sequence, sourceMs, ingressMs, bytes, size: item.size }
     },
     close() {
       closed = true
