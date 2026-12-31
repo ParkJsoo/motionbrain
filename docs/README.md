@@ -50,6 +50,7 @@
 
 | 문서 | 역할 |
 | --- | --- |
+| [가상 로봇팔 100대 병렬 학습](parallel-arm-training.md) | Gazebo·MuJoCo에서 M4·M3 목표 자세 학습, 저장 정책과 기준선 비교 |
 | [Gazebo 정책 검증](gazebo-policy-validation.md) | 가상 영상으로 후보를 고르고 제한된 명령을 확인하는 범위 |
 | [로봇·학습 시각화 도구](robot-visualization.md) | RViz·Gazebo·MuJoCo의 같은 팔 모델 표시, Rerun의 두 카메라 평가 재생, W&B 지표 기록·게시 |
 | [두 카메라 실시간 표시와 부품 검증](live-observation.md#광각-부품-표시-검증) | 수집 프레임의 색·윤곽 표시, 부품별 검출 빈도와 원본 기준점 비교 |
