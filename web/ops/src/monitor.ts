@@ -1,9 +1,8 @@
 import { observationLimitMs } from '../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
-import type { Detail, Monitor, Page, Report } from '../contracts/operations'
+import { operationsPacket, type Monitor, type Report, type ReportResults, type Packet } from '../contracts/operations'
 
-type Response = { query: Page, inspect: Detail | null, review: { conflict?: boolean, blocked?: boolean } }
-type Job = { type: string, resolve: (value: any) => void, reject: (reason: Error) => void }
+type Job = { complete: (packet: Packet) => void, reject: (reason: Error) => void }
 
 export function useMonitor() {
   const [monitor, setMonitor] = useState<Monitor | null>(null)
@@ -49,39 +48,46 @@ export function useMonitor() {
     ws.onmessage = event => {
       if (socket.current !== ws) return
       try {
-        const packet = JSON.parse(event.data)
+        const packet = operationsPacket.parse(JSON.parse(event.data))
         if (packet.type === 'monitor' || packet.type === 'metrics') {
           const delay = Date.now() - packet.now
           if (packet.now < last || delay < 0 || delay >= observationLimitMs) return
           last = packet.now
-          packet.received = performance.now()
+          const arrival = performance.now()
           packet.now += delay
           if (packet.type === 'metrics') {
             setMonitor(previous => previous && { ...previous, health: packet.health, observerKey: packet.observerKey,
-              now: packet.now, received: packet.received })
+              now: packet.now, received: arrival })
             return
           }
-          received = packet.received
+          received = arrival
           signed.current = true
-          setMonitor(packet)
+          setMonitor({ ...packet, received })
           setBusy(false)
           return
         }
         const active = job.current
         if (!active) throw Error()
         job.current = null
-        if (active.type === packet.type) active.resolve(packet.result)
-        else active.reject(Error(packet.message || '응답 확인 실패'))
+        active.complete(packet)
       } catch { leave('관제 응답 확인 실패') }
     }
     ws.onclose = () => {
       if (socket.current === ws) leave(signed.current ? '관제 연결 종료 · 권한과 서버 상태를 확인하세요.' : '운영 토큰 또는 인증 서버를 확인하세요.')
     }
   }
-  function run<T extends Report>(request: T): Promise<Response[T['type']]> {
+  function run<T extends Report>(request: T): Promise<ReportResults[T['type']]> {
     return new Promise((resolve, reject) => {
       if (job.current || socket.current?.readyState !== WebSocket.OPEN) return reject(Error('이전 요청이 끝난 후 다시 조회하세요.'))
-      job.current = { type: request.type, resolve, reject }
+      job.current = {
+        reject,
+        complete(packet) {
+          if (packet.type === 'error') return reject(Error(packet.message))
+          if (packet.type !== request.type || !('result' in packet)) return reject(Error('응답 확인 실패'))
+          // The discriminator above binds this result to the outstanding request.
+          resolve(packet.result as ReportResults[T['type']])
+        },
+      }
       socket.current.send(JSON.stringify(request))
     })
   }

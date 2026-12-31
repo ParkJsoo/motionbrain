@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { report } from '../contracts/operations.ts'
+import { report, operationsPacket } from '../contracts/operations.ts'
 import { journal } from '../server/infrastructure/journal.mjs'
 import { setup, token } from './manualFixture.mjs'
 
@@ -16,7 +16,7 @@ async function subscribe(t, data) {
   const queue = []
   let notify
   ws.on('message', raw => {
-    queue.push(JSON.parse(raw))
+    queue.push(operationsPacket.parse(JSON.parse(raw)))
     notify?.()
   })
   await once(ws,'open')

@@ -114,7 +114,7 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
     setError('')
     try {
       const result=await run({ type:'review', id, previous:reviews.at(-1)?.id ?? 0, note, state })
-      if (result.blocked) return setError('새 제어기 상태를 확인한 후 종결할 수 있습니다.')
+      if ('blocked' in result) return setError('새 제어기 상태를 확인한 후 종결할 수 있습니다.')
       if (result.conflict) setError('다른 창에서 처리 내역이 변경됐습니다. 최신 기록을 확인하세요.')
       else setNote('')
       setVersion(v=>v+1)
