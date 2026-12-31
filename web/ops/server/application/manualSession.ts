@@ -1,3 +1,6 @@
+import type { ManualView, Displayed, ManualInput } from '../../contracts/manual.ts'
+import type { Account, Check, Controller, Gesture, Login, Phase, Preview, Reading } from '../domain/ports.ts'
+import type { observations } from './observations.ts'
 import {
   accessLimitMs,
   recheckAccessMs,
@@ -6,33 +9,67 @@ import {
   canInterrupt,
 } from '../domain/control.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { cameraSession } from './cameras.mjs'
-import { failureReason, ReadTimeout, NotSent } from '../domain/controllerError.mjs'
+import { cameraSession } from './cameras.ts'
+import { failureReason, ReadTimeout, NotSent } from '../domain/controllerError.ts'
 import { statusReadFailure } from '../../contracts/incident.ts'
 import { joints, manualInput } from '../../contracts/manual.ts'
 
-export function manualSession({ client, login, ops, preview, ownership }) {
+export interface Media {
+  mediaKey: string
+  cameras: ReturnType<typeof cameraSession>
+  alive: Check
+}
+export interface SessionOptions {
+  client: {
+    readonly open: boolean
+    readonly bufferedAmount: number
+    send(packet: ManualView): void
+    close(code: number, reason?: string): void
+  }
+  login: Login
+  ops: Pick<ReturnType<typeof observations>, 'claim'> & { readonly healthy: boolean }
+  preview: Preview
+  ownership: {
+    owns: Check
+    occupied: Check
+    claimOwner(): void
+    releaseOwner(): void
+    setMedia(value: Media | null): void
+  }
+}
+
+export function manualSession({ client, login, ops, preview, ownership }: SessionOptions) {
   const { owns, occupied, claimOwner, releaseOwner, setMedia } = ownership
-  let channel, device
+  let channel: ReturnType<SessionOptions['ops']['claim']>, device: Controller
   function relinquish() {
     if (!owns()) return
     device.cancelReads()
     channel.release()
     releaseOwner()
   }
-  let account,
+  let account: Account,
     verifying = false,
     authenticating = false,
     closed = false
-  let phase, reading, gesture, session, pending, timer, endingCommand, lastMove
+  let phase: Phase,
+    reading: ManualView['reading'],
+    gesture: Gesture | null = null,
+    session: string | null = null,
+    pending: number | null,
+    timer: NodeJS.Timeout | undefined,
+    endingCommand: 'stop' | 'disarm' | undefined,
+    lastMove: Gesture | null
   let readinessRequired = false
   let generation = 0,
     lastPulse = 0,
     lastCheck = 0,
     verified = 0
-  const tickets = new Map()
+  const tickets = new Map<
+    string,
+    { time: number; generation: number; phase: Phase; used: boolean; beforeLight?: boolean }
+  >()
   const mediaKey = randomUUID()
-  let displayed = null,
+  let displayed: Displayed | null = null,
     lastEntry = 0,
     holdReason = ''
   const cameras = cameraSession(preview, (reason) => {
@@ -73,7 +110,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
     })
   }
 
-  function transition(next, state = null) {
+  function transition(next: Phase, state: ManualView['reading'] = null) {
     generation++
     device.cancelReads()
     pending = null
@@ -85,7 +122,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
   }
 
   // Invalidate unfinished reads before sending an interrupt. No movement is queued.
-  async function finish(cmd, fault = false, readFailure = '') {
+  async function finish(cmd: 'stop' | 'disarm', fault = false, readFailure = '') {
     if (!canInterrupt(phase, endingCommand, cmd)) return
     endingCommand = cmd
     const start = now()
@@ -158,7 +195,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
     if (client.open) client.close(code)
   }
 
-  async function perform(task, success) {
+  async function perform(task: (valid: Check) => Promise<Reading>, success: (value: Reading) => void) {
     const current = generation
     const valid = () => generation === current && alive()
     const start = now()
@@ -173,7 +210,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
     } catch (error) {
       if (closed || generation !== current) return
       if (!client.open) return disconnect()
-      const stage = {
+      const stage: Partial<Record<Phase, string>> = {
         lighting: '라이트 확인',
         arming: 'ARM',
         pressing: '구동 시작',
@@ -202,12 +239,14 @@ export function manualSession({ client, login, ops, preview, ownership }) {
 
   function release() {
     if (!gesture) return
+    if (!session) return disconnect()
+    const activeSession = session
     const { joint, label } = gesture
     gesture = null
     const request = randomUUID()
     transition('releasing')
     void perform(
-      (valid) => device.release(joint, session, label, valid, lastMove?.receipt, request),
+      (valid) => device.release(joint, activeSession, label, valid, lastMove?.receipt, request),
       (state) => {
         lastMove = null
         device.record('verified', label + ' 해제', 'ARMED · 5축 OFF', { request })
@@ -216,7 +255,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
     )
   }
 
-  function receive(message) {
+  function receive(message: ManualInput) {
     if (message.type === 'stop' || message.type === 'disarm') {
       if (session || phase === 'arming' || message.type === 'stop') void finish(message.type)
       return
@@ -229,6 +268,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
       }
       return
     }
+    if (!('ticket' in message)) return disconnect()
     const entry = tickets.get(message.ticket)
     if (!alive()) return disconnect()
     if (entry?.beforeLight && (message.type === 'arm' || message.type === 'press')) return publish(true)
@@ -257,12 +297,15 @@ export function manualSession({ client, login, ops, preview, ownership }) {
       if (pending !== null || now() - gesture.sentAt < 180) return
       gesture.percent = message.percent
       gesture.sentAt = now()
+      if (!session) return disconnect()
+      const activeSession = session,
+        movement = gesture
       lastMove = gesture
       void perform(
         (valid) =>
           device.move(
-            session,
-            gesture,
+            activeSession,
+            movement,
             () => valid() && ops.healthy && isFreshTicket(entry.time, now()) && !cameras.missing(displayed),
             valid,
           ),
@@ -368,7 +411,7 @@ export function manualSession({ client, login, ops, preview, ownership }) {
   }
 
   const loginDeadline = setTimeout(() => disconnect(), 4000)
-  async function onMessage(message) {
+  async function onMessage(message: unknown) {
     if (closed) return
     try {
       if (phase) return receive(manualInput.parse(message))

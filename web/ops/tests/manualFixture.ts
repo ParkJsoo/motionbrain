@@ -1,29 +1,87 @@
+import type { TestContext } from 'node:test'
+import type { Server, IncomingMessage } from 'node:http'
+import type { Preview } from '../server/domain/ports.ts'
+import type { Camera } from '../contracts/manual.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer, request } from 'node:http'
 import { buffer } from 'node:stream/consumers'
 import { WebSocket } from 'ws'
 import { setTimeout as delay } from 'node:timers/promises'
-import { controller } from '../server/infrastructure/controller.mjs'
-import { gateway } from '../gateway.mjs'
-import { manualChannel } from '../server/console.mjs'
+import { controller } from '../server/infrastructure/controller.ts'
+import { gateway } from '../gateway.ts'
+import { manualChannel } from '../server/console.ts'
+
+export interface Fixture {
+  light?: boolean
+  calls: Record<string, string>[]
+  reads: string[]
+  cancelled: string[]
+  role: string
+  stopMismatch: boolean
+  bootId: string
+  peers: { ws: WebSocket; loading?: Promise<unknown> | null; error?: unknown }[]
+  actionGate?: Promise<void>
+  statusGate?: Promise<void> | null
+  lightGate?: Promise<void>
+  releaseGate?: Promise<void>
+  waitLease?: Promise<void>
+  slowRead?: string | null
+  slowBody?: boolean
+  slowMs?: number
+  stall?: string | null
+  readDelay?: Record<string, number> | null
+  legacy?: boolean
+  revoked?: boolean
+  competingArm?: boolean
+  lostDisarm?: boolean
+  delayDisarm?: number
+  delayMove?: number
+  lightMismatch?: boolean
+  slowReleaseCheck?: boolean
+  slowReleasePost?: boolean
+  lateRenewal?: (id: number) => object
+  rejectRenewal?: (id: number) => void
+  drop?: string
+  badLease?: boolean
+  failCamera?(reason: string): void
+  freeze?: Camera
+  frames?: Partial<Record<Camera, string>>
+  origin: string
+  url: string
+  connect(path: string, origin?: string, authority?: string): WebSocket
+  request(
+    path: string,
+    options?: { method?: string; headers?: Record<string, string> },
+  ): Promise<IncomingMessage>
+}
 
 export const token = 'a'.repeat(64)
 const bootId = 'b'.repeat(32)
 const credential = 'fixture-device-key'
 
-async function listen(t, server) {
+async function listen(t: TestContext, server: Server) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => {
     server.close()
     server.closeAllConnections()
   })
-  return server.address().port
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  return address.port
 }
 
-export async function setup(t, { browser = false, path = ':memory:' } = {}) {
-  const data = {
+export async function setup(t: TestContext, { browser = false, path = ':memory:' } = {}) {
+  const data: Fixture = {
+    origin: '',
+    url: '',
+    connect() {
+      throw Error('pending')
+    },
+    request() {
+      throw Error('pending')
+    },
     light: false,
     calls: [],
     reads: [],
@@ -55,13 +113,15 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
   const port = await listen(
     t,
     createServer(async (req, res) => {
-      const send = (value) => res.end(JSON.stringify(value))
+      const send = (value: unknown) => res.end(JSON.stringify(value))
       if (req.method === 'GET') {
-        data.reads.push(req.url)
+        const url = req.url
+        assert.ok(url)
+        data.reads.push(url)
         res.once('close', () => {
-          if (!res.writableEnded) data.cancelled.push(req.url)
+          if (!res.writableEnded) data.cancelled.push(url)
         })
-        if (data.readDelay?.[req.url]) await delay(data.readDelay[req.url])
+        if (data.readDelay?.[url]) await delay(data.readDelay[url])
         if (req.url === '/actions' && data.actionGate) await data.actionGate
         if (data.slowRead === req.url || data.stall === req.url) {
           data.slowRead = null
@@ -174,7 +234,10 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
         m.active = false
         m.generation++
         if (data.slowReleaseCheck) data.slowRead = '/status'
-        if (data.lateRenewal) data.rejectRenewal(result.commandId)
+        if (data.lateRenewal) {
+          assert.ok(data.rejectRenewal)
+          data.rejectRenewal(result.commandId)
+        }
         if (data.slowReleasePost) await delay(420)
         if (data.releaseGate) await data.releaseGate
         return send(result)
@@ -192,7 +255,7 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       } else {
         assert.equal(p.lease, 'renew')
         if (data.lateRenewal) {
-          const id = await new Promise((resolve) => {
+          const id = await new Promise<number>((resolve) => {
             data.rejectRenewal = resolve
           })
           res.writeHead(409)
@@ -235,11 +298,11 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
   const device = controller({ host: '127.0.0.1:' + port, token: credential, bootId })
   const jpeg =
     '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
-  function preview(receive, fail) {
-    const sequences = {}
+  const preview: Preview = (receive, fail) => {
+    const sequences: Partial<Record<Camera, number>> = {}
     data.failCamera = fail
     function produce() {
-      for (const view of ['external', 'gripper']) {
+      for (const view of ['external', 'gripper'] as const) {
         if (data.freeze === view) continue
         const sequence = (sequences[view] ?? -1) + 1
         sequences[view] = sequence

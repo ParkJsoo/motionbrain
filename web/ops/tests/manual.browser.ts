@@ -1,12 +1,13 @@
+import type { Page } from 'playwright-core'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
-import { gateway } from '../gateway.mjs'
+import { gateway } from '../gateway.ts'
 import { chromium } from 'playwright-core'
-import { setup, token } from './manualFixture.mjs'
+import { setup, token } from './manualFixture.ts'
 
-async function enter(page) {
+async function enter(page: Page) {
   await page.getByLabel('운영 토큰').fill(token)
   await page.getByRole('button', { name: '관제 연결', exact: true }).click()
   await page.getByRole('navigation').getByRole('button', { name: '수동 조작' }).click()
@@ -17,14 +18,14 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
   const page = await browser.newPage({ viewport: { width: 1260, height: 860 } })
-  const errors = []
+  const errors: string[] = []
   page.on('pageerror', (e) => errors.push(e.message))
   page.on('request', (request) => {
     if (new URL(request.url()).origin !== data.origin) errors.push('외부 요청')
   })
   page.setDefaultTimeout(4000)
-  const button = (name) => page.getByRole('button', { name, exact: true })
-  const phase = (name) => page.getByText(name, { exact: true }).waitFor()
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const phase = (name: string) => page.getByText(name, { exact: true }).waitFor()
   async function login() {
     await enter(page)
     assert.ok(await button('ARM').isDisabled())
@@ -63,7 +64,7 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
     if (!index) await delay(350)
     await page.mouse.up()
     await phase('방향 입력 대기')
-    assert.equal(data.calls.at(-1).action, 'stop')
+    assert.equal(data.calls.at(-1)?.action, 'stop')
   }
   const starts = data.calls.filter((p) => p.lease === 'start')
   assert.deepEqual(
@@ -83,7 +84,9 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   const stick = button('손목 조이스틱')
   await stick.scrollIntoViewIfNeeded()
-  const { x, y, width } = await stick.boundingBox()
+  const box = await stick.boundingBox()
+  assert.ok(box)
+  const { x, y, width } = box
   await page.mouse.move(x + width * 0.15, y + 20)
   await page.mouse.down()
   await phase('수동 명령 승인')
@@ -97,7 +100,7 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
   await phase('수동 명령 승인')
   await page.keyboard.press('Escape')
   await phase('조작 대기')
-  assert.equal(data.calls.at(-1).cmd, 'stop')
+  assert.equal(data.calls.at(-1)?.cmd, 'stop')
   await button('ARM').focus()
   await page.keyboard.press('Enter')
   await phase('방향 입력 대기')
@@ -114,8 +117,8 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
     location.hash = '#leave'
   })
   await page.keyboard.up('Space')
-  for (let i = 0; i < 40 && data.calls.at(-1).cmd !== 'disarm'; i++) await delay(25)
-  assert.equal(data.calls.at(-1).cmd, 'disarm')
+  for (let i = 0; i < 40 && data.calls.at(-1)?.cmd !== 'disarm'; i++) await delay(25)
+  assert.equal(data.calls.at(-1)?.cmd, 'disarm')
   await page.goto(data.origin)
   await page.getByLabel('운영 토큰').waitFor()
   assert.equal(await page.getByLabel('운영 토큰').inputValue(), '')
@@ -133,7 +136,7 @@ test(
     page.setDefaultTimeout(4000)
     await page.goto(data.origin)
     await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
-    const button = (name) => page.getByRole('button', { name, exact: true })
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
     await enter(page)
     await button('제어기·카메라 연결').click()
     await page.getByText('영상 수신 중').waitFor()
@@ -149,7 +152,7 @@ test(
     await page.getByText('요청 실패 · IDLE 및 5축 OFF 확인').waitFor()
     await page.mouse.up()
     assert.equal(await page.locator('canvas:visible').count(), 0)
-    assert.equal(data.calls.at(-1).cmd, 'disarm')
+    assert.equal(data.calls.at(-1)?.cmd, 'disarm')
     assert.equal(await button('ARM').isDisabled(), true)
     await page
       .locator('.manualIncident')
@@ -189,7 +192,9 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   t.after(relay.close)
   relay.server.listen(0, '127.0.0.1')
   await once(relay.server, 'listening')
-  const origin = 'http://motionbrain.localhost:' + relay.server.address().port
+  const address = relay.server.address()
+  assert.ok(address && typeof address !== 'string')
+  const origin = 'http://motionbrain.localhost:' + address.port
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
   const page = await browser.newPage()
@@ -199,13 +204,7 @@ test('장치 설정이 없으면 잠금 상태로 열고 빌드 외부 파일과
   assert.equal(await page.locator('form, video, canvas:visible, .manualActions button:enabled').count(), 0)
   assert.equal(await page.locator('.hardware>div').count(), 5)
   assert.equal(await page.locator('nav button:enabled').count(), 0)
-  for (const path of [
-    '/v1/jobs',
-    '/assets/unused.js',
-    '/manual/external',
-    '/gateway.mjs',
-    '/recording.mp4',
-  ]) {
+  for (const path of ['/v1/jobs', '/assets/unused.js', '/manual/external', '/gateway.ts', '/recording.mp4']) {
     assert.equal(await page.evaluate(async (url) => (await fetch(url)).status, path), 404)
   }
   assert.equal(await page.evaluate(async () => (await fetch('/', { method: 'POST' })).status), 403)
@@ -220,10 +219,10 @@ test(
     t.after(() => browser.close())
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
     page.setDefaultTimeout(5000)
-    const errors = []
+    const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
-    const nav = (name) => page.getByRole('navigation').getByRole('button', { name }).click()
-    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    const nav = (name: string) => page.getByRole('navigation').getByRole('button', { name }).click()
+    const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
     let pause = false
     await page.routeWebSocket('**/operations', (socket) => {
       const server = socket.connectToServer()
@@ -237,7 +236,7 @@ test(
     await page.locator('.tiles').getByText('IDLE').waitFor()
     await page.locator('.trend svg[role=img]').waitFor()
     await click('상태 확인 시간')
-    assert.deepEqual(data.calls, [])
+    assert.equal(data.calls.length, 0)
     assert.equal(data.failCamera, undefined)
     const boot = data.bootId
     data.bootId = 'd'.repeat(32)
@@ -285,7 +284,7 @@ test(
     await click('로그아웃')
     await page.getByLabel('운영 토큰').waitFor()
     assert.equal(await page.getByLabel('운영 토큰').inputValue(), '')
-    assert.deepEqual(data.calls, [])
+    assert.equal(data.calls.length, 0)
     assert.deepEqual(errors, [])
   },
 )
@@ -319,7 +318,7 @@ test('수신 중단 후 이전 출력과 지연된 영상을 현재값으로 표
   await page.locator('.hardware .fail').filter({ hasText: '지연 #5' }).waitFor({ timeout: 1300 })
   await page.locator('.tiles').getByText('5축 OFF').waitFor({ state: 'hidden', timeout: 2600 })
   assert.equal(await page.locator('.linkState').innerText(), '관제 연결됨')
-  assert.deepEqual(data.calls, [])
+  assert.equal(data.calls.length, 0)
 })
 
 test(
@@ -331,7 +330,7 @@ test(
     t.after(() => browser.close())
     const page = await browser.newPage()
     page.setDefaultTimeout(5000)
-    let drop,
+    let drop: (() => Promise<void>) | undefined,
       changing = false
     await page.routeWebSocket('**/operations', (socket) => {
       const server = socket.connectToServer()
@@ -344,7 +343,7 @@ test(
     })
     await page.goto(data.origin)
     await page.getByLabel('운영 토큰').fill(token)
-    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
     await click('관제 연결')
     await page.locator('.tiles').getByText('5축 OFF').waitFor()
     changing = true
@@ -355,6 +354,7 @@ test(
     await click('제어기·카메라 연결')
     await click('ARM')
     await page.getByText('방향 입력 대기').waitFor()
+    assert.ok(drop)
     await drop()
     await page.getByText(/DISARM과 5축 출력 OFF/).waitFor()
     for (let i = 0; i < 50 && data.calls.at(-1)?.cmd !== 'disarm'; i++) await delay(25)
@@ -371,12 +371,12 @@ test('메뉴 왕복 중 같은 조작 연결과 두 영상 유지, 다른 메뉴
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(5000)
-  const sockets = []
+  const sockets: import('playwright-core').WebSocket[] = []
   page.on('websocket', (ws) => {
     if (ws.url() === data.url) sockets.push(ws)
   })
-  const nav = (name) => page.getByRole('navigation').getByRole('button', { name }).click()
-  const click = (name) => page.getByRole('button', { name, exact: true }).click()
+  const nav = (name: string) => page.getByRole('navigation').getByRole('button', { name }).click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
   await page.goto(data.origin)
   await enter(page)
   await click('제어기·카메라 연결')
@@ -385,7 +385,7 @@ test('메뉴 왕복 중 같은 조작 연결과 두 영상 유지, 다른 메뉴
   const frames = () =>
     page
       .locator('.manualFrame span')
-      .evaluateAll((nodes) => nodes.map((n) => Number(n.textContent.match(/#(\d+)/)[1])))
+      .evaluateAll((nodes) => nodes.map((n) => Number(n.textContent.match(/#(\d+)/)?.[1])))
   const initial = await frames()
   assert.equal(initial.length, 2)
   await nav('운영 현황')
@@ -403,13 +403,13 @@ test('메뉴 왕복 중 같은 조작 연결과 두 영상 유지, 다른 메뉴
   assert.ok(current.every((n, i) => n > initial[i]))
   assert.equal(sockets.length, 1)
   assert.equal(data.failCamera, camera)
-  assert.deepEqual(data.calls, [])
+  assert.equal(data.calls.length, 0)
   await nav('운영 현황')
   await click('로그아웃')
   await page.getByLabel('운영 토큰').waitFor()
   if (!sockets[0].isClosed()) await sockets[0].waitForEvent('close')
   assert.equal(await page.locator('canvas').count(), 0)
-  assert.deepEqual(data.calls, [])
+  assert.equal(data.calls.length, 0)
 })
 
 test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀고 연결을 유지한다', async (t) => {
@@ -420,7 +420,7 @@ test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀�
   page.setDefaultTimeout(5000)
   await page.routeWebSocket('**/manual', (ws) => {
     const server = ws.connectToServer()
-    let lastPulse
+    let lastPulse: string | Buffer | null = null
     ws.onMessage((raw) => {
       const input = JSON.parse(String(raw))
       if (input.type === 'pulse') {
@@ -429,7 +429,10 @@ test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀�
       } else {
         if (input.type === 'arm' && lastPulse) {
           server.send(
-            JSON.stringify({ ...JSON.parse(lastPulse), displayed: { external: null, gripper: null } }),
+            JSON.stringify({
+              ...JSON.parse(String(lastPulse)),
+              displayed: { external: null, gripper: null },
+            }),
           )
           lastPulse = null
         }
@@ -439,7 +442,7 @@ test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀�
   })
   await page.goto(data.origin)
   await enter(page)
-  const click = (name) => page.getByRole('button', { name, exact: true }).click()
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
   await click('제어기·카메라 연결')
   await click('ARM')
   await page
@@ -448,7 +451,7 @@ test('ARM 직전 영상 확인이 끊기면 구동 없이 메뉴 잠금을 풀�
     .waitFor()
   await click('운영 현황')
   await page.getByText('영상 수신 중').waitFor()
-  assert.deepEqual(data.calls, [])
+  assert.equal(data.calls.length, 0)
 })
 
 test(
@@ -463,7 +466,7 @@ test(
     const control = await context.newPage()
     const observer = await context.newPage()
     const manual = []
-    const errors = []
+    const errors: string[] = []
     for (const page of [control, observer]) {
       page.on('websocket', (socket) => {
         if (socket.url() === data.url) manual.push(socket)
@@ -473,7 +476,7 @@ test(
     await control.bringToFront()
     await control.goto(data.origin)
     await enter(control)
-    const click = (name) => control.getByRole('button', { name, exact: true }).click()
+    const click = (name: string) => control.getByRole('button', { name, exact: true }).click()
     await click('제어기·카메라 연결')
     await control.getByText('영상 수신 중').waitFor()
     await control.locator('.livePanel .liveStats').waitFor()
@@ -541,7 +544,7 @@ test(
     page.setDefaultTimeout(5000)
     await page.goto(data.origin)
     await enter(page)
-    const button = (name) => page.getByRole('button', { name, exact: true })
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
     await button('제어기·카메라 연결').click()
     await button('ARM').click()
     await page.getByText('방향 입력 대기').waitFor()
@@ -558,11 +561,11 @@ test(
       .waitFor()
     assert.equal(await page.locator('canvas:visible').count(), 2)
     assert.ok(await button('팔꿈치 올림').isDisabled())
-    assert.equal(data.calls.at(-1).cmd, 'disarm')
+    assert.equal(data.calls.at(-1)?.cmd, 'disarm')
     assert.equal(data.calls.filter((row) => row.cmd === 'arm').length, 1)
     await button('ARM').click()
     await page.getByText('방향 입력 대기').waitFor()
-    assert.equal(data.calls.at(-1).cmd, 'arm')
+    assert.equal(data.calls.at(-1)?.cmd, 'arm')
   },
 )
 
@@ -575,13 +578,13 @@ test(
     t.after(() => browser.close())
     const page = await browser.newPage()
     page.setDefaultTimeout(5000)
-    const sockets = []
+    const sockets: import('playwright-core').WebSocket[] = []
     page.on('websocket', (ws) => {
       if (ws.url() === data.url) sockets.push(ws)
     })
     await page.goto(data.origin)
     await enter(page)
-    const button = (name) => page.getByRole('button', { name, exact: true })
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
     await button('제어기·카메라 연결').click()
     await page.getByText('영상 수신 중').waitFor()
     data.readDelay = { '/status': 390 }
@@ -595,7 +598,7 @@ test(
     assert.ok(await button('ARM').isEnabled())
     assert.equal(await page.locator('canvas:visible').count(), 2)
     assert.equal(sockets.length, 1)
-    assert.deepEqual(data.calls, [])
+    assert.equal(data.calls.length, 0)
     data.readDelay = null
     await button('ARM').click()
     await page.getByText('방향 입력 대기').waitFor()
@@ -617,7 +620,7 @@ test(
     page.setDefaultTimeout(4000)
     await page.goto(data.origin)
     await enter(page)
-    const button = (name) => page.getByRole('button', { name, exact: true })
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
     const state = page.locator('.manualLight small')
     assert.ok(await button('라이트 켜기').isDisabled())
     await button('제어기·카메라 연결').click()

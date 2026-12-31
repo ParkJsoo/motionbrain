@@ -2,20 +2,20 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { localManual } from './server/console.mjs'
+import { localManual } from './server/console.ts'
 
-function consoleHost(port) {
+function consoleHost(port: number) {
   return port === 80 ? 'motionbrain.localhost' : 'motionbrain.localhost:' + port
 }
 
-function portNumber(value) {
+function portNumber(value: number) {
   if (!Number.isInteger(value) || value < 1 || value > 65535) throw Error('잘못된 포트')
   return value
 }
 
 // Serve a single build for the lifetime of this process, even during a rebuild.
-function assets(directory) {
-  const files = new Map()
+function assets(directory: string) {
+  const files = new Map<string, { type: string; body: string | Buffer }>()
   const html = readFileSync(join(directory, 'index.html'), 'utf8')
   const page = { type: 'text/html; charset=utf-8', body: html }
   files.set('/', page)
@@ -27,8 +27,11 @@ function assets(directory) {
   return files
 }
 
-export function gateway(manual, directory = join(import.meta.dirname, 'build')) {
-  const files = directory ? assets(directory) : new Map()
+export function gateway(
+  manual: ReturnType<typeof localManual> | null,
+  directory: string | null = join(import.meta.dirname, 'build'),
+) {
+  const files = directory ? assets(directory) : new Map<string, { type: string; body: string | Buffer }>()
   function host() {
     const address = server.address()
     if (!address || typeof address === 'string') return null
@@ -50,7 +53,7 @@ export function gateway(manual, directory = join(import.meta.dirname, 'build')) 
     const path = req.url.split('?')[0]
     if (manual && (path === '/manual/external' || path === '/manual/gripper')) {
       if (req.method !== 'GET') return res.writeHead(405, { Allow: 'GET' }).end()
-      return manual.frame(path.slice('/manual/'.length), req, res)
+      return manual.frame(path === '/manual/external' ? 'external' : 'gripper', req, res)
     }
     if (path === '/manual' && req.method === 'HEAD') return res.writeHead(manual ? 204 : 503).end()
     const file = files.get(path)

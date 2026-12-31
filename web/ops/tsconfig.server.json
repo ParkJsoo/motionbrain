@@ -1,12 +1,10 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "allowJs": true,
-    "checkJs": true,
-    "noImplicitAny": false,
+    "target": "ES2024", "erasableSyntaxOnly": true,
     "types": ["node"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext"
   },
-  "include": ["gateway.mjs", "server", "contracts"]
+  "include": ["gateway.ts", "server", "contracts", "tests"]
 }

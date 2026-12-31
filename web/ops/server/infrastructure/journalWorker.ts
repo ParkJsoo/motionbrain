@@ -1,8 +1,11 @@
-// Own SQLite on a separate thread. Neither a slow disk nor a report may delay a stop.
+import type { SQLInputValue } from 'node:sqlite'
+import type { JournalMessage, StoredEvent } from '../domain/ports.ts'
 import { reviewDecision, incidentRevision } from '../domain/review.ts'
 import { otherFailure, statusReadFailure } from '../../contracts/incident.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { DatabaseSync } from 'node:sqlite'
+
+// Own SQLite on a separate thread. Neither a slow disk nor a report may delay a stop.
 
 if (!parentPort) throw new Error('관제 기록 워커가 필요합니다.')
 const port = parentPort
@@ -46,8 +49,19 @@ const insert =
 const select = `SELECT e.*, i.state, ${incidentCode} AS code, a.actor AS reviewer
   FROM events e LEFT JOIN incidents i ON i.event=e.id
   LEFT JOIN events a ON a.id=(SELECT max(id) FROM events WHERE incident=i.event AND kind='review') `
-/** @param {Pick<import('../../contracts/operations.ts').EventRow, 'at'|'kind'|'actor'|'action'|'detail'> & Partial<import('../../contracts/operations.ts').EventRow>} event */
-function append({ at, actor, session, kind, action, detail, request, duration, context, incident, code }) {
+function append({
+  at,
+  actor,
+  session,
+  kind,
+  action,
+  detail,
+  request,
+  duration,
+  context,
+  incident,
+  code,
+}: StoredEvent) {
   const id = insert.run(
     at,
     actor,
@@ -65,7 +79,7 @@ function append({ at, actor, session, kind, action, detail, request, duration, c
   return id
 }
 
-function transaction(fn) {
+function transaction<T>(fn: () => T) {
   db.exec('BEGIN IMMEDIATE')
   try {
     const result = fn()
@@ -77,7 +91,7 @@ function transaction(fn) {
   }
 }
 
-function rows(sql, ...params) {
+function rows(sql: string, ...params: SQLInputValue[]) {
   return db
     .prepare(select + sql)
     .all(...params)
@@ -112,9 +126,9 @@ function summary() {
   }
 }
 
-function query({ filter, text, before, since, until }) {
+function query({ filter, text, before, since, until }: Extract<JournalMessage, { type: 'query' }>) {
   const conditions = ['e.id < ?', 'e.at >= ?', 'e.at <= ?']
-  const params = [before || Number.MAX_SAFE_INTEGER, since, until || Number.MAX_SAFE_INTEGER]
+  const params: SQLInputValue[] = [before || Number.MAX_SAFE_INTEGER, since, until || Number.MAX_SAFE_INTEGER]
   if (filter === 'active') conditions.push("i.state != 'resolved'")
   else if (['open', 'ack', 'resolved'].includes(filter)) {
     conditions.push('i.state=?')
@@ -135,7 +149,7 @@ function query({ filter, text, before, since, until }) {
   return { items: items.slice(0, 40), more: items.length > 40 }
 }
 
-function inspect(id) {
+function inspect(id: number) {
   const [event] = rows('WHERE e.id=?', id)
   if (!event) return null
   const start = event.at - 300000,
@@ -151,7 +165,7 @@ function inspect(id) {
   return { event, related, nearby: [...prior.reverse(), event, ...after] }
 }
 
-function execute(message) {
+function execute(message: JournalMessage) {
   switch (message.type) {
     case 'append':
       return transaction(() => append(message.event))

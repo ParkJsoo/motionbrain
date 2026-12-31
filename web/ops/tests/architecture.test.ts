@@ -6,7 +6,7 @@ import ts from 'typescript'
 
 const root = resolve(import.meta.dirname, '..')
 const paths = ['src', 'contracts', 'server'].flatMap((folder) =>
-  readdirSync(join(root, folder), { recursive: true }).map((path) => join(folder, path)),
+  readdirSync(join(root, folder), { recursive: true, encoding: 'utf8' }).map((path) => join(folder, path)),
 )
 
 test('계약과 서버 도메인, 화면의 의존 방향을 지킨다', () => {

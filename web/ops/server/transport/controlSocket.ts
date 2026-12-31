@@ -1,14 +1,20 @@
+import type { Camera } from '../../contracts/manual.ts'
+import type { Login, Preview } from '../domain/ports.ts'
+import type { Media, SessionOptions } from '../application/manualSession.ts'
+import type { operations } from './operations.ts'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
-import { manualSession } from '../application/manualSession.mjs'
+import { manualSession } from '../application/manualSession.ts'
 
-export function controlSocket(login, preview, ops) {
+export function controlSocket(login: Login, preview: Preview, ops: ReturnType<typeof operations>) {
   let closing = false
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
-  let owner = null
-  let media = null
+  let owner: WebSocket | null = null
+  let media: Media | null = null
 
-  function connect(ws) {
-    const client = {
+  function connect(ws: WebSocket) {
+    const client: SessionOptions['client'] = {
       get open() {
         return ws.readyState === WebSocket.OPEN
       },
@@ -22,7 +28,7 @@ export function controlSocket(login, preview, ops) {
         ws.close(code, reason)
       },
     }
-    const ownership = {
+    const ownership: SessionOptions['ownership'] = {
       owns: () => owner === ws,
       occupied: () => owner !== null,
       claimOwner() {
@@ -51,7 +57,7 @@ export function controlSocket(login, preview, ops) {
 
   return {
     operations: ops,
-    frame(view, req, res) {
+    frame(view: Camera, req: IncomingMessage, res: ServerResponse) {
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
       if (!media?.alive() || req.headers['sec-fetch-site'] !== 'same-origin') return res.writeHead(403).end()
@@ -69,7 +75,7 @@ export function controlSocket(login, preview, ops) {
         })
         .end(item.bytes)
     },
-    upgrade(req, socket, head) {
+    upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
       sockets.handleUpgrade(req, socket, head, connect)
     },
     close() {

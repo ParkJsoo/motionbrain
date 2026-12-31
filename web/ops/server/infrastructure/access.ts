@@ -6,7 +6,7 @@ const identity = z.strictObject({
   role: z.enum(['admin', 'operator', 'viewer']),
 })
 
-export async function authenticate(base, packet) {
+export async function authenticate(base: string, packet: unknown) {
   const { token } = login.parse(packet)
   async function current() {
     const response = await fetch(base + '/me', {

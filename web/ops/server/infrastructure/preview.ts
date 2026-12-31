@@ -1,10 +1,11 @@
+import type { Preview } from '../domain/ports.ts'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { resolve } from 'node:path'
 import { z } from 'zod'
 import { cameraNames } from '../../contracts/manual.ts'
 
-const failures = {
+const failures: Record<string, string> = {
   timeout: '응답 시간 초과',
   camera_boot_binding_changed: '부팅 ID 변경',
   camera_frame_reused_or_regressed: '이전 프레임 반복 또는 역행',
@@ -23,7 +24,7 @@ const frame = z.strictObject({
   jpeg: z.string().max(800000).base64(),
 })
 
-export function startPreview(onFrame, onFailure) {
+export const startPreview: Preview = (onFrame, onFailure) => {
   const config = process.env.OPS_CAMERAS
   if (!config) {
     onFailure('영상 설정 누락 · OPS_CAMERAS 경로를 확인하세요.')
@@ -45,8 +46,9 @@ export function startPreview(onFrame, onFailure) {
     try {
       const data = JSON.parse(line)
       if (data.failure) {
+        const view = z.enum(['external', 'gripper']).parse(data.view)
         const cause = failures[data.failure] ?? '연결 또는 프레임 검증 실패'
-        return onFailure(cameraNames[data.view] + ' · ' + cause)
+        return onFailure(cameraNames[view] + ' · ' + cause)
       }
       onFrame(frame.parse(data))
     } catch {

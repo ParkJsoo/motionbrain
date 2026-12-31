@@ -1,15 +1,27 @@
+import type { Preview, PreviewFrame } from '../domain/ports.ts'
+import type { Camera, Displayed, ManualView } from '../../contracts/manual.ts'
 import { randomUUID } from 'node:crypto'
 import { cameraNames, cameraLimitMs } from '../../contracts/manual.ts'
 
 // The browser must acknowledge two decoded frames. Keep only timestamps
 // for older sequences, never an image backlog on the control socket.
-export function cameraSession(start, fault) {
-  const feeds = new Map()
-  let stop,
+export function cameraSession(start: Preview, fault: (reason: string) => void) {
+  const feeds = new Map<
+    Camera,
+    {
+      frameKey: string
+      sequence: number
+      sourceMs: number
+      ingressMs: number
+      times: Map<string, { sourceMs: number; deadline: number }>
+      bytes: Buffer
+    }
+  >()
+  let stop: ReturnType<Preview>,
     failed = '',
     startupDeadline = 0,
     closed = false
-  function fail(reason) {
+  function fail(reason: string) {
     if (closed || failed) return
     failed = reason
     feeds.clear()
@@ -17,7 +29,7 @@ export function cameraSession(start, fault) {
     fault(reason)
   }
 
-  function receive({ view, sequence, sourceMs, ingressMs, jpeg }) {
+  function receive({ view, sequence, sourceMs, ingressMs, jpeg }: PreviewFrame) {
     if (closed || failed) return
     const previous = feeds.get(view)
     const age = Date.now() - sourceMs
@@ -28,10 +40,13 @@ export function cameraSession(start, fault) {
       age >= cameraLimitMs
     )
       return fail(cameraNames[view] + ' · 영상 지연 또는 시각 역행')
-    const times = previous?.times ?? new Map()
+    const times = previous?.times ?? new Map<string, { sourceMs: number; deadline: number }>()
     const frameKey = randomUUID()
     times.set(frameKey, { sourceMs, deadline: performance.now() + cameraLimitMs - age })
-    if (times.size > 12) times.delete(times.keys().next().value)
+    if (times.size > 12) {
+      const first = times.keys().next()
+      if (!first.done) times.delete(first.value)
+    }
     feeds.set(view, { frameKey, sequence, sourceMs, ingressMs, times, bytes: Buffer.from(jpeg, 'base64') })
   }
 
@@ -43,20 +58,20 @@ export function cameraSession(start, fault) {
     },
     checkSource() {
       if (!startupDeadline || failed || closed) return
-      for (const view of ['external', 'gripper']) {
+      for (const view of ['external', 'gripper'] as const) {
         const latest = feeds.get(view)
         if (!latest && performance.now() >= startupDeadline)
           return fail(cameraNames[view] + ' · 첫 영상 시간 초과')
-        if (latest && performance.now() >= latest.times.get(latest.frameKey).deadline) {
+        if (latest && performance.now() >= (latest.times.get(latest.frameKey)?.deadline ?? 0)) {
           return fail(cameraNames[view] + ' · 영상 갱신 중단')
         }
       }
     },
-    get status() {
+    get status(): ManualView['cameras'] {
       return failed ? 'failed' : startupDeadline ? 'started' : 'off'
     },
     metrics() {
-      function last(view) {
+      function last(view: Camera) {
         const item = feeds.get(view)
         return item ? { at: item.sourceMs, sequence: item.sequence, ingress: item.ingressMs } : null
       }
@@ -65,21 +80,21 @@ export function cameraSession(start, fault) {
     get failure() {
       return failed
     },
-    missing(displayed) {
-      for (const view of ['external', 'gripper']) {
-        const sample = feeds.get(view)?.times.get(displayed?.[view])
-        const age = sample && Date.now() - sample.sourceMs
+    missing(displayed: Displayed | null) {
+      for (const view of ['external', 'gripper'] as const) {
+        const sample = feeds.get(view)?.times.get(displayed?.[view] ?? '')
+        const age = sample ? Date.now() - sample.sourceMs : Infinity
         if (!sample || performance.now() >= sample.deadline || age < 0 || age >= cameraLimitMs) {
           return cameraNames[view] + ' · 최신 영상 표시 미확인'
         }
       }
       return ''
     },
-    nextFrame(view, lastSequence) {
+    nextFrame(view: Camera, lastSequence?: string | string[]) {
       const item = feeds.get(view)
       if (
         !item ||
-        performance.now() >= item.times.get(item.frameKey).deadline ||
+        performance.now() >= (item.times.get(item.frameKey)?.deadline ?? 0) ||
         Date.now() - item.sourceMs >= cameraLimitMs
       )
         return null

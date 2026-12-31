@@ -1,12 +1,21 @@
+import type { Account, Controller, Journal, NewEvent, Phase, Reading } from '../domain/ports.ts'
+import type { Sample } from '../../contracts/operations.ts'
+import type { cameraSession } from './cameras.ts'
 import { accessLimitMs } from '../domain/control.ts'
 import { randomUUID } from 'node:crypto'
 import { statusReadFailure, isCurrentObservation } from '../../contracts/incident.ts'
-import { failureReason, ReadTimeout } from '../domain/controllerError.mjs'
+import { failureReason, ReadTimeout } from '../domain/controllerError.ts'
 
-export function observations(controller, storage) {
-  const samples = []
-  let current = null,
-    sample = null,
+type Source = { actor: string; feeds: ReturnType<typeof cameraSession>; id: string; phase: Phase | null }
+export type Observer = { account: Account; verified: number; source?: string; preview?: string }
+
+export function observations(
+  controller: Pick<Controller, 'monitor' | 'cancelReads' | 'scoped'>,
+  storage: Pick<Journal, 'run'>,
+) {
+  const samples: Sample[] = []
+  let current: Source | null = null,
+    sample: Sample | null = null,
     issue = '',
     observing = false,
     closed = false
@@ -20,7 +29,7 @@ export function observations(controller, storage) {
     cameras: current?.feeds.metrics() ?? { external: null, gripper: null },
     videoFault: current?.feeds.failure ?? '',
   })
-  function append(event, source) {
+  function append(event: NewEvent, source?: Source | null) {
     const context = !source || source === current ? snapshot() : null
     const write = storage.run({
       type: 'append',
@@ -29,7 +38,7 @@ export function observations(controller, storage) {
     if (event.kind === 'intent') return write
     void write.catch(() => {})
   }
-  function observe(reading, start) {
+  function observe(reading: Reading, start: number) {
     const at = Date.now()
     sample = { at, reading, elapsed: Math.round(performance.now() - start) }
     samples.push(sample)
@@ -62,7 +71,7 @@ export function observations(controller, storage) {
   }
 
   // Read-only access is scoped to this subscriber and the current operator session.
-  function observerKey(client) {
+  function observerKey(client: Observer) {
     if (
       !current ||
       current.feeds.status !== 'started' ||
@@ -75,7 +84,7 @@ export function observations(controller, storage) {
       client.source = current.id
       client.preview = randomUUID()
     }
-    return client.preview
+    return client.preview ?? null
   }
   return {
     snapshot,
@@ -94,8 +103,8 @@ export function observations(controller, storage) {
       controller.cancelReads()
       sample = null
     },
-    claim(actor, feeds) {
-      const source = { actor, feeds, id: randomUUID(), phase: null }
+    claim(actor: string, feeds: Source['feeds']) {
+      const source: Source = { actor, feeds, id: randomUUID(), phase: null }
       generation++
       controller.cancelReads()
       current = source
@@ -103,16 +112,16 @@ export function observations(controller, storage) {
       append({ kind: 'session', action: '조작권 획득', detail: '제어기 확인 시작' }, source)
       return {
         device: controller.scoped((event) => append(event, source)),
-        phase(value) {
+        phase(value: Phase) {
           source.phase = value
         },
-        unavailable(reason, timeout) {
+        unavailable(reason: string, timeout: boolean) {
           if (current !== source) return
           issue = reason
           timedOut = timeout
           sample = null
         },
-        sample(reading, start) {
+        sample(reading: Reading, start: number) {
           if (current === source) observe(reading, start)
         },
         release() {

@@ -1,3 +1,6 @@
+import type { TestContext } from 'node:test'
+import type { Fixture } from './manualFixture.ts'
+import type { Report, Packet, Detail } from '../contracts/operations.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
@@ -5,52 +8,72 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { report, operationsPacket } from '../contracts/operations.ts'
-import { journal } from '../server/infrastructure/journal.mjs'
-import { setup, token } from './manualFixture.mjs'
+import { journal } from '../server/infrastructure/journal.ts'
+import { setup, token } from './manualFixture.ts'
 
-const all = { type: 'query', filter: 'all', text: '', before: 0, since: 0, until: 0 }
+const all = { type: 'query', filter: 'all', text: '', before: 0, since: 0, until: 0 } as const
 
-async function subscribe(t, data) {
+async function subscribe(t: TestContext, data: Fixture) {
   const ws = data.connect('/operations')
   t.after(() => ws.terminate())
-  const queue = []
-  let notify
+  const queue: Packet[] = []
+  let notify: (() => void) | undefined
   ws.on('message', (raw) => {
-    queue.push(operationsPacket.parse(JSON.parse(raw)))
+    queue.push(operationsPacket.parse(JSON.parse(raw.toString())))
     notify?.()
   })
   await once(ws, 'open')
-  async function exchange(
-    request,
-    accept = (packet) => packet.type !== 'monitor' && packet.type !== 'metrics',
+  async function receive(
+    request: unknown,
+    accept: (packet: Packet) => unknown = (packet) => packet.type !== 'monitor' && packet.type !== 'metrics',
   ) {
     if (request) ws.send(JSON.stringify(request))
     while (!queue.some(accept))
-      await new Promise((resolve) => {
+      await new Promise<void>((resolve) => {
         notify = resolve
       })
     return queue.splice(queue.findIndex(accept), 1)[0]
   }
-  const first = await exchange(
+  async function exchange(
+    request: Extract<Report, { type: 'query' }>,
+  ): Promise<Extract<Packet, { type: 'query' }>>
+  async function exchange(
+    request: Extract<Report, { type: 'inspect' }>,
+  ): Promise<{ type: 'inspect'; result: Detail }>
+  async function exchange(request: Extract<Report, { type: 'review' }>): Promise<{
+    type: 'review'
+    result: { blocked: true; conflict?: never } | { conflict: boolean; blocked?: never }
+  }>
+  async function exchange(
+    request: null,
+    accept: (packet: Packet) => unknown,
+  ): Promise<Extract<Packet, { type: 'monitor' }>>
+  async function exchange(request: Report | null, accept?: (packet: Packet) => unknown) {
+    const packet = await receive(request, accept)
+    assert.equal(packet.type, request?.type ?? 'monitor')
+    if (packet.type === 'inspect') assert.ok(packet.result)
+    return packet
+  }
+  const first = await receive(
     { type: 'login', token },
     (packet) => packet.type === 'monitor' && packet.storage && (packet.health.sample || packet.health.issue),
   )
-  return { ws, first, exchange }
+  assert.equal(first.type, 'monitor')
+  return { ws, first, exchange, receive }
 }
 
 test('조회자는 상태와 장애만 보고 조작권과 처리 권한을 얻지 못한다', { timeout: 8000 }, async (t) => {
   const data = await setup(t)
   data.role = 'viewer'
   data.bootId = 'c'.repeat(32)
-  const { ws, first, exchange } = await subscribe(t, data)
+  const { ws, first, exchange, receive } = await subscribe(t, data)
   assert.equal(first.role, 'viewer')
   assert.equal(first.health.operator, null)
   assert.match(first.health.issue, /부팅/)
   const { result } = await exchange({ ...all, filter: 'active' })
   assert.equal(result.items.length, 1)
   assert.equal(
-    (await exchange({ type: 'review', previous: 0, id: result.items[0].id, state: 'ack', note: '점검' }))
-      .type,
+    (await receive({ type: 'review', previous: 0, id: result.items[0].id, state: 'ack', note: '점검' })).type,
     'error',
   )
   const closed = once(ws, 'close')
@@ -74,17 +97,21 @@ test('장애에 여러 진행 기록을 추가하고 중복 및 오래된 수정
     type: 'append',
     event: { at, kind: 'fault', actor: 'operator', action: '카메라', detail: '외부 지연' },
   })
+  assert.ok(typeof id === 'number')
   db.close()
   const data = await setup(t, { path })
   const { first, exchange } = await subscribe(t, data)
-  assert.equal(first.health.sample.reading.off, true)
+  assert.equal(first.health.sample?.reading.off, true)
   const page = (await exchange(all)).result
   assert.equal(page.more, true)
-  assert.equal((await exchange({ ...all, before: page.items.at(-1).id })).result.items.length, 3)
+  assert.equal(
+    (await exchange({ ...all, before: page.items[page.items.length - 1].id })).result.items.length,
+    3,
+  )
   assert.equal((await exchange({ ...all, text: '외부', since: at, until: at })).result.items[0].id, id)
-  const review = (state, previous = 0) =>
+  const review = (state: 'ack' | 'resolved', previous = 0) =>
     exchange({ type: 'review', id, state, previous, note: '배선 확인' }).then((r) => r.result.conflict)
-  const latest = async () => (await exchange({ type: 'inspect', id })).result.related.at(-1).id
+  const latest = async () => (await exchange({ type: 'inspect', id })).result.related.at(-1)?.id
   assert.equal(
     report.safeParse({ type: 'review', id, previous: 0, state: 'resolved', note: '  ' }).success,
     false,
@@ -143,7 +170,7 @@ test(
     }
     assert.ok(rows[1].request && Number.isInteger(rows[1].duration))
     assert.ok(rows.every((r) => r.actor === 'local' && r.session === rows[0].session))
-    assert.equal(rows[0].context.sample.reading.off, true)
+    assert.equal(rows[0].context?.sample?.reading.off, true)
     for (const secret of [mediaKey, token, 'fixture-device-key'])
       assert.ok(!JSON.stringify(rows).includes(secret))
     assert.deepEqual(

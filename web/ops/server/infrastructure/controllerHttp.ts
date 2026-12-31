@@ -1,6 +1,9 @@
 import { request as httpRequest } from 'node:http'
 import { z } from 'zod'
-import { ControllerError, RenewalAfterStop, ReadTimeout } from '../domain/controllerError.mjs'
+import { ControllerError, RenewalAfterStop, ReadTimeout } from '../domain/controllerError.ts'
+
+export type Fields = Record<string, string | number | boolean | null | undefined>
+export type Limits = { name: string; requestMs: number; cycleMs: number; until: number }
 
 const uint = z.int().min(0).max(0xffffffff)
 const stoppedRenewal = z.object({
@@ -24,8 +27,17 @@ const stoppedRenewal = z.object({
 export const controlMs = 300
 
 // One request, one socket. The ESP32 closes each response. Never replay a POST.
-export function exchange(host, path, fields, token, limits, cancel) {
-  const body = fields && new URLSearchParams(fields).toString()
+export function exchange(
+  host: string,
+  path: string,
+  fields: Fields | null,
+  token: string | null,
+  limits?: Limits,
+  cancel?: AbortSignal,
+): Promise<unknown> {
+  const body =
+    fields &&
+    new URLSearchParams(Object.entries(fields).map(([key, value]) => [key, String(value)])).toString()
   const method = body ? 'POST' : 'GET'
   const headers = { Connection: 'close' }
   if (body)
@@ -42,8 +54,8 @@ export function exchange(host, path, fields, token, limits, cancel) {
     ? limits.name + (remaining < limits.requestMs ? ' 전체 ' + limits.cycleMs + 'ms' : '')
     : '조작·출력 확인'
   if (deadlineMs <= 0) throw new ReadTimeout('제어기 응답 시간 초과 · ' + purpose + ' · ' + path + ' 미요청')
-  let connected,
-    head,
+  let connected: number | undefined,
+    head: number | undefined,
     bytes = 0
   function timeout() {
     const phase =
@@ -69,7 +81,7 @@ export function exchange(host, path, fields, token, limits, cancel) {
   return new Promise((resolve, reject) => {
     const deadline = AbortSignal.timeout(deadlineMs)
     const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline
-    const fail = (error) => reject(deadline.aborted ? timeout() : error)
+    const fail = (error: unknown) => reject(deadline.aborted ? timeout() : error)
     const req = httpRequest('http://' + host + path, { method, headers, signal, agent: false }, (res) => {
       head = Math.round(performance.now() - start)
       res.once('error', fail)
@@ -79,7 +91,7 @@ export function exchange(host, path, fields, token, limits, cancel) {
         res.destroy()
         return
       }
-      const parts = []
+      const parts: Buffer[] = []
       res.on('data', (chunk) => {
         bytes += chunk.length
         if (bytes > 65536) return res.destroy(new ControllerError('제어기 응답 크기 초과'))

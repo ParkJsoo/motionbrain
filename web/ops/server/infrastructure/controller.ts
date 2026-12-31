@@ -1,11 +1,15 @@
-// Only the local gateway sees the device credential, boot identity and lease IDs.
+import type { Fields, Limits } from './controllerHttp.ts'
+import type { Controller, Check, Metadata, Observe } from '../domain/ports.ts'
+import type { ManualEntry } from '../../contracts/manual.ts'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { exchange, controlMs } from './controllerHttp.mjs'
-import { ControllerError, RenewalAfterStop, NotSent, failureReason } from '../domain/controllerError.mjs'
+import { exchange, controlMs } from './controllerHttp.ts'
+import { ControllerError, RenewalAfterStop, NotSent, failureReason } from '../domain/controllerError.ts'
 import { isIPv4 } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
+
+// Only the local gateway sees the device credential, boot identity and lease IDs.
 
 const uint = z.int().min(0).max(0xffffffff)
 const boot = z.string().regex(/^[0-9a-f]{32}$/)
@@ -15,7 +19,8 @@ const config = z.strictObject({
   bootId: boot,
 })
 
-export function manualSettings(directory) {
+export function manualSettings(directory: string | undefined) {
+  if (!directory) throw Error('OPS_SECRETS/manual.json 설정을 확인하세요.')
   try {
     return config.parse(JSON.parse(readFileSync(join(directory, 'manual.json'), 'utf8')))
   } catch {
@@ -86,31 +91,30 @@ const accepted = receipt.extend({
 const released = { name: '해제 후 출력 대조', requestMs: 400, cycleMs: 600 }
 const overview = { name: '운영 현황', requestMs: 650, cycleMs: 1000 }
 const standby = { name: '조작 대기', requestMs: 500, cycleMs: 750 }
-function budget(policy) {
+function budget(policy: Omit<Limits, 'until'>) {
   return { ...policy, until: performance.now() + policy.cycleMs }
 }
 
-function check(ok, message = '제어기 응답 불일치') {
+function check(ok: unknown, message = '제어기 응답 불일치') {
   if (!ok) throw new ControllerError(message)
 }
 
-/**
- * @param {import('zod').infer<typeof config>} settings
- * @param {{history: import('../../contracts/manual.ts').ManualEntry[], serial: number}} [shared]
- * @param {(event: object) => unknown} [observe]
- */
-export function controller(settings, shared = { history: [], serial: 0 }, observe) {
+export function controller(
+  settings: z.infer<typeof config>,
+  shared: { history: ManualEntry[]; serial: number } = { history: [], serial: 0 },
+  observe?: Observe,
+): Controller {
   const { host, token, bootId } = settings
   const { history } = shared
   const recorded = new WeakSet()
-  function record(kind, action, detail, metadata) {
+  function record(kind: ManualEntry['kind'], action: string, detail: string, metadata?: Metadata) {
     const entry = { id: ++shared.serial, at: Date.now(), kind, action, detail }
     history.unshift(entry)
     observe?.({ ...entry, ...metadata })
     history.length = Math.min(history.length, 100)
   }
   // Persist intent before granting new output. A stop never waits for storage.
-  async function prepare(action) {
+  async function prepare(action: string) {
     const request = randomUUID()
     try {
       if (!observe) throw new Error('기록 채널 없음')
@@ -120,7 +124,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     }
     return request
   }
-  function permit(valid, action, request) {
+  function permit(valid: unknown, action: string, request: string) {
     if (!valid) {
       const error = new NotSent('전송 조건 만료 · 미전송')
       record('fault', action, error.message, { request })
@@ -128,7 +132,14 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       throw error
     }
   }
-  async function command(action, path, body, schema, verify, requestId = randomUUID()) {
+  async function command<T extends { commandId: number }>(
+    action: string,
+    path: string,
+    body: Fields,
+    schema: z.ZodType<T>,
+    verify: ((data: T) => void) | null,
+    requestId: string = randomUUID(),
+  ) {
     const start = performance.now()
     const resultInfo = () => ({ request: requestId, duration: Math.round(performance.now() - start) })
     record('sent', action, '전송 요청', { request: requestId })
@@ -150,9 +161,9 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
   // Each owner has its own read channel. STOP and release never wait for a
   // superseded GET, and cancellation cannot touch a command or its receipt.
   let reads = new AbortController()
-  const request = (path, limits) => exchange(host, path, null, null, limits, reads.signal)
+  const request = (path: string, limits?: Limits) => exchange(host, path, null, null, limits, reads.signal)
 
-  async function leases(limits) {
+  async function leases(limits?: Limits) {
     const current = snapshot.parse(await request('/manual_leases', limits))
     check(current.bootId === bootId, '제어기 부팅 ID 변경')
     check(
@@ -162,11 +173,11 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     return current
   }
 
-  async function read(armed, moving = 0, limits) {
+  async function read(armed: boolean, moving = 0, limits?: Limits) {
     const data = status.parse(await request('/status', limits))
     check(data.state === (armed ? 'ARMED' : 'IDLE'), '제어기 상태 불일치 · ' + data.state)
     const motors = Object.values(data.motors)
-    const off = (m) => !m.enabled && !m.speed && !m.directionBits && !m.pwmDutyRaw
+    const off = (m: z.infer<typeof motor>) => !m.enabled && !m.speed && !m.directionBits && !m.pwmDutyRaw
     check(
       motors.every((m, i) => moving === i + 1 || off(m)),
       '정지 대상 축의 출력 OFF 미확인',
@@ -182,7 +193,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     }
   }
 
-  async function inactive(armed, limits) {
+  async function inactive(armed: boolean, limits?: Limits) {
     const current = await leases(limits)
     check(
       current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every((m) => !m.active),
@@ -190,7 +201,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     return current
   }
 
-  async function idle(armed, valid, limits) {
+  async function idle(armed: boolean, valid: Check, limits?: Limits) {
     if (valid) check(valid(), '이전 상태 조회 종료')
     const state = await read(armed, 0, limits)
     // A newer stop or owner supersedes this observation. Do not start its next GET.
@@ -198,7 +209,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
     return { state, current: await inactive(armed, limits) }
   }
 
-  async function ready(valid, limits) {
+  async function ready(valid: Check, limits?: Limits) {
     const data = capability.parse(await request('/actions', limits))
     check(data.bootId === bootId, '제어기 부팅 ID 변경')
     return (await idle(false, valid, limits)).state
@@ -212,7 +223,7 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       reads = new AbortController()
     },
     fault(action, error, code) {
-      if (recorded.has(error)) return
+      if (error instanceof Error && recorded.has(error)) return
       if (error instanceof Error) recorded.add(error)
       record('fault', action, failureReason(error), { code })
     },

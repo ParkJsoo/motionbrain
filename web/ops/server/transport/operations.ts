@@ -1,19 +1,31 @@
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+import type { Login, Journal, JournalMessage } from '../domain/ports.ts'
+import type { observations, Observer } from '../application/observations.ts'
+import {
+  operationsPacket,
+  summary as summarySchema,
+  type Monitor,
+  type Packet,
+} from '../../contracts/operations.ts'
 import { accessLimitMs, recheckAccessMs } from '../domain/control.ts'
 import { WebSocketServer, WebSocket } from 'ws'
 import { report } from '../../contracts/operations.ts'
 
-export function operations(login, state, storage) {
+type Subscriber = Observer & { ws: WebSocket; started: boolean; tick: () => void }
+
+export function operations(login: Login, state: ReturnType<typeof observations>, storage: Journal) {
   const { snapshot, samples, poll, observerKey } = state
-  let summary = null,
+  let summary: Monitor['summary'] = null,
     refreshing = false
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 2048, perMessageDeflate: false })
-  const subscribers = new Set()
-  function send(ws, packet) {
+  const subscribers = new Set<Subscriber>()
+  function send(ws: WebSocket, packet: Packet) {
     if (ws.readyState !== WebSocket.OPEN) return
     if (ws.bufferedAmount > 256000) return ws.terminate()
     ws.send(JSON.stringify(packet))
   }
-  function monitor(client) {
+  function monitor(client: Subscriber) {
     if (!subscribers.has(client)) return
     const { actor, role } = client.account
     send(client.ws, {
@@ -32,7 +44,7 @@ export function operations(login, state, storage) {
     if (refreshing || !subscribers.size || !storage.healthy) return
     refreshing = true
     try {
-      summary = await storage.run({ type: 'summary' })
+      summary = summarySchema.parse(await storage.run({ type: 'summary' }))
     } catch {
       summary = null
     } finally {
@@ -40,15 +52,15 @@ export function operations(login, state, storage) {
     }
   }
 
-  function connect(ws) {
-    const client = { ws }
+  function connect(ws: WebSocket) {
+    let client: Subscriber | undefined
     let busy = false,
       checking = false
     const deadline = setTimeout(() => ws.terminate(), 4000)
     ws.on('error', () => ws.terminate())
     ws.once('close', () => {
       clearTimeout(deadline)
-      subscribers.delete(client)
+      if (client) subscribers.delete(client)
       if (!subscribers.size) state.pause()
     })
     ws.on('message', async (raw, binary) => {
@@ -56,11 +68,11 @@ export function operations(login, state, storage) {
       busy = true
       try {
         const message = JSON.parse(raw.toString())
-        if (!client.account) {
-          client.account = await login(message)
+        if (!client) {
+          const account = await login(message)
           if (ws.readyState !== WebSocket.OPEN) return
           clearTimeout(deadline)
-          client.verified = performance.now()
+          client = { ws, account, verified: performance.now(), tick, started: false }
           subscribers.add(client)
           void poll()
           await refresh()
@@ -69,26 +81,25 @@ export function operations(login, state, storage) {
           return
         }
         const request = report.parse(message)
-        let command
+        let command: JournalMessage
         if (request.type === 'review') {
           if (!client.account.canControl) return send(ws, { type: 'error', message: '처리 권한이 없습니다.' })
           await client.account.verify()
           if (!subscribers.has(client) || ws.readyState !== WebSocket.OPEN) return
           command = { ...request, actor: client.account.actor, observedAt: state.observedAt() }
-        }
-        const result = await storage.run(command ?? request)
+        } else command = request
+        const result = await storage.run(command)
         if (request.type === 'review') await refresh()
-        if (subscribers.has(client)) send(ws, { type: request.type, result })
+        if (subscribers.has(client)) send(ws, operationsPacket.parse({ type: request.type, result }))
       } catch {
-        if (client.account && !storage.healthy)
-          send(ws, { type: 'error', message: '기록 저장소를 확인하세요.' })
+        if (client && !storage.healthy) send(ws, { type: 'error', message: '기록 저장소를 확인하세요.' })
         else ws.close(1008)
       } finally {
         busy = false
       }
     })
-    client.tick = () => {
-      if (!client.started) return
+    function tick() {
+      if (!client?.started) return
       const age = performance.now() - client.verified
       if (age >= accessLimitMs) return ws.terminate()
       if (age >= recheckAccessMs && !checking) {
@@ -96,7 +107,7 @@ export function operations(login, state, storage) {
         client.account.verify().then(
           () => {
             checking = false
-            client.verified = performance.now()
+            if (client) client.verified = performance.now()
           },
           () => ws.terminate(),
         )
@@ -129,13 +140,13 @@ export function operations(login, state, storage) {
   }, 250)
 
   return {
-    upgrade(req, socket, head) {
+    upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
       sockets.handleUpgrade(req, socket, head, connect)
     },
     get healthy() {
       return storage.healthy
     },
-    canObserve(key) {
+    canObserve(key?: string | string[]) {
       if (!key) return false
       for (const client of subscribers) {
         if (client.started && client.ws.readyState === WebSocket.OPEN && observerKey(client) === key)

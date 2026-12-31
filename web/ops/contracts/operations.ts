@@ -81,7 +81,7 @@ const eventRow = z.strictObject({
   state: z.enum(['open', 'ack', 'resolved']).nullable(),
 })
 const rows = z.array(eventRow)
-const summary = z.strictObject({
+export const summary = z.strictObject({
   sent: time,
   accepted: time,
   latency: time.nullable(),

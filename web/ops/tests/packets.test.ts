@@ -30,10 +30,11 @@ test('과거 기록의 라이트 결측만 허용하며 현재 관측의 형식�
     state: null,
   }
   const page = operationsPacket.parse({ type: 'query', result: { items: [item], more: false } })
-  assert.equal(page.result.items[0].context.sample.reading.light, null)
+  assert.equal(page.type, 'query')
+  assert.equal(page.result.items[0].context?.sample?.reading.light, null)
   const live = { type: 'metrics', health, now: 2, observerKey: null }
   assert.equal(operationsPacket.safeParse(live).success, false)
-  reading.light = null
+  Object.assign(reading, { light: null })
   assert.equal(operationsPacket.safeParse(live).success, true)
   reading.pwm.pop()
   assert.equal(operationsPacket.safeParse(live).success, false)

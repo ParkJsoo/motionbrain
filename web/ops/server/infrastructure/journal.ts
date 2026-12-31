@@ -1,8 +1,12 @@
+import type { Journal } from '../domain/ports.ts'
 import { Worker } from 'node:worker_threads'
 
-export function journal(path) {
-  const worker = new Worker(new URL('./journalWorker.mjs', import.meta.url), { workerData: path })
-  const pending = new Map()
+export function journal(path: string): Journal {
+  const worker = new Worker(new URL('./journalWorker.ts', import.meta.url), { workerData: path })
+  const pending = new Map<
+    number,
+    { at: number; resolve: (result: unknown) => void; reject: (error: Error) => void }
+  >()
   let serial = 0,
     failed = false,
     ready = false,

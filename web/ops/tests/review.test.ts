@@ -1,10 +1,11 @@
+import { z } from 'zod'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { journal } from '../server/infrastructure/journal.mjs'
+import { journal } from '../server/infrastructure/journal.ts'
 import { statusReadFailure, isCurrentObservation } from '../contracts/incident.ts'
 
 test('관측 기한은 미래와 경곗값을 제외한다', () => {
@@ -39,10 +40,13 @@ test('구형 장애와 표시 문구를 변경한 신규 장애에 같은 종결
       detail: '지연',
     },
   })
+  assert.ok(typeof recent === 'number')
   for (const id of [1, recent]) {
-    const { event } = await store.run({ type: 'inspect', id })
+    const { event } = z
+      .object({ event: z.object({ code: z.string() }) })
+      .parse(await store.run({ type: 'inspect', id }))
     assert.equal(event.code, statusReadFailure)
-    const resolve = (observedAt) =>
+    const resolve = (observedAt: number | null) =>
       store.run({
         type: 'review',
         id,

@@ -13,7 +13,7 @@ OWI-535 한 대를 대상으로 한다. 관제에 연결하면 상태 조회부�
 
 ## 개발 구조와 변경 기준
 
-관제는 한 대의 제어기를 담당하는 Node 중계 서버와 React 화면으로 구성한다. [서버 조립부](server/console.mjs)가 인증·제어기·저장소 구현을 선택한다. 테스트에서도 같은 조립부를 사용하고 주소와 영상 공급자, DB 위치만 격리한다.
+관제는 한 대의 제어기를 담당하는 Node 중계 서버와 React 화면으로 구성한다. [서버 조립부](server/console.ts)가 인증·제어기·저장소 구현을 선택한다. 테스트에서도 같은 조립부를 사용하고 주소와 영상 공급자, DB 위치만 격리한다.
 
 ```mermaid
 flowchart LR
@@ -47,7 +47,7 @@ flowchart LR
 
 - [디자인 토큰](src/shared/styles/tokens.css)에서 색상, 글자 크기, 간격과 모서리를 정의한다. 일반 폼은 [공통 UI](src/shared/ui/controls.tsx)를 사용하고 제출 버튼에만 `type="submit"`을 명시한다.
 - [축별 입력](src/features/manual/useManualInput.ts)은 누름과 해제를 짝지어 처리한다. STOP과 방향 버튼에는 전용 동작을 유지한다. [브라우저 상태 변화](src/features/manual/useManualLifecycle.ts)와 [조작 세션](src/features/manual/useManualSession.ts)을 분리해 화면 이동, 포커스 이탈과 연결 종료를 따로 검사한다.
-- [구조 검사](tests/architecture.test.mjs)는 화면 간 직접 참조, 응용 계층에서 장치·저장 구현을 직접 가져오는 변경과 디자인 토큰 누락을 검사한다.
+- [구조 검사](tests/architecture.test.ts)는 화면 간 직접 참조, 응용 계층에서 장치·저장 구현을 직접 가져오는 변경과 디자인 토큰 누락을 검사한다.
 
 ### 참고한 운영 방식
 
@@ -117,7 +117,7 @@ Docker가 시작되면 기존 PostgreSQL과 인증 API 컨테이너가 자동으
 
 Mac의 중계 서버는 별도로 실행한다. Docker를 재시작해도 카메라 연결이나 ARM, 구동은 시작되지 않는다.
 
-`npm start`는 `manual.json`을 읽지 못하거나 내용이 잘못되면 시작을 거부한다. 장치 연결을 열지 않고 화면만 확인할 때는 `npm start` 대신 `node --experimental-strip-types gateway.mjs`로 실행한다. 이 경우 영상과 조작이 잠기고 운영 토큰을 받지 않는다.
+`npm start`는 `manual.json`을 읽지 못하거나 내용이 잘못되면 시작을 거부한다. 장치 연결을 열지 않고 화면만 확인할 때는 `npm start` 대신 `node --experimental-strip-types gateway.ts`로 실행한다. 이 경우 영상과 조작이 잠기고 운영 토큰을 받지 않는다.
 
 1. 관제 화면에서 `actors.json`에 등록된 본인의 운영 토큰을 입력하고 **관제 연결**을 누른다. 제어기 토큰은 중계 서버에서만 사용한다. 작업을 마치면 관제에서도 로그아웃한다.
 2. 현장 감독과 촬영 허용, 두 카메라의 점유 상태를 확인한다. 운영자와 관리자는 **수동 조작 → 제어기·카메라 연결**을 누른다. 조작권을 얻고 IDLE을 확인하면 외부와 집게 위 카메라가 시작된다. USB를 선택하면 해당 직렬 포트를 연다. 이전 ARM이 감지되면 먼저 STOP으로 종료를 확인한다. 대기 중에는 메뉴를 옮겨도 연결이 유지된다.
@@ -190,6 +190,6 @@ npm run build
 npm run test:browser
 ```
 
-`npm run check`는 Biome의 린트·포맷 검사와 TypeScript 검사를 실행한다. 자동 정렬은 `npm run format`으로 실행한다. 화면과 공유 계약, 도메인 TypeScript에는 엄격한 검사를 적용한다. 기존 서버 JavaScript에는 `checkJs`를 적용하고 암시적 `any`를 허용한다. 모의 검사로 실물 지연이나 기계적 정지를 확인할 수는 없다.
+`npm run check`는 Biome의 린트·포맷 검사와 TypeScript 검사를 실행한다. 자동 정렬은 `npm run format`으로 실행한다. React 화면과 공유 계약, Node 중계 서버와 테스트 전체를 TypeScript `strict`로 검사한다. Node에서 직접 실행하는 파일은 실행 시 제거 가능한 타입 구문만 사용한다. 모의 검사로 실물 지연이나 기계적 정지를 확인할 수는 없다.
 
 인증 서버 검사는 저장소 루트에서 `python3.12 -m unittest services.ops.test_access`로 실행한다. 별도 Compose 프로젝트와 임시 DB를 사용한다.
