@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 from learning.parallel_arm import (COUNT, DIRECTIONS, HORIZON, JOINTS, OFFSETS,
                                    experiment, read_policy, validate)
+from learning.arm_windows import Windows
 
 TICKS = 4
 DT = .1
@@ -70,8 +71,9 @@ def world_xml(model=None):
     return ET.tostring(root, encoding='utf-8')
 
 
-def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, stress_seed=0):
-    validate(mode, rounds, seed, policy, stress, stress_seed)
+def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, stress_seed=0,
+               windows=None, observer=None):
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -82,9 +84,16 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, s
         results.mkdir()
         (inputs / 'arms.sdf').write_bytes(world_xml(model))
         config = dict(mode=mode, rounds=rounds, seed=seed, stress=stress, stress_seed=stress_seed)
+        contract = None
+        if windows is not None:
+            (inputs / 'windows.json').write_bytes(Path(windows).read_bytes())
+            bank = Windows.load(inputs / 'windows.json', mode == 'train')
+            if observer == 'filtered':
+                contract = bank.contract()
+            config.update(windows='/inputs/windows.json', observer=observer)
         if policy is not None:
-            read_policy(policy)
             (inputs / 'policy.json').write_bytes(Path(policy).read_bytes())
+            read_policy(inputs / 'policy.json', contract)
             config['policy'] = '/inputs/policy.json'
         (inputs / 'config.json').write_text(json.dumps(config))
         ticks = rounds * HORIZON * TICKS + 2

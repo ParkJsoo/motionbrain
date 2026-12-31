@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .arm_windows import OBSERVERS, Observer, Windows
 from .shoulder_profile import ShoulderProfile
 
 COUNT = 100
@@ -91,10 +92,14 @@ def update(q, state, goal, action, reward, after, done, alpha):
     q[used] += alpha * (total[used] / count[used] - q[used])
 
 
-def read_policy(path):
+def read_policy(path, contract=None):
     obj = json.loads(Path(path).read_text())
     values = np.asarray(obj['values'], dtype=float)
-    if (obj['schema'] != SCHEMA or obj['actions'] != list(ACTIONS)
+    # 기존 정책에도 같은 관측기를 붙여 재학습의 순효과를 비교할 수 있다.
+    legacy = obj['schema'] == SCHEMA and 'observer' not in obj
+    matched = (contract is not None and obj['schema'] == SCHEMA + '-observed'
+               and obj.get('observer') == contract)
+    if (not (legacy or matched) or obj['actions'] != list(ACTIONS)
             or values.shape != SHAPE or not np.isfinite(values).all()):
         raise ValueError('incompatible simulation policy')
     return values
@@ -122,14 +127,16 @@ REVERSAL_LOSS = np.array([0., 1.031163, .367752, .367752, 0., 0., .364738, 0.])
 
 
 class Stress:
-    """고정 정책 평가용. 관측 오차와 실제 이동량의 교란을 분리한다."""
+    """관측 오차와 실제 이동량의 교란을 분리한다."""
 
-    def __init__(self, mode, seed, episode):
+    def __init__(self, mode, seed, episode, training=False):
         self.mode = mode
         # 조건별 행동과 종료 시점이 달라도 같은 회차·팔·결정에 같은 난수를 쓴다.
-        rng = np.random.default_rng([seed, 3, episode])
-        self.errors = rng.choice(M3_ERRORS, size=(HORIZON, COUNT))
-        self.misses = rng.random((HORIZON, COUNT)) < .5
+        rng = np.random.default_rng([seed, 6 if training else 3, episode])
+        # 학습에서는 평가용 단일 프레임 오차 분포를 추출하지 않는다.
+        self.errors = None if training else rng.choice(M3_ERRORS, size=(HORIZON, COUNT))
+        # 350ms 상승 미확인 사례. 학습 2/12, 기존 평가 시나리오 5/10.
+        self.misses = rng.random((HORIZON, COUNT)) < (2 / 12 if training else .5)
         self.previous = np.zeros((COUNT, 2))
 
     def observe(self, state, step):
@@ -139,7 +146,6 @@ class Stress:
         return observed
 
     def apply(self, action, delta, step):
-        # 350ms 상승 10건 중 5건이 두 카메라 이동 기준 미달인 한 구간을 모사한다.
         stalled = (action == 5) & self.misses[step] & (self.mode in ('stall', 'combined'))
         adjustment = np.zeros(COUNT)
         if self.mode in ('reversal', 'combined'):
@@ -155,8 +161,15 @@ class Stress:
         return np.where(stalled, 0., delta + adjustment), stalled, adjustment
 
 
-def validate(mode, rounds, seed, policy, stress=None, stress_seed=0):
-    if stress is not None and (stress not in STRESSES or mode not in ('evaluate', 'greedy')):
+def validate(mode, rounds, seed, policy, stress=None, stress_seed=0, windows=None, observer=None):
+    if windows is not None:
+        if stress != 'combined' or mode not in ('train', 'evaluate', 'greedy') or observer not in OBSERVERS:
+            raise ValueError('choose a combined stress observer for M3 windows')
+        if mode == 'train' and observer != 'filtered':
+            raise ValueError('window training requires the filtered observer')
+    elif observer is not None:
+        raise ValueError('observer requires M3 windows')
+    elif stress is not None and (stress not in STRESSES or mode not in ('evaluate', 'greedy')):
         raise ValueError('stress requires a frozen policy or greedy baseline')
     if type(stress_seed) is not int or not 0 <= stress_seed < 2**32 or (stress is None and stress_seed):
         raise ValueError('invalid stress seed')
@@ -166,24 +179,31 @@ def validate(mode, rounds, seed, policy, stress=None, stress_seed=0):
         raise ValueError('invalid rounds or seed')
 
 
-def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, stress_seed=0):
+def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, stress_seed=0,
+               windows=None, observer=None):
     """두 엔진이 공통으로 사용하는 동기식 학습 루프. 매 결정 후 엔진에서 절대각을 받는다."""
-    validate(mode, rounds, seed, policy, stress, stress_seed)
-    output = Path(output)
-    q = read_policy(policy) if policy is not None else np.zeros(SHAPE)
-    output.mkdir(parents=True, exist_ok=False)
+    validate(mode, rounds, seed, policy, stress, stress_seed, windows, observer)
     training = mode == 'train'
+    bank = Windows.load(windows, training) if windows is not None else None
+    contract = bank.contract() if bank and observer == 'filtered' else None
+    output = Path(output)
+    q = read_policy(policy, contract) if policy is not None else np.zeros(SHAPE)
+    output.mkdir(parents=True, exist_ok=False)
     rng = np.random.default_rng([seed, 2])
     trace = []
     outcomes = []
     for episode in range(rounds):
         state, goal, gain = scenarios(seed, episode, training)
-        noise = Stress(stress, stress_seed, episode) if stress else None
+        noise = Stress(stress, stress_seed, episode, training) if stress else None
+        camera = Observer(bank, observer, stress_seed, episode, training, HORIZON, COUNT) if bank else None
+        if camera:
+            observed = camera.observe(state, 0)
         active = np.ones(COUNT, dtype=bool)
         status = np.zeros(COUNT, dtype=np.int8)
         epsilon = max(.05, .9 * (1 - episode / rounds)) if training else 1.
         for step in range(HORIZON):
-            observed = noise.observe(state, step) if noise else state
+            if not camera:
+                observed = noise.observe(state, step) if noise else state
             action = choose(q, observed, goal, mode, rng, epsilon)
             action[~active] = 0
             delta = displacement(state, action, gain)
@@ -210,9 +230,14 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
             done = stopped | outside | stalled | (step == HORIZON - 1)
             progress = ((np.abs(goal - state) - error) / TOL).sum(axis=1)
             reward = np.where(success, 10., np.where(done, -8., progress - .25))
+            # 다음 결정에도 이 관측값을 그대로 쓴다. 보상·종료 판정만 엔진값을 참조한다.
+            next_observed = after
+            if camera and step + 1 < HORIZON:
+                predicted = np.where(axis == 2, NOMINAL[action], 0.)
+                next_observed = camera.observe(after, step + 1, observed, predicted)
             if training:
-                update(q, state[active], goal[active], action[active], reward[active],
-                       after[active], done[active], .4 / (1. + 7 * episode / rounds))
+                update(q, observed[active], goal[active], action[active], reward[active],
+                       next_observed[active], done[active], .4 / (1. + 7 * episode / rounds))
             # 대기 행은 active=0으로 표시하고 학습과 전이 수에서 제외한다.
             row = (np.full(COUNT, episode), np.arange(COUNT), np.full(COUNT, step),
                    state, goal, gain, action, np.where(active, reward, 0.), after, active, done)
@@ -221,7 +246,7 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
             trace.append(np.column_stack(row))
             status[active & done] = np.select(
                 [stalled, success, outside, stopped], [5, 1, 2, 3], default=4)[active & done]
-            state = after
+            state, observed = after, next_observed
             active &= ~done
             if not active.any():
                 break
@@ -239,10 +264,16 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, 
     if stress:
         columns += ' observed3 stalled reversal_delta'
         metrics.update(stress=stress, stress_seed=stress_seed, stalled=int((results == 5).sum()))
+    if bank:
+        metrics.update(observer=observer, bias_deg=bank.bias, fit_sha256=bank.fingerprint,
+                       windows=len(bank.residuals))
     np.savez_compressed(output / 'episodes.npz', trace=history, outcomes=results,
                         columns=columns.split())
     if training:
-        write_json(output / 'policy.json', dict(schema=SCHEMA, actions=ACTIONS, values=q.tolist()))
+        saved = dict(schema=SCHEMA, actions=ACTIONS, values=q.tolist())
+        if contract:
+            saved.update(schema=SCHEMA + '-observed', observer=contract)
+        write_json(output / 'policy.json', saved)
     write_json(output / 'result.json', metrics)
     return metrics
 
@@ -293,8 +324,10 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rounds', type=int, required=True)
     parser.add_argument('--seed', type=int, default=20261231)
-    parser.add_argument('--stress', choices=STRESSES, help='저장 정책 또는 고정 규칙의 교란 평가')
+    parser.add_argument('--stress', choices=STRESSES, help='모의 관측과 이동의 교란 조건')
     parser.add_argument('--stress-seed', type=int, default=0, help='목표와 분리한 교란 난수 시드')
+    parser.add_argument('--windows', type=Path, help='연속 구간별 M3 관측 오차 다섯 장 묶음')
+    parser.add_argument('--observer', choices=OBSERVERS, help='M3 관측 처리 방식')
     args = vars(parser.parse_args())
     engine = args.pop('engine')
     model = args.pop('model')

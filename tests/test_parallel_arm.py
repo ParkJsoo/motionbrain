@@ -7,6 +7,7 @@ from xml.etree import ElementTree as ET
 try:
     import numpy as np
     from learning import parallel_arm as arm
+    from learning.arm_windows import Windows, estimate
     from learning.gazebo_parallel_arm import world_xml
 except ModuleNotFoundError as exc:
     if exc.name != 'numpy':
@@ -171,6 +172,87 @@ class ParallelTests(unittest.TestCase):
                 np.testing.assert_array_equal(stops[:, 10] == 10, actual)
                 self.assertTrue(((~actual) & (abs(stops[:, 15] - stops[:, 6]) <= .6)).any())
         self.assertEqual(policy.read_bytes(), frozen)
+
+    def test_window_bias_and_prediction(self):
+        frames = np.array([[32., 32., 32., 32., 37.], [31., 31., 31., 31., 36.]])
+        np.testing.assert_array_equal(estimate(frames, 'raw', .25), [37, 36])
+        np.testing.assert_array_equal(estimate(frames, 'corrected', .25), [36.75, 35.75])
+        np.testing.assert_array_equal(estimate(frames, 'window', .25), [32.75, 31.75])
+        prediction = estimate(frames, 'filtered', .25, np.array([31.75, 30.75]),
+                              np.array([True, False]))
+        np.testing.assert_allclose(prediction, [32.15, 31.])
+        with self.assertRaises(ValueError):
+            estimate(frames[:, :4], 'window', .25)
+
+    def test_separated_m3_calibration(self):
+        bank = self.base / 'windows.json'
+        fit = {'a': [[.2]*5, [.1]*5], 'b': [[.7]*5]}
+        bank.write_text(json.dumps(dict(fit=fit)))
+        train = Windows.load(bank, True)
+        self.assertAlmostEqual(train.bias, .2)
+        with self.assertRaises(ValueError):
+            Windows.load(bank, False)
+        for held in ({'a': [[1.]*5]}, {'c': [[1.]*4]}, {'c': [[float('nan')]*5]}, {}):
+            bank.write_text(json.dumps(dict(fit=fit, evaluation=held)))
+            with self.assertRaises(ValueError):
+                Windows.load(bank, False)
+        bank.write_text(json.dumps(dict(fit=fit, evaluation={'c': [[1.]*5]})))
+        test = Windows.load(bank, False)
+        self.assertEqual(test.contract(), train.contract())
+        np.testing.assert_array_equal(test.residuals, [[1.]*5])
+
+    def test_observed_training_and_frozen_reload(self):
+        path = self.base / 'residuals.json'
+        fit = {'a': [[.4]*5, [-.2]*5]}
+        opts = dict(stress='combined', observer='filtered', windows=path)
+        path.write_text(json.dumps(dict(fit=fit)))
+        trained = ideal('train', self.base / 'fit', 3, **opts)
+        self.assertGreater(trained['learned_entries'], 0)
+        policy = self.base / 'fit/policy.json'
+        frozen = policy.read_bytes()
+        held = {'b': [[1.]*5]}
+        path.write_text(json.dumps(dict(fit=fit, evaluation=held)))
+        ideal('train', self.base / 'repeat', 3, **opts)
+        self.assertEqual(frozen, (self.base / 'repeat/policy.json').read_bytes())
+        result = ideal('evaluate', self.base / 'eval', policy=policy, **opts)
+        self.assertEqual(result['windows'], 1)
+        self.assertEqual(result['fit_sha256'], trained['fit_sha256'])
+        self.assertEqual(frozen, policy.read_bytes())
+        with np.load(self.base / 'eval/episodes.npz') as data:
+            t = data['trace']
+            np.testing.assert_allclose(t[0, :, 15], t[0, :, 4] + .9)
+            for prev, now in zip(t, t[1:]):
+                active = now[:, 13] == 1
+                actions = prev[active, 9].astype(int)
+                m3 = arm.AXES[actions] == 2
+                prior = prev[active, 15] + np.where(m3, arm.NOMINAL[actions], 0.)
+                expected = prior + np.where(m3, .4, .25) * (now[active, 4] + .9 - prior)
+                np.testing.assert_allclose(now[active, 15], expected)
+        with self.assertRaises(ValueError):
+            ideal('evaluate', self.base / 'wrong', policy=policy)
+        with self.assertRaises(ValueError):
+            ideal('evaluate', self.base / 'wrong', policy=policy, **dict(opts, observer='raw'))
+        path.write_text(json.dumps(dict(fit={'c': fit['a']}, evaluation=held)))
+        with self.assertRaises(ValueError):
+            ideal('evaluate', self.base / 'wrong', policy=policy, **opts)
+
+    def test_learning_uses_observation_bins(self):
+        from unittest.mock import patch
+        path = self.base / 'windows.json'
+        path.write_text(json.dumps({'fit': {'a': [[1.]*5, [-1.]*5]}}))
+        with patch.object(arm, 'M3_ERRORS', np.array([])), \
+                patch.object(arm, 'update', wraps=arm.update) as recorded:
+            ideal('train', self.base / 'fit', stress='combined', observer='filtered', windows=path)
+        with np.load(self.base / 'fit/episodes.npz') as data:
+            trace = data['trace']
+        self.assertEqual(recorded.call_count, len(trace))
+        for step, call in enumerate(recorded.call_args_list):
+            active = trace[step, :, 13] == 1
+            np.testing.assert_array_equal(call.args[1][:, 1], trace[step, active, 15])
+            if step + 1 < len(trace):
+                continuing = ~call.args[6]
+                np.testing.assert_array_equal(call.args[5][continuing, 1],
+                                              trace[step + 1, active, 15][continuing])
 
     def test_gazebo_world(self):
         dest = self.base / 'arms.sdf'
