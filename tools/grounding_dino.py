@@ -58,7 +58,7 @@ def verify_dino(folder):
             raise ValueError('unexpected Grounding DINO Tiny weights')
 
 
-def load_dino(folder):
+def load_components(folder):
     verify_dino(folder)
     import torch
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
@@ -66,6 +66,13 @@ def load_dino(folder):
     processor = AutoProcessor.from_pretrained(folder, local_files_only=True, use_fast=False)
     model = AutoModelForZeroShotObjectDetection.from_pretrained(
         folder, local_files_only=True, use_safetensors=True, trust_remote_code=False).eval()
+
+    return processor, model
+
+
+def load_dino(folder):
+    import torch
+    processor, model = load_components(folder)
 
     @torch.inference_mode()
     def detect(image, *, screens=False, cup_check=False):

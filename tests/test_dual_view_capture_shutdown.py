@@ -196,6 +196,29 @@ class CaptureShutdownTests(unittest.TestCase):
                                           '--confirm-plan-sha256', digest]), 0)
         self.assertTrue(callable(run.call_args.kwargs['on_off_pose']))
 
+    def test_vlm_start_hold_prevents_execution_even_with_confirmed_plan(self):
+        from tests.test_vlm_start import screened_plan
+        plan = self._wrist_plan()
+        screened = screened_plan()
+        plan.update(external=screened['external'], vlmStart=screened['vlmStart'])
+        self.plan.write_text(json.dumps(plan))
+        digest = hashlib.sha256(self.plan.read_bytes()).hexdigest()
+        self.child.is_alive.return_value = False
+        def denied():
+            root = self.ctx.Process.call_args.kwargs['args'][1]
+            (root/'vlm-start.json').write_text('{"reason":"hand_detected"}')
+        self.child.start.side_effect = denied
+        with patch.dict('os.environ', MOTIONBRAIN_HTTP_TOKEN='test'), \
+                patch.object(runner, 'BoundedActionHTTP') as transport, patch.object(runner, 'IdlePose'), \
+                patch.object(runner, 'BoundedActionExecutor'), patch.object(runner, 'ActionLookupWorker'), \
+                patch('learning.m3_sequence_maintenance.check_entry'), patch.object(runner, 'run_actions') as run:
+            transport.return_value.reader.capability.return_value = dict(
+                bootId=plan['controllerBootId'], enabled=True, active=False, profile=runner.SEQUENCE_V2)
+            self.assertEqual(runner.main(['--plan', str(self.plan), '--execute',
+                                          '--confirm-plan-sha256', digest]), 1)
+            run.assert_not_called()
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'vlm_start_held')
+
     def test_mixed_plan_blocks_before_first_pulse_on_incompatible_shoulder(self):
         plan = json.loads(self.plan.read_bytes())
         plan['profiles'] = {

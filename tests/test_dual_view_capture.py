@@ -18,7 +18,8 @@ class DemonstrationBindingTest(unittest.TestCase):
         from learning.dual_view_capture import publish_candidates
         from tests.test_v2_execution import PLAN
 
-        for mode in ('ready', 'stop', 'wrong_boot', 'timeout', 'advice'):
+        for mode in ('ready', 'stop', 'wrong_boot', 'timeout', 'advice',
+                     'vlm_pass', 'vlm_hold', 'vlm_stop', 'vlm_marker'):
             run = self.root/mode
             run.mkdir()
             helper = run/'helper'
@@ -95,13 +96,33 @@ class DemonstrationBindingTest(unittest.TestCase):
             with self.subTest(mode=mode), ExitStack() as stack:
                 for name, obj in [('ActionRecorder', cam), ('GripperObservationSource', near), ('load_policy', policy)]:
                     stack.enter_context(patch('learning.dual_view_capture.'+name, return_value=obj))
+                if mode.startswith('vlm_'):
+                    from tests.test_vlm_start import screened_plan
+                    plan.update(screened_plan())
+                    def screen(*_, **kwargs):
+                        self.assertFalse(ready.is_set())
+                        near.capture.assert_not_called()
+                        return mode == 'vlm_pass'
+                    load = stack.enter_context(patch('learning.vlm_start.load_screen'))
+                    if mode == 'vlm_stop':
+                        load.side_effect = lambda _: stop.set()
+                    if mode == 'vlm_marker':
+                        load.side_effect = lambda _: (run/'stop-observation').touch()
+                    gate = stack.enter_context(patch('learning.vlm_start.screen_start', side_effect=screen))
                 error = {'wrong_boot':'control_epoch_changed', 'timeout':'request_deadline'}.get(mode)
                 with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
                     capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu,
-                            advice_buffer=buffer)
-                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout', 'advice')))
+                            advice_buffer=buffer, allow_observation_stop=mode == 'vlm_marker')
+                if mode in ('vlm_stop', 'vlm_marker'):
+                    cam.start.assert_not_called()
+                    gate.assert_not_called()
+                    self.assertFalse(ready.is_set())
+                elif mode.startswith('vlm_'):
+                    gate.assert_called_once()
+                    self.assertEqual(ready.is_set(), mode == 'vlm_pass')
+                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout', 'advice', 'vlm_pass')))
                 self.assertTrue(json.loads(mailbox.value)['fault'])
-                if mode in ('ready', 'advice'):
+                if mode in ('ready', 'advice', 'vlm_pass'):
                     vote = json.loads((run/'decisions.jsonl').read_text())
                     if buffer:
                         self.assertEqual(vote['action'], 'wrist/up')

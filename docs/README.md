@@ -10,7 +10,7 @@
 | 제어기와 ROS 2 | [배선과 센서](../PIN_MAP.md) · [하드웨어 인터페이스](../ros2_ws/src/motionbrain_hardware_interface/README.md) | [어깨 정지 오차](evidence/2026-06-28-m4-shoulder-closed-loop.md) · [단일 목표와 중복 거절](evidence/2026-07-13-m4-physical-ros2-control.md) |
 | 행동 학습 | [시연과 실제 출력 연결](manual-data-collection.md) · [후보 비교](offline-action-selection.md) | [팔꿈치 이동 예측](visual-action-learning.md#팔꿈치-이동-예측과-두-기준선) · [사람이 고른 동작 예측](visual-action-learning.md#수동-시연에서-다음-행동-예측) |
 | 영상 판독 | [턱과 물체의 상대 위치](table-perception-replay.md) · [VLM 비교 도구](../tools/compare_vlm_measurements.py) | [닫기·접근·보류 판단](table-perception-replay.md#개발-영상의-판단-결과) · [영상과 측정 설명의 기여](visual-action-learning.md#관찰과-상태-판단을-분리한-비교) |
-| VLM 실험 | [한국어로 물체 선택하기](vlm-object-selection.md) · [두 카메라 판독 비교](#vlm-실험-찾아보기) | [가림과 판독 보류](evidence/2026-12-31-dual-view-hybrid.md) · [동작 전후 사진에서 두 모델 비교](evidence/2026-12-31-dual-view-model-comparison.md) |
+| VLM 실험 | [접근 전 작업대 확인](evidence/2026-12-31-vlm-start.md) · [한국어로 물체 선택하기](vlm-object-selection.md) · [두 카메라 판독 비교](#vlm-실험-찾아보기) | [가림과 판독 보류](evidence/2026-12-31-dual-view-hybrid.md) · [동작 전후 사진에서 두 모델 비교](evidence/2026-12-31-dual-view-model-comparison.md) |
 | 추론 성능 | [단일 프레임 API](../services/vision/README.md) | [저장 영상의 Core ML 연산 시간과 검출 차이](../services/vision/README.md#gpu와-neural-engine을-허용하면-얼마나-빨라지는가) · [별도 무구동 촬영에서 판단 전 전달률](evidence/2026-12-28-robot-yolo.md#최적화-전후-실시간-전달률) |
 | 웹 관제 | [제어기와 카메라 연결](../web/ops/README.md) | [표시 시각과 장애 확인](../web/ops/README.md#표시-시각과-장애-확인) |
 
