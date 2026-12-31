@@ -3,7 +3,10 @@ import { Worker } from 'node:worker_threads'
 export function journal(path) {
   const worker = new Worker(new URL('./journalWorker.mjs', import.meta.url), { workerData: path })
   const pending = new Map()
-  let serial = 0, failed = false, ready = false, closing = false
+  let serial = 0,
+    failed = false,
+    ready = false,
+    closing = false
   function fail() {
     if (!failed) console.error('관제 기록 저장 실패 · 저장 경로와 디스크를 확인하세요.')
     if (failed) return
@@ -17,7 +20,9 @@ export function journal(path) {
   }, 500)
   watch.unref()
   worker.on('error', fail)
-  worker.on('exit', () => { if (!closing || pending.size) fail() })
+  worker.on('exit', () => {
+    if (!closing || pending.size) fail()
+  })
   worker.on('message', ({ key, result, error, ready: started }) => {
     if (started) ready = true
     else if (error) fail()
@@ -27,7 +32,9 @@ export function journal(path) {
     }
   })
   return {
-    get healthy() { return ready && !failed && !closing },
+    get healthy() {
+      return ready && !failed && !closing
+    },
     run(message) {
       if (pending.size >= 512) fail()
       if (failed || closing) return Promise.reject(Error('저장소 오류'))

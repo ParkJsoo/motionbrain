@@ -13,8 +13,10 @@ export function useManualLifecycle(actions: Lifecycle) {
   const focus = useEffectEvent(actions.focus)
   const canBlur = useEffectEvent(actions.canBlur)
   useEffect(() => {
-    const hidden = () => { if (document.hidden) close() }
-    const escape = (event: KeyboardEvent) => {
+    const hidden = () => {
+      if (document.hidden) close()
+    }
+    const onEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.repeat) stop()
     }
     const blur = () => {
@@ -30,14 +32,14 @@ export function useManualLifecycle(actions: Lifecycle) {
     }
     window.addEventListener('hashchange', navigate)
     window.addEventListener('pagehide', close)
-    window.addEventListener('keydown', escape)
+    window.addEventListener('keydown', onEscape)
     document.addEventListener('visibilitychange', hidden)
     return () => {
       window.removeEventListener('blur', blur)
       window.removeEventListener('focus', resume)
       window.removeEventListener('hashchange', navigate)
       window.removeEventListener('pagehide', close)
-      window.removeEventListener('keydown', escape)
+      window.removeEventListener('keydown', onEscape)
       document.removeEventListener('visibilitychange', hidden)
       close()
     }

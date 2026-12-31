@@ -29,14 +29,22 @@ function assets(directory) {
 
 export function gateway(manual, directory = join(import.meta.dirname, 'build')) {
   const files = directory ? assets(directory) : new Map()
-  const host = () => consoleHost(server.address().port)
+  function host() {
+    const address = server.address()
+    if (!address || typeof address === 'string') return null
+    return consoleHost(address.port)
+  }
   const server = createServer((req, res) => {
-    if (req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
+    if (!req.url || !req.method || req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
       return res.writeHead(403).end()
     }
     res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws://" + host() +
-      "; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; connect-src 'self' ws://" +
+        host() +
+        "; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    )
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     const path = req.url.split('?')[0]
@@ -70,7 +78,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const port = portNumber(Number(process.env.CONSOLE_PORT ?? 18479))
   const apiPort = portNumber(Number(process.env.OPS_PORT ?? 18475))
   const args = process.argv.slice(2)
-  if (args.some(arg => !['--console', '--manual'].includes(arg))) throw Error('지원하지 않는 실행 옵션')
+  if (args.some((arg) => !['--console', '--manual'].includes(arg))) throw Error('지원하지 않는 실행 옵션')
   const manual = args.includes('--manual') ? localManual(process.env.OPS_SECRETS, apiPort) : null
   const relay = gateway(manual)
   relay.server.listen(port, '127.0.0.1', () => console.log('http://' + consoleHost(port) + '/'))

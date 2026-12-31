@@ -13,7 +13,7 @@ test('관측 기한은 미래와 경곗값을 제외한다', () => {
   assert.equal(isCurrentObservation(5000, 2800), false)
 })
 
-test('구형 장애와 표시 문구를 변경한 신규 장애에 같은 종결 규칙을 적용한다', async t => {
+test('구형 장애와 표시 문구를 변경한 신규 장애에 같은 종결 규칙을 적용한다', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'ops-review-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const path = join(dir, 'history.sqlite')
@@ -28,15 +28,30 @@ test('구형 장애와 표시 문구를 변경한 신규 장애에 같은 종결
   legacy.close()
   const store = journal(path)
   t.after(() => store.close())
-  const recent = await store.run({ type: 'append', event: {
-    at: 100, actor: 'system', kind: 'fault', action: '제어기 상태 조회', code: statusReadFailure, detail: '지연',
-  } })
+  const recent = await store.run({
+    type: 'append',
+    event: {
+      at: 100,
+      actor: 'system',
+      kind: 'fault',
+      action: '제어기 상태 조회',
+      code: statusReadFailure,
+      detail: '지연',
+    },
+  })
   for (const id of [1, recent]) {
     const { event } = await store.run({ type: 'inspect', id })
     assert.equal(event.code, statusReadFailure)
-    const resolve = observedAt => store.run({
-      type: 'review', id, actor: 'local', state: 'resolved', note: '확인', previous: 0, observedAt,
-    })
+    const resolve = (observedAt) =>
+      store.run({
+        type: 'review',
+        id,
+        actor: 'local',
+        state: 'resolved',
+        note: '확인',
+        previous: 0,
+        observedAt,
+      })
     assert.deepEqual(await resolve(null), { blocked: true })
     assert.deepEqual(await resolve(100), { blocked: true })
     assert.deepEqual(await resolve(101), { conflict: false })

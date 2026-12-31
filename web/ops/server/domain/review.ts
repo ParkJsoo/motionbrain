@@ -1,11 +1,14 @@
-import { statusReadFailure, type IncidentCode } from '../../contracts/incident.ts'
+import { z } from 'zod'
+import { otherFailure, statusReadFailure } from '../../contracts/incident.ts'
 
-type Incident = {
-  code: IncidentCode
-  at: number
-  state: 'open' | 'ack' | 'resolved'
-  last: number | null
-}
+export const incidentRevision = z.strictObject({
+  code: z.enum([statusReadFailure, otherFailure]),
+  at: z.int(),
+  state: z.enum(['open', 'ack', 'resolved']),
+  last: z.int().nullable(),
+})
+
+type Incident = z.infer<typeof incidentRevision>
 
 type Review = {
   previous: number
@@ -19,8 +22,11 @@ export function reviewDecision(event: Incident | undefined, request: Review) {
   if (!event || event.state === 'resolved' || (event.last ?? 0) !== request.previous) {
     return 'conflict'
   }
-  if (request.state === 'resolved' && event.code === statusReadFailure &&
-      !(request.observedAt != null && request.observedAt > event.at)) {
+  if (
+    request.state === 'resolved' &&
+    event.code === statusReadFailure &&
+    !(request.observedAt != null && request.observedAt > event.at)
+  ) {
     return 'blocked'
   }
   return 'apply'

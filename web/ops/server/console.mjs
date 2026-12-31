@@ -12,11 +12,16 @@ export function localManual(directory, apiPort) {
   const device = controller(manualSettings(directory))
   const data = process.env.OPS_DATA || resolve(import.meta.dirname, '../../../.local/ops')
   mkdirSync(data, { mode: 0o700, recursive: true })
-  return manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, startPreview, join(data, 'operations.sqlite'))
+  return manualChannel(
+    'http://127.0.0.1:' + apiPort + '/v1',
+    device,
+    startPreview,
+    join(data, 'operations.sqlite'),
+  )
 }
 
 export function manualChannel(base, controller, preview, path) {
-  const login = packet => authenticate(base, packet)
+  const login = (packet) => authenticate(base, packet)
   const storage = journal(path)
   const state = observations(controller, storage)
   const ops = operations(login, state, storage)

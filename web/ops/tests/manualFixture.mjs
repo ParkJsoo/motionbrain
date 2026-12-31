@@ -23,7 +23,16 @@ async function listen(t, server) {
 }
 
 export async function setup(t, { browser = false, path = ':memory:' } = {}) {
-  const data = { light:false, calls: [], reads: [], cancelled: [], role: 'operator', stopMismatch: false, bootId, peers: [] }
+  const data = {
+    light: false,
+    calls: [],
+    reads: [],
+    cancelled: [],
+    role: 'operator',
+    stopMismatch: false,
+    bootId,
+    peers: [],
+  }
   t.after(async () => {
     for (const peer of data.peers) {
       peer.ws.terminate()
@@ -31,140 +40,201 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
       assert.ifError(peer.error)
     }
   })
-  const apiPort = await listen(t, createServer((req, res) => {
-    assert.equal(req.url, '/v1/me')
-    assert.equal(req.headers.authorization, 'Bearer ' + token)
-    res.end(JSON.stringify({ actor: 'local', role: data.role }))
-  }))
+  const apiPort = await listen(
+    t,
+    createServer((req, res) => {
+      assert.equal(req.url, '/v1/me')
+      assert.equal(req.headers.authorization, 'Bearer ' + token)
+      res.end(JSON.stringify({ actor: 'local', role: data.role }))
+    }),
+  )
   const motors = Array.from({ length: 5 }, (_, i) => ({ motor: i + 1, active: false, generation: 1 }))
   const joints = ['gripper', 'wrist', 'elbow', 'shoulder', 'base']
-  let session = '', seq = 0
-  const port = await listen(t, createServer(async (req, res) => {
-    const send = value => res.end(JSON.stringify(value))
-    if (req.method === 'GET') {
-      data.reads.push(req.url)
-      res.once('close',()=>{ if (!res.writableEnded) data.cancelled.push(req.url) })
-      if (data.readDelay?.[req.url]) await delay(data.readDelay[req.url])
-      if (req.url==='/actions' && data.actionGate) await data.actionGate
-      if (data.slowRead===req.url || data.stall===req.url) {
-        data.slowRead=null
-        if (data.slowBody) res.flushHeaders()
-        await delay(data.slowMs ?? 820)
-      }
-      if (req.url === '/actions') return send({
-        schemaVersion: 'motionbrain.bounded_action.v1', profile: 'dual_view_sequence_v2',
-        enabled: true, fullScalePwm: 255, bootId, active: false, sequenceLocked: false, stopOverrun: false,
-      })
-      if (req.url === '/manual_leases') {
-        if (data.waitLease) await data.waitLease
-        return send({ schemaVersion: 'motionbrain.manual_control_leases.v1', bootId: data.bootId,
-          ttlMs: 750, opsManual: data.legacy ? undefined : 1, opsAtMs: 100, opsArmed: !!session,
-          opsRevoked: !session || !!data.revoked, motors })
-      }
-      assert.equal(req.url, '/status')
-      if (data.statusGate) await data.statusGate
-      return send({
-        schemaVersion: 'phase3.v1', messageType: 'status', state: session ? 'ARMED' : 'IDLE',
-        light:data.light, motorEnabled: motors.some(m => m.active), driverDiagnostics: { firstFault: null },
-        sensor: { blocked: false, faultLatched: false, simulated: false },
-        teleop: { deadman: false, controlActive: false },
-        shoulderAngle: { sensorReady: true, sensorFresh: true, angleDeg: 210 },
-        motors: Object.fromEntries(motors.map(m => ['M' + m.motor, {
-          speed: m.active ? 55 : 0, enabled: m.active, pwmDutyRaw: m.active || data.stopMismatch ? 55 : 0,
-          pwmRouted: true, directionBits: m.active ? 1 : 0,
-        }])),
-      })
-    }
-    assert.equal(req.method, 'POST')
-    assert.equal(req.headers['x-motionbrain-token'], credential)
-    assert.equal(req.headers['x-motionbrain'], '1')
-    let body = ''
-    for await (const chunk of req) body += chunk
-    const p = Object.fromEntries(new URLSearchParams(body))
-    data.calls.push(p)
-    const result = { messageType: 'command_result', schemaVersion: 'phase3.v1',
-      commandId: data.calls.length, success: true }
-    if (req.url === '/command') {
-      if (p.cmd === 'arm') {
-        assert.equal(p.expectedBootId, bootId)
-        assert.equal(Number(p.expectedGeneration), motors[0].generation)
-        assert.equal(p.opsAtMs, '100')
-        assert.match(p.opsSession, /^[a-f0-9]{32}$/)
-        if (data.competingArm) {
-          session = 'other'
-          return res.writeHead(409).end()
+  let session = '',
+    seq = 0
+  const port = await listen(
+    t,
+    createServer(async (req, res) => {
+      const send = (value) => res.end(JSON.stringify(value))
+      if (req.method === 'GET') {
+        data.reads.push(req.url)
+        res.once('close', () => {
+          if (!res.writableEnded) data.cancelled.push(req.url)
+        })
+        if (data.readDelay?.[req.url]) await delay(data.readDelay[req.url])
+        if (req.url === '/actions' && data.actionGate) await data.actionGate
+        if (data.slowRead === req.url || data.stall === req.url) {
+          data.slowRead = null
+          if (data.slowBody) res.flushHeaders()
+          await delay(data.slowMs ?? 820)
         }
-        session = p.opsSession
-      } else {
-        assert.ok(['stop', 'disarm'].includes(p.cmd))
-        if (p.cmd === 'disarm') {
+        if (req.url === '/actions')
+          return send({
+            schemaVersion: 'motionbrain.bounded_action.v1',
+            profile: 'dual_view_sequence_v2',
+            enabled: true,
+            fullScalePwm: 255,
+            bootId,
+            active: false,
+            sequenceLocked: false,
+            stopOverrun: false,
+          })
+        if (req.url === '/manual_leases') {
+          if (data.waitLease) await data.waitLease
+          return send({
+            schemaVersion: 'motionbrain.manual_control_leases.v1',
+            bootId: data.bootId,
+            ttlMs: 750,
+            opsManual: data.legacy ? undefined : 1,
+            opsAtMs: 100,
+            opsArmed: !!session,
+            opsRevoked: !session || !!data.revoked,
+            motors,
+          })
+        }
+        assert.equal(req.url, '/status')
+        if (data.statusGate) await data.statusGate
+        return send({
+          schemaVersion: 'phase3.v1',
+          messageType: 'status',
+          state: session ? 'ARMED' : 'IDLE',
+          light: data.light,
+          motorEnabled: motors.some((m) => m.active),
+          driverDiagnostics: { firstFault: null },
+          sensor: { blocked: false, faultLatched: false, simulated: false },
+          teleop: { deadman: false, controlActive: false },
+          shoulderAngle: { sensorReady: true, sensorFresh: true, angleDeg: 210 },
+          motors: Object.fromEntries(
+            motors.map((m) => [
+              'M' + m.motor,
+              {
+                speed: m.active ? 55 : 0,
+                enabled: m.active,
+                pwmDutyRaw: m.active || data.stopMismatch ? 55 : 0,
+                pwmRouted: true,
+                directionBits: m.active ? 1 : 0,
+              },
+            ]),
+          ),
+        })
+      }
+      assert.equal(req.method, 'POST')
+      assert.equal(req.headers['x-motionbrain-token'], credential)
+      assert.equal(req.headers['x-motionbrain'], '1')
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const p = Object.fromEntries(new URLSearchParams(body))
+      data.calls.push(p)
+      const result = {
+        messageType: 'command_result',
+        schemaVersion: 'phase3.v1',
+        commandId: data.calls.length,
+        success: true,
+      }
+      if (req.url === '/command') {
+        if (p.cmd === 'arm') {
           assert.equal(p.expectedBootId, bootId)
-          if (data.delayDisarm) await delay(data.delayDisarm)
-          if (p.opsSession !== session) return res.writeHead(409).end()
-          if (data.lostDisarm) return res.destroy()
+          assert.equal(Number(p.expectedGeneration), motors[0].generation)
+          assert.equal(p.opsAtMs, '100')
+          assert.match(p.opsSession, /^[a-f0-9]{32}$/)
+          if (data.competingArm) {
+            session = 'other'
+            return res.writeHead(409).end()
+          }
+          session = p.opsSession
+        } else {
+          assert.ok(['stop', 'disarm'].includes(p.cmd))
+          if (p.cmd === 'disarm') {
+            assert.equal(p.expectedBootId, bootId)
+            if (data.delayDisarm) await delay(data.delayDisarm)
+            if (p.opsSession !== session) return res.writeHead(409).end()
+            if (data.lostDisarm) return res.destroy()
+          }
+          session = ''
         }
-        session = ''
+        for (const m of motors) {
+          m.active = false
+          m.generation++
+        }
+        return send({ ...result, state: session ? 'ARMED' : 'IDLE' })
       }
-      for (const m of motors) {
+      if (req.url === '/light') {
+        assert.deepEqual(Object.keys(p), ['action'])
+        assert.ok(['on', 'off'].includes(p.action))
+        if (data.lightGate) await data.lightGate
+        const light = p.action === 'on'
+        if (!data.lightMismatch) data.light = light
+        return send({ ...result, light, state: session ? 'ARMED' : 'IDLE' })
+      }
+      assert.equal(req.url, '/joint')
+      const m = motors[joints.indexOf(p.joint)]
+      if (p.action === 'stop') {
+        assert.equal(p.expectedBootId, bootId)
+        assert.equal(p.opsSession, session)
         m.active = false
         m.generation++
+        if (data.slowReleaseCheck) data.slowRead = '/status'
+        if (data.lateRenewal) data.rejectRenewal(result.commandId)
+        if (data.slowReleasePost) await delay(420)
+        if (data.releaseGate) await data.releaseGate
+        return send(result)
       }
-      return send({ ...result, state: session ? 'ARMED' : 'IDLE' })
-    }
-    if (req.url==='/light') {
-      assert.deepEqual(Object.keys(p),['action'])
-      assert.ok(['on','off'].includes(p.action))
-      if (data.lightGate) await data.lightGate
-      const light=p.action==='on'
-      if (!data.lightMismatch) data.light=light
-      return send({...result,light,state:session?'ARMED':'IDLE'})
-    }
-    assert.equal(req.url, '/joint')
-    const m = motors[joints.indexOf(p.joint)]
-    if (p.action === 'stop') {
-      assert.equal(p.expectedBootId, bootId)
       assert.equal(p.opsSession, session)
-      m.active = false
-      m.generation++
-      if (data.slowReleaseCheck) data.slowRead='/status'
-      if (data.lateRenewal) data.rejectRenewal(result.commandId)
-      if (data.slowReleasePost) await delay(420)
-      if (data.releaseGate) await data.releaseGate
-      return send(result)
-    }
-    assert.equal(p.opsSession, session)
-    assert.equal(p.opsAtMs, '100')
-    assert.ok(session && Number(p.percent) > 0 && Number(p.percent) <= 100)
-    if (p.lease === 'start') {
-      assert.equal(p.expectedBootId, bootId)
-      assert.equal(Number(p.expectedGeneration), m.generation)
-      assert.ok(!motors.some(other => other.active))
-      m.active = true
-      m.generation++
-      seq = 0
-    } else {
-      assert.equal(p.lease, 'renew')
-      if (data.lateRenewal) {
-        const id=await new Promise(resolve=>{data.rejectRenewal=resolve})
-        res.writeHead(409)
-        return send({schemaVersion:'phase3.v1',messageType:'error',success:false,
-          error:'manual_lease_inactive_or_expired',state:'ARMED',sensorBlocked:false,faultLatched:false,
-          lastCommand:{id,seen:true,type:'joint stop',source:'web',success:true,message:p.joint+' stop'},
-          ...data.lateRenewal(id)})
+      assert.equal(p.opsAtMs, '100')
+      assert.ok(session && Number(p.percent) > 0 && Number(p.percent) <= 100)
+      if (p.lease === 'start') {
+        assert.equal(p.expectedBootId, bootId)
+        assert.equal(Number(p.expectedGeneration), m.generation)
+        assert.ok(!motors.some((other) => other.active))
+        m.active = true
+        m.generation++
+        seq = 0
+      } else {
+        assert.equal(p.lease, 'renew')
+        if (data.lateRenewal) {
+          const id = await new Promise((resolve) => {
+            data.rejectRenewal = resolve
+          })
+          res.writeHead(409)
+          return send({
+            schemaVersion: 'phase3.v1',
+            messageType: 'error',
+            success: false,
+            error: 'manual_lease_inactive_or_expired',
+            state: 'ARMED',
+            sensorBlocked: false,
+            faultLatched: false,
+            lastCommand: {
+              id,
+              seen: true,
+              type: 'joint stop',
+              source: 'web',
+              success: true,
+              message: p.joint + ' stop',
+            },
+            ...data.lateRenewal(id),
+          })
+        }
+        assert.ok(m.active)
+        assert.equal(Number(p.leaseSeq), ++seq)
       }
-      assert.ok(m.active)
-      assert.equal(Number(p.leaseSeq), ++seq)
-    }
-    const generation = m.generation
-    const id = bootId + '-' + m.motor + '-' + generation.toString(16).padStart(8, '0')
-    if (seq) assert.equal(p.leaseId, id)
-    if (p.lease === data.drop) return res.destroy()
-    if (data.delayMove) await delay(data.delayMove)
-    send({ ...result, manualLeaseMs: 750, leaseBootId: bootId,
-      leaseId: data.badLease ? 'wrong' : id, leaseGeneration: generation })
-  }))
+      const generation = m.generation
+      const id = bootId + '-' + m.motor + '-' + generation.toString(16).padStart(8, '0')
+      if (seq) assert.equal(p.leaseId, id)
+      if (p.lease === data.drop) return res.destroy()
+      if (data.delayMove) await delay(data.delayMove)
+      send({
+        ...result,
+        manualLeaseMs: 750,
+        leaseBootId: bootId,
+        leaseId: data.badLease ? 'wrong' : id,
+        leaseGeneration: generation,
+      })
+    }),
+  )
   const device = controller({ host: '127.0.0.1:' + port, token: credential, bootId })
-  const jpeg = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
+  const jpeg =
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAGAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQb/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCeALJ9/9k='
   function preview(receive, fail) {
     const sequences = {}
     data.failCamera = fail
@@ -173,7 +243,13 @@ export async function setup(t, { browser = false, path = ':memory:' } = {}) {
         if (data.freeze === view) continue
         const sequence = (sequences[view] ?? -1) + 1
         sequences[view] = sequence
-        receive({ view, sequence, sourceMs: Date.now() - 30, ingressMs: 20, jpeg: data.frames?.[view] ?? jpeg })
+        receive({
+          view,
+          sequence,
+          sourceMs: Date.now() - 30,
+          ingressMs: 20,
+          jpeg: data.frames?.[view] ?? jpeg,
+        })
       }
     }
     produce()

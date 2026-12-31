@@ -7,8 +7,10 @@ export const accessLimitMs = 5000
 export const ticketLimitMs = 350
 
 export function requiresLiveVideo(phase: Phase, hasSession: boolean) {
-  return (phase === 'lighting' && hasSession) ||
+  return (
+    (phase === 'lighting' && hasSession) ||
     ['arming', 'armed', 'pressing', 'running', 'releasing'].includes(phase)
+  )
 }
 
 export function isFreshTicket(issued: number, now: number) {

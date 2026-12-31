@@ -10,7 +10,7 @@ type Props = {
 
 export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const [sample, setSample] = useState<{ source: number, ingress: number, sequence: number } | null>(null)
+  const [sample, setSample] = useState<{ source: number; ingress: number; sequence: number } | null>(null)
   const [problem, setProblem] = useState('')
   const [age, setAge] = useState(0)
 
@@ -18,9 +18,19 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
     if (!mediaKey) return
     const key = mediaKey
     const request = new AbortController()
-    const target = canvas.current!
-    const context = target.getContext('2d')!
-    let latest = -1, source = 0, expires = 0, stopped = false
+    const surface = canvas.current
+    const drawing = surface?.getContext('2d')
+    if (!surface || !drawing) {
+      acknowledge?.(view, null)
+      setProblem('영상 표시 불가')
+      return
+    }
+    const target = surface
+    const context = drawing
+    let latest = -1,
+      source = 0,
+      expires = 0,
+      stopped = false
     let poll: number
     function clear(reason: string) {
       source = 0
@@ -39,7 +49,12 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
     async function next() {
       try {
         const response = await fetch('/manual/' + view, {
-          headers: { [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key, 'X-Last-Sequence': String(latest) }, redirect: 'error', cache: 'no-store',
+          headers: {
+            [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key,
+            'X-Last-Sequence': String(latest),
+          },
+          redirect: 'error',
+          cache: 'no-store',
           signal: AbortSignal.any([request.signal, AbortSignal.timeout(cameraLimitMs)]),
         })
         if (response.status === 204) return
@@ -47,7 +62,8 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
         const sequence = Number(response.headers.get('X-Sequence'))
         const at = Number(response.headers.get('X-Source-Ms'))
         const ingress = Number(response.headers.get('X-Ingress-Ms'))
-        if (!response.ok || (acknowledge && !frameKey) || !Number.isSafeInteger(sequence) || !at) throw Error()
+        if (!response.ok || (acknowledge && !frameKey) || !Number.isSafeInteger(sequence) || !at)
+          throw Error()
         if (sequence <= latest) {
           await response.body?.cancel()
           return
@@ -85,24 +101,36 @@ export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
     }
   }, [view, mediaKey, acknowledge])
 
-  return <section className="manualFeed">
-    <div className="feedTitle">
-      <h3><Video size={17}/>{cameraNames[view]}</h3>
-      <span className={sample ? 'off' : problem ? 'fail' : ''}>
-        {sample ? age + ' ms 전' : problem || (mediaKey ? '수신 대기' : '꺼짐')}
-      </span>
-    </div>
-    <div className="manualFrame">
-      <canvas ref={canvas} aria-label={cameraNames[view] + ' 영상'} hidden={!sample}/>
-      {!sample && <VideoOff size={29}/>}
-      {sample && <span>#{sample.sequence}　수신까지 {sample.ingress} ms</span>}
-    </div>
-  </section>
+  return (
+    <section className="manualFeed">
+      <div className="feedTitle">
+        <h3>
+          <Video size={17} />
+          {cameraNames[view]}
+        </h3>
+        <span className={sample ? 'off' : problem ? 'fail' : ''}>
+          {sample ? age + ' ms 전' : problem || (mediaKey ? '수신 대기' : '꺼짐')}
+        </span>
+      </div>
+      <div className="manualFrame">
+        <canvas ref={canvas} aria-label={cameraNames[view] + ' 영상'} hidden={!sample} />
+        {!sample && <VideoOff size={29} />}
+        {sample && (
+          <span>
+            #{sample.sequence}　수신까지 {sample.ingress} ms
+          </span>
+        )}
+      </div>
+    </section>
+  )
 }
 
 export function ObserverFeeds({ access }: { access: string }) {
-  return <div className="manualFeeds observerFeeds">
-    {(['external','gripper'] as const).map(view=>
-      <CameraFeed key={view+access} view={view} mediaKey={access}/>)}
-  </div>
+  return (
+    <div className="manualFeeds observerFeeds">
+      {(['external', 'gripper'] as const).map((view) => (
+        <CameraFeed key={view + access} view={view} mediaKey={access} />
+      ))}
+    </div>
+  )
 }

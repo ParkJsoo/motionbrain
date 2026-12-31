@@ -2,7 +2,7 @@ name: 관제 플랫폼
 
 on:
   push:
-    branches: [main, 'feat/ops-*', 'fix/ops-*']
+    branches: [main, 'feat/ops-*', 'fix/ops-*', 'refactor/ops-*']
     paths:
       - '.github/workflows/ops.yml'
       - 'services/ops/**'
@@ -100,6 +100,8 @@ jobs:
       - name: 웹 단위 검사와 빌드
         run: |
           npm ci
+          npm run lint
+          npm run format:check
           npm test
           npm run build
       - name: Chrome에서 영상과 조작 확인

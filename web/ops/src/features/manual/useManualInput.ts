@@ -1,7 +1,6 @@
 import { useRef, useState, type PointerEvent } from 'react'
 
-type Hold = { id: string, axis: number, side: number, source: number | string, percent: number }
-
+type Hold = { id: string; axis: number; side: number; source: number | string; percent: number }
 
 type InputOptions = {
   focused: () => boolean
@@ -33,13 +32,17 @@ export function useManualInput({ enabled, focused, sendPress, release }: InputOp
 
   function up(source: number | string) {
     if (stickPointer.current === source) stickPointer.current = null
-    if (held.current?.source === source) { clearHold(); release() }
+    if (held.current?.source === source) {
+      clearHold()
+      release()
+    }
   }
 
   function slide(event: PointerEvent<HTMLButtonElement>, axis: number) {
-    if (stickPointer.current !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId)) return
+    if (stickPointer.current !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId))
+      return
     const rect = event.currentTarget.getBoundingClientRect()
-    const offset = Math.round(200 * (event.clientX - rect.left) / rect.width - 100)
+    const offset = Math.round((200 * (event.clientX - rect.left)) / rect.width - 100)
     const side = offset < 0 ? 0 : 1
     const percent = Math.min(100, Math.abs(offset))
     const current = held.current
@@ -55,7 +58,6 @@ export function useManualInput({ enabled, focused, sendPress, release }: InputOp
       }
     }
   }
-
 
   function beginSlide(event: PointerEvent<HTMLButtonElement>, axis: number) {
     if (!enabled || held.current || stickPointer.current !== null || event.button !== 0) return
@@ -75,7 +77,20 @@ export function useManualInput({ enabled, focused, sendPress, release }: InputOp
   }
 
   return {
-    held, clearHold,
-    controls: { press, stick, setStick, speed, setSpeed, start, up, slide, beginSlide, beginPress, releaseKey },
+    held,
+    clearHold,
+    controls: {
+      press,
+      stick,
+      setStick,
+      speed,
+      setSpeed,
+      start,
+      up,
+      slide,
+      beginSlide,
+      beginPress,
+      releaseKey,
+    },
   }
 }

@@ -11,6 +11,44 @@ OWI-535 한 대를 대상으로 한다. 관제에 연결하면 상태 조회부�
 
 관제 연결과 제어기 응답은 따로 표시한다. 관제 홈은 매초 갱신하며 제어기 관측이 2.2초 이상 지나면 현재값을 숨긴다. 조작 중 적용하는 영상과 응답 기한은 별도다. 센서가 없는 축의 각도를 추정해서 표시하지 않는다. 24시간 전송과 응답은 각 이벤트 시각 기준 집계로, 성공률이나 실제 동작 횟수가 아니다. 유지 요청도 별도 전송이다.
 
+## 개발 구조와 변경 기준
+
+관제는 한 대의 제어기를 담당하는 Node 중계 서버와 React 화면으로 구성한다. [서버 조립부](server/console.mjs)가 인증·제어기·저장소 구현을 선택한다. 테스트에서도 같은 조립부를 사용하고 주소와 영상 공급자, DB 위치만 격리한다.
+
+```mermaid
+flowchart LR
+    UI[React 화면] -->|상태·이력| O[운영 조회]
+    UI -->|조작| M[수동 세션]
+    UI -->|영상 조회| F[프레임 전달]
+    M --> C[제어기 어댑터]
+    O --> S[관측과 조작권]
+    M --> S
+    S --> C
+    M --> V[카메라 세션]
+    F --> V
+    S --> W[SQLite 기록 워커]
+    O --> W
+    M --> A[인증 API]
+    O --> A
+    A --> P[(PostgreSQL)]
+```
+
+| 변경하려는 동작 | 코드 위치와 검증 기준 |
+| --- | --- |
+| 명령·응답 형식 | [공유 계약](contracts/)의 Zod 스키마에서 타입을 도출한다. 저장된 과거 관측과 실시간 관측을 구분한다. |
+| 정지 우선순위·기한·장애 종결 | [도메인](server/domain/)의 함수에서 판정한다. 기한 직전과 경계, 오래된 조치 버전을 함께 검사한다. |
+| 조작 상태 전이·영상 확인·관측 | [응용 계층](server/application/)에서 세션을 관리한다. 이전 세션의 응답이 새 상태에 반영되지 않는지 검증한다. |
+| 연결·장치·저장소 | [통신 계층](server/transport/)에서 메시지와 영상 요청을 받고, [외부 연동](server/infrastructure/)에서 장치 HTTP·인증·영상 프로세스와 기록 워커를 다룬다. |
+| 인증 | [FastAPI](../../services/ops/api.py)가 운영자와 활성 서버를 확인한다. PostgreSQL은 활성 인스턴스를 관리하고 명령·장애 이력은 Mac의 SQLite에 보존한다. |
+
+### 화면 구성
+
+[관제 셸](src/app/Console.tsx)이 메뉴와 연결 수명을 관리한다. [페이지](src/pages/)는 [기능](src/features/)과 [공유 위젯](src/widgets/)을 조합한다. 다른 페이지에서 가져다 쓰는 상태 표시와 관측 판정은 [공통 도메인 표현](src/entities/)에 둔다. 메뉴를 바꿔도 조작 연결이 유지될 수 있으므로 조작 화면의 표시 여부와 세션의 수명을 구분한다.
+
+- [디자인 토큰](src/shared/styles/tokens.css)에서 색상, 글자 크기, 간격과 모서리를 정의한다. 일반 폼은 [공통 UI](src/shared/ui/controls.tsx)를 사용하고 제출 버튼에만 `type="submit"`을 명시한다.
+- [축별 입력](src/features/manual/useManualInput.ts)은 누름과 해제를 짝지어 처리한다. STOP과 방향 버튼에는 전용 동작을 유지한다. [브라우저 상태 변화](src/features/manual/useManualLifecycle.ts)와 [조작 세션](src/features/manual/useManualSession.ts)을 분리해 화면 이동, 포커스 이탈과 연결 종료를 따로 검사한다.
+- [구조 검사](tests/architecture.test.mjs)는 화면 간 직접 참조, 응용 계층에서 장치·저장 구현을 직접 가져오는 변경과 디자인 토큰 누락을 검사한다.
+
 ### 참고한 운영 방식
 
 - [Formant의 원격 조작](https://docs.formant.io/docs/advanced-teleoperation-introduction)과 [이벤트 관리](https://docs.formant.io/docs/getting-started-events-and-notifications)를 참고해 조작 화면과 실행자·명령 이력 조회를 나눴다.
@@ -141,4 +179,17 @@ ARM과 축 시작·유지 요청은 전송 준비를 저장한 후 기한과 영
 | 수동 조작 기록 | 해제 처리 변경 후 새 주소 적용 전 한 세션에서 라이트 켜기·끄기 각 1회와 제어기 설정값이 일치했다. M3 올림·내림 해제 2회 모두 5축 OFF, DISARM 후 IDLE과 5축 OFF를 확인했다. |
 | 측정 한계 | 위 45초는 조작 대기 중 관측한 구간이다. 설정값과 출력 기록만으로 라이트의 실제 밝기, 팔꿈치 이동량이나 기계적 정지 시간을 알 수 없다. |
 
-`web/ops`에서 `npm test`, `npm run build`, `npm run test:browser` 순서로 실행한다. 인증 서버 검사는 저장소 루트에서 `python3.12 -m unittest services.ops.test_access`로 실행한다. 별도 Compose 프로젝트와 임시 DB를 사용한다.
+Node.js 24와 Chrome이 있는 환경에서 다음 검사는 실물과 연결하지 않고 진행한다.
+
+```sh
+cd web/ops
+npm ci
+npm run check
+npm test
+npm run build
+npm run test:browser
+```
+
+`npm run check`는 Biome의 린트·포맷 검사와 TypeScript 검사를 실행한다. 자동 정렬은 `npm run format`으로 실행한다. 화면과 공유 계약, 도메인 TypeScript에는 엄격한 검사를 적용한다. 기존 서버 JavaScript에는 `checkJs`를 적용하고 암시적 `any`를 허용한다. 모의 검사로 실물 지연이나 기계적 정지를 확인할 수는 없다.
+
+인증 서버 검사는 저장소 루트에서 `python3.12 -m unittest services.ops.test_access`로 실행한다. 별도 Compose 프로젝트와 임시 DB를 사용한다.

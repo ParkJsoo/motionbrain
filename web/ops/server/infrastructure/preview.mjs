@@ -16,8 +16,10 @@ const failures = {
 }
 
 const frame = z.strictObject({
-  sequence: z.int().nonnegative(), sourceMs: z.int().positive(),
-  ingressMs: z.int().nonnegative(), view: z.enum(['external', 'gripper']),
+  sequence: z.int().nonnegative(),
+  sourceMs: z.int().positive(),
+  ingressMs: z.int().nonnegative(),
+  view: z.enum(['external', 'gripper']),
   jpeg: z.string().max(800000).base64(),
 })
 
@@ -27,14 +29,19 @@ export function startPreview(onFrame, onFailure) {
     onFailure('영상 설정 누락 · OPS_CAMERAS 경로를 확인하세요.')
     return
   }
-  const child = spawn(process.env.OPS_PYTHON || 'python3', ['-B', 'web/ops/manual_preview.py', resolve(config)], {
-    cwd: resolve(import.meta.dirname, '../../../..'), stdio: ['ignore', 'pipe', 'ignore'],
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG },
-  })
+  const child = spawn(
+    process.env.OPS_PYTHON || 'python3',
+    ['-B', 'web/ops/manual_preview.py', resolve(config)],
+    {
+      cwd: resolve(import.meta.dirname, '../../../..'),
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: process.env.LANG },
+    },
+  )
   child.on('error', () => onFailure('영상 프로세스 실행 실패 · Python 환경을 확인하세요.'))
   child.on('close', () => onFailure('영상 프로세스 종료 · 설정과 카메라 점유를 확인하세요.'))
   const lines = createInterface({ input: child.stdout })
-  lines.on('line', line => {
+  lines.on('line', (line) => {
     try {
       const data = JSON.parse(line)
       if (data.failure) {

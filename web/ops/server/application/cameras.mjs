@@ -5,7 +5,10 @@ import { cameraNames, cameraLimitMs } from '../../contracts/manual.ts'
 // for older sequences, never an image backlog on the control socket.
 export function cameraSession(start, fault) {
   const feeds = new Map()
-  let stop, failed = '', startupDeadline = 0, closed = false
+  let stop,
+    failed = '',
+    startupDeadline = 0,
+    closed = false
   function fail(reason) {
     if (closed || failed) return
     failed = reason
@@ -18,8 +21,13 @@ export function cameraSession(start, fault) {
     if (closed || failed) return
     const previous = feeds.get(view)
     const age = Date.now() - sourceMs
-    if (sequence !== (previous?.sequence ?? -1) + 1 || sourceMs <= (previous?.sourceMs ?? 0) ||
-        age < 0 || age >= cameraLimitMs) return fail(cameraNames[view] + ' · 영상 지연 또는 시각 역행')
+    if (
+      sequence !== (previous?.sequence ?? -1) + 1 ||
+      sourceMs <= (previous?.sourceMs ?? 0) ||
+      age < 0 ||
+      age >= cameraLimitMs
+    )
+      return fail(cameraNames[view] + ' · 영상 지연 또는 시각 역행')
     const times = previous?.times ?? new Map()
     const frameKey = randomUUID()
     times.set(frameKey, { sourceMs, deadline: performance.now() + cameraLimitMs - age })
@@ -37,13 +45,16 @@ export function cameraSession(start, fault) {
       if (!startupDeadline || failed || closed) return
       for (const view of ['external', 'gripper']) {
         const latest = feeds.get(view)
-        if (!latest && performance.now() >= startupDeadline) return fail(cameraNames[view] + ' · 첫 영상 시간 초과')
+        if (!latest && performance.now() >= startupDeadline)
+          return fail(cameraNames[view] + ' · 첫 영상 시간 초과')
         if (latest && performance.now() >= latest.times.get(latest.frameKey).deadline) {
           return fail(cameraNames[view] + ' · 영상 갱신 중단')
         }
       }
     },
-    get status() { return failed ? 'failed' : startupDeadline ? 'started' : 'off' },
+    get status() {
+      return failed ? 'failed' : startupDeadline ? 'started' : 'off'
+    },
     metrics() {
       function last(view) {
         const item = feeds.get(view)
@@ -51,7 +62,9 @@ export function cameraSession(start, fault) {
       }
       return { external: last('external'), gripper: last('gripper') }
     },
-    get failure() { return failed },
+    get failure() {
+      return failed
+    },
     missing(displayed) {
       for (const view of ['external', 'gripper']) {
         const sample = feeds.get(view)?.times.get(displayed?.[view])
@@ -64,8 +77,12 @@ export function cameraSession(start, fault) {
     },
     nextFrame(view, lastSequence) {
       const item = feeds.get(view)
-      if (!item || performance.now() >= item.times.get(item.frameKey).deadline ||
-          Date.now() - item.sourceMs >= cameraLimitMs) return null
+      if (
+        !item ||
+        performance.now() >= item.times.get(item.frameKey).deadline ||
+        Date.now() - item.sourceMs >= cameraLimitMs
+      )
+        return null
       if (lastSequence === String(item.sequence)) return null
       const { frameKey, sequence, sourceMs, ingressMs, bytes } = item
       return { frameKey, sequence, sourceMs, ingressMs, bytes }

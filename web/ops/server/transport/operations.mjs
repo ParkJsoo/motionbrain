@@ -4,7 +4,8 @@ import { report } from '../../contracts/operations.ts'
 
 export function operations(login, state, storage) {
   const { snapshot, samples, poll, observerKey } = state
-  let summary = null, refreshing = false
+  let summary = null,
+    refreshing = false
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 2048, perMessageDeflate: false })
   const subscribers = new Set()
   function send(ws, packet) {
@@ -15,20 +16,34 @@ export function operations(login, state, storage) {
   function monitor(client) {
     if (!subscribers.has(client)) return
     const { actor, role } = client.account
-    send(client.ws, { type: 'monitor', actor, role, health: snapshot(), observerKey: observerKey(client), samples, now: Date.now(),
-      storage: storage.healthy, summary: storage.healthy ? summary : null })
+    send(client.ws, {
+      type: 'monitor',
+      actor,
+      role,
+      health: snapshot(),
+      observerKey: observerKey(client),
+      samples,
+      now: Date.now(),
+      storage: storage.healthy,
+      summary: storage.healthy ? summary : null,
+    })
   }
   async function refresh() {
     if (refreshing || !subscribers.size || !storage.healthy) return
     refreshing = true
-    try { summary = await storage.run({ type: 'summary' }) }
-    catch { summary = null }
-    finally { refreshing = false }
+    try {
+      summary = await storage.run({ type: 'summary' })
+    } catch {
+      summary = null
+    } finally {
+      refreshing = false
+    }
   }
 
   function connect(ws) {
     const client = { ws }
-    let busy = false, checking = false
+    let busy = false,
+      checking = false
     const deadline = setTimeout(() => ws.terminate(), 4000)
     ws.on('error', () => ws.terminate())
     ws.once('close', () => {
@@ -54,20 +69,23 @@ export function operations(login, state, storage) {
           return
         }
         const request = report.parse(message)
+        let command
         if (request.type === 'review') {
           if (!client.account.canControl) return send(ws, { type: 'error', message: '처리 권한이 없습니다.' })
           await client.account.verify()
           if (!subscribers.has(client) || ws.readyState !== WebSocket.OPEN) return
-          request.actor = client.account.actor
-          request.observedAt = state.observedAt()
+          command = { ...request, actor: client.account.actor, observedAt: state.observedAt() }
         }
-        const result = await storage.run(request)
+        const result = await storage.run(command ?? request)
         if (request.type === 'review') await refresh()
         if (subscribers.has(client)) send(ws, { type: request.type, result })
       } catch {
-        if (client.account && !storage.healthy) send(ws, { type: 'error', message: '기록 저장소를 확인하세요.' })
+        if (client.account && !storage.healthy)
+          send(ws, { type: 'error', message: '기록 저장소를 확인하세요.' })
         else ws.close(1008)
-      } finally { busy = false }
+      } finally {
+        busy = false
+      }
     })
     client.tick = () => {
       if (!client.started) return
@@ -75,10 +93,13 @@ export function operations(login, state, storage) {
       if (age >= accessLimitMs) return ws.terminate()
       if (age >= recheckAccessMs && !checking) {
         checking = true
-        client.account.verify().then(() => {
-          checking = false
-          client.verified = performance.now()
-        }, () => ws.terminate())
+        client.account.verify().then(
+          () => {
+            checking = false
+            client.verified = performance.now()
+          },
+          () => ws.terminate(),
+        )
       }
       monitor(client)
     }
@@ -91,7 +112,12 @@ export function operations(login, state, storage) {
       if (state.streaming) {
         for (const client of subscribers) {
           if (client.started && performance.now() - client.verified < accessLimitMs) {
-            send(client.ws, { type: 'metrics', now: Date.now(), health: snapshot(), observerKey: observerKey(client) })
+            send(client.ws, {
+              type: 'metrics',
+              now: Date.now(),
+              health: snapshot(),
+              observerKey: observerKey(client),
+            })
           }
         }
       }
@@ -103,12 +129,17 @@ export function operations(login, state, storage) {
   }, 250)
 
   return {
-    upgrade(req, socket, head) { sockets.handleUpgrade(req, socket, head, connect) },
-    get healthy() { return storage.healthy },
+    upgrade(req, socket, head) {
+      sockets.handleUpgrade(req, socket, head, connect)
+    },
+    get healthy() {
+      return storage.healthy
+    },
     canObserve(key) {
       if (!key) return false
       for (const client of subscribers) {
-        if (client.started && client.ws.readyState === WebSocket.OPEN && observerKey(client) === key) return true
+        if (client.started && client.ws.readyState === WebSocket.OPEN && observerKey(client) === key)
+          return true
       }
       return false
     },

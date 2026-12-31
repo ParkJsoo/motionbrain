@@ -5,7 +5,7 @@ type ButtonProps = ComponentProps<'button'> & {
 }
 
 export function Button({ variant = 'outline', type = 'button', className, ...props }: ButtonProps) {
-  return <button type={type} className={[variant, className].filter(Boolean).join(' ')} {...props}/>
+  return <button type={type} className={[variant, className].filter(Boolean).join(' ')} {...props} />
 }
 
 type FieldProps = Omit<ComponentProps<'input'>, 'type' | 'aria-label'> & {
@@ -14,19 +14,33 @@ type FieldProps = Omit<ComponentProps<'input'>, 'type' | 'aria-label'> & {
 }
 
 export function TextField({ label, type = 'text', ...props }: FieldProps) {
-  return <input className="textField" aria-label={label} type={type} {...props}/>
+  return <input className="textField" aria-label={label} type={type} {...props} />
 }
 
 export function Select({ label, ...props }: ComponentProps<'select'> & { label: string }) {
-  return <select aria-label={label} {...props}/>
+  return <select aria-label={label} {...props} />
 }
 
-export function PanelHeader({ title, icon, children }: {
-  title: ReactNode, icon?: ReactNode, children?: ReactNode
+export function PanelHeader({
+  title,
+  icon,
+  children,
+}: {
+  title: ReactNode
+  icon?: ReactNode
+  children?: ReactNode
 }) {
-  return <div className="panelTitle"><h3>{icon}{title}</h3>{children}</div>
+  return (
+    <div className="panelTitle">
+      <h3>
+        {icon}
+        {title}
+      </h3>
+      {children}
+    </div>
+  )
 }
 
 export function EmptyState({ children }: { children: ReactNode }) {
-  return <div className="empty" role="status">{children}</div>
+  return <output className="empty">{children}</output>
 }
