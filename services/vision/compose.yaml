@@ -1,6 +1,7 @@
 name: motionbrain-vision
 services:
   vision:
+    restart: unless-stopped
     build:
       context: ../..
       dockerfile: services/vision/Dockerfile

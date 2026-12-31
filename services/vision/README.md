@@ -49,6 +49,8 @@ curl -fsS "http://127.0.0.1:$VISION_PORT/v1/model"
 docker compose -f services/vision/compose.yaml ps
 ```
 
+실행 중이던 추론 컨테이너는 Docker가 다시 시작되면 자동으로 올라온다(`restart: unless-stopped`). 직접 `stop`으로 멈추거나 `down`으로 삭제했다면 위의 `up` 명령으로 다시 시작한다. 프로세스가 살아 있는 동안에는 준비 검사에 실패해도 이 정책이 컨테이너를 재시작하지 않는다.
+
 두 파일이 없으면 마운트가 실패하고, 해시·계약이 다르면 준비 검사에 실패한다. 실패 원인은 `docker compose -f services/vision/compose.yaml logs vision`으로 확인한다. 모델 교체 시 파일 마운트를 갱신하려면 `up -d --force-recreate --wait`를 사용한다. 종료할 때는 같은 환경 변수로 다음 명령을 실행한다.
 
 ```sh
