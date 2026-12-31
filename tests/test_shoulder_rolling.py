@@ -101,3 +101,69 @@ class RollingTests(unittest.TestCase):
             replay = self.replay(first + late)
             self.assertEqual(replay.changes, ref.changes)
             np.testing.assert_array_equal(replay.angle, ref.angle)
+
+    def gap_case(self, mode="trend", data=None, times=None, duration=22.):
+        p = replace(self.profile, degrees=(180., 196.), duration_range=(1., 25.))
+        return replay_rolling(p, 190., duration, self.t if times is None else times,
+                              self.data if data is None else data, gap_mode=mode)
+
+    def test_angular_trend_vs_coast_and_default(self):
+        r = self.gap_case()
+        change = r.changes[-1]
+        self.assertEqual(change.reason, "trend")
+        self.assertGreater(change.target, change.initial)
+        self.assertLessEqual(change.target, min(4., 2 * change.initial))
+        coast = self.gap_case("coast")
+        base = self.gap_case("profile")
+        for other in (coast, base):
+            pre = self.t <= change.received
+            np.testing.assert_array_equal(r.angle[pre], other.angle[pre])
+            np.testing.assert_array_equal(r.velocity[pre], other.velocity[pre])
+            self.assertGreater(r.angle[-1], other.angle[-1])
+        self.assertAlmostEqual(coast.velocity[-1], coast.velocity[-2])
+        self.assertTrue(r.outside[-1])
+        with self.assertRaises(ValueError):
+            self.gap_case("unknown")
+
+    def test_trend_only_beyond_calibration_with_enough_data(self):
+        within = replay_rolling(self.profile, 190., 10., self.t, self.data, gap_mode="trend")
+        np.testing.assert_array_equal(within.angle, self.replay(self.data).angle)
+        few = self.gap_case(data=self.data[:5])
+        self.assertEqual(few.changes[-1].reason, "stale")
+        self.assertEqual(self.gap_case(duration=8.).changes[-1].reason, "update")
+
+    def test_forecast_expiry_and_kinematics(self):
+        r = self.gap_case(times=np.arange(0, 24., .01))
+        change = r.changes[-2]
+        self.assertEqual(r.changes[-1].reason, "limit")
+        self.assertAlmostEqual(r.changes[-1].received, change.received + 2 * change.forecast_span)
+        self.assertAlmostEqual(r.velocity[2100], 2.)
+        self.assertAlmostEqual(r.velocity[-1], 0.)
+        self.assertTrue(np.all(np.diff(r.angle) >= -1e-10))
+        t = np.array([9., 10.35, 15., 18.82, 20.])
+        l, m, h = [self.gap_case(times=t + delta) for delta in (-1e-5, 0., 1e-5)]
+        np.testing.assert_allclose(m.velocity, (h.angle - l.angle) / 2e-5, atol=1e-6)
+        np.testing.assert_allclose(m.acceleration, (h.velocity - l.velocity) / 2e-5, atol=1e-6)
+        np.testing.assert_allclose(m.angle, r.angle[np.rint(t*100).astype(int)])
+
+    def test_resumption_does_not_rewrite_gap(self):
+        more = [Reading(108. + i, 9.6 + i, .1, 218. + 3*i, True) for i in range(3)]
+        result = self.gap_case(data=self.data + more)
+        self.assertEqual(result.changes[-1].reason, "update")
+        self.assertEqual(result.changes[-1].received, more[-1].received)
+        before = self.t <= more[-1].received
+        np.testing.assert_array_equal(result.angle[before], self.gap_case().angle[before])
+        for bad in (replace(more[0], valid=False), replace(more[0], angle=210.)):
+            stopped = self.gap_case(data=self.data + [bad])
+            self.assertEqual(stopped.changes[-1].target, 1.)
+            self.assertAlmostEqual(stopped.velocity[-1], 2.)
+
+    def test_decelerating_reverse_direction(self):
+        p = replace(self.profile, direction=-1, degrees=(185., 230.))
+        values = [188., 185., 182.2, 179.6, 177.2, 175., 173.]
+        data = [replace(x, angle=a) for x, a in zip(self.data, values)]
+        r = replay_rolling(p, 190., 12., self.t, data, gap_mode="trend")
+        self.assertEqual(r.changes[-1].reason, "trend")
+        self.assertLess(r.changes[-1].target, r.changes[-1].initial)
+        self.assertTrue(np.all(r.velocity <= 0))
+        self.assertGreater(r.acceleration[950], 0.)
