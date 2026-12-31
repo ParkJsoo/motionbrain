@@ -54,6 +54,40 @@ class ShoulderProfileTests(unittest.TestCase):
         np.testing.assert_allclose(p.seconds_per_degree, .5, atol=1e-7)
         self.assertAlmostEqual(p.predict(190., 1., 2.)[0], 192.)
 
+    def test_sweep_replaces_speed_and_keeps_timing_limits(self):
+        base = self.profile()
+        p = base.with_sweep([10., 12., 13., 14.], [200., 204., 208., 216.])
+        self.assertEqual(p.degrees, (200., 202., 206., 212., 216.))
+        self.assertEqual(p.seconds_per_degree, (.5, .5, .25, .125, .125))
+        self.assertEqual(base.degrees[-1], 210.)
+        self.assertEqual(p.duration_range, base.duration_range)
+        # 200→202에 1초, 202→206에 1.5초. 명령 시작 지연은 그대로다.
+        angle, speed, _, outside = p.predict(200., 6., [1.5, 3., 6.5])
+        np.testing.assert_allclose(angle, [202., 206., 229.4])
+        np.testing.assert_allclose(speed, [2., 4., 0.])
+        self.assertEqual(outside.tolist(), [False, False, True])
+        self.assertTrue(p.predict(200., 11., 1.)[-1])
+        self.assertTrue(p.predict(199., 4., 1.)[-1])
+
+    def test_descending_sweep_preserves_density_order(self):
+        p = self.profile(-1).with_sweep([0., 1., 3.], [220., 216., 212.])
+        self.assertEqual(p.degrees, (212., 214., 218., 220.))
+        self.assertEqual(p.seconds_per_degree, (.5, .5, .25, .25))
+        angle, speed, _, _ = p.predict(220., 3., [1., 2.5])
+        np.testing.assert_allclose(angle, [218., 214.])
+        np.testing.assert_allclose(speed, [-4., -2.])
+
+    def test_sweep_rejects_stops_reversals_and_bad_timestamps(self):
+        for times, angles in [
+            ([0, 1], [200, 201]), ([0, 1, 2], [200, 201]),
+            ([0, 1, 2], [200, 201, 201]), ([0, 1, 2], [200, 202, 201]),
+            ([0, 1, 2], [202, 201, 200]), ([0, 0, 1], [200, 201, 202]),
+            ([0, 2, 1], [200, 201, 202]), ([0, np.nan, 2], [200, 201, 202]),
+            ([0, 1, 2], [200, 201, np.inf]), ([[0, 1, 2]], [[200, 201, 202]]),
+        ]:
+            with self.subTest(times=times, angles=angles), self.assertRaises(ValueError):
+                self.profile().with_sweep(times, angles)
+
     def test_invalid_support_and_times(self):
         with self.assertRaises(ValueError):
             self.profile(density=(.5, 0., .5))

@@ -5,7 +5,7 @@
 식별하지 않으며 측정 범위 밖에서는 경계 속도를 유지하고 표시한다.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -60,6 +60,30 @@ class ShoulderProfile:
                 or len(self.duration_range) != 2 or not 0 < self.duration_range[0] <= self.duration_range[1]
                 or self.ramp <= 0 or self.delay < self.ramp / 2):
             raise ValueError("invalid profile")
+
+    def with_sweep(self, times, angles):
+        """같은 방향·출력으로 연속 구동한 한 구간에서 속도 곡선을 다시 구한다.
+
+        입력은 출력이 일정한 동안의 센서 시각(초)과 각도(도)다. 호출자가
+        단일축 출력 이력과 센서 상태를 확인하고 가감속·정지 표본을 뺀다.
+        각 구간의 1도 이동 시간을 각도 중점에 배치하고 양 끝은 가장 가까운
+        구간값을 쓴다. 여러 날의 속도를 이어 붙이지 않고 전 구간을 교체한다.
+        기존 명령 지연·가감속과 명령 길이의 검증 범위는 그대로 둔다.
+        """
+        t = np.asarray(times, dtype=float)
+        a = np.asarray(angles, dtype=float)
+        if (t.ndim != 1 or a.shape != t.shape or len(t) < 3
+                or not np.isfinite(t).all() or not np.isfinite(a).all()):
+            raise ValueError("invalid sweep samples")
+        dt = np.diff(t)
+        travel = self.direction * np.diff(a)
+        if np.any(dt <= 0) or np.any(travel <= 0):
+            raise ValueError("sweep must advance in time and direction")
+        density = dt / travel
+        knots = np.r_[a[0], (a[1:] + a[:-1]) / 2, a[-1]]
+        values = np.r_[density[0], density, density[-1]]
+        return replace(self, degrees=tuple(knots[::self.direction]),
+                       seconds_per_degree=tuple(values[::self.direction]))
 
     def predict(self, start, duration, times):
         """각도·속도·가속도 배열과 추정 범위 표시를 반환한다.
