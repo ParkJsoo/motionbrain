@@ -107,16 +107,68 @@ def write_json(path, obj):
     temp.rename(path)
 
 
-def validate(mode, rounds, seed, policy):
+# 11/12 M3 60% 350·450ms 이동 20쌍. 보정한 CRAVES 투영각과 영상 추적값의
+# 차이를 0.01° 단위로 반올림한 분포다. 실제 관절각의 오차 분포는 아니다.
+M3_ERRORS = np.array([
+    -104, -54, -52, -48, -43, -37, -34, -33, -32, -30, -22, -15, -14, -3,
+    6, 7, 12, 16, 25, 25, 28, 30, 31, 35, 43, 44, 45, 52, 52, 54, 59, 60,
+    61, 72, 72, 73, 78, 78, 87, 119,
+]) / 100.
+STRESSES = ('vision', 'bias', 'stall', 'reversal', 'combined')
+# 각 행동의 반전 비율과 반전 시의 상대 이동 손실(도). M3 하강 450ms는
+# 표본이 적어서 기본 모델에 채택하지 않은 민감도 시험용 계수다.
+REVERSAL_RATE = np.array([0., .905367, .956124, .956124, 0., 0., .8, 0.])
+REVERSAL_LOSS = np.array([0., 1.031163, .367752, .367752, 0., 0., .364738, 0.])
+
+
+class Stress:
+    """고정 정책 평가용. 관측 오차와 실제 이동량의 교란을 분리한다."""
+
+    def __init__(self, mode, seed, episode):
+        self.mode = mode
+        # 조건별 행동과 종료 시점이 달라도 같은 회차·팔·결정에 같은 난수를 쓴다.
+        rng = np.random.default_rng([seed, 3, episode])
+        self.errors = rng.choice(M3_ERRORS, size=(HORIZON, COUNT))
+        self.misses = rng.random((HORIZON, COUNT)) < .5
+        self.previous = np.zeros((COUNT, 2))
+
+    def observe(self, state, step):
+        observed = state.copy()
+        if self.mode in ('vision', 'combined', 'bias'):
+            observed[:, 1] += self.errors[0 if self.mode == 'bias' else step]
+        return observed
+
+    def apply(self, action, delta, step):
+        # 350ms 상승 10건 중 5건이 두 카메라 이동 기준 미달인 한 구간을 모사한다.
+        stalled = (action == 5) & self.misses[step] & (self.mode in ('stall', 'combined'))
+        adjustment = np.zeros(COUNT)
+        if self.mode in ('reversal', 'combined'):
+            key = np.arange(COUNT), AXES[action] - 1
+            previous = self.previous[key]
+            direction = np.sign(delta)
+            known = (previous != 0) & (direction != 0)
+            reverse = direction != previous
+            # 평균 이동량에 이미 포함된 반전 효과를 다시 전부 빼지 않는다.
+            loss = (reverse - REVERSAL_RATE[action]) * REVERSAL_LOSS[action]
+            adjustment[known] = -direction[known] * np.minimum(loss, np.abs(delta))[known]
+            self.previous[key] = np.where(direction != 0, direction, previous)
+        return np.where(stalled, 0., delta + adjustment), stalled, adjustment
+
+
+def validate(mode, rounds, seed, policy, stress=None, stress_seed=0):
+    if stress is not None and (stress not in STRESSES or mode not in ('evaluate', 'greedy')):
+        raise ValueError('stress requires a frozen policy or greedy baseline')
+    if type(stress_seed) is not int or not 0 <= stress_seed < 2**32 or (stress is None and stress_seed):
+        raise ValueError('invalid stress seed')
     if mode not in ('train', 'evaluate', 'random', 'greedy') or (mode == 'evaluate') != (policy is not None):
         raise ValueError('provide a frozen policy only for evaluation')
     if type(rounds) is not int or type(seed) is not int or not 1 <= rounds <= 2000 or not 0 <= seed < 2**32:
         raise ValueError('invalid rounds or seed')
 
 
-def experiment(mode, output, rounds, seed, policy=None, *, engine):
+def experiment(mode, output, rounds, seed, policy=None, *, engine, stress=None, stress_seed=0):
     """두 엔진이 공통으로 사용하는 동기식 학습 루프. 매 결정 후 엔진에서 절대각을 받는다."""
-    validate(mode, rounds, seed, policy)
+    validate(mode, rounds, seed, policy, stress, stress_seed)
     output = Path(output)
     q = read_policy(policy) if policy is not None else np.zeros(SHAPE)
     output.mkdir(parents=True, exist_ok=False)
@@ -126,13 +178,18 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine):
     outcomes = []
     for episode in range(rounds):
         state, goal, gain = scenarios(seed, episode, training)
+        noise = Stress(stress, stress_seed, episode) if stress else None
         active = np.ones(COUNT, dtype=bool)
         status = np.zeros(COUNT, dtype=np.int8)
         epsilon = max(.05, .9 * (1 - episode / rounds)) if training else 1.
         for step in range(HORIZON):
-            action = choose(q, state, goal, mode, rng, epsilon)
+            observed = noise.observe(state, step) if noise else state
+            action = choose(q, observed, goal, mode, rng, epsilon)
             action[~active] = 0
             delta = displacement(state, action, gain)
+            stalled = np.zeros(COUNT, dtype=bool)
+            if noise:
+                delta, stalled, adjustment = noise.apply(action, delta, step)
             angles = np.zeros((COUNT, 4))
             angles[:, 1:3] = (state - ORIGIN) * SIGN
             axis = AXES[action]
@@ -150,18 +207,20 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine):
             outside = ((after < [187.82, 32.]) | (after > [219.46, 40.])).any(axis=1)
             stopped = action == 0
             success = stopped & (error <= TOL).all(axis=1) & ~outside
-            done = stopped | outside | (step == HORIZON - 1)
+            done = stopped | outside | stalled | (step == HORIZON - 1)
             progress = ((np.abs(goal - state) - error) / TOL).sum(axis=1)
             reward = np.where(success, 10., np.where(done, -8., progress - .25))
             if training:
                 update(q, state[active], goal[active], action[active], reward[active],
                        after[active], done[active], .4 / (1. + 7 * episode / rounds))
             # 대기 행은 active=0으로 표시하고 학습과 전이 수에서 제외한다.
-            trace.append(np.column_stack((np.full(COUNT, episode), np.arange(COUNT),
-                                          np.full(COUNT, step), state, goal, gain, action,
-                                          np.where(active, reward, 0.), after, active, done)))
+            row = (np.full(COUNT, episode), np.arange(COUNT), np.full(COUNT, step),
+                   state, goal, gain, action, np.where(active, reward, 0.), after, active, done)
+            if noise:
+                row += (observed[:, 1], stalled, adjustment)
+            trace.append(np.column_stack(row))
             status[active & done] = np.select(
-                [success, outside, stopped], [1, 2, 3], default=4)[active & done]
+                [stalled, success, outside, stopped], [5, 1, 2, 3], default=4)[active & done]
             state = after
             active &= ~done
             if not active.any():
@@ -177,6 +236,9 @@ def experiment(mode, output, rounds, seed, policy=None, *, engine):
                    out_of_range=int((results == 2).sum()), premature_stop=int((results == 3).sum()),
                    timeout=int((results == 4).sum()), learned_entries=int(np.count_nonzero(q)))
     columns = 'episode lane step m4 m3 goal4 goal3 gain4 gain3 action reward next4 next3 active done'
+    if stress:
+        columns += ' observed3 stalled reversal_delta'
+        metrics.update(stress=stress, stress_seed=stress_seed, stalled=int((results == 5).sum()))
     np.savez_compressed(output / 'episodes.npz', trace=history, outcomes=results,
                         columns=columns.split())
     if training:
@@ -231,6 +293,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--rounds', type=int, required=True)
     parser.add_argument('--seed', type=int, default=20261231)
+    parser.add_argument('--stress', choices=STRESSES, help='저장 정책 또는 고정 규칙의 교란 평가')
+    parser.add_argument('--stress-seed', type=int, default=0, help='목표와 분리한 교란 난수 시드')
     args = vars(parser.parse_args())
     engine = args.pop('engine')
     model = args.pop('model')

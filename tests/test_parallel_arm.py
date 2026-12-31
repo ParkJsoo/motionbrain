@@ -19,8 +19,8 @@ except ModuleNotFoundError:
     mujoco = None
 
 
-def ideal(mode, output, rounds=1, policy=None):
-    loop = arm.experiment(mode, output, rounds, 42, policy, engine='test')
+def ideal(mode, output, rounds=1, policy=None, **kwargs):
+    loop = arm.experiment(mode, output, rounds, 42, policy, engine='test', **kwargs)
     request = next(loop)
     while True:
         start, axes, change = request
@@ -106,6 +106,71 @@ class ParallelTests(unittest.TestCase):
                                 ('train', 1, path), ('random', 0, None)]:
             with self.assertRaises(ValueError):
                 ideal(mode, self.base / 'fail', n, policy)
+
+    def test_stress_is_evaluation_only(self):
+        for mode, name, seed in [('train', 'combined', 0), ('random', 'vision', 0),
+                                 ('greedy', 'unknown', 0), ('greedy', 'vision', -1),
+                                 ('greedy', None, 1)]:
+            with self.assertRaises(ValueError):
+                ideal(mode, self.base / 'fail', stress=name, stress_seed=seed)
+        self.assertFalse((self.base / 'fail').exists())
+
+    def test_reversal_history_is_per_lane_and_axis(self):
+        noise = arm.Stress('reversal', 0, 0)
+        actions = np.full(100, 1)
+        actions[0] = 2
+        _, _, change = noise.apply(actions, arm.NOMINAL[actions], 0)
+        np.testing.assert_array_equal(change, 0.)
+        noise.apply(np.full(100, 7), np.full(100, -1.), 1)
+        delta, _, change = noise.apply(np.full(100, 1), np.full(100, 10.), 2)
+        self.assertLess(delta[0], 10.)
+        self.assertGreater(delta[1], 10.)
+        self.assertAlmostEqual(change[1] - change[0], 1.031163)
+        delta, _, _ = noise.apply(np.full(100, 6), np.full(100, .01), 3)
+        np.testing.assert_array_equal(delta, 0.)
+
+    def test_stalls_are_terminal_only_for_short_up(self):
+        policy = self.base / 'test.json'
+        q = np.zeros(arm.SHAPE)
+        q[:, :, 5] = 1.
+        arm.write_json(policy, dict(schema=arm.SCHEMA, actions=arm.ACTIONS, values=q.tolist()))
+        result = ideal('evaluate', self.base / 'stall', policy=policy, stress='stall')
+        with np.load(self.base / 'stall/episodes.npz') as data:
+            t = data['trace']
+            missed = t[:, :, 16] == 1
+            self.assertGreater(missed.sum(), 0)
+            self.assertEqual(result['stalled'], missed.sum())
+            np.testing.assert_array_equal(missed.any(axis=0), data['outcomes'][0] == 5)
+            np.testing.assert_array_equal(t[missed, 3:5], t[missed, 11:13])
+            self.assertTrue((t[missed, 14] == 1).all())
+            self.assertTrue((t[1:, :, 13][missed[:-1]] == 0).all())
+        noise = arm.Stress('stall', 0, 0)
+        noise.misses[:] = True
+        actions = np.arange(100) % len(arm.ACTIONS)
+        _, flags, _ = noise.apply(actions, arm.NOMINAL[actions], 0)
+        np.testing.assert_array_equal(flags, actions == 5)
+
+    def test_corrupt_observation_never_drives_scoring_or_initial_state(self):
+        ideal('train', self.base / 'fit', 60)
+        policy = self.base / 'fit/policy.json'
+        frozen = policy.read_bytes()
+        for kind in ('vision', 'combined', 'bias'):
+            ideal('evaluate', self.base / kind, 2, policy, stress=kind)
+            with np.load(self.base / kind / 'episodes.npz') as data:
+                t = data['trace']
+                first = t[t[:, 0, 2] == 0]
+                np.testing.assert_array_equal(first[0, :, 3:5], arm.scenarios(42, 0, False)[0])
+                if kind == 'vision':
+                    reference = first[:, :, 15]
+                np.testing.assert_array_equal(reference, first[:, :, 15])
+                if kind == 'bias':
+                    e = t[:, :, 15] - t[:, :, 4]
+                    np.testing.assert_allclose(e, e[np.flatnonzero(t[:, 0, 2] == 0)[t[:, 0, 0].astype(int)]])
+                stops = t[(t[:, :, 13] == 1) & (t[:, :, 9] == 0)]
+                actual = (np.abs(stops[:, 11:13] - stops[:, 5:7]) <= arm.TOL).all(axis=1)
+                np.testing.assert_array_equal(stops[:, 10] == 10, actual)
+                self.assertTrue(((~actual) & (abs(stops[:, 15] - stops[:, 6]) <= .6)).any())
+        self.assertEqual(policy.read_bytes(), frozen)
 
     def test_gazebo_world(self):
         dest = self.base / 'arms.sdf'

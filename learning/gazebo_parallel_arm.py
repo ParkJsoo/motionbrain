@@ -70,8 +70,8 @@ def world_xml(model=None):
     return ET.tostring(root, encoding='utf-8')
 
 
-def run_gazebo(model, *, mode, output, rounds, seed, policy=None):
-    validate(mode, rounds, seed, policy)
+def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, stress_seed=0):
+    validate(mode, rounds, seed, policy, stress, stress_seed)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
@@ -81,7 +81,7 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None):
         results = temp / 'results'
         results.mkdir()
         (inputs / 'arms.sdf').write_bytes(world_xml(model))
-        config = dict(mode=mode, rounds=rounds, seed=seed)
+        config = dict(mode=mode, rounds=rounds, seed=seed, stress=stress, stress_seed=stress_seed)
         if policy is not None:
             read_policy(policy)
             (inputs / 'policy.json').write_bytes(Path(policy).read_bytes())
