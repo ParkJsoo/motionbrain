@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { VideoOff, Video } from 'lucide-react'
-import { cameraLimitMs, cameraNames, type Camera } from './manualProtocol'
+import { cameraLimitMs, cameraNames, type Camera } from '../contracts/manual'
 
 type Props = {
   view: Camera

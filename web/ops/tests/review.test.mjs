@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { journal } from '../operations.mjs'
+import { journal } from '../server/infrastructure/journal.mjs'
 import { statusReadFailure, isCurrentObservation } from '../contracts/incident.ts'
 
 test('관측 기한은 미래와 경곗값을 제외한다', () => {

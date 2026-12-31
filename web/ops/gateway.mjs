@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { localManual } from './manual.mjs'
+import { localManual } from './server/console.mjs'
 
 function consoleHost(port) {
   return port === 80 ? 'motionbrain.localhost' : 'motionbrain.localhost:' + port

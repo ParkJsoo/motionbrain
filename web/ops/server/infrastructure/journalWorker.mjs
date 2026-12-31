@@ -1,6 +1,6 @@
 // Own SQLite on a separate thread. Neither a slow disk nor a report may delay a stop.
-import { reviewDecision } from './server/domain/review.ts'
-import { otherFailure, statusReadFailure } from './contracts/incident.ts'
+import { reviewDecision } from '../domain/review.ts'
+import { otherFailure, statusReadFailure } from '../../contracts/incident.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { DatabaseSync } from 'node:sqlite'
 

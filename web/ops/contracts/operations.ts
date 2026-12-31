@@ -1,6 +1,6 @@
-import type { IncidentCode } from '../contracts/incident'
+import type { IncidentCode } from './incident'
 import { z } from 'zod'
-import type { ManualView } from './manualProtocol'
+import type { ManualView } from '../contracts/manual'
 
 const id = z.int().positive()
 const time = z.int().nonnegative()

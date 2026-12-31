@@ -1,6 +1,6 @@
 import { observationLimitMs } from '../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
-import type { Detail, Monitor, Page, Report } from './opsProtocol'
+import type { Detail, Monitor, Page, Report } from '../contracts/operations'
 
 type Response = { query: Page, inspect: Detail | null, review: { conflict?: boolean, blocked?: boolean } }
 type Job = { type: string, resolve: (value: any) => void, reject: (reason: Error) => void }

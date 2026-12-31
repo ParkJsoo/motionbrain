@@ -2,8 +2,8 @@ import { isCurrentObservation } from '../contracts/incident'
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, Camera, CheckCircle2, ChevronRight, Cpu, Database, Timer, Radio, TriangleAlert, SlidersHorizontal } from 'lucide-react'
 import { ObserverFeeds } from './ManualFeed'
-import { joints, cameraLimitMs, cameraNames } from './manualProtocol'
-import type { EventRow, Monitor, Sample } from './opsProtocol'
+import { joints, cameraLimitMs, cameraNames } from '../contracts/manual'
+import type { EventRow, Monitor, Sample } from '../contracts/operations'
 
 export const labels = { intent: '준비', sent: '전송', accepted: '응답', verified: '출력 확인', session: '연결', fault: '장애', review: '조치' }
 export const stages = { open: '신규', ack: '처리 중', resolved: '처리 완료' }

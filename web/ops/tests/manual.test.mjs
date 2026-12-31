@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { setup, token } from './manualFixture.mjs'
-import { manualView } from '../src/manualProtocol.ts'
+import { manualView } from '../contracts/manual.ts'
 
 async function until(test) {
   for (let i = 0; i < 180; i++) {

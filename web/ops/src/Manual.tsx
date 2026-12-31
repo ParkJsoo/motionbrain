@@ -6,8 +6,8 @@ import {
 } from 'lucide-react'
 import { ManualFeed, ObserverFeeds } from './ManualFeed'
 import { LivePanel } from './Overview'
-import type { Monitor } from './opsProtocol'
-import { joints, manualView, type Camera, type Displayed, type ManualEntry, type ManualView } from './manualProtocol'
+import type { Monitor } from '../contracts/operations'
+import { joints, manualView, type Camera, type Displayed, type ManualEntry, type ManualView } from '../contracts/manual'
 import './manual.css'
 
 const phases = {

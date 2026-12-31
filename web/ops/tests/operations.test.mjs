@@ -4,8 +4,8 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { report } from '../src/opsProtocol.ts'
-import { journal } from '../operations.mjs'
+import { report } from '../contracts/operations.ts'
+import { journal } from '../server/infrastructure/journal.mjs'
 import { setup, token } from './manualFixture.mjs'
 
 const all = { type: 'query', filter: 'all', text: '', before: 0, since: 0, until: 0 }

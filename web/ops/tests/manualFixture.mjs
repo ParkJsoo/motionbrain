@@ -4,9 +4,9 @@ import { createServer, request } from 'node:http'
 import { buffer } from 'node:stream/consumers'
 import { WebSocket } from 'ws'
 import { setTimeout as delay } from 'node:timers/promises'
-import { controller } from '../controller.mjs'
+import { controller } from '../server/infrastructure/controller.mjs'
 import { gateway } from '../gateway.mjs'
-import { manualChannel } from '../manual.mjs'
+import { manualChannel } from '../server/console.mjs'
 
 export const token = 'a'.repeat(64)
 const bootId = 'b'.repeat(32)

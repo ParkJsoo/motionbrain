@@ -2,7 +2,7 @@ import { statusReadFailure } from '../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from 'lucide-react'
 import { ControllerResponse, Kind, labels, stamp } from './Overview'
-import type { Detail, EventRow, Monitor, Page, Report } from './opsProtocol'
+import type { Detail, EventRow, Monitor, Page, Report } from '../contracts/operations'
 import type { Run } from './monitor'
 
 type Props = { data: Monitor, run: Run, inspect: (id:number)=>void }
