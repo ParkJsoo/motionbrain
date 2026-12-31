@@ -1,3 +1,4 @@
+import { Button } from '../shared/ui/controls'
 import type { RefObject } from 'react'
 import { ShieldAlert, Unplug, Video } from 'lucide-react'
 import { CameraFeed, ObserverFeeds } from '../widgets/CameraFeed'
@@ -37,9 +38,9 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
         <span className={warning ? 'fail' : ''} role="status">{warning || (active
           ? receiving ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준' : '두 영상을 확인하고 있습니다.'
           : '제어기 연결됨 · 이 창에서 조작권 보유')}</span>
-        <button className="outline" onClick={() => leave(busy || !reading?.off ? '연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.' : '')}><Unplug size={15}/>연결 종료</button>
+        <Button className="disconnectAction" onClick={() => leave(busy || !reading?.off ? '연결 종료 · 제어기 상태와 출력 OFF를 다시 확인하세요.' : '')}><Unplug size={15}/>연결 종료</Button>
       </> : <>
-        <button className="outline" disabled={connecting} onClick={login}>제어기·카메라 연결</button>
+        <Button variant="primary" disabled={connecting} onClick={login}>제어기·카메라 연결</Button>
         <span role="status">{message || '현장에서 팔의 이동 여유를 확인한 뒤 연결하세요.'}</span>
       </>}
     </div>

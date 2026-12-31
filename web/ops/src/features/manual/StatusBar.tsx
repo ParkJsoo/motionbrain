@@ -1,3 +1,4 @@
+import { Button } from '../../shared/ui/controls'
 import { Activity, OctagonX, Power } from 'lucide-react'
 import type { ManualSession } from './useManualSession'
 
@@ -17,8 +18,8 @@ export function StatusBar({ view, reading, busy, arm, canArm, interrupt }: Pick<
         <span>M4 어깨 <b>{reading?.angle == null ? '미확인' : reading.angle.toFixed(2) + '°'}</b></span>
       </div>
       <div className="manualActions">
-        <button className="outline" disabled={!canArm} onClick={arm}><Power size={16}/>ARM</button>
-        <button className="outline" disabled={!busy || view?.phase === 'recovery' || view?.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</button>
+        <Button className="armAction" disabled={!canArm} onClick={arm}><Power size={16}/>ARM</Button>
+        <Button variant="outline" disabled={!busy || view?.phase === 'recovery' || view?.phase === 'ending'} onClick={() => interrupt('disarm')}>DISARM</Button>
         <button className="manualStop" disabled={!view} onClick={() => interrupt('stop')}><OctagonX size={21}/>STOP</button>
       </div>
     </div>

@@ -1,7 +1,7 @@
 :root {
-  color:#edf4fa;
-  background:#09111b;
-  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  color:var(--text);
+  background:var(--canvas);
+  font:var(--text-body)/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
   font-variant-numeric:tabular-nums;
   -webkit-font-smoothing:antialiased;
   word-break:keep-all;
@@ -14,15 +14,13 @@ button { border:none; background:none; padding:0 }
 button:disabled,input:disabled,select:disabled { cursor:default; opacity:.52 }
 :focus-visible { outline:2px solid var(--accent); outline-offset:2px }
 svg { flex-shrink:0; stroke-width:1.8 }
-header { border-bottom:1px solid var(--line); background:#0e151e }
-.brand,h3,.outline { display:flex; align-items:center; gap:8px }
+header { border-bottom:1px solid var(--line); background:var(--chrome) }
+.brand,h3 { display:flex; align-items:center; gap:var(--space-2) }
 h1,h2,h3 { letter-spacing:-.035em }
 h2 { line-height:1.3 }
 small { display:block; color:var(--muted); font-weight:450 }
-p { color:#b2c2d2; line-height:1.7 }
-section { background:var(--panel); border:1px solid var(--line); border-radius:12px; min-width:0; overflow:hidden }
-.outline,select { background:#16212d; border-radius:7px; border:1px solid #324254; height:36px; font-size:13px; padding:0 13px; color:#d8e3ef; font-weight:550 }
-.outline:hover:not(:disabled),select:hover:not(:disabled) { background:#223244; border-color:#46617b }
+p { color:var(--text-secondary); line-height:1.7 }
+section { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-panel); min-width:0; overflow:hidden }
 input[type=range] { flex:1; min-width:34px; margin:0; height:5px; accent-color:var(--accent) }
-.fail { color:#ff948b }
-.off { color:#6ce0b8 }
+.fail { color:var(--danger) }
+.off { color:var(--success) }

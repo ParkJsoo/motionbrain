@@ -1,3 +1,4 @@
+import { Button, PanelHeader, EmptyState } from '../shared/ui/controls'
 import { Activity, ArrowRight, CheckCircle2, ChevronRight, Timer, Radio, TriangleAlert, SlidersHorizontal } from 'lucide-react'
 import { ObserverFeeds } from '../widgets/CameraFeed'
 import { Devices } from '../widgets/Devices'
@@ -13,7 +14,7 @@ type Props = {
   inspect?: (id: number) => void
 }
 function List({ rows, inspect, empty }: { rows?: EventRow[], inspect: Props['inspect'], empty: string }) {
-  if (!rows?.length) return <div className="empty">{rows ? <><CheckCircle2/>{empty}</> : '기록 조회 대기'}</div>
+  if (!rows?.length) return <EmptyState>{rows ? <><CheckCircle2/>{empty}</> : '기록 조회 대기'}</EmptyState>
   return <div className="digest">{rows.map(row=><button key={row.id} disabled={!inspect} onClick={()=>inspect?.(row.id)}>
     <EventBadge row={row}/><span><b>{row.action}</b><small>{row.detail}</small></span>
     <time title={stamp(row.at,true)}>{new Date(row.at).toDateString()===new Date().toDateString()?stamp(row.at):stamp(row.at,true).slice(5,16)}</time>{inspect && <ChevronRight/>}
@@ -31,7 +32,7 @@ function OverviewSummary({ data: packet, go }: Props) {
   return <>
     <div className="intro">
       <div><h2>운영 현황</h2><span>OWI-535　/　5축 로봇팔</span></div>
-      {go ? <button className="primary" disabled={!data || data.role==='viewer'} onClick={()=>go('control')}><SlidersHorizontal/>수동 조작<ArrowRight/></button> :
+      {go ? <Button variant="primary" disabled={!data || data.role==='viewer'} onClick={()=>go('control')}><SlidersHorizontal/>수동 조작<ArrowRight/></Button> :
         <span>조회 전용　{data && stamp(data.now)}</span>}
     </div>
     <div className="tiles">
@@ -59,11 +60,11 @@ export function Overview({ data, go, inspect }: Props) {
       </div>
       <div>
         <section>
-          <div className="panelTitle"><h3><TriangleAlert/>대응 필요</h3>{go && <button disabled={!data} onClick={()=>go('incidents')}>장애 관리 <ArrowRight/></button>}</div>
+          <PanelHeader icon={<TriangleAlert/>} title="대응 필요">{go && <button disabled={!data} onClick={()=>go('incidents')}>장애 관리 <ArrowRight/></button>}</PanelHeader>
           <List rows={stats?.issues} empty="미해결 장애가 없습니다." inspect={inspect}/>
         </section>
         <section>
-          <div className="panelTitle"><h3><Activity/>최근 활동</h3>{go && <button disabled={!data} onClick={()=>go('events')}>전체 이력 <ArrowRight/></button>}</div>
+          <PanelHeader icon={<Activity/>} title="최근 활동">{go && <button disabled={!data} onClick={()=>go('events')}>전체 이력 <ArrowRight/></button>}</PanelHeader>
           <List rows={stats?.recent} empty="저장된 이벤트가 없습니다." inspect={inspect}/>
         </section>
       </div>

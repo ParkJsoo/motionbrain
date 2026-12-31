@@ -1,0 +1,15 @@
+.primary,.outline,.panelTitle,.panelTitle button { display:flex; align-items:center; gap:var(--space-2-5) }
+.outline { gap:var(--space-2) }
+.panelTitle { justify-content:space-between }
+.outline,select { background:var(--raised); border-radius:var(--radius-control); border:1px solid var(--control-border); height:var(--control-height); font-size:var(--text-label); padding:0 13px; color:var(--control-text); font-weight:550 }
+.outline:hover:not(:disabled),select:hover:not(:disabled) { background:var(--hover); border-color:var(--border-hover) }
+input::placeholder,textarea::placeholder { color:var(--muted); opacity:1 }
+.primary { background:var(--accent); color:var(--on-accent); height:var(--button-height); padding:0 16px; font-weight:700; border-radius:var(--radius-control); justify-content:center }
+.primary:hover:enabled { background:var(--accent-hover) }
+.textField { background:var(--inset); height:38px; border:1px solid var(--control-border); color:var(--text); font:inherit; cursor:text; border-radius:var(--radius-field); padding:0 12px }
+.panelTitle { padding:0 18px; min-height:48px; border-bottom:1px solid var(--line) }
+.panelTitle h3 { font-size:var(--text-subheading) }
+.panelTitle button { font-size:var(--text-small); gap:var(--space-1) }
+.panelTitle button svg { width:15px; height:15px }
+.empty { min-height:88px; color:var(--muted); font-size:var(--text-label); display:flex; align-items:center; justify-content:center; gap:9px; padding:20px; text-align:center }
+.empty svg { width:18px; color:var(--icon) }

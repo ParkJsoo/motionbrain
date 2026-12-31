@@ -1,3 +1,4 @@
+import { Button } from '../../shared/ui/controls'
 import { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { statusReadFailure } from '../../../contracts/incident'
@@ -60,10 +61,10 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
   const related=detail?.related.filter(row=>row.incident!==id) ?? []
   const context=event?.context
   const sample=context?.sample
-  return <dialog className="inspector" ref={ref} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
-    <div className="panelTitle"><h3>{event?.state?'장애':'기록'} 상세　#{id}</h3><button aria-label="상세 닫기" disabled={busy} onClick={close}><X/></button></div>
+  return <dialog aria-labelledby="detail-heading" className="inspector" ref={ref} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
+    <div className="panelTitle"><h3 id="detail-heading">{event?.state?'장애':'기록'} 상세　#{id}</h3><button aria-label="상세 닫기" disabled={busy} onClick={close}><X/></button></div>
     <div className="detailBody">
-      {busy && <p>조회 중…</p>}
+      {busy && <p role="status">조회 중…</p>}
       {error && <p className="fail" role="alert">{error}</p>}
       {!busy && detail && event && <>
         <EventBadge row={event}/><h2>{event.action}</h2><p>{event.detail}</p>
@@ -92,11 +93,11 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
             <time>{stamp(row.at,true)}</time><p>{row.detail}</p>
           </li>)}</ol> : <small>등록된 조치가 없습니다.</small>}
           {event.state!=='resolved' && data.role!=='viewer' && <section className="review">
-            <label>조치 내용<textarea maxLength={300} value={note} onChange={e=>setNote(e.target.value)}
+            <label>조치 내용<textarea className="textField" maxLength={300} value={note} onChange={e=>setNote(e.target.value)}
               placeholder="점검한 내용이나 복구 결과를 입력하세요."/></label>
             <div>
-              <button className="outline" disabled={invalid} onClick={()=>void review('ack')}>진행 기록</button>
-              <button className="primary" disabled={invalid} onClick={()=>void review('resolved')}>처리 완료</button>
+              <Button variant="outline" disabled={invalid} onClick={()=>void review('ack')}>진행 기록</Button>
+              <Button variant="primary" disabled={invalid} onClick={()=>void review('resolved')}>처리 완료</Button>
             </div>
             {/[a-f0-9]{64}/i.test(note) && <small className="fail">인증 정보는 기록할 수 없습니다.</small>}
           </section>}

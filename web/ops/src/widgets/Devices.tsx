@@ -1,3 +1,4 @@
+import { PanelHeader } from '../shared/ui/controls'
 import { Cpu, Camera, Database, Activity } from 'lucide-react'
 import { stamp } from '../shared/time'
 import { current } from '../entities/observation'
@@ -9,7 +10,7 @@ export function Devices({ data }: { data: Monitor | null }) {
   const health = data?.health
   const read = sample?.reading
   return <section className="devicePanel">
-    <div className="panelTitle"><h3><Cpu/>장치 상태</h3><small>{sample ? stamp(sample.at)+' 기준' : '현재값 미확인'}</small></div>
+    <PanelHeader icon={<Cpu/>} title="장치 상태"><small>{sample ? stamp(sample.at)+' 기준' : '현재값 미확인'}</small></PanelHeader>
     <div className="hardware">
       <div><Cpu/><b>ESP32 제어기</b><span className={read?'ok':health?.issue?'fail':''}>{read?.state || health?.issue || '확인 대기'}</span></div>
       <div><Activity/><b>M4 각도 센서</b><span>{read?.angle == null?'미확인':read.angle.toFixed(2)+'°'}</span></div>

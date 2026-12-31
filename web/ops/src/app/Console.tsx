@@ -1,3 +1,4 @@
+import { Button, TextField } from '../shared/ui/controls'
 import { useEffect, useState } from 'react'
 import { LayoutDashboard, SlidersHorizontal, Logs, ShieldAlert, LogOut, Orbit, Radio, KeyRound, CircleUserRound } from 'lucide-react'
 import { Manual } from '../pages/Manual'
@@ -75,8 +76,8 @@ export function Console() {
               input.value=''
             }}>
               <KeyRound/><b>운영자 인증</b>
-              <input name="credential" aria-label="운영 토큰" placeholder="운영 토큰" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={busy}/>
-              <button className="primary" disabled={busy}>{busy?'확인 중':'관제 연결'}</button>
+              <TextField name="credential" label="운영 토큰" placeholder="운영 토큰" type="password" autoComplete="off" required pattern="[a-f0-9]{64}" disabled={busy}/>
+              <Button type="submit" variant="primary" disabled={busy}>{busy?'확인 중':'관제 연결'}</Button>
               <span className={failure?'fail':''} role="status">{failure || '상태 조회 후 수동 조작에서 제어기를 연결하세요.'}</span>
             </form>}
         </section>}

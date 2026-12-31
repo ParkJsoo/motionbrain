@@ -1,3 +1,4 @@
+import { Button, Select } from '../../shared/ui/controls'
 import type { PointerEvent } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronsLeftRight, ChevronsRightLeft, Lightbulb } from 'lucide-react'
 import { joints } from '../../../contracts/manual'
@@ -13,16 +14,16 @@ export function JointControls({ view, reading, armed, busy, controls, canLight, 
           <strong>라이트</strong>
           <small role="status">{view?.phase === 'lighting' ? '확인 중' :
             reading?.light == null ? '미확인' : reading.light ? '켜짐' : '꺼짐'}</small>
-          {[true,false].map(on => <button key={String(on)} className="outline"
+          {[true,false].map(on => <Button key={String(on)} variant="outline"
             aria-label={on ? '라이트 켜기' : '라이트 끄기'}
             disabled={!canLight || reading?.light===on}
-            onClick={() => setLight(on)}>{on ? '켜기' : '끄기'}</button>)}
+            onClick={() => setLight(on)}>{on ? '켜기' : '끄기'}</Button>)}
         </div>
         <div className="manualOptions">
-          <select aria-label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!view || !!press || (busy && !armed)}
+          <Select label="입력 방식" value={stick ? 'stick' : 'buttons'} disabled={!view || !!press || (busy && !armed)}
             onChange={event => setStick(event.target.value === 'stick')}>
             <option value="buttons">방향 버튼</option><option value="stick">조이스틱</option>
-          </select>
+          </Select>
           {stick ? <small>중앙에서 원하는 방향으로 미세요. 중립이나 반대 방향에서 멈춥니다.</small> :
             <label>출력 설정<input type="range" min="1" max="100" value={speed} disabled={!view || !!press}
               onChange={event => setSpeed(Number(event.target.value))}/><b>{speed}%</b></label>}

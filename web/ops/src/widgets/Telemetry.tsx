@@ -1,3 +1,4 @@
+import { PanelHeader, EmptyState } from '../shared/ui/controls'
 import { memo, useState } from 'react'
 import { Activity } from 'lucide-react'
 import { stamp } from '../shared/time'
@@ -24,16 +25,16 @@ export const Trend = memo(function Trend({ samples }: { samples: Sample[] }) {
     line = true
   }
   return <section className="trend">
-    <div className="panelTitle"><h3><Activity/>상태 추이</h3>
+    <PanelHeader icon={<Activity/>} title="상태 추이">
       <div className="switch">{['M4 어깨각','상태 확인 시간'].map((name,i)=>
         <button key={name} aria-pressed={timing === !!i} onClick={()=>setTiming(!!i)}>{name}</button>)}</div>
-    </div>
-    {values.length < 2 ? <div className="empty">수신한 관측이 두 건 이상이면 추이가 표시됩니다.</div> : <>
+    </PanelHeader>
+    {values.length < 2 ? <EmptyState>수신한 관측이 두 건 이상이면 추이가 표시됩니다.</EmptyState> : <>
       <div className="chart">
         <div><span>{high}{unit}</span><span>{low}{unit}</span></div>
         <svg viewBox="0 0 600 112" preserveAspectRatio="none" role="img" aria-label={timing?'상태 확인 시간 추이':'M4 어깨각 추이'}>
-          {[6,31,56,81,106].map(y=><path key={y} d={'M0 '+y+' H600'} stroke="#27394b" vectorEffect="non-scaling-stroke"/>)}
-          <path d={path} stroke="#58dbca" strokeWidth="2" fill="none" vectorEffect="non-scaling-stroke"/>
+          {[6,31,56,81,106].map(y=><path key={y} d={'M0 '+y+' H600'} stroke="var(--line)" vectorEffect="non-scaling-stroke"/>)}
+          <path d={path} stroke="var(--accent)" strokeWidth="2" fill="none" vectorEffect="non-scaling-stroke"/>
         </svg>
       </div>
       <footer><span>{stamp(left)}</span>최근 {points.length}건 · {timing?'조회 또는 명령 시작부터 상태 확인까지':'M4 각도 센서'}<span>{stamp(right)}</span></footer>
@@ -59,7 +60,7 @@ export function LivePanel({ packet }: { packet: Monitor }) {
   const sample = current(data)
   return <div className="livePanel" aria-label="운영 현황">
     <section>
-      <div className="panelTitle"><h3><Activity/>운영 현황</h3><small>{sample ? stamp(sample.at) : '현재값 미확인'}</small></div>
+      <PanelHeader icon={<Activity/>} title="운영 현황"><small>{sample ? stamp(sample.at) : '현재값 미확인'}</small></PanelHeader>
       <div className="liveStats">
         <span>상태 확인<b>{sample ? sample.elapsed+' ms' : '—'}</b></span>
         <span>24시간 응답<b>{summary ? summary.accepted+'건' : '—'}</b></span>
