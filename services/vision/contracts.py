@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat, PositiveFloat, model_validator
 
 MAX_BOXES = 64
+PillarSource = Literal['missing', 'ambiguous_or_rejected', 'yolo', 'yolo_color']
 FrameId = Annotated[str, Field(min_length=1, max_length=120, pattern=r'^[A-Za-z0-9_:-]+$')]
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 External = tuple[Literal[1920], Literal[1080]]
@@ -63,7 +64,7 @@ class Detection(Response):
     imageSize: External | Preview | Crop
     modelSha256: Digest
     boxes: tuple[Box, ...] = Field(max_length=MAX_BOXES)
-    pillarSource: Literal['missing', 'ambiguous_or_rejected', 'yolo', 'yolo_color']
+    pillarSource: PillarSource
     pillar: Box | None
     controlEligible: Literal[False]
     timingMs: Timing

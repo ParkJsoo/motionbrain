@@ -10,9 +10,9 @@ import onnx
 from onnx import helper, numpy_helper
 
 from learning import robot_yolo as yolo
-from learning.robot_yolo_tracking import CUTOFF, select_pillar
 from .compare import compare
-from .engine import CROP, Engine, project
+from .model import OnnxModel
+from .pipeline import CROP, postprocess
 
 # This small MIL translation is specific to the static v4 graph, including its
 # symmetric padding, nearest-neighbour 2x resize, and three decoded heads.
@@ -88,10 +88,11 @@ def devices(plan):
 
 
 def detect(image, output):
-    boxes = yolo.filter_boxes(yolo.decode(output), CUTOFF)
-    pillar, source = select_pillar(image, [b for b in boxes if b.label == yolo.CLASSES[0]], True)
-    return dict(cropSha256=yolo.sha(image.tobytes()), boxes=[project(b, CROP) for b in boxes],
-                pillar=project(pillar, CROP) if pillar else None, pillarSource=source), boxes
+    result = postprocess(image, output, CROP)
+    return dict(cropSha256=yolo.sha(image.tobytes()),
+                boxes=[box.model_dump(mode='json') for box in result.boxes],
+                pillar=result.pillar.model_dump(mode='json') if result.pillar else None,
+                pillarSource=result.source), result.candidates
 
 
 def measure(frames, forward):
@@ -133,7 +134,7 @@ def run(directory, dataset):
     raw = yolo.read(directory / 'model.onnx', V4)
     groups, source = yolo.dataset(dataset)
     frames = [row for split in yolo.TEST_SPLITS for row in groups[split]]
-    engine = Engine(directory, 'coreml')
+    engine = OnnxModel(directory, 'coreml')
     if engine.info.modelSha256 != V4:
         raise ValueError('reference model changed')
     forward = {'ortCoreML': engine.forward}

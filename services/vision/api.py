@@ -10,7 +10,8 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from .contracts import Detection, FrameId, Health, ModelInfo, Readiness
-from .engine import Engine, InvalidImage, TooManyDetections
+from .engine import Engine
+from .pipeline import InvalidImage, TooManyDetections
 from .runtime import DetectorBusy, InferenceFailed, ModelUnavailable, Runtime, Status
 
 MAX_BYTES = 8 * 1024 * 1024

@@ -7,6 +7,7 @@ import numpy as np
 
 from learning.yolo_tracking import Box
 from services.vision import benchmark_coreml as bench
+from services.vision.test_api import crowded_output
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -47,6 +48,15 @@ class BenchmarkTests(unittest.TestCase):
             bench.agreement(results, {'a': results['a']})
         with self.assertRaises(ValueError):
             bench.agreement(results, dict(results, a=dict(results['a'], cropSha256='other')))
+
+    def test_offline_scoring_keeps_candidates_beyond_http_limit(self):
+        image = np.zeros((640, 640, 3), np.uint8)
+        projected, raw = bench.detect(image, crowded_output())
+        self.assertEqual(len(raw), 65)
+        self.assertEqual(len(projected['boxes']), 65)
+        self.assertEqual(projected['boxes'][0]['xywh'], [20, 100, 20, 20])
+        self.assertEqual(projected['pillarSource'], 'missing')
+        self.assertIsNone(projected['pillar'])
 
     def test_invalid_warmup_or_late_prediction_aborts(self):
         frame = [('a', np.zeros((640, 640, 3), np.uint8), [])]

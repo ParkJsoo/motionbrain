@@ -9,7 +9,7 @@ import numpy as np
 
 from learning import robot_yolo as yolo
 from learning.yolo_tracking import Box, iou, match
-from .engine import PROVIDERS
+from .model import PROVIDERS
 
 
 def box(row):

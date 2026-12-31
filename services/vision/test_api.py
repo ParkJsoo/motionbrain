@@ -96,7 +96,7 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(result['boxes'][1]['xywh'], [200, 0, 80, 50])
         rows = np.zeros((1, 25200, 7), dtype=np.float32)
         rows[0, :2] = [[320, 20, 40, 20, 1, .91, .01], [240, 550, 80, 60, 1, .1, .99]]
-        with patch.object(self.engine, 'forward', return_value=rows) as forward:
+        with patch.object(self.engine.model, 'forward', return_value=rows) as forward:
             result = self.post(raw, **headers).json()
         tensor = forward.call_args.args[0]
         self.assertTrue(np.allclose(tensor[0, :, :80], 114/255))
@@ -115,7 +115,7 @@ class VisionTests(unittest.TestCase):
                 img.save(out, 'PNG')
                 rows = np.zeros((1, 25200, 7), dtype=np.float32)
                 rows[0, 0] = [320, 80+top+50, 40, 100, 1, .91, .01]
-                with patch.object(self.engine, 'forward', return_value=rows):
+                with patch.object(self.engine.model, 'forward', return_value=rows):
                     result = self.post(out.getvalue(), **{'X-Frame-Profile': 'external-preview-v1'}).json()
                 self.assertEqual(result['boxes'][0]['xywh'], [300, top, 40, 100])
                 if top == 190:
@@ -136,7 +136,7 @@ class VisionTests(unittest.TestCase):
 
     def test_too_many_boxes_rejects_only_that_frame(self):
         rows = crowded_output()
-        with patch.object(self.engine, 'forward', return_value=rows):
+        with patch.object(self.engine.model, 'forward', return_value=rows):
             rejected = self.post(image())
             self.assertEqual(rejected.status_code, 422)
             self.assertEqual(rejected.json()['detail'], 'too_many_detections')
@@ -182,7 +182,7 @@ class VisionTests(unittest.TestCase):
                 self.assertEqual(client.post('/v1/detect', headers=HEADERS, content=image()).status_code, 503)
 
     def test_runtime_failure_closes_gate(self):
-        with patch.object(self.engine, 'forward', side_effect=RuntimeError('private')):
+        with patch.object(self.engine.model, 'forward', side_effect=RuntimeError('private')):
             response = self.post(image())
             self.assertEqual(response.status_code, 503)
             self.assertNotIn('private', response.text)

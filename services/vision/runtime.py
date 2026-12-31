@@ -5,7 +5,8 @@ from enum import Enum
 import logging
 
 from .contracts import Detection, ModelInfo
-from .engine import Engine, InvalidImage, TooManyDetections
+from .engine import Engine
+from .pipeline import InvalidImage, TooManyDetections
 
 log = logging.getLogger('uvicorn.error')
 
