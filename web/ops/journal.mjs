@@ -1,4 +1,6 @@
 // Own SQLite on a separate thread. Neither a slow disk nor a report may delay a stop.
+import { reviewDecision } from './server/domain/review.ts'
+import { otherFailure, statusReadFailure } from './contracts/incident.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -21,15 +23,24 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS by_state ON incidents(state,event);
 `)
+// Keep old rows readable, including any written by a rolled-back gateway.
+// Only the legacy storage adapter knows the former display label.
+transaction(() => {
+  if (!db.prepare("PRAGMA table_info(incidents)").all().some(column => column.name === 'code')) {
+    db.exec('ALTER TABLE incidents ADD COLUMN code TEXT')
+  }
+})
+const incidentCode = `CASE WHEN i.event IS NOT NULL THEN
+  coalesce(i.code, CASE WHEN e.action='상태 조회' THEN '${statusReadFailure}' ELSE '${otherFailure}' END) END`
 const insert = db.prepare(`INSERT INTO events(at,actor,session,kind,action,detail,request,duration,context,incident)
   VALUES (?,?,?,?,?,?,?,?,?,?)`)
-const select = `SELECT e.*, i.state, a.actor AS reviewer
+const select = `SELECT e.*, i.state, ${incidentCode} AS code, a.actor AS reviewer
   FROM events e LEFT JOIN incidents i ON i.event=e.id
   LEFT JOIN events a ON a.id=(SELECT max(id) FROM events WHERE incident=i.event AND kind='review') `
-function append({ at, actor, session, kind, action, detail, request, duration, context, incident }) {
+function append({ at, actor, session, kind, action, detail, request, duration, context, incident, code }) {
   const id = insert.run(at, actor, session ?? null, kind, action, detail,
     request ?? null, duration ?? null, context ? JSON.stringify(context) : null, incident ?? null).lastInsertRowid
-  if (kind === 'fault') db.prepare('INSERT INTO incidents(event) VALUES (?)').run(id)
+  if (kind === 'fault') db.prepare('INSERT INTO incidents(event,code) VALUES (?,?)').run(id, code ?? otherFailure)
   return id
 }
 
@@ -98,14 +109,12 @@ function execute(message) {
     case 'query': return query(message)
     case 'inspect': return inspect(message.id)
     case 'review': return transaction(() => {
-      const { id, state, actor, note, previous } = message
-      const event = db.prepare(`SELECT i.state, e.action, e.at,
+      const { id, state, actor, note } = message
+      const event = db.prepare(`SELECT i.state, ${incidentCode} AS code, e.at,
         (SELECT max(id) FROM events WHERE incident=i.event AND kind='review') AS last
         FROM incidents i JOIN events e ON i.event=e.id WHERE i.event=?`).get(id)
-      if (!event || event.state==='resolved' || (event.last ?? 0)!==previous) return { conflict:true }
-      if (state==='resolved' && event.action==='상태 조회' && !(message.observedAt > event.at)) {
-        return { blocked:true }
-      }
+      const decision = reviewDecision(event, message)
+      if (decision !== 'apply') return { [decision]: true }
       db.prepare('UPDATE incidents SET state=? WHERE event=?').run(state, id)
       append({ at:Date.now(), kind:'review', actor, incident:id,
         action:'장애 #' + id + (state==='ack' ? ' 진행 기록' : ' 처리 완료'), detail:note })

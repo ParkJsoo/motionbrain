@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { authenticate } from './access.mjs'
 import { controller, manualSettings, failureReason, ReadTimeout, NotSent } from './controller.mjs'
 import { cameraSession, startPreview } from './preview.mjs'
+import { statusReadFailure } from './contracts/incident.ts'
 import { joints, manualInput } from './src/manualProtocol.ts'
 
 export function localManual(directory, apiPort) {
@@ -159,10 +160,11 @@ export function manualChannel(base, controller, preview, path) {
         if (ws.readyState !== WebSocket.OPEN) return disconnect()
         const stage = { lighting:'라이트 확인', arming: 'ARM', pressing: '구동 시작', running: '유지', releasing: '해제 확인' }
         const action = stage[phase] ?? '상태 조회'
+        const code = stage[phase] ? undefined : statusReadFailure
         const beforeArm = phase==='arming' && !session
         if (error instanceof ReadTimeout || (beforeArm && error instanceof NotSent)) {
           const reason = failureReason(error)
-          if (phase!=='checking') device.fault(action, error)
+          if (phase!=='checking') device.fault(action, error, code)
           readinessRequired = true
           channel.unavailable(reason, error instanceof ReadTimeout)
           if (phase==='idle' || phase==='checking' || beforeArm || (phase==='lighting' && !session)) {
@@ -172,7 +174,7 @@ export function manualChannel(base, controller, preview, path) {
             return
           }
           if (session) return void finish('disarm', true, action + ' 지연')
-        } else device.fault(action, error)
+        } else device.fault(action, error, code)
         void finish('disarm', true)
       }
     }

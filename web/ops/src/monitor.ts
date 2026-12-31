@@ -1,3 +1,4 @@
+import { observationLimitMs } from '../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
 import type { Detail, Monitor, Page, Report } from './opsProtocol'
 
@@ -51,7 +52,7 @@ export function useMonitor() {
         const packet = JSON.parse(event.data)
         if (packet.type === 'monitor' || packet.type === 'metrics') {
           const delay = Date.now() - packet.now
-          if (packet.now < last || delay < 0 || delay >= 2200) return
+          if (packet.now < last || delay < 0 || delay >= observationLimitMs) return
           last = packet.now
           packet.received = performance.now()
           packet.now += delay

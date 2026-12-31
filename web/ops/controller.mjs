@@ -258,10 +258,10 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       reads.abort()
       reads = new AbortController()
     },
-    fault(action, error) {
+    fault(action, error, code) {
       if (recorded.has(error)) return
       if (error instanceof Error) recorded.add(error)
-      record('fault', action, failureReason(error))
+      record('fault', action, failureReason(error), { code })
     },
     scoped: observer => controller(settings, shared, observer),
     monitor: valid => ready(valid, budget(overview)),

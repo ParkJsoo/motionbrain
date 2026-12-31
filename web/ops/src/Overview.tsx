@@ -1,3 +1,4 @@
+import { isCurrentObservation } from '../contracts/incident'
 import { useEffect, useState } from 'react'
 import { Activity, ArrowRight, Camera, CheckCircle2, ChevronRight, Cpu, Database, Timer, Radio, TriangleAlert, SlidersHorizontal } from 'lucide-react'
 import { ObserverFeeds } from './ManualFeed'
@@ -23,7 +24,7 @@ function current(data: Monitor | null) {
   const phase = data?.health.phase
   if (phase && !['idle', 'armed', 'running'].includes(phase)) return null
   const sample = data?.health.sample
-  return data && sample && !data.health.issue && data.now >= sample.at && data.now - sample.at < 2200 ? sample : null
+  return data && sample && !data.health.issue && isCurrentObservation(data.now, sample.at) ? sample : null
 }
 function Trend({ samples }: { samples: Sample[] }) {
   const [timing, setTiming] = useState(false)
@@ -110,11 +111,10 @@ function useClock(packet: Monitor | null) {
 export function ControllerResponse({ packet, since }: { packet: Monitor, since: number }) {
   const data = useClock(packet)!
   const sample = data.health.sample
-  const age = sample && data.now - sample.at
   return <div className="faultHealth">
     <b>제어기 통신</b>
     {data.health.issue ? <span className="fail">{data.health.issue}</span> :
-      sample && sample.at>since && age!=null && age>=0 && age<2200 ?
+      sample && sample.at>since && isCurrentObservation(data.now, sample.at) ?
         <span className="ok">응답 확인 · {stamp(sample.at)}</span> : <span>새 응답 대기</span>}
   </div>
 }

@@ -1,3 +1,4 @@
+import { statusReadFailure } from '../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, RefreshCw, Search, X } from 'lucide-react'
 import { ControllerResponse, Kind, labels, stamp } from './Overview'
@@ -133,7 +134,7 @@ export function Inspector({ data, run, inspect, id, close, changed }: Props & { 
       {error && <p className="fail" role="alert">{error}</p>}
       {!busy && detail && event && <>
         <Kind row={event}/><h2>{event.action}</h2><p>{event.detail}</p>
-        {event.state && event.action==='상태 조회' && <ControllerResponse packet={data} since={event.at}/>}
+        {event.state && event.code === statusReadFailure && <ControllerResponse packet={data} since={event.at}/>}
         {event.state && <h3>발생 당시 정보</h3>}
         <dl>
           <dt>기록 시각</dt><dd>{stamp(event.at,true)}</dd>

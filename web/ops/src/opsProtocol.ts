@@ -1,3 +1,4 @@
+import type { IncidentCode } from '../contracts/incident'
 import { z } from 'zod'
 import type { ManualView } from './manualProtocol'
 
@@ -20,7 +21,7 @@ export type Snapshot = {
 export type EventRow = {
   id: number, at: number, actor: string, session: string | null, kind: 'intent'|'sent'|'accepted'|'verified'|'fault'|'session'|'review',
   action: string, detail: string, request: string | null, duration: number | null, context: Snapshot | null,
-  reviewer: string | null, incident: number | null, state: 'open'|'ack'|'resolved'|null
+  code: IncidentCode | null, reviewer: string | null, incident: number | null, state: 'open'|'ack'|'resolved'|null
 }
 export type Overview = {
   sent: number, accepted: number, latency: number | null, faults: number, active: number,
