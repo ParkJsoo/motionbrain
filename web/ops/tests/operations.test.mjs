@@ -102,7 +102,11 @@ test('실제 전송 경로의 요청과 응답을 연결하고 장치 토큰이�
   }
   const rows=(await exchange({ ...all,filter:'commands' })).result.items
   assert.deepEqual(rows.map(r=>r.kind),['verified','accepted','sent'])
-  assert.equal(rows[1].request,rows[2].request)
+  assert.ok(rows.every(row => row.request === rows[0].request))
+  for (const { id } of rows) {
+    const { related } = (await exchange({ type: 'inspect', id })).result
+    assert.deepEqual(related.map(row => row.kind), ['sent', 'accepted', 'verified'])
+  }
   assert.ok(rows[1].request && Number.isInteger(rows[1].duration))
   assert.ok(rows.every(r=>r.actor==='local' && r.session===rows[0].session))
   assert.equal(rows[0].context.sample.reading.off,true)

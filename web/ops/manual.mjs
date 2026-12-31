@@ -84,12 +84,13 @@ export function manualChannel(base, controller, preview, path) {
       endingCommand = cmd
       const start = now()
       const ending = session
+      const request = ending || cmd === 'stop' ? randomUUID() : null
       session = gesture = null
       transition('ending')
       const current = generation
       let state = null
       try {
-        if (ending || cmd === 'stop') state = await device.end(cmd, ending, () => generation===current)
+        if (request) state = await device.end(cmd, ending, () => generation===current, request)
         else if (!fault) state = await device.ready(() => generation===current)
       } catch (error) {
         if (generation !== current) return
@@ -104,7 +105,7 @@ export function manualChannel(base, controller, preview, path) {
       if (generation !== current) return
       // STOP can verify outputs while the complete readiness check is still missing.
       if (state && !readinessRequired) channel.sample(state, start)
-      if (state?.off) device.record('verified', cmd.toUpperCase() + ' 종료 확인', 'IDLE · 5축 OFF')
+      if (state?.off) device.record('verified', cmd.toUpperCase() + ' 종료 확인', 'IDLE · 5축 OFF', { request })
       lastMove = null
       if (closed) {
         relinquish()
@@ -180,10 +181,11 @@ export function manualChannel(base, controller, preview, path) {
       if (!gesture) return
       const { joint, label } = gesture
       gesture = null
+      const request = randomUUID()
       transition('releasing')
-      void perform(valid => device.release(joint, session, label, valid, lastMove?.receipt), state => {
+      void perform(valid => device.release(joint, session, label, valid, lastMove?.receipt, request), state => {
         lastMove = null
-        device.record('verified', label + ' 해제', 'ARMED · 5축 OFF')
+        device.record('verified', label + ' 해제', 'ARMED · 5축 OFF', { request })
         transition('armed', state)
       })
     }

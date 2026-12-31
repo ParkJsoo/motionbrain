@@ -321,9 +321,9 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       gesture.lease = { generation, seq: lease ? lease.seq + 1 : 0 }
       return read(true, axis)
     },
-    async release(joint, opsSession, label, valid, movement) {
+    async release(joint, opsSession, label, valid, movement, requestId) {
       // Never wait for a pending renewal before sending the release.
-      const stopId = await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt)
+      const stopId = await command(label + ' 해제', '/joint', { joint, action: 'stop', expectedBootId: bootId, opsSession }, receipt, null, requestId)
       check(valid(), '이전 해제 조회 종료')
       const limits = budget(released)
       const strict = { ...limits, requestMs:controlMs }
@@ -338,9 +338,9 @@ export function controller(settings, shared = { history: [], serial: 0 }, observ
       }
       return state
     },
-    async end(cmd, opsSession, valid) {
+    async end(cmd, opsSession, valid, requestId) {
       const body = cmd === 'stop' ? { cmd } : { cmd, expectedBootId: bootId, opsSession }
-      await command(cmd.toUpperCase(), '/command', body, receipt.extend({ state: z.literal('IDLE') }))
+      await command(cmd.toUpperCase(), '/command', body, receipt.extend({ state: z.literal('IDLE') }), null, requestId)
       return (await idle(false, valid)).state
     },
     async checkArmed(valid) {

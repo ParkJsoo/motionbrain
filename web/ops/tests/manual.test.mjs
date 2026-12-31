@@ -708,3 +708,28 @@ test('라이트 응답 도중 STOP을 지연하지 않고 늦은 응답으로 AR
   assert.deepEqual(data.calls.map(c=>c.cmd??c.action),['arm','on','stop'])
   assert.ok(!peer.entries.some(e=>e.kind==='verified' && e.action==='라이트 켜기'))
 })
+
+test('축 해제와 DISARM의 출력 확인은 각각 해당 명령에만 연결된다', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'ops-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.sqlite')
+  const data = await setup(t, { path })
+  const peer = await armed(t, data)
+  peer.press()
+  await peer.wait('running')
+  peer.held = null
+  peer.send({ type: 'release' })
+  await peer.wait('armed')
+  peer.send({ type: 'disarm' })
+  await peer.wait('idle')
+  const db = new DatabaseSync(path, { readOnly: true })
+  t.after(() => db.close())
+  const confirmations = db.prepare("SELECT request FROM events WHERE kind='verified' ORDER BY id")
+  await until(() => confirmations.all().length === 2)
+  const [release, disarm] = confirmations.all()
+  assert.notEqual(release.request, disarm.request)
+  for (const { request } of [release, disarm]) {
+    const rows = db.prepare('SELECT kind FROM events WHERE request=? ORDER BY id').all(request)
+    assert.deepEqual(rows.map(row => row.kind), ['sent', 'accepted', 'verified'])
+  }
+})
