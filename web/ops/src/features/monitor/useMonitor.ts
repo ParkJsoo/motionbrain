@@ -1,6 +1,6 @@
-import { observationLimitMs } from '../contracts/incident'
+import { observationLimitMs } from '../../../contracts/incident'
 import { useEffect, useRef, useState } from 'react'
-import { operationsPacket, type Monitor, type Report, type ReportResults, type Packet } from '../contracts/operations'
+import { operationsPacket, type Monitor, type Report, type ReportResults, type Packet } from '../../../contracts/operations'
 
 type Job = { complete: (packet: Packet) => void, reject: (reason: Error) => void }
 

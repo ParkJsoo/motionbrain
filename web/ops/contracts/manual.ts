@@ -29,6 +29,7 @@ export const manualInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('pulse'), ticket: z.uuid(), held: z.uuid().nullable(), percent, displayed }),
   z.strictObject({ type: z.enum(['release', 'stop', 'disarm']) }),
 ])
+export type ManualInput = z.infer<typeof manualInput>
 export const manualView = z.strictObject({
   ticket: z.uuid(),
   mediaKey: z.uuid(),

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { VideoOff, Video } from 'lucide-react'
-import { cameraLimitMs, cameraNames, type Camera } from '../contracts/manual'
+import { cameraLimitMs, cameraNames, type Camera } from '../../contracts/manual'
 
 type Props = {
   view: Camera
@@ -8,7 +8,7 @@ type Props = {
   acknowledge?: (view: Camera, frameKey: string | null) => void
 }
 
-export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
+export function CameraFeed({ view, mediaKey, acknowledge }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [sample, setSample] = useState<{ source: number, ingress: number, sequence: number } | null>(null)
   const [problem, setProblem] = useState('')
@@ -103,6 +103,6 @@ export function ManualFeed({ view, mediaKey, acknowledge }: Props) {
 export function ObserverFeeds({ access }: { access: string }) {
   return <div className="manualFeeds observerFeeds">
     {(['external','gripper'] as const).map(view=>
-      <ManualFeed key={view+access} view={view} mediaKey={access}/>)}
+      <CameraFeed key={view+access} view={view} mediaKey={access}/>)}
   </div>
 }
