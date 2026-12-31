@@ -175,7 +175,9 @@ class VisionTests(unittest.TestCase):
             path.write_text(json.dumps(bad))
             with TestClient(api.create_app(lambda: Engine(self.root, 'ort-cpu'))) as client:
                 self.assertEqual(client.get('/healthz').status_code, 200)
-                self.assertEqual(client.get('/readyz').status_code, 503)
+                ready = client.get('/readyz')
+                self.assertEqual(ready.status_code, 503)
+                self.assertEqual(ready.json()['reason'], 'startup_failed')
                 self.assertEqual(client.get('/v1/model').status_code, 503)
                 self.assertEqual(client.post('/v1/detect', headers=HEADERS, content=image()).status_code, 503)
 
@@ -184,11 +186,35 @@ class VisionTests(unittest.TestCase):
             response = self.post(image())
             self.assertEqual(response.status_code, 503)
             self.assertNotIn('private', response.text)
-        self.assertEqual(self.client.get('/readyz').status_code, 503)
+        ready = self.client.get('/readyz')
+        self.assertEqual(ready.status_code, 503)
+        self.assertEqual(ready.json(), {'detail': 'model_unavailable', 'reason': 'inference_failed'})
         self.assertEqual(self.post(image()).status_code, 503)
 
 
 class BackpressureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_during_upload_releases_capacity(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        graph(root)
+        app = api.create_app(lambda: Engine(root, 'ort-cpu'))
+        entered = asyncio.Event()
+
+        async def stalled():
+            yield b'partial'
+            entered.set()
+            await asyncio.Event().wait()
+
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            task = asyncio.create_task(client.post('/v1/detect', headers=HEADERS, content=stalled()))
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertTrue((await client.get('/readyz')).json()['busy'])
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse((await client.get('/readyz')).json()['busy'])
+            self.assertEqual((await client.post('/v1/detect', headers=HEADERS, content=image())).status_code, 200)
+
     async def test_disconnected_request_does_not_release_running_model(self):
         entered, finish = threading.Event(), threading.Event()
 
@@ -218,6 +244,6 @@ class BackpressureTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 finish.set()
             async with asyncio.timeout(2):
-                while app.state.busy:
+                while (await client.get('/readyz')).json()['busy']:
                     await asyncio.sleep(.005)
             self.assertEqual((await submit()).status_code, 200)

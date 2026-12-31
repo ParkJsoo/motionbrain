@@ -6,6 +6,7 @@
 !learning/yolo_tracking.py
 !learning/pink_prism_height.py
 !services/vision/requirements.txt
+!services/vision/runtime.py
 !services/vision/contracts.py
 !services/vision/api.py
 !services/vision/engine.py

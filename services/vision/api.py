@@ -1,27 +1,27 @@
 """Loopback-only observation API. A busy model never queues another image."""
 import asyncio
 from contextlib import asynccontextmanager
-import logging
 import os
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from .contracts import Detection, FrameId, Health, ModelInfo, Readiness
 from .engine import Engine, InvalidImage, TooManyDetections
+from .runtime import DetectorBusy, InferenceFailed, ModelUnavailable, Runtime, Status
 
 MAX_BYTES = 8 * 1024 * 1024
 READ_TIMEOUT = 5
-log = logging.getLogger('uvicorn.error')
 
 
 def load_engine():
     return Engine(Path(os.environ['VISION_MODEL_DIR']), os.environ.get('VISION_ENGINE', 'ort-cpu'))
 
 
-async def read_image(request):
+async def read_image(request: Request) -> bytes:
     if request.headers.get('content-encoding', 'identity') != 'identity':
         raise HTTPException(415, 'unsupported_encoding')
     length = request.headers.get('content-length')
@@ -49,22 +49,18 @@ async def read_image(request):
 def create_app(loader=load_engine):
     @asynccontextmanager
     async def lifespan(app):
-        app.state.engine = None
-        app.state.busy = False
+        app.state.runtime = Runtime(loader)
         try:
-            app.state.engine = loader()
-        except Exception as exc:
-            log.error('Vision model not ready (%s)', type(exc).__name__)
-        yield
-        app.state.engine = None
+            yield
+        finally:
+            app.state.runtime.close()
 
     app = FastAPI(title='MotionBrain Vision', version='1.0.0', lifespan=lifespan,
                   docs_url=None, redoc_url=None)
 
-    def ready_engine():
-        if app.state.engine is None:
-            raise HTTPException(503, 'model_unavailable')
-        return app.state.engine
+    @app.exception_handler(ModelUnavailable)
+    async def unavailable(request: Request, exc: ModelUnavailable):
+        return JSONResponse({'detail': 'model_unavailable', 'reason': exc.status.value}, status_code=503)
 
     @app.get('/healthz', response_model=Health)
     async def health():
@@ -72,19 +68,21 @@ def create_app(loader=load_engine):
 
     @app.get('/readyz', response_model=Readiness)
     async def ready():
-        ready_engine()
-        return {'ready': True, 'busy': app.state.busy}
+        runtime: Runtime = app.state.runtime
+        runtime.ensure_available()
+        return Readiness(ready=True, busy=runtime.status is Status.BUSY)
 
     @app.get('/v1/model', response_model=ModelInfo)
     async def model():
-        return ready_engine().info
+        return app.state.runtime.info
 
     @app.post('/v1/detect', response_model=Detection, openapi_extra={'requestBody': {
         'required': True, 'content': {mime: {'schema': {'type': 'string', 'format': 'binary'}}
                                        for mime in ('image/png', 'image/jpeg')}}})
     async def detect(request: Request, x_frame_id: Annotated[FrameId, Header()],
             x_frame_profile: Annotated[str | None, Header()] = None):
-        engine = ready_engine()
+        runtime: Runtime = app.state.runtime
+        runtime.ensure_available()
         if (len(request.headers.getlist('x-frame-profile')) > 1
                 or x_frame_profile not in (None, 'external-preview-v1')):
             raise HTTPException(400, 'invalid_frame_profile')
@@ -93,32 +91,15 @@ def create_app(loader=load_engine):
             raise HTTPException(415, 'expected_png_or_jpeg')
         if len(request.headers.getlist('x-frame-id')) != 1:
             raise HTTPException(400, 'ambiguous_frame_id')
-        if app.state.busy:
-            raise HTTPException(429, 'detector_busy')
-        app.state.busy = True
         try:
-            raw = await read_image(request)
-            future = asyncio.get_running_loop().run_in_executor(
-                None, engine.predict, raw, mime, x_frame_id, x_frame_profile is not None)
-        except BaseException:
-            app.state.busy = False
-            raise
-
-        def release(done):
-            # Cancellation of the HTTP task cannot interrupt native inference.
-            app.state.busy = False
-            if not done.cancelled() and (exc := done.exception()) and not isinstance(exc, (InvalidImage, TooManyDetections)):
-                app.state.engine = None
-                log.error('Vision inference failed (%s)', type(exc).__name__)
-
-        future.add_done_callback(release)
-        try:
-            return await asyncio.shield(future)
+            return await runtime.detect(lambda: read_image(request), mime, x_frame_id, x_frame_profile is not None)
+        except DetectorBusy:
+            raise HTTPException(429, 'detector_busy') from None
         except TooManyDetections:
             raise HTTPException(422, 'too_many_detections') from None
         except InvalidImage:
             raise HTTPException(422, 'invalid_frame') from None
-        except Exception:
+        except InferenceFailed:
             raise HTTPException(503, 'inference_failed') from None
 
     return app

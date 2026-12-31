@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY services/vision/requirements.txt .
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt && pip check
 COPY learning/__init__.py learning/yolo_runtime.py learning/robot_yolo.py learning/robot_yolo_tracking.py learning/yolo_tracking.py learning/pink_prism_height.py ./learning/
-COPY services/vision/contracts.py services/vision/api.py services/vision/engine.py ./services/vision/
+COPY services/vision/runtime.py services/vision/contracts.py services/vision/api.py services/vision/engine.py ./services/vision/
 USER 10001:10001
 EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=4s --start-period=20s --retries=3 \
