@@ -65,6 +65,9 @@ def live_catalog(plan, profiles, *, policy=None):
         if plan['tableGrip']['action'] == REGRIP:
             from learning.table_regrip import RegripCatalog
             catalog = RegripCatalog(plan, policy=policy)
+        elif 'cancelledClose' in plan['tableGrip']:
+            from learning.partial_release import PartialReleaseCatalog
+            catalog = PartialReleaseCatalog(plan)
         else:
             catalog = TableGripCatalog(plan)
     else:

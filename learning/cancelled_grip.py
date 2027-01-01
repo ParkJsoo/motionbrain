@@ -29,7 +29,7 @@ def _pair(rows, camera, boundary, deadline):
             _require(int(new[2]) == int(old[2])+1, 'pair_gap')
 
 
-def _check(db, rows, resolutions, before, receipt, approach, settled, snapshots, report):
+def _cancelled(rows, receipt):
     _require(rows and rows[-1]['phase'] == 'known_terminal', 'terminal_required')
     last = rows[-1]
     req = last['request']['action']
@@ -41,9 +41,10 @@ def _check(db, rows, resolutions, before, receipt, approach, settled, snapshots,
              'confirmed_cancel_required')
     _require(receipt['actionLabel'] == CLOSE and receipt['commandId'] == req['commandId']
              and all(digest(receipt[k]) == digest(v) for k, v in result.items()), 'receipt_mismatch')
-    verify_cancelled_before(db, rows, resolutions, before)
-    report['cancelVerified'] = True
+    return req, result
 
+
+def _observations(req, result, before, receipt, approach, settled, snapshots, report):
     first, last = snapshots
     camera = first['cameraBoot']
     _require(camera and first['at'] < last['at'], 'snapshot_order')
@@ -109,7 +110,10 @@ def review(db, rows, resolutions, before, receipt, approach, settled, snapshots)
                   stoppedPoseVerified=False, controlEligible=False, trainingEligible=False,
                   executionAuthorized=False, reason='cancelled_close_release_unsupported')
     try:
-        _check(db, rows, resolutions, before, receipt, approach, settled, snapshots, report)
+        req, result = _cancelled(rows, receipt)
+        verify_cancelled_before(db, rows, resolutions, before)
+        report['cancelVerified'] = True
+        _observations(req, result, before, receipt, approach, settled, snapshots, report)
     except ValueError as exc:
         report['reason'] = str(exc) if str(exc).isidentifier() else 'invalid_evidence'
     except (KeyError, IndexError, TypeError, AttributeError, OverflowError):

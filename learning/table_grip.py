@@ -28,6 +28,9 @@ def grip_profile(label):
 def grip_contract(plan):
     c = plan['tableGrip']
     label = c['action']
+    if 'cancelledClose' in c:
+        from learning.partial_release import check_contract
+        check_contract(plan)
     if label == REGRIP:
         from learning.table_regrip import regrip_contract
         return regrip_contract(plan)
@@ -50,6 +53,8 @@ class TableGripCatalog(LiveApproachCatalog):
 
     def __init__(self, plan):
         self.contract = grip_contract(plan)
+        if 'cancelledClose' in self.contract and type(self) is TableGripCatalog:
+            raise ValueError('partial_release_catalog_required')
         self.label = self.contract['action']
         super().__init__(plan['profiles'])
         self.timings = {}
@@ -282,6 +287,8 @@ class TableGripPolicy(SequenceApproachPolicy):
 
     def configure(self, plan):
         c = grip_contract(plan)
+        if 'cancelledClose' in c and type(self) is TableGripPolicy:
+            raise ValueError('partial_release_policy_required')
         self.label = c['action']
         self.anchor = c['openReference']
         self.progress = 0
@@ -441,6 +448,9 @@ def centered(f):
 def after_grip(prior, pairs, catalog):
     """명령당 한 번만 진입하는 종단 판정. 후속 구동으로 이어지지 않는다."""
     start = prior['start']
+    if 'cancelledClose' in catalog.contract and any(
+            p['action'] != 'hold' or p['reason'] != 'partial_release_observed' for p in pairs):
+        return 'release_unverified'
     if any(p.get('unsafeMotionCommandId') == prior['commandId'] for p in pairs):
         return 'unsafe_motion_before_off'
     if prior['label'] == OPEN and not stationary_object(pairs[0]['features'], pairs[1]['features']):

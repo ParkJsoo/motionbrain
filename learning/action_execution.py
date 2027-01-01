@@ -731,6 +731,8 @@ class BoundedActionExecutor:
                 if lookup_worker is not None and motion_feedback is None:
                     raise ValueError('asynchronous_lookup_requires_active_monitor')
                 r = self.limits.validate(row["request"]["action"])
+                if getattr(self.limits, 'check_reservation', None) is not None:
+                    self.limits.check_reservation(row)
                 v2 = getattr(self.port, 'required_profile', None) == SEQUENCE_V2
                 if v2 or cid.startswith(V2_PREFIX) or 'sequenceProfile' in row['request']:
                     if (not v2 or row['request'].get('sequenceProfile') != SEQUENCE_V2

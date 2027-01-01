@@ -155,6 +155,9 @@ def load_policy(plan):
                 if plan['tableGrip']['action'] == REGRIP:
                     from learning.table_regrip import RegripPolicy
                     policy_type = RegripPolicy
+                elif 'cancelledClose' in plan['tableGrip']:
+                    from learning.partial_release import PartialReleasePolicy
+                    policy_type = PartialReleasePolicy
             if timings.get('shoulder/down', {}).get('visualServo'):
                 from learning.visual_servo import VisualServo
                 policy_type = VisualServo
