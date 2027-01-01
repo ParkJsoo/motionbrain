@@ -5,6 +5,7 @@ from learning.action_execution import V2_CLOSE_PREFIX
 from learning.action_journal import digest
 from learning.artifacts import _decode_json
 from learning.cancelled_grip import _cancelled, _observations
+from learning.instruction_guard import PARTIAL_RELEASE
 from learning.live_observation import shoulder_sample
 from learning.m3_maintenance import _hex, _require
 from learning.m3_sequence_maintenance import SCHEMA, _manual_history, check_entry
@@ -16,6 +17,7 @@ from learning.table_grip import (OPEN, TableGripCatalog, TableGripPolicy, _closi
 
 
 def check_contract(plan):
+    _require(plan.get('taskInstruction') == PARTIAL_RELEASE, 'partial_release_instruction_required')
     c = plan['tableGrip']
     event = c['cancelledClose']
     _require(c['action'] == OPEN and set(c) == {'action', 'closeId', 'tableSupported', 'openReference',

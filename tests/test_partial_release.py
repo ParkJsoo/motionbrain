@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from learning.action_execution import V2_CLOSE_PREFIX
 from learning.action_journal import digest
+from learning.instruction_guard import PARTIAL_RELEASE
 from learning.partial_release import PartialReleasePolicy
 from learning.table_grip import CLOSE, OPEN, TableGripCatalog, after_grip
 from tests import test_m3_sequence_maintenance as maint
@@ -64,7 +65,7 @@ def recovery(case):
                  settled=stopped, snapshots=snapshots)
     p = plan(OPEN, close)
     p['tableGrip'].update(openReference=anchor, cancelledClose=event)
-    return dict(p, controllerBootId=boot, gripperBootId=camera)
+    return dict(p, controllerBootId=boot, gripperBootId=camera, taskInstruction=PARTIAL_RELEASE)
 
 
 class PartialReleaseTest(unittest.TestCase):
@@ -115,7 +116,8 @@ class PartialReleaseTest(unittest.TestCase):
             TableGripCatalog(self.cfg)
         with self.assertRaises(ValueError):
             policy(self.cfg)
-        for change in [dict(gripperBootId='0'*32), dict(controllerBootId=maint.BOOT), dict(maxActions=2),
+        for change in [dict(taskInstruction=None), dict(gripperBootId='0'*32),
+                       dict(controllerBootId=maint.BOOT), dict(maxActions=2),
                        dict(tableGrip=dict(self.cfg['tableGrip'], action=CLOSE))]:
             with self.assertRaises(ValueError):
                 menu(dict(self.cfg, **change))

@@ -3,6 +3,7 @@
 RETURN = '열린 빈 집게를 10차 시작 자세로 복귀'
 UP = ('wrist/up', 'elbow/up', 'shoulder/up')
 APPROACH = '열린 빈 집게로 분홍 기둥에 접근하고 닫기 전에 멈추기'
+PARTIAL_RELEASE = '닫기 취소 후 분리 정비와 양안 확인을 거쳐 집게만 한 번 열고 멈추기. 재닫기와 들기 금지.'
 WRIST_CLEAR = ('열린 집게의 측면 여유를 손목 상승으로 회복하고 두 영상으로 중심과 깊이를 확인하며 '
                '어깨로 접근한다. 조건 충족 시 한 번만 닫는다. 팔꿈치 재하강·열기·들기 금지.')
 
@@ -23,14 +24,16 @@ _MENUS = {
 }
 
 
-def instruction_hold(instruction, labels, *, offline_return=False):
+def instruction_hold(instruction, labels, *, offline_return=False, partial_release=False):
     """충돌한 후보만 빼고 진행하지 않는다. 복귀는 별도 오프라인 비교에서만 지원한다."""
     if not isinstance(instruction, str) or not instruction.strip():
         return 'instruction_missing'
     if not isinstance(labels, (dict, list, tuple)) or not labels or not all(isinstance(k, str) for k in labels):
         return 'instruction_menu_invalid'
     text = instruction.strip()
-    if offline_return:
+    if partial_release:
+        allowed = ('gripper/open',) if text == PARTIAL_RELEASE and not offline_return else None
+    elif offline_return:
         allowed = UP if text == RETURN else None
     else:
         allowed = _MENUS.get(text)

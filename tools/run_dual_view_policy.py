@@ -27,7 +27,7 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
                                         publish_close_context, side_sample_fps, verified)
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
-from learning.instruction_guard import instruction_hold
+from learning.instruction_guard import PARTIAL_RELEASE, instruction_hold
 from learning.joint_timing import BRAKING_PROFILES, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
@@ -326,8 +326,13 @@ def main(argv=None):
                                          or args.measure_wrist_response or args.measure_elbow_response
                                          or args.replay_commands or args.replay_approach)):
         parser.error('phase1_m3_requires_explicit_mode_and_plan')
-    if p.get('controllerProfile') == SEQUENCE_V2:
-        reason = instruction_hold(p.get('taskInstruction'), p.get('profiles'))
+    grip = p.get('tableGrip')
+    recovery = isinstance(grip, dict) and 'cancelledClose' in grip
+    instruction = p.get('taskInstruction')
+    if (p.get('controllerProfile') == SEQUENCE_V2 or recovery
+            or isinstance(instruction, str) and instruction.strip() == PARTIAL_RELEASE):
+        reason = (instruction_hold(instruction, p.get('profiles'), partial_release=recovery)
+                  if p.get('controllerProfile') == SEQUENCE_V2 else 'instruction_unsupported')
         if reason:
             print(json.dumps(dict(planSha256=digest, action='hold', reason=reason, commissioned=[],
                                   controlEligible=False)), flush=True)
