@@ -678,6 +678,13 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 return
         uart = GripperUart(plan['gripperSerial'], plan['gripperBootId']) if 'gripperSerial' in plan else None
         policy = None if measure_m3 else load_policy(plan)
+        agreement = None
+        if 'm3Agreement' in plan:
+            from learning.m3_agreement import AgreementMonitor
+            if (live_observation or advice_buffer is not None or candidate_mailbox is None
+                    or not observe_only and (gripper_gate is None or active_mailbox is None)):
+                raise ValueError('m3_agreement_capture_context_required')
+            agreement = AgreementMonitor(plan, policy, side_image)
         brake_observer = None
         if 'm3BrakeObserver' in plan:
             from learning.m3_brake_observer import M3BrakeObserver
@@ -833,6 +840,14 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     vote = response_vote(policy, side, near, earliest, active, close,
                                          measure=shoulder_entry or short_measurement == 'wrist',
                                          candidates=candidates, require_candidates=candidate_mailbox is not None)
+                    if agreement is not None:
+                        binding = {k: vote[k] for k in ('activeCommandId', 'activeAcknowledgedAt',
+                                   'closeCommandId', 'candidateVerifiedOffAt', 'eligibleActions') if k in vote}
+                        try:
+                            vote = dict(agreement.compare(camera, frame, side, vote, active,
+                                                          candidates, earliest), **binding)
+                        except ValueError as exc:
+                            vote = dict(binding, action='hold', reason=str(exc), fault=True, features=None)
                     if plan.get('compareApproachGoals') and vote.get('features'):
                         comparison = policy.decide(vote['features'], compare_goal_set=True,
                                                    eligible=candidates['labels'] if candidates else None)
@@ -910,6 +925,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                             previous_pair[key] = vote[key]
                 if candidate_mailbox is not None:
                     previous_pair['candidateVerifiedOffAt'] = vote.get('candidateVerifiedOffAt')
+                if agreement is not None:
+                    previous_pair['m3Rear'] = vote.get('m3Rear')
                 if live_observation:
                     gripper.check_storage()
                     with camera.lock:

@@ -381,7 +381,8 @@ class VisualControl:
         return all(alignment_stable(a.get('features'), b.get('features')) for a, b in pairs)
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
-                 near_review_ms=None, shoulder_timing=None, lateral_review_at=None, edge_review=False):
+                 near_review_ms=None, shoulder_timing=None, lateral_review_at=None, edge_review=False,
+                 m3_agreement=False):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -412,9 +413,10 @@ class VisualControl:
                     wake = review_at
             if now >= deadline or sample is None or sample.get('fault'):
                 outcome, reason = 'cancel', 'observation_expired_or_camera_stopped'
-            elif edge_review and now > review_at and not observed_by_review:
+            elif (edge_review or m3_agreement) and now > review_at and not observed_by_review:
                 # 늦게 깨어난 경우 첫 관측으로 이미 지난 검토 기한을 복구하지 않는다.
-                outcome, reason = 'cancel', 'clearance_observation_missing'
+                outcome = 'cancel'
+                reason = 'near_descent_observation_missing' if m3_agreement else 'clearance_observation_missing'
             elif sequence_v2 and usable(sample, acknowledged, now, self.age, self.skew):
                 if (sample.get('activeCommandId') != request['commandId']
                         or sample.get('activeAcknowledgedAt') != acknowledged
@@ -697,6 +699,9 @@ class _VisualStep:
 
     def _stable_pair(self, first, second):
         from learning.sequence_approach import stable_pair
+        if getattr(self.catalog, 'm3_agreement', False) is True:
+            from learning.m3_agreement import stable_agreement
+            return stable_agreement(first, second)
         if getattr(self.catalog, 'table_grip', False) is True:
             from learning.table_grip import stable
             return (first.get('reason') == second.get('reason')
@@ -1021,6 +1026,8 @@ class _VisualStep:
                 # M3는 조회 응답을 기다리는 중에도 ACK 기준 검토 시각에 깨운다.
                 if self.label == 'elbow/down':
                     self.timing['earlyReviewMs'] = timing['nearReviewMs']
+                    if getattr(self.catalog, 'm3_agreement', False) is True:
+                        options['m3_agreement'] = True
                 if timing.get('quietReviewMs') and self.admission[1].get('reason') == 'shoulder_reentry':
                     options['shoulder_timing'] = timing
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
@@ -1248,6 +1255,10 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     previous = None
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
     pilot = getattr(catalog, 'phase1_m3_pilot', False) is True
+    if getattr(catalog, 'm3_agreement', False) is True and (
+            not sequence_v2 or max_actions != 1 or executor.limits is not catalog
+            or gripper_gate is None or not overlap_pose_with_capture or lookup_worker is None):
+        raise ValueError('m3_agreement_context_required')
     if getattr(catalog, 'lateral_only_trial', False) is True and (
             not sequence_v2 or type(max_actions) is not int or max_actions != 1
             or executor.limits is not catalog or terminal_pick or finish_after is not None):

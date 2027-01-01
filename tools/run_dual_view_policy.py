@@ -37,7 +37,10 @@ LEFT_REVIEW_POLICY = 'f6522f7dac34794fb01eaa5d7b017ebc8dbb55e4426beb08b60970c67d
 
 
 def live_catalog(plan, profiles, *, policy=None):
-    if 'lateralOnlyTrial' in plan:
+    if 'm3Agreement' in plan:
+        from learning.m3_agreement import AgreementCatalog
+        catalog = AgreementCatalog(plan, profiles, policy or load_policy(plan))
+    elif 'lateralOnlyTrial' in plan:
         from learning.joint_timing import NEAR_PROFILE, ONSET_MS
         from learning.pick_approach_audit import policy_digest
         early = plan['lateralOnlyTrial'] == 'left_review_v1'
@@ -263,6 +266,8 @@ def main(argv=None):
     parser.add_argument('--yolo-observer', type=Path,
                         help='compare external detections with --observe decisions in a separate process')
     modes.add_argument('--execute', action='store_true')
+    parser.add_argument('--m3-agreement', action='store_true',
+                        help='두 위치 추정이 일치하는 고정 장면의 M3 단발 접근')
     modes.add_argument('--replay-approach', action='store_true',
                        help='compare stationary approach votes in decisions.jsonl next to the saved plan, offline')
     modes.add_argument('--replay-commands', action='store_true',
@@ -303,6 +308,9 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if args.m3_agreement != ('m3Agreement' in p) or (args.m3_agreement and (
+            args.live_observation or args.yolo_observer or args.replay_approach or args.replay_commands)):
+        parser.error('m3_agreement_requires_explicit_mode_and_disk_plan')
     if 'm3BrakeObserver' in p and (not args.observe or args.live_observation or args.yolo_observer):
         parser.error('m3BrakeObserver requires --observe with recorded frames only')
     if args.lateral_only_trial != ('lateralOnlyTrial' in p) or (args.lateral_only_trial and (
@@ -466,6 +474,8 @@ def main(argv=None):
         output = dict(limits=ordinary_output_limits(), directions=checks, compatible=not violations)
     if args.phase1_m3_pilot:
         blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != catalog.target})
+    if args.m3_agreement:
+        blocked.update({label: 'm3_agreement_target_required' for label in catalog.profiles if label != 'elbow/down'})
     if args.lateral_only_trial:
         blocked.update({label: 'lateral_trial_requires_base' for label, (cmd, _, _) in catalog.profiles.items()
                         if cmd['motor'] != 5})

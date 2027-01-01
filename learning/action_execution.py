@@ -809,6 +809,9 @@ class BoundedActionExecutor:
                 if getattr(self.limits, 'left_edge_review', False) is True:
                     self.limits.verify_left_review(r, motion_feedback, feedback_deadline)
                     fresh()
+                if getattr(self.limits, 'm3_agreement', False) is True:
+                    self.limits.verify_agreement(r, motion_feedback, feedback_deadline)
+                    fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)
                 received = self._now()

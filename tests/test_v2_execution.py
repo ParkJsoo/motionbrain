@@ -126,7 +126,8 @@ class M3PilotTest(SequenceFixture):
         self.enterContext(patch('learning.phase1_m3.EARLY_POLICY', self.early_digest))
         self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
 
-    def pilot(self, change=None, label=TARGET, *, after='progress', camera_stall=False, review=False):
+    def pilot(self, change=None, label=TARGET, *, after='progress', camera_stall=False, review=False,
+              decorate=None, expect_empty=False):
         def sample(i, boundary):
             vote = dict(pair(label, boundary+i*.1, i + 3*len(self.port.posts)),
                         features=self.features.copy(), reason='direction',
@@ -147,6 +148,8 @@ class M3PilotTest(SequenceFixture):
                 vote['features']['nx'] = 0
             if label == 'hold':
                 vote.update(reason='preclose_ready', profile='observed_deep')
+            if decorate:
+                decorate(vote)
             return vote
 
         def publish(menu, boundary):
@@ -194,7 +197,7 @@ class M3PilotTest(SequenceFixture):
                                    gripper_gate=self.gate, overlap_pose_with_capture=True, on_active=active,
                                    on_off_pose=publish, lookup_worker=lookup, refresh_expired_dispatch=True)
         self.assertFalse(self.gate.requested.is_set())
-        if label == 'hold':
+        if label == 'hold' or expect_empty:
             self.assertFalse(rows)
             return
         self.assertEqual(len(rows), 1)
