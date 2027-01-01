@@ -9,12 +9,38 @@ import numpy as np
 
 from learning.pick_transfer import (BINS, CHECK, COUNT, HOLD, LIFT_WRIST, LOWER, OFFSETS,
                                     SERVO_MAX, SERVO_MIN, Scene, Projection, contact_oracle,
-                                    decide, observe, transition)
+                                    decide as _nearest, observe, transition)
+from learning.sequence_approach import _depth_verified, _descent_room, _near_depth_required
 
 LOWER_WRIST = 4
 MOVES = (LOWER, LIFT_WRIST, LOWER_WRIST)
 LABELS = ('hold', 'elbow/down', 'wrist/up', 'check', 'wrist/down')
 HORIZON = 3
+DEEP = ({'profile': 'observed_deep'},)
+
+
+def entry(scene, obs):
+    """가상 깊이 한 값으로 V2 근접 범위와 깊은 접근의 하강 여유를 따로 평가한다."""
+    x0, _, gap, left, right, _ = scene.near
+    valid, down = np.zeros((2, len(obs)), dtype=bool)
+    for i, (sx, sy, nx, ny, depth, _) in enumerate(obs):
+        # 투영에는 밝기별 차이가 없다. 세 실측값의 일치 여부는 별도 영상 검사다.
+        f = dict(sx=sx, sy=sy, ny=ny, distalDepth=(depth,)*3, height=scene.box[3],
+                 gap=gap, leftMargin=left+nx-x0, rightMargin=right-nx+x0)
+        valid[i] = not _near_depth_required(f) or _depth_verified(f)
+        down[i] = valid[i] and _descent_room(f, DEEP)
+    return valid, down
+
+
+def _guard(action, scene, obs):
+    valid, down = entry(scene, obs)
+    action[~valid | (~down & np.isin(action, (LOWER, LOWER_WRIST)))] = HOLD
+    return action
+
+
+def decide(policy, obs, *, scene):
+    """구간 투표 결과를 반올림 전 출발 좌표로 다시 검사한다."""
+    return _guard(_nearest(policy, obs), scene, obs)
 
 
 class Descent(Projection):
@@ -68,6 +94,8 @@ def train(p, query):
                 counts = (elbow, up, total-elbow-up)
                 q = sum(n*p.steps[a] for n, a in zip(counts, MOVES))
                 obs, bad, ready = p.state(q)
+                valid, down = entry(p.scene, obs)
+                bad |= ~valid
                 costs = np.full((COUNT, len(LABELS)), np.inf)
                 for i in np.flatnonzero(ready & ~bad):
                     if accepted(query, q[i], q[i], True):
@@ -77,6 +105,8 @@ def train(p, query):
                         child = tuple(n+int(a == action) for n, a in zip(counts, MOVES))
                         end, after, value = states[child]
                         use = ~bad & ~ready & np.isfinite(value) & progress(p, obs, after, action)
+                        if action in (LOWER, LOWER_WRIST):
+                            use &= down
                         for i in np.flatnonzero(use):
                             if accepted(query, q[i], end[i]):
                                 costs[i, action] = 1+value[i]
@@ -107,9 +137,10 @@ def compare(p, policy, query, first=None, *, stall=False):
         obs, bad, ready = p.state(q)
         reason[live & bad] = 'outside'
         live &= ~bad
-        action = decide(policy, obs)
+        action = decide(policy, obs, scene=p.scene)
         if first is not None and k == 0:
-            action[~ready] = first
+            forced = _guard(np.full(COUNT, first, dtype=int), p.scene, obs)
+            action[~ready] = forced[~ready]
         # 관측상 종점에서 더 전진하지 않는다. 닫기 검사는 가상에서만 수행한다.
         action[~live | ((action == CHECK) & ~ready) | (ready & (action != CHECK))] = HOLD
         if k == HORIZON:
@@ -154,6 +185,7 @@ def main():
     path = args.output/'policy.npz'
     np.savez_compressed(path, keys=policy[0], votes=policy[1], bins=BINS, labels=LABELS)
     report = dict(results=results, seed=args.seed, band=args.band, controlEligible=False,
+                  entryProfile='observed_deep', depthSource='projection',
                   inputs=[hashlib.sha256(data).hexdigest() for data in raw],
                   model=hashlib.sha256(path.read_bytes()).hexdigest())
     (args.output/'result.json').write_text(json.dumps(report, allow_nan=False))
