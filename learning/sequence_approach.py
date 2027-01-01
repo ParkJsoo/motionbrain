@@ -261,6 +261,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         depth = f['distalDepth'][1]
         if depth >= 70 and f['sx'] <= 35:
             return None
+        return self._side_direction(f, eligible)
+
+    def _side_direction(self, f, eligible):
         # 시연 한 번의 변위 대신 하강 높이당 측면 이동 방향을 비교한다.
         # M3가 더 오른쪽으로 향할 때만 M3로 물러나 M2로 내려가는 경로를 쓴다.
         slopes = {}
@@ -426,6 +429,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         return self.result(max(scores, key=scores.get), reason, f,
                            residualPx=residual.tolist(), directionScores=scores)
 
+    def _clearance_start(self, start, retreat, wrist_mode):
+        return side_window(start) and (not retreat or wrist_mode)
+
     def _during(self, f, active, matched):
         """검증한 현재 명령만 유지·정지한다. 후보 순위 계산은 OFF 때만 한다."""
         label, start = active['label'], active['startFeatures']
@@ -484,7 +490,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result(label, 'visual_continue', f, motionDecision='continue', **evidence)
         if matched:
             reason = 'visual_preclose'
-        elif timing and timing.get('clearanceReviewMs') and side_window(start) and (not retreat or wrist_mode):
+        elif timing and timing.get('clearanceReviewMs') and self._clearance_start(start, retreat, wrist_mode):
             # 상승 중에는 깊이 부족을 하강 신호로 해석하지 않는다.
             if movement[0] > JITTER or _jaw(f)[0]-_jaw(start)[0] > JITTER:
                 return self.result('hold', 'visual_motion_reversed', f)

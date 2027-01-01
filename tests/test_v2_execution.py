@@ -132,6 +132,12 @@ class M3PilotTest(SequenceFixture):
                         features=self.features.copy(), reason='direction',
                         candidateVerifiedOffAt=boundary, eligibleActions=sorted(self.profiles), modelAction=label,
                         unsafeMotionCommandId=None)
+            if getattr(self.menu, 'edge_clearance', False) is True:
+                from tests.test_edge_clearance import withdrawn
+                if self.port.posts and after == 'withdrawn':
+                    vote['features'] = withdrawn(vote['features'])
+                vote.update(self.policy.decide(vote['features'], eligible=sorted(self.profiles)))
+                vote['modelAction'] = vote['action']
             if 'gripperSerial' in self.plan:
                 vote['nearFrameId'] = self.plan['gripperBootId'] + ':' + str(i + 3*len(self.port.posts))
             if self.port.posts and after == 'progress':
@@ -154,7 +160,7 @@ class M3PilotTest(SequenceFixture):
                     self.clock.sleep(.70)
                     return
                 if review:
-                    self.clock.sleep(.59)
+                    self.clock.sleep(.44 if getattr(self.menu, 'edge_clearance', False) is True else .59)
                     self.current = dict(pair(label, ack+.3, 3), modelAction=label,
                                         motionDecision='continue', reason='visual_continue', lastUnsafeHold=0.,
                                         activeCommandId=req['commandId'], activeAcknowledgedAt=ack)
@@ -308,6 +314,45 @@ class M3PilotTest(SequenceFixture):
         self.assertTrue(row['plannedStopConfirmed'])
         self.assertEqual(self.port.posts, [row['phase1M3Pilot']['request']])
         self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def use_edge(self):
+        from learning.edge_clearance import MODE
+        from learning.joint_timing import SIDE_PROFILE
+        from tests.test_edge_clearance import edge_policy, edge_scene
+        self.use_early_review()
+        self.plan.update(phase1M3Pilot=MODE, jointTiming=SIDE_PROFILE)
+        self.enterContext(patch('learning.phase1_m3.EDGE_POLICY', policy_digest(self.plan)))
+        self.features, self.policy = edge_scene(), edge_policy()
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+        self.policy.timings = self.menu.timings
+
+    def test_edge_only_admits_single_up_and_verifies_after_off(self):
+        self.use_edge()
+        for change in (dict(maxActions=2), dict(jointTiming='approach_near_brake_v3')):
+            with self.assertRaisesRegex(ValueError, 'phase1_m3_policy_mismatch'):
+                live_catalog(dict(self.plan, **change), self.profiles, policy=self.policy)
+        with self.assertRaisesRegex(ValueError, 'phase1_m3_target_required'):
+            self.menu.request(TARGET, 214., BOOT, self.menu.command_id(TARGET, 'a'*32))
+        row = self.pilot(label='elbow/up', after='withdrawn')
+        self.assertEqual(row['clearanceReviewMs'], 440)
+        self.assertEqual(row['earlyReviewMs'], 440)
+        self.assertEqual(row['phase1M3Pilot']['direction'], 'elbow/up')
+        self.assertEqual([req['pwm'] for req in self.port.posts], [-178])
+        self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_edge_unchanged_after_off(self):
+        self.use_edge()
+        row = self.pilot(label='elbow/up', after='unchanged', review=True)
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'side_clearance_review')
+        self.assertEqual(self.outcome, 'visual_progress_unverified')
+        self.assertEqual(len(self.port.posts), 1)
+
+    def test_edge_motion_missing_observation_cancels(self):
+        self.use_edge()
+        row = self.pilot(label='elbow/up', camera_stall=True)
+        self.assertTrue(row['cancelAttempted'])
+        self.assertNotEqual(self.outcome, 'phase1_m3_observed')
+        self.assertEqual(len(self.port.posts), 1)
 
     def test_early_review_stops_even_with_continue_and_observes_once(self):
         self.use_early_review()

@@ -381,7 +381,7 @@ class VisualControl:
         return all(alignment_stable(a.get('features'), b.get('features')) for a, b in pairs)
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
-                 near_review_ms=None, shoulder_timing=None, lateral_review_at=None):
+                 near_review_ms=None, shoulder_timing=None, lateral_review_at=None, edge_review=False):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -394,10 +394,11 @@ class VisualControl:
         # 전송 전 최종 검사 시각을 기준으로 응답 지연도 추가 관찰 예산에서 뺀다.
         extend_until = None
         extended = False
+        observed_by_review = False
         if sequence_v2 and label == 'shoulder/down' and shoulder_timing:
             extend_until = self.clock() + (shoulder_timing['cutoffMs']-shoulder_timing['stopReserveMs'])/1000
         def check(request, acknowledged):
-            nonlocal deadline, extended
+            nonlocal deadline, extended, observed_by_review
             sample = self.latest()
             now = self.clock()
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
@@ -411,6 +412,9 @@ class VisualControl:
                     wake = review_at
             if now >= deadline or sample is None or sample.get('fault'):
                 outcome, reason = 'cancel', 'observation_expired_or_camera_stopped'
+            elif edge_review and now > review_at and not observed_by_review:
+                # 늦게 깨어난 경우 첫 관측으로 이미 지난 검토 기한을 복구하지 않는다.
+                outcome, reason = 'cancel', 'clearance_observation_missing'
             elif sequence_v2 and usable(sample, acknowledged, now, self.age, self.skew):
                 if (sample.get('activeCommandId') != request['commandId']
                         or sample.get('activeAcknowledgedAt') != acknowledged
@@ -441,6 +445,7 @@ class VisualControl:
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
+                    observed_by_review = True
                     deadline = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.age
             elif sample['lastDissent'].get(label, 0) > admitted:
                 outcome, reason = 'cancel', 'visual_dissent_latched'
@@ -661,6 +666,11 @@ class _VisualStep:
                         return None
             if not all(observed_progress(prior['start'], p['features'], prior['label']) for p in pairs):
                 return 'visual_progress_unverified'
+            if getattr(self.catalog, 'edge_clearance', False) is True:
+                from learning.edge_clearance import cleared
+                if (not prior.get('edgePlanned') or not all(
+                        cleared(prior['start'], p['features']) for p in pairs)):
+                    return 'edge_clearance_unverified'
             if _visual_servo(self.catalog):
                 from learning.visual_servo import transition_error
                 return transition_error(prior, pairs, self.catalog.descent_limits)
@@ -692,6 +702,10 @@ class _VisualStep:
             return (first.get('reason') == second.get('reason')
                     and stable(first.get('features'), second.get('features'), second.get('reason')))
         timings = getattr(self.catalog, 'timings', {})
+        if getattr(self.catalog, 'edge_clearance', False) is True:
+            from learning.edge_clearance import stable
+            return (first.get('reason') == second.get('reason')
+                    and stable(first.get('features'), second.get('features')))
         side = (timings.get('shoulder/down', {}).get('depthStep', False)
                 or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
         if side and first.get('reason') != second.get('reason'):
@@ -771,6 +785,9 @@ class _VisualStep:
                     if error:
                         return error
                     self.selected_scene = sample
+                    if (previous and getattr(self.catalog, 'edge_clearance', False) is True
+                            and label == 'hold' and sample.get('reason') == 'edge_reobserve'):
+                        return None
                     if (label == 'hold' and sample.get('profile') in ('observed_deep', 'observed_shallow')
                             and all(p.get('reason') == 'preclose_ready' and p.get('profile') == sample['profile']
                                     for p in pairs)):
@@ -1011,6 +1028,9 @@ class _VisualStep:
                     if any(abs(band - abs(p['features']['nx'])) <= JITTER for p in self.admission):
                         options['near_review_ms'] = min(options['near_review_ms'], timing['alignmentEdgeReviewMs'])
                 self.timing['clearanceReviewMs'] = options['near_review_ms']
+                if getattr(self.catalog, 'edge_clearance', False) is True:
+                    options['edge_review'] = True
+                    self.timing['earlyReviewMs'] = options['near_review_ms']
         if _visual_servo(self.catalog):
             from learning.visual_servo import updated_limits
             self.timing['descentLimits'] = updated_limits(self.previous, self.admission, self.catalog.descent_limits)
@@ -1106,6 +1126,8 @@ def _verify_transition(step, result, previous, closing, intentional):
             if step.sequence_v2:
                 previous.update(start=step.admission[1]['features'], label=step.label,
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
+                if getattr(step.catalog, 'edge_clearance', False) is True:
+                    previous['edgePlanned'] = result.get('plannedStopConfirmed') is True
                 if getattr(step.catalog, 'regrip', False) is True:
                     if getattr(step.catalog, 'path', None) is not None:
                         previous['alignmentHistory'] = (prior or {}).get('alignmentHistory', step.catalog.history) + [

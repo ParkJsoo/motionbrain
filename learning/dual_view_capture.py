@@ -144,10 +144,11 @@ def load_policy(plan):
         policy_type = RelativeResponsePolicy
         if sequence_v2:
             from learning.sequence_approach import SequenceApproachPolicy
+            from learning.edge_clearance import EdgeClearancePolicy, MODE
             from learning.dual_view_policy import Catalog
             if 'developmentPick' in plan or plan.get('terminalPickVerification'):
                 raise ValueError('sequence_v2_approach_only')
-            policy_type = SequenceApproachPolicy
+            policy_type = EdgeClearancePolicy if plan.get('phase1M3Pilot') == MODE else SequenceApproachPolicy
             if 'tableGrip' in plan:
                 from learning.table_grip import REGRIP, TableGripPolicy
                 policy_type = TableGripPolicy

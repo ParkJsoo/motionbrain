@@ -3,6 +3,7 @@ import re
 
 from learning.autonomous_output import LiveApproachCatalog
 from learning.dual_view_policy import PoseRejected
+from learning.edge_clearance import MODE, UP, EdgeClearancePolicy, stable, start_window
 from learning.gripper_uart import check_config
 from learning.pick_approach_audit import policy_digest
 from learning.relative_response_policy import normalized
@@ -18,6 +19,7 @@ USB_POLICY = '7e71c8d071f1e7a9d606216aa193716ad3591a43b149e65a8db07f38cfe096ce'
 EARLY_MODE = 'early_review_v1'
 # 이 모드는 일반 단발과 구별하도록 정지 검사 선택까지 해시에 넣는다.
 EARLY_POLICY = 'e6d5e81c3967ccbdacefa4621097734e8069740949f7aed33489dd8b53c37e9c'
+EDGE_POLICY = '5bf63afdea2f9d18f2c1cd5a443f4804be96afedeee1f79d17a589fbe31681b8'
 
 
 class M3PilotCatalog(LiveApproachCatalog):
@@ -27,6 +29,8 @@ class M3PilotCatalog(LiveApproachCatalog):
         fixed = dict(plan)
         mode = fixed.pop('phase1M3Pilot', None)
         self.early_m3_review = mode == EARLY_MODE
+        self.edge_clearance = mode == MODE
+        self.target = UP if self.edge_clearance else TARGET
         self.camera_boot = None
         if mode == USB_MODE:
             # 직접 포트 개방은 허용하지 않는다. 유지 중인 카메라 부팅과 세션을 대조한다.
@@ -36,6 +40,9 @@ class M3PilotCatalog(LiveApproachCatalog):
             if 'retainedPty' not in serial:
                 raise ValueError('phase1_m3_retained_camera_required')
             self.policy_sha256 = USB_POLICY
+        elif self.edge_clearance and isinstance(policy, EdgeClearancePolicy):
+            fixed['phase1M3Pilot'] = mode
+            self.policy_sha256 = EDGE_POLICY
         elif self.early_m3_review and 'gripperSerial' not in fixed:
             fixed['phase1M3Pilot'] = mode
             self.policy_sha256 = EARLY_POLICY
@@ -55,7 +62,7 @@ class M3PilotCatalog(LiveApproachCatalog):
     def validate(self, request):
         # 후보를 줄여 방향을 바꾸지 않는다. 제안과 제출에서만 대상을 제한한다.
         command = super().validate(request)
-        if command != dict(self.profiles[TARGET][0], bootId=self.boot, commandId=command['commandId']):
+        if command != dict(self.profiles[self.target][0], bootId=self.boot, commandId=command['commandId']):
             raise PoseRejected('phase1_m3_target_required')
         return command
 
@@ -67,10 +74,13 @@ class M3PilotCatalog(LiveApproachCatalog):
         self.validate(request)
         first, last = step.admission
         menu = sorted(self.profiles)
-        if (step.label != TARGET or not stable_pair(first, last)
-                or first != last.get('previousPair') or last.get('modelAction') != TARGET
+        if (step.label != self.target or not stable_pair(first, last)
+                or first != last.get('previousPair') or last.get('modelAction') != self.target
                 or sorted(last.get('eligibleActions', [])) != menu or sorted(step.menu) != menu):
             raise ValueError('phase1_m3_vote_mismatch')
+        if self.edge_clearance and (step.timing.get('clearanceReviewMs') != 440
+                                    or not stable(first['features'], last['features'])):
+            raise ValueError('edge_review_unverified')
         for vote in step.admission:
             f = vote['features']
             if self.early_m3_review and not (-f['height']/2 <= f['sy'] <= -35):
@@ -78,17 +88,17 @@ class M3PilotCatalog(LiveApproachCatalog):
             if self.camera_boot is not None and not re.fullmatch(
                     self.camera_boot + r':[1-9][0-9]*', str(vote.get('nearFrameId'))):
                 raise ValueError('phase1_m3_camera_boot_mismatch')
-            if (vote['action'] != TARGET or vote.get('modelAction', TARGET) != TARGET
+            if (vote['action'] != self.target or vote.get('modelAction', self.target) != self.target
                     or vote.get('closeCommandId') or vote.get('fault') or vote.get('supervisedMotor')
                     or vote.get('candidateVerifiedOffAt') != step.boundary
                     or f.get('sideTracking') != 'paired_markers'
                     or min(f['leftMargin'], f['rightMargin']) < 0
-                    or not SequenceApproachPolicy._sweep_clear(f)):
+                    or not (start_window(f) if self.edge_clearance else SequenceApproachPolicy._sweep_clear(f))):
                 raise ValueError('phase1_m3_start_unverified')
             prediction = self.policy.decide(f, eligible=menu)
-            if prediction['action'] != TARGET or prediction['reason'] != vote['reason']:
+            if prediction['action'] != self.target or prediction['reason'] != vote['reason']:
                 raise ValueError('phase1_m3_prediction_mismatch')
-        proof = dict(policySha256=self.policy_sha256, request=dict(request), direction=TARGET,
+        proof = dict(policySha256=self.policy_sha256, request=dict(request), direction=self.target,
                      pairs=[[v['frameId'], v['nearFrameId']] for v in step.admission],
                      start=normalized(last['features']).tolist(), observationSha256=plan_digest(last),
                      predictedAt=step.control.clock(), evaluationEligible=False)
@@ -116,7 +126,7 @@ class M3PilotCatalog(LiveApproachCatalog):
             if now < proof['predictedAt']:
                 raise ValueError('phase1_m3_clock_regressed')
             for vote in (current['previousPair'], current):
-                control._check_dispatch_vote(vote, TARGET, step.boundary, now)
+                control._check_dispatch_vote(vote, self.target, step.boundary, now)
             step.timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(current, now)
             proof['verifiedAt'] = now
         except ValueError as exc:

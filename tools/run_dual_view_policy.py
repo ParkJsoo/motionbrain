@@ -449,8 +449,7 @@ def main(argv=None):
             blocked.setdefault(label, reasons[0])
         output = dict(limits=ordinary_output_limits(), directions=checks, compatible=not violations)
     if args.phase1_m3_pilot:
-        from learning.phase1_m3 import TARGET
-        blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != TARGET})
+        blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != catalog.target})
     if args.lateral_only_trial:
         blocked.update({label: 'lateral_trial_requires_base' for label, (cmd, _, _) in catalog.profiles.items()
                         if cmd['motor'] != 5})
