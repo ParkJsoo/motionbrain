@@ -69,6 +69,42 @@ class TimingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'joint_timing_m5'):
                 live_catalog(invalid, invalid['profiles'])
 
+    def test_lateral_trial_preserves_votes_and_rechecks_axis_at_submission(self):
+        from learning.dual_view_policy import PoseRejected
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE, lateralOnlyTrial=True, maxActions=1)
+        plain = dict(self.plan, jointTiming=NEAR_PROFILE, maxActions=1)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        ordinary = live_catalog(plain, execution_profiles(plain))
+        for nx in (-10., 0., 10.):
+            f = scene(sy=-70, nx=nx, ny=14.)
+            self.assertEqual(load_policy(plan).decide(f, eligible=catalog.eligible_at(215.)),
+                             load_policy(plain).decide(f, eligible=ordinary.eligible_at(215.)))
+        for label in self.times:
+            command = ordinary.request(label, 215., 'b'*32, ordinary.command_id(label, 'c'*32))
+            if label.startswith('base/'):
+                self.assertEqual(catalog.validate(command), command)
+            else:
+                with self.assertRaisesRegex(PoseRejected, 'lateral_trial_requires_base'):
+                    catalog.validate(command)
+        for change in (dict(lateralOnlyTrial=1), dict(maxActions=True), dict(maxActions=2),
+                       dict(jointTiming=PROFILE), dict(phase1M3Pilot=True), dict(tableGrip={}),
+                       dict(profiles={k: v for k, v in plan['profiles'].items() if k != 'elbow/down'})):
+            invalid = dict(plan, **change)
+            with self.assertRaisesRegex(ValueError, 'invalid_lateral_trial'):
+                live_catalog(invalid, execution_profiles(invalid))
+
+    def test_lateral_trial_requires_both_plan_and_flag(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from tools.run_dual_view_policy import main
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))/'plan.json'
+        for body, flags in (({}, ['--lateral-only-trial']), ({'lateralOnlyTrial': True}, []),
+                            ({'lateralOnlyTrial': True}, ['--lateral-only-trial', '--phase1-m3-pilot'])):
+            path.write_text(json.dumps(body))
+            with redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+                main(['--plan', str(path), *flags])
+            self.assertIn('lateral_trial_requires_explicit_mode_and_plan', err.getvalue())
+
     def test_small_shift_can_only_request_a_stop_with_consistent_edges(self):
         from learning.sequence_approach import observed_progress
         policy = load_policy(dict(self.plan, jointTiming=BRAKE_PROFILE))

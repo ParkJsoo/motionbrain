@@ -34,7 +34,16 @@ from learning.supervised_transport import SequencePort
 
 
 def live_catalog(plan, profiles, *, policy=None):
-    if 'phase1M3Pilot' in plan:
+    if 'lateralOnlyTrial' in plan:
+        from learning.joint_timing import NEAR_PROFILE, ONSET_MS
+        if (plan['lateralOnlyTrial'] is not True or plan.get('controllerProfile') != SEQUENCE_V2
+                or plan.get('jointTiming') != NEAR_PROFILE or type(plan.get('maxActions')) is not int
+                or plan['maxActions'] != 1 or set(profiles) != set(ONSET_MS)
+                or profiles != execution_profiles(plan) or 'tableGrip' in plan or 'phase1M3Pilot' in plan):
+            raise ValueError('invalid_lateral_trial')
+        catalog = LiveApproachCatalog(profiles)
+        catalog.lateral_only_trial = True
+    elif 'phase1M3Pilot' in plan:
         from learning.phase1_m3 import M3PilotCatalog
         policy = policy or load_policy(plan)
         catalog = M3PilotCatalog(plan, profiles, policy)
@@ -240,6 +249,8 @@ def main(argv=None):
     parser.add_argument('--allow-observation-stop', action='store_true',
                         help='allow an empty stop-observation file in this capture directory to finish --observe')
     parser.add_argument('--confirm-plan-sha256')
+    parser.add_argument('--lateral-only-trial', action='store_true',
+                        help='V2 여섯 방향 판단을 유지하고 M5만 한 번 허용')
     parser.add_argument('--phase1-m3-pilot', action='store_true',
                         help='고정 V2 접근 정책의 M3 하강 단발 수집 검사 전용')
     parser.add_argument('--measure-shoulder-entry', action='store_true',
@@ -270,6 +281,11 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if args.lateral_only_trial != ('lateralOnlyTrial' in p) or (args.lateral_only_trial and (
+            args.phase1_m3_pilot or args.measure_powered_elbow or args.measure_shoulder_entry
+            or args.measure_wrist_response or args.measure_elbow_response
+            or args.replay_commands or args.replay_approach)):
+        parser.error('lateral_trial_requires_explicit_mode_and_plan')
     if (args.phase1_m3_pilot != ('phase1M3Pilot' in p)
             or args.phase1_m3_pilot and (args.measure_powered_elbow or args.measure_shoulder_entry
                                          or args.measure_wrist_response or args.measure_elbow_response
@@ -427,6 +443,9 @@ def main(argv=None):
     if args.phase1_m3_pilot:
         from learning.phase1_m3 import TARGET
         blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != TARGET})
+    if args.lateral_only_trial:
+        blocked.update({label: 'lateral_trial_requires_base' for label, (cmd, _, _) in catalog.profiles.items()
+                        if cmd['motor'] != 5})
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,

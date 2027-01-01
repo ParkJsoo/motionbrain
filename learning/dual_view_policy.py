@@ -1196,6 +1196,10 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     previous = None
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
     pilot = getattr(catalog, 'phase1_m3_pilot', False) is True
+    if getattr(catalog, 'lateral_only_trial', False) is True and (
+            not sequence_v2 or type(max_actions) is not int or max_actions != 1
+            or executor.limits is not catalog or terminal_pick or finish_after is not None):
+        raise ValueError('invalid_lateral_trial_context')
     if pilot:
         if (not sequence_v2 or max_actions != 1 or executor.limits is not catalog
                 or gripper_gate is None or not overlap_pose_with_capture

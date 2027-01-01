@@ -45,6 +45,7 @@ class LiveApproachCatalog(Catalog):
     """모델의 표는 유지하고 등록 명령의 출력 조건을 계획 검사와 제출 양쪽에서 확인한다."""
 
     servo_min = SERVO_MIN
+    lateral_only_trial = False
 
     def __init__(self, profiles):
         super().__init__(profiles)
@@ -157,6 +158,9 @@ class LiveApproachCatalog(Catalog):
                 command = super().validate(request)
             if command['commandId'].startswith(V2_SERVO_IDS):
                 raise PoseRejected('reserved_visual_descent_id')
+        # 정지 판단에는 여섯 방향 모두 남긴다. 제안·제출 시에만 축을 제한한다.
+        if self.lateral_only_trial and command['motor'] != 5:
+            raise PoseRejected('lateral_trial_requires_base')
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
         if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, *V2_M4_IDS)):

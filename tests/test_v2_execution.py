@@ -127,6 +127,9 @@ class M3PilotTest(SequenceFixture):
                 vote['nearFrameId'] = self.plan['gripperBootId'] + ':' + str(i + 3*len(self.port.posts))
             if self.port.posts and after == 'progress':
                 vote['features']['sy'] += 10
+            if self.port.posts and after == 'centered':
+                vote.update(action=TARGET, modelAction=TARGET)
+                vote['features']['nx'] = 0
             if label == 'hold':
                 vote.update(reason='preclose_ready', profile='observed_deep')
             return vote
@@ -173,6 +176,47 @@ class M3PilotTest(SequenceFixture):
             return
         self.assertEqual(len(rows), 1)
         return rows[0]
+
+    def lateral_trial(self):
+        from learning.joint_timing import NEAR_PROFILE, ONSET_MS, pulse_timing
+        self.profiles = {k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
+                         for k in ONSET_MS}
+        self.plan = dict(PLAN, maxActions=1, lateralOnlyTrial=True, jointTiming=NEAR_PROFILE,
+                         profiles=self.profiles)
+        self.policy.center_band = 5.7
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+
+    def test_lateral_trial_rejects_selected_descent_without_replacement(self):
+        self.lateral_trial()
+        self.assertEqual(set(self.menu.eligible_at(210.)), set(self.profiles))
+        row = self.pilot()
+        self.assertEqual((row['actionLabel'], row['executionState'], row['reason']),
+                         (TARGET, 'not_sent', 'lateral_trial_requires_base'))
+        self.assertFalse(self.port.posts)
+        self.assertFalse(row['dispatchAttempted'])
+        check_entry(self.core.journal, BOOT, 5)
+
+    def test_lateral_trial_reads_new_descent_vote_without_dispatching_it(self):
+        self.lateral_trial()
+        self.features.update(nx=-10)
+        row = self.pilot(label='base/left', after='centered')
+        self.assertTrue(row['plannedStopConfirmed'])
+        self.assertEqual(self.outcome, 'action_budget')
+        self.assertEqual(self.current['action'], TARGET)
+        self.assertEqual([r['motor'] for r in self.port.posts], [5])
+
+    def test_lateral_trial_no_progress_blocks_continuation(self):
+        self.lateral_trial()
+        self.features.update(nx=10)
+        self.pilot(label='base/right', after='unchanged')
+        self.assertEqual(self.outcome, 'visual_progress_unverified')
+        self.assertEqual([r['motor'] for r in self.port.posts], [5])
+
+    def test_lateral_trial_context_rejects_budget_change(self):
+        self.lateral_trial()
+        with self.assertRaisesRegex(ValueError, 'invalid_lateral_trial_context'):
+            run_actions(None, self.menu, self.core, BOOT, None, 2, None)
+        self.assertFalse(self.port.posts)
 
     def test_single_completed_action_and_new_observations(self):
         row = self.pilot()
