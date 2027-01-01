@@ -116,7 +116,57 @@ def _closed_jaw_face(body, sx, sy, mark, neutral):
     return face, core
 
 
-def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence_tip=None, postclose=False):
+def _closing_masks(rgb, sx, sy, left, w, h):
+    """세로 창 밖의 닫는 턱. 전완이 가리킨 끝과 노란 표식이 같은 성분일 때만 측정한다."""
+    patch = rgb.max(axis=2)
+    if sx < 2 or sx+48 > patch.shape[1] or sy < 28 or sy+28 >= patch.shape[0]:
+        return None
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    edge = np.s_[sy-8:sy+9, sx:sx+5]
+    previous = fragment = None
+    masks = []
+    for threshold in (65, 80, 90, 95):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
+        if len(stats) < 2:
+            return None
+        label = 1+np.argmax(stats[1:, 4])
+        x, y, _, height, area = stats[label]
+        body = labels == label
+        if (area < 200 or y+height >= len(patch) or abs(x-sx) > 2 or not body[edge].any()
+                or previous is not None and not body[previous].all()):
+            return None
+        if threshold == 90:
+            rows = np.nonzero(body[:, sx:sx+5])[0]
+            if x != sx or len(rows) < 4 or abs(np.median(rows)-sy) > .5:
+                return None
+        # 65에서만 분리된 한 픽셀은 80에서 같은 턱으로 이어져야 한다.
+        # 분리된 픽셀은 65의 깊이나 겹침에 더하지 않는다.
+        extra = set(np.unique(labels[edge])) - {0, label}
+        if extra:
+            if threshold != 65 or len(extra) != 1:
+                return None
+            other = extra.pop()
+            if stats[other, 4] != 1:
+                return None
+            fragment = labels == other
+        if threshold == 80 and fragment is not None and not body[fragment].all():
+            return None
+        pixels = _distal_mark_pixels(hsv, body, sx, sy, width=48,
+                                     dark_fringe=gray < 90, min_saturation=85)
+        if pixels is None:
+            return None
+        my, mx = map(np.mean, pixels)
+        if not (22 <= mx-sx <= 28 and abs(my-sy) <= 4 and 14 <= y+height-1-my <= 27):
+            return None
+        previous = body
+        if threshold != 90:
+            masks.append(body[60:60+h, left:left+w])
+    return masks
+
+
+def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence_tip=None,
+                      postclose=False, closing=False):
     """표식에서 추적한 같은 턱 성분을 밝기 기준별로 물체 상자 안에 투영한다."""
     if (view_id not in (LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW)
             or side.shape != (1080, 1920, 3) or side.dtype != np.uint8 or not _vector(box, 4)
@@ -152,6 +202,11 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence
     sx, sy = round(tip[0])-x+left, round(tip[1])-y+60
     if not (0 <= sx < patch.shape[1] and 0 <= sy < patch.shape[0]):
         return None
+    if closing:
+        if postclose or sequence_tip is None or view_id != LEGACY_SIDE_VIEW:
+            return None
+        masks = _closing_masks(rgb, sx, sy, left, w, h)
+        return (depths, masks) if masks is not None else None
     # 두 구도의 판독기 모두 턱끝 왼쪽 경계 5열에서 중앙 y를 구한다.
     edge = np.s_[max(0, sy-8):sy+9, sx:sx+5]
     if postclose:
@@ -192,8 +247,9 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence
     return depths, masks
 
 
-def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None, postclose=False):
-    measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip, postclose=postclose)
+def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None, postclose=False, closing=False):
+    measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip,
+                                 postclose=postclose, closing=closing)
     if measured is None:
         return None
     depths, masks = measured

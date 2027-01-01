@@ -9,7 +9,7 @@ from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip, observe_table_side
 from learning.pink_prism_height import pink_prism_box
 from learning.relative_response_policy import closed_by_controller, normalized
-from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _same_scene,
+from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified, _jaw, _same_scene,
                                         alignment_stable)
 from learning.stationary_pick_policy import (_marked_jaw_projection, _near_evidence, stationary_pick_evidence,
                                              UNRESOLVED_PX)
@@ -231,14 +231,46 @@ def _closed_side(rgb, view_id, anchor):
                 trackingMode=mode, toolPoint=list(tip))
 
 
+def _closing_progress(start, now):
+    """새로 보인 낮은 끝점은 양쪽 턱이 실제로 함께 좁아진 장면에서만 쓴다."""
+    if (start.get('sideTracking') != 'paired_markers' or close_geometry_blockers(start)
+            or not centered(start) or not stationary_object(start, now)
+            or not _depth_verified(now) or now.get('bothVisible') is not True
+            or not _two_contours(now, 0) or not overlap(now.get('edgeOverlapDepth'), now['height'])):
+        return False
+    dx, dy = _jaw(now)-_jaw(start)
+    left, right = np.subtract(start['contourDistances'], now['contourDistances'])
+    gap = start['gap']-now['gap']
+    # 등록한 두 구도에서만 적용하는 변화량 일치 검사. 관절각이나 접촉량으로 환산하지 않는다.
+    travel = (dy-dx)/2
+    return (min(-dx, dy, left, right, gap) > JITTER and abs(dx+dy) <= 2*JITTER
+            and travel-JITTER <= gap <= 2*travel+JITTER
+            and abs(left-right) <= 2*JITTER and abs(gap-left-right) <= 2*JITTER)
+
+
 class TableGripPolicy(SequenceApproachPolicy):
     def _observe_vote(self, side, near, close_receipt, active_action):
-        # 구동 중과 전송 직전에는 기존 접근 관측기만 사용한다.
         if (active_action is None and close_receipt is not None and closed_by_controller(close_receipt)
                 and close_receipt['action']['record']['state'] == 'completed'
                 and close_receipt['action']['request']['bootId'] == self.boot):
             return self.observe(side, near, postclose=True)
-        return self.observe(side, near)
+        try:
+            return self.observe(side, near)
+        except ValueError as exc:
+            # 전송 전, 다른 축, 재정렬, 열기 및 보유 판정에는 확장 창을 사용하지 않는다.
+            if (str(exc) != 'side_jaw_contour_missing_or_ambiguous' or type(self) is not TableGripPolicy
+                    or close_receipt is not None or self.label != CLOSE or not active_action
+                    or active_action.get('label') != CLOSE):
+                raise
+        start = active_action['startFeatures']
+        rgb = np.asarray(side.convert('RGB'))
+        observed = observe_table_side(rgb, view_id=self.view_id, anchor_box=self.anchor['sideBox'],
+                                      closing=True)
+        f = self._features_from_side(rgb, near, observed, closing=True)
+        f.update(sideTracking=observed['trackingMode'], closingExtension=True)
+        if not _closing_progress(start, f):
+            raise ValueError('closing_progress_unverified')
+        return f
 
     def observe(self, side, near, *, postclose=False):
         rgb = np.asarray(side.convert('RGB'))
@@ -253,6 +285,9 @@ class TableGripPolicy(SequenceApproachPolicy):
         self.label = c['action']
         self.anchor = c['openReference']
         self.progress = 0
+        self.closing_peak = None
+        self.closing_sync = None
+        self.extended_tracking = False
         self.open_clearance = None
         self.braking = False
         self.labels = [self.label]
@@ -263,7 +298,7 @@ class TableGripPolicy(SequenceApproachPolicy):
                 or any(4 not in self.responses[k]['progressChannels'] for k in (OPEN, CLOSE))):
             raise ValueError('invalid_table_grip_reference')
 
-    def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
+    def grip_geometry(self, rgb, encoded, near, f, tip, near_image, *, closing=False):
         if near.get('schemaVersion') == MOUNT_SCHEMA:
             f['closedObserver'] = near['observationContractSha256']
             evidence = stationary_pick_evidence(rgb, encoded, f['sideBox'], near, view_id=self.view_id,
@@ -271,7 +306,8 @@ class TableGripPolicy(SequenceApproachPolicy):
             if evidence['sideJawComponentVerified'] is not True:
                 raise ValueError('postclose_side_overlap_unverified')
         else:
-            evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip)
+            evidence = _marked_jaw_projection(rgb, f['sideBox'], self.view_id, sequence_tip=tip,
+                                              closing=closing)
             if evidence:
                 _near_evidence(evidence, encoded, near)
         if not evidence or not evidence.get('nearContourDistancesPx'):
@@ -350,6 +386,27 @@ class TableGripPolicy(SequenceApproachPolicy):
                                 or f['sy'] < start['sy']-4
                                 or f['gap'] < min(r['gap'] for r in self.held)-5)):
             return self.result('hold', 'grip_motion_unverified', f)
+        if closing and type(self) is TableGripPolicy:
+            # 확장 창 진입 후 기존 창으로 바뀌면 표식·양안 검증이 끊긴다.
+            if self.extended_tracking and f.get('closingExtension') is not True:
+                return self.result('hold', 'grip_motion_unverified', f)
+            x, y = _jaw(f)
+            progress_axes = np.array([-x, y, *np.negative(f['contourDistances'])])
+            if self.closing_peak is None:
+                self.closing_peak = progress_axes
+            self.extended_tracking |= f.get('closingExtension') is True
+            if self.extended_tracking and (progress_axes < self.closing_peak-JITTER).any():
+                return self.result('hold', 'grip_motion_unverified', f)
+            # 각 축의 작은 변화도 마지막 공동 진행 지점부터 누적해서 비교한다.
+            if self.closing_sync is None:
+                x0, y0 = _jaw(start)
+                self.closing_sync = np.array([-x0, y0, *np.negative(start['contourDistances'])])
+            delta = progress_axes-self.closing_sync
+            if delta.min() > JITTER:
+                self.closing_sync = progress_axes
+            elif self.extended_tracking and delta.max() > 2*JITTER:
+                return self.result('hold', 'grip_motion_unverified', f)
+            self.closing_peak = np.maximum(self.closing_peak, progress_axes)
         if not closing:
             # 한쪽이 물체를 다시 향하는 동안 반대쪽만 움직여도 전체 폭은 늘 수 있다.
             distances = [*f['contourDistances'], f['leftMargin'], f['rightMargin'],

@@ -143,7 +143,7 @@ class RelativeResponsePolicy:
             observed = observe_open_start_side(rgb)
         return self._features_from_side(rgb, near, observed)
 
-    def _features_from_side(self, rgb, near, observed, *, tip_observer=None):
+    def _features_from_side(self, rgb, near, observed, *, tip_observer=None, closing=False):
         image = cv2.cvtColor(np.asarray(near.convert('RGB')), cv2.COLOR_RGB2BGR)
         ok, encoded = cv2.imencode('.png', image)
         if not ok:
@@ -169,7 +169,8 @@ class RelativeResponsePolicy:
         if fallback:
             features['nearObservationMode'] = 'open_start'
         if hasattr(self, 'grip_geometry'):
-            self.grip_geometry(rgb, encoded.tobytes(), g, features, observed['toolPoint'], near)
+            self.grip_geometry(rgb, encoded.tobytes(), g, features, observed['toolPoint'], near,
+                               **({'closing': True} if closing else {}))
         if observed['trackingMode'] == 'open_start_paired_markers':
             features['sideObservationMode'] = 'open_start'
         if self.check_shallow_color_core and not fallback and 50 < bh <= 53:

@@ -69,9 +69,12 @@ class _NearMarkerEdge(ValueError):
         self.tip = tip
 
 
-def _paired_marker_tip(rgb, cx, cy, span):
+def _paired_marker_tip(rgb, cx, cy, span, *, closing=False):
     x0, x1 = round(cx - 4.7 * span), round(cx + .8 * span)
     y0, y1 = round(cy - 1.3 * span), round(cy + 3.4 * span)
+    if closing:
+        # 끝점 아래의 턱 하단까지 검사한다. 끝점 자체의 한계는 3.4배로 유지한다.
+        y1 += 28
     if not (0 <= x0 < x1 <= rgb.shape[1] and 0 <= y0 < y1 <= rgb.shape[0]):
         raise ValueError('side_jaw_search_region_clipped')
 
@@ -101,8 +104,14 @@ def _paired_marker_tip(rgb, cx, cy, span):
             continue
         if ys.min() == 0 or ys.max() == mask.shape[0] - 1:
             raise ValueError('side_jaw_tip_clipped')
-        if -.9 * span < tip_y - cy < 2.8 * span:
+        if closing:
+            # 열린 턱 창 아래의 추가 후보만 반환한다.
+            if 2.8 * span <= tip_y - cy < 3.4 * span and x >= 2 and y+h < mask.shape[0]:
+                candidates.append((tip_x, tip_y))
+        elif -.9 * span < tip_y - cy < 2.8 * span:
             candidates.append((tip_x, tip_y))
+    if closing and components != 1:
+        raise ValueError('closing_jaw_ambiguous')
     if components == 1 and near_edge is not None:
         raise _NearMarkerEdge(near_edge)
     if len(candidates) != 1:
@@ -562,7 +571,7 @@ def observe_open_side(rgb, *, view_id=None, diagnose_green_core=False, check_rep
                 sideOffsetPx=[tip_x - (bx + bw / 2), tip_y - by])
 
 
-def observe_table_side(rgb, *, view_id, anchor_box):
+def observe_table_side(rgb, *, view_id, anchor_box, closing=False):
     """탁상 집기 전용. 기준 상자는 위치 비교에만 쓰고 턱과 기둥은 현재 영상에서 읽는다."""
     if view_id != LEGACY_SIDE_VIEW:
         raise ValueError('unregistered_side_view')
@@ -573,9 +582,21 @@ def observe_table_side(rgb, *, view_id, anchor_box):
     if not (0 < ax < ax+aw < 1920 and 0 < ay < ay+ah < 1080 and 0.22 <= aw/ah <= 0.41):
         raise ValueError('invalid_table_anchor')
     try:
-        observed = observe_open_side(rgb, view_id=view_id, check_repeated_tip=True)
+        if closing:
+            region = _forearm_region(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
+            box = open_scene_prism_candidate(rgb)
+            if region is None or box is None:
+                raise ValueError('closing_landmarks_missing')
+            u, v = _paired_marker_tip(rgb, *region, closing=True)
+            x, y, w, h = box
+            if not (x <= u < x+w and y < v < y+h):
+                raise ValueError('closing_tip_outside_object')
+            observed = dict(box=list(box), toolPoint=[u, v], trackingMode='paired_markers',
+                            sideOffsetPx=[u-x-w/2, v-y])
+        else:
+            observed = observe_open_side(rgb, view_id=view_id, check_repeated_tip=True)
     except ValueError as exc:
-        if str(exc) != 'side_single_upright_prism_required':
+        if closing or str(exc) != 'side_single_upright_prism_required':
             raise
         tip, mode = observe_side_tip(rgb, view_id=view_id)
         # 같은 턱 성분이 가린 내부 틈만 연결한다. 원본의 한쪽 세로 면은 이어져 있어야 한다.
