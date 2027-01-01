@@ -976,7 +976,11 @@ class _VisualStep:
                     if any(p.get('alignmentEdge') is not False for p in self.admission):
                         options['near_review_ms'] = min(options['near_review_ms'], 500)
                     self.timing['clearanceReviewMs'] = options['near_review_ms']
-            if timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
+            if getattr(self.catalog, 'early_m3_review', False) is True:
+                if self.label != 'elbow/down' or timing.get('nearReviewMs') != 590:
+                    raise ValueError('phase1_m3_review_timing_required')
+                self.timing['earlyReviewMs'] = options['near_review_ms'] = timing['nearReviewMs']
+            elif timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
                                                or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
                 if timing.get('quietReviewMs') and self.admission[1].get('reason') == 'shoulder_reentry':
@@ -1030,6 +1034,8 @@ class _VisualStep:
     def feedback_wakeup(self):
         # 정지 검토 시점에 다시 판단하되, 종료 후 검증에는 원래 영상 기한을 쓴다.
         deadline = self.feedback_deadline()
+        if self.trace and 'earlyReviewMs' in self.timing:
+            return min(deadline, self.trace[0]['acknowledged'] + self.timing['earlyReviewMs']/1000)
         if self.trace and 'shoulderReviewBy' in self.trace[-1]:
             return min(deadline, self.trace[-1]['shoulderReviewBy'])
         return deadline
