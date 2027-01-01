@@ -84,7 +84,10 @@ class M3BrakeObserver:
                 and vote['reason'] == 'visual_brake'
                 and observed_progress(replay_action['startFeatures'], f, 'elbow/down')):
             self.flow.mark_brake(self.flow.index)
-        return dict(evidence, action=vote['action'], reason=vote['reason'])
+        proposal = dict(evidence, action=vote['action'], reason=vote['reason'])
+        if replay_action is not None and 'motionDecision' in vote:
+            proposal['motionDecision'] = vote['motionDecision']
+        return proposal
 
     def observe(self, camera, frame, side, vote, plan, read_side):
         result = dict(controlEligible=False, trainingEligible=False, action='hold')
