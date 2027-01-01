@@ -1,6 +1,7 @@
 """저장한 두 카메라의 정지 특징으로 접근 시작과 구동 중 후보 선택을 비교한다.
 
-두 관측 각각에서 이동량을 0으로 두어 후보 제한의 영향만 본다.
+후보 제한 비교에서는 두 관측 각각에서 이동량을 0으로 둔다.
+좌우 변위 비교에서는 정지 후 수평 이동량을 가정해 중심 띠와 영상 범위를 대조한다.
 선택적으로 원래 명령과 호스트 판단·제어기 출력 기록을 대조한다. 실물 이동이나 전송 가능 여부는 판정하지 않는다.
 """
 from collections import Counter
@@ -13,6 +14,68 @@ from learning.relative_response_policy import OPEN_START_ACTIONS
 def _in_motion(row):
     return any(row.get(k) is not None for k in ('activeCommandId', 'activeAcknowledgedAt',
                                                  'supervisedMotor', 'closeCommandId'))
+
+
+def lateral_offsets(policy, features, *, left_px, right_px):
+    """검토한 정지 장면에서 M5 단발과 왕복의 기하만 비교한다.
+
+    두 입력은 방향별 정지 변위 크기의 (최소, 최대) 픽셀 가정이다. 각 장면에서
+    nx와 양쪽 여백만 평행 이동하고 두 변위의 모든 조합을 고려한다. 방향 전환 시
+    응답 변화나 실제 궤적, 예외 복귀 창, 정책 선택 및 구동 허용은 추론하지 않는다.
+    """
+    from learning.action_execution import finite
+    from learning.relative_response_policy import normalized
+    from learning.sequence_approach import SequenceApproachPolicy
+
+    band = float(policy.center_band)
+    if not finite(band) or band <= 0 or not features or not all(map(finite, policy.bounds.ravel().tolist())):
+        raise ValueError('invalid_lateral_scene')
+    for interval in (left_px, right_px):
+        if (len(interval) != 2 or not all(map(finite, interval))
+                or not 0 < interval[0] <= interval[1]):
+            raise ValueError('invalid_lateral_displacement')
+
+    # 모든 시작점에서 허용되는 공통 이동량. 왼쪽 구동 시 nx가 증가한다.
+    starts, lower, upper = [], [], []
+    for f in features:
+        if (not all(finite(f[k]) for k in ('sx', 'sy', 'nx', 'ny', 'width', 'height', 'gap',
+                                          'leftMargin', 'rightMargin'))
+                or min(f['width'], f['height']) <= 0 or not 100 <= f['gap'] <= 150
+                or f.get('nearObservationMode') or f.get('sideObservationMode')
+                or not all(map(finite, f['distalDepth'] or ()))
+                or not SequenceApproachPolicy._sweep_clear(f)
+                or not all(lo <= q <= hi for lo, q, hi in
+                           zip(policy.bounds[0], normalized(f), policy.bounds[1], strict=True))):
+            raise ValueError('invalid_lateral_scene')
+        starts.append(f['nx'])
+        lower.append(max(3-f['leftMargin'], policy.bounds[0, 2]*f['gap']-f['nx']))
+        upper.append(min(f['rightMargin']-3, policy.bounds[1, 2]*f['gap']-f['nx']))
+    low, high = float(max(lower)), float(min(upper))
+    if not low <= 0 <= high:
+        raise ValueError('invalid_lateral_scene')
+
+    def projection(first, reverse):
+        a, b = first
+        lo, hi = min(starts)+a, max(starts)+b
+        # 첫 정지 위치의 산포 전체를 중심 띠에 넣을 수 있는 부호 있는 복귀량.
+        back_low, back_high = -band-lo, band-hi
+        if a > 0:
+            back_high = min(0., back_high)
+        else:
+            back_low = max(0., back_low)
+        end_low, end_high = a+reverse[0], b+reverse[1]
+        return dict(firstNxPx=[lo, hi], firstWithinView=low <= a and b <= high,
+                    firstCentered=-band <= lo and hi <= band,
+                    returnDeltaPx=[back_low, back_high] if back_low <= back_high else None,
+                    finalNxPx=[min(starts)+end_low, max(starts)+end_high],
+                    finalWithinView=low <= end_low and end_high <= high,
+                    finalCentered=-band <= min(starts)+end_low and max(starts)+end_high <= band)
+
+    left, right = left_px, (-right_px[1], -right_px[0])
+    center = [-band-min(starts), band-max(starts)]
+    return dict(controlEligible=False, trainingEligible=False, viewDeltaPx=[low, high],
+                centerDeltaPx=center if center[0] <= center[1] else None,
+                leftFirst=projection(left, right), rightFirst=projection(right, left))
 
 
 def _compare(plan, policy, first, last, excluded, last_motion):

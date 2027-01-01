@@ -7,10 +7,60 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from learning.approach_replay import replay_approach
+from learning.approach_replay import lateral_offsets, replay_approach
 from learning.relative_response_policy import RelativeResponsePolicy
+from learning.sequence_approach import SequenceApproachPolicy
 from tests.test_relative_response_policy import artifact, features
 from tools import run_dual_view_policy as runner
+
+
+class LateralOffsetsTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = SequenceApproachPolicy(artifact(), approach_evaluation='close_coordinates')
+        self.start = dict(features(nx=-5), leftMargin=35, rightMargin=35)
+
+    def offsets(self, *starts, left=(25, 25), right=(20, 20)):
+        return lateral_offsets(self.policy, starts, left_px=left, right_px=right)
+
+    def test_both_orders_reach_center_but_only_one_stays_in_normal_view(self):
+        self.policy.bounds[0, 2] = -.1
+        out = self.offsets(self.start)
+        self.assertFalse(out['controlEligible'] or out['trainingEligible'])
+        self.assertEqual(out['viewDeltaPx'], [-7, 32])
+        self.assertEqual(out['centerDeltaPx'], [1, 9])
+        self.assertEqual(out['leftFirst']['firstNxPx'], [20, 20])
+        self.assertEqual(out['leftFirst']['returnDeltaPx'], [-24, -16])
+        self.assertTrue(out['leftFirst']['firstWithinView'])
+        self.assertEqual(out['rightFirst']['firstNxPx'], [-25, -25])
+        self.assertEqual(out['rightFirst']['returnDeltaPx'], [21, 29])
+        self.assertFalse(out['rightFirst']['firstWithinView'])
+        for path in (out['leftFirst'], out['rightFirst']):
+            self.assertEqual(path['finalNxPx'], [0, 0])
+            self.assertTrue(path['finalCentered'] and path['finalWithinView'])
+            self.assertFalse(path['firstCentered'])
+
+    def test_direct_and_return_use_all_endpoints_and_jaw_margins(self):
+        other = dict(self.start, nx=-6, rightMargin=27)
+        out = self.offsets(self.start, other, left=(23, 25), right=(18, 22))
+        self.assertFalse(out['leftFirst']['firstWithinView'])
+        self.assertEqual(out['leftFirst']['returnDeltaPx'], [-21, -16])
+        self.assertEqual(out['leftFirst']['finalNxPx'], [-5, 2])
+        self.assertFalse(out['leftFirst']['finalCentered'])
+        direct = self.offsets(self.start, other, left=(2, 9), right=(40, 42))
+        self.assertTrue(direct['leftFirst']['firstCentered'])
+        self.assertFalse(direct['leftFirst']['finalWithinView'])
+        self.assertEqual(direct['centerDeltaPx'], [2, 9])
+        self.assertIsNone(self.offsets(self.start, left=(16, 25))['leftFirst']['returnDeltaPx'])
+        self.assertIsNone(self.offsets(self.start, left=(.1, .5))['leftFirst']['returnDeltaPx'])
+
+    def test_unusable_inputs(self):
+        for bad in (dict(nx=float('nan')), dict(sy=-34), dict(distalDepth=[-2, 0, -1]),
+                    dict(leftMargin=2), dict(ny=200), dict(gap=0)):
+            with self.assertRaisesRegex(ValueError, 'invalid_lateral_scene'):
+                self.offsets(self.start, dict(self.start, **bad))
+        for interval in ((0, 1), (-1, 2), (3, 2), (1, float('inf')), (True, 2)):
+            with self.assertRaisesRegex(ValueError, 'invalid_lateral_displacement'):
+                self.offsets(self.start, right=interval)
 
 
 class ApproachReplayTest(unittest.TestCase):
