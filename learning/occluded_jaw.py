@@ -52,7 +52,7 @@ def _frame(rgb):
     return _Frame(gray, np.asarray(tip, float), np.mean(marks, axis=0), np.array(bottoms), covered)
 
 
-def _flow(start, end, points):
+def _flow(start, end, points, *, with_transform=False):
     opts = dict(maxLevel=1, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
     guess = points+np.float32(end.mark-start.mark)
     q, forward, _ = cv2.calcOpticalFlowPyrLK(start.gray, end.gray, points, guess, **opts)
@@ -69,6 +69,8 @@ def _flow(start, end, points):
              'flow_out_of_range')
     predicted = matrix @ np.r_[start.mark, 1.]
     _require(np.linalg.norm(predicted-end.mark) <= JITTER, 'flow_mark_disagreement')
+    if with_transform:
+        return predicted, len(support), matrix
     return predicted, len(support)
 
 
