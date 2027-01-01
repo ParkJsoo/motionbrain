@@ -211,6 +211,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     np.savez_compressed(args.output/'policy.npz', keys=policy[0], votes=policy[1], bins=BINS)
     report.update(run(scene, samples, policy, args.seed+1, fixed, args.output, args.gazebo))
+    report['artifacts'] = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                           for f in args.output.glob('*.npz')}
     (args.output/'result.json').write_text(json.dumps(report, indent=2, allow_nan=False)+'\n')
 
 
