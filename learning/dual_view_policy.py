@@ -1018,6 +1018,9 @@ class _VisualStep:
             elif timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
                                                or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
+                # M3는 조회 응답을 기다리는 중에도 ACK 기준 검토 시각에 깨운다.
+                if self.label == 'elbow/down':
+                    self.timing['earlyReviewMs'] = timing['nearReviewMs']
                 if timing.get('quietReviewMs') and self.admission[1].get('reason') == 'shoulder_reentry':
                     options['shoulder_timing'] = timing
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':

@@ -160,7 +160,8 @@ class M3PilotTest(SequenceFixture):
                     self.clock.sleep(.70)
                     return
                 if review:
-                    self.clock.sleep(.44 if getattr(self.menu, 'edge_clearance', False) is True else .59)
+                    delay = .44 if getattr(self.menu, 'edge_clearance', False) is True else .59
+                    self.clock.sleep(.30 if review == 'pending' else delay)
                     self.current = dict(pair(label, ack+.3, 3), modelAction=label,
                                         motionDecision='continue', reason='visual_continue', lastUnsafeHold=0.,
                                         activeCommandId=req['commandId'], activeAcknowledgedAt=ack)
@@ -182,7 +183,8 @@ class M3PilotTest(SequenceFixture):
             return 210., self.clock.monotonic()
         pose.cursor = 5
 
-        lookup = self.lookup = LookupWorkerFixture(None)
+        pending = (lambda _: SimpleNamespace(done=lambda: False)) if review == 'pending' else None
+        lookup = self.lookup = LookupWorkerFixture(pending)
         if change:
             lookup.check_ready = lambda _: change()
         control = VisualControl(lambda: deepcopy(self.current), .69, .69,
@@ -368,6 +370,19 @@ class M3PilotTest(SequenceFixture):
         self.assertTrue(row['plannedStopConfirmed'])
         self.assertEqual((len(self.port.posts), self.port.stops), (1, 1))
         self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_normal_near_m3_wakes_before_next_pending_poll(self):
+        self.use_early_review()
+        del self.plan['phase1M3Pilot']
+        self.policy.center_band = 5.7
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+        self.features.update(sy=9, distalDepth=[37]*3)
+        row = self.pilot(review='pending', after='missing')
+        last = row['motionFeedback'][-1]
+        self.assertEqual(last['reason'], 'near_descent_review')
+        self.assertAlmostEqual(last['at']-last['acknowledged'], .59)
+        self.assertTrue(row['plannedStopConfirmed'])
+        self.assertEqual((len(self.port.posts), self.port.stops), (1, 1))
 
     def test_early_review_does_not_delay_visual_braking(self):
         self.use_early_review()
