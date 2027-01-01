@@ -104,23 +104,59 @@ def run_gazebo(model, *, mode, output, rounds, seed, policy=None, stress=None, s
         output.mkdir(exist_ok=False)
         batches = batch_count(rounds, motion_replay)
         ticks = batches * HORIZON * TICKS + 2
-        subprocess.run([
-            'docker', 'run', '--rm', '--init', '--network', 'none', '--pull', 'never',
-            '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--user', f'{os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp',
-            '-e', 'GZ_IP=127.0.0.1', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-            '-v', f'{inputs}:/inputs:ro', '-v', f'{results}:/results',
-            '-v', f'{Path(__file__).resolve().parent}:/code/learning:ro',
-            '--entrypoint', '/bin/bash', 'motionbrain-visual-tools:jazzy', '-ec',
-            'source /opt/ros/jazzy/setup.bash; '
-            'export PYTHONPATH=/code:/code/learning:$PYTHONPATH; '
-            f'timeout {60 + batches * 5} gz sim -s -r -v 2 --iterations {ticks} /inputs/arms.sdf'
-        ], check=True)
+        _server(inputs, results, ticks, 60 + batches * 5)
         run = results / 'run'
         metrics = json.loads((run / 'result.json').read_bytes())
         for name in ['episodes.npz'] + (['policy.json'] if mode == 'train' else []) + ['result.json']:
             (run / name).rename(output / name)
         return metrics
+
+
+def _server(inputs, results, ticks, timeout):
+    subprocess.run([
+        'docker', 'run', '--rm', '--init', '--network', 'none', '--pull', 'never',
+        '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--user', f'{os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp',
+        '-e', 'GZ_IP=127.0.0.1', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+        '-v', f'{inputs}:/inputs:ro', '-v', f'{results}:/results',
+        '-v', f'{Path(__file__).resolve().parent}:/code/learning:ro',
+        '--entrypoint', '/bin/bash', 'motionbrain-visual-tools:jazzy', '-ec',
+        'source /opt/ros/jazzy/setup.bash; '
+        'export PYTHONPATH=/code:/code/learning:$PYTHONPATH; '
+        f'timeout {timeout} gz sim -s -r -v 2 --iterations {ticks} /inputs/arms.sdf'
+    ], check=True)
+
+
+def replay_batches(directory, deltas):
+    """여러 배치의 순차 관절 변화를 엔진에서 재생한다. 각 배치는 상대 영점에서 시작한다."""
+    with tempfile.TemporaryDirectory(dir=Path(directory).resolve()) as temp:
+        inputs, results = Path(temp)/'inputs', Path(temp)/'results'
+        inputs.mkdir()
+        results.mkdir()
+        (inputs/'arms.sdf').write_bytes(world_xml())
+        (inputs/'config.json').write_text(json.dumps(dict(deltas=deltas.tolist()), allow_nan=False))
+        _server(inputs, results, deltas.shape[0] * deltas.shape[1] * TICKS + 2, 120)
+        return json.loads((results/'measured.json').read_bytes())
+
+
+def _replay(deltas):
+    import numpy as np
+    batches = []
+    for batch in deltas:
+        current = np.zeros((COUNT, len(JOINTS)))
+        frames = []
+        for step in batch:
+            delta = np.asarray(step)
+            axis = np.argmax(np.abs(delta), axis=1)
+            current = yield current, axis, delta[np.arange(COUNT), axis]
+            frames.append(current)
+        batches.append(frames)
+    return batches
+
+
+def _record(deltas):
+    batches = yield from _replay(deltas)
+    Path('/results/measured.json').write_text(json.dumps(batches, allow_nan=False))
 
 
 class ParallelArms:
@@ -130,7 +166,8 @@ class ParallelArms:
         self.arms = []
         self.tick = 0
         config = json.loads(Path('/inputs/config.json').read_bytes())
-        self.loop = experiment(engine='gazebo', output='/results/run', **config)
+        self.loop = (_record(config['deltas']) if 'deltas' in config else
+                     experiment(engine='gazebo', output='/results/run', **config))
         self.request = next(self.loop)
 
     def setup(self, ecm):
