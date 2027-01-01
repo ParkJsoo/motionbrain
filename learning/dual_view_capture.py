@@ -473,11 +473,60 @@ class WidePhaseObserver:
         return dict(action=self.labels[best], meanSquaredError=float(errors[best]))
 
 
-def side_sample_fps(plan):
+RELEASE_OBSERVATION_FPS = 16
+
+
+def side_sample_fps(plan, *, disk_observation=False):
     fps = plan.get('sideSampleFps', 4)
+    if type(fps) is int and fps == RELEASE_OBSERVATION_FPS:
+        grip = plan.get('tableGrip')
+        if (disk_observation is not True or plan.get('controllerProfile') != SEQUENCE_V2
+                or not isinstance(grip, dict) or grip.get('action') != 'gripper/open'
+                or 'cancelledClose' not in grip or 'gripperSerial' in plan
+                or plan.get('poseAwareCandidates') is not True or plan.get('ackAlignedGripperCapture') is not True
+                or type(plan.get('seconds')) is not int or not 2 <= plan['seconds'] <= 40):
+            raise ValueError('release_timing_requires_disk_observation')
+        return fps
     if type(fps) is not int or fps not in (4, 8):
         raise ValueError('invalid_side_sample_fps')
     return fps
+
+
+def _release_observation_frame(camera, stopping, item, previous, after, until, max_age, *,
+                               clock=time.monotonic):
+    """Match by host time only. HTTP bounds do not establish optical simultaneity."""
+    start, end = item['sourceEarliest'], item['sourceLatest']
+    if not (finite(start) and finite(end) and start <= end):
+        raise ValueError('invalid_release_request_interval')
+    if not finite(after) or start <= after:
+        return None, 'before_off'
+    deadline = min(until, start + max_age, clock() + .125)
+    while not stopping.is_set():
+        remaining = deadline - clock()
+        if remaining <= 0 or not camera.lock.acquire(timeout=remaining):
+            return None, 'deadline'
+        try:
+            if stopping.is_set():
+                return None, 'stopped'
+            if clock() >= deadline:
+                return None, 'deadline'
+            camera.check()
+            # JPEG verification can span multiple side arrivals. Consider only
+            # unused frames from this request, newest first, without reading pixels.
+            for frame in reversed(camera.frames):
+                if frame['frameIndex'] <= previous or frame['sourceEarliest'] < start:
+                    break
+                if start <= frame['sourceEarliest'] <= frame['sourceLatest'] <= end:
+                    if clock() >= deadline:
+                        return None, 'deadline'
+                    return frame.copy(), 'matched'
+            if camera.frames[-1]['sourceLatest'] > end:
+                return None, 'outside_request'
+        finally:
+            camera.lock.release()
+        if stopping.wait(min(.005, max(0., deadline - clock()))):
+            break
+    return None, 'stopped'
 
 
 def observation_stop_requested(root):
@@ -694,7 +743,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             brake_observer = M3BrakeObserver.load(plan, policy, side_image)
         observer = WidePhaseObserver(plan) if 'phaseObserver' in plan and 'developmentPick' not in plan else None
         duration = plan['seconds']
-        fps = side_sample_fps(plan)
+        fps = side_sample_fps(plan, disk_observation=observe_only is True and not live_observation
+                              and gripper_gate is None and advice_buffer is None and side_ready is not None
+                              and candidate_mailbox is not None)
         frames = fps*duration+20
         config = plan['external']
         helper = Path(plan['helper'])
@@ -776,7 +827,19 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                             or pre_anchor is None or pre_anchor.frame_id != active['anchorFrameId']):
                         raise ValueError('m3_unbound_frame')
                     anchor = pre_anchor
-                if initial_after is not None and previous_pair is None and active is None:
+                if fps == RELEASE_OBSERVATION_FPS:
+                    if active is not None:
+                        raise ValueError('release_timing_requires_idle')
+                    frame, reason = _release_observation_frame(
+                        camera, stopping, item, previous, initial_after, until, plan['maxAge'])
+                    with (root/'release-pairing.jsonl').open('a') as audit:
+                        audit.write(json.dumps(dict(nearFrameId=item['frame']['frameId'],
+                            frameId=frame['frameId'] if frame else None, reason=reason,
+                            controlEligible=False, trainingEligible=False))+'\n')
+                    if frame is None:
+                        previous_pair = None
+                        return
+                elif initial_after is not None and previous_pair is None and active is None:
                     # 첫 집게 응답이 빨라도 OFF 이전의 외부 영상과 짝짓지 않는다.
                     deadline = min(until, item['sourceEarliest'] + plan['maxAge'])
                     frame = _side_for_gripper(camera, stopping, initial_after, deadline)
@@ -859,6 +922,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     vote = policy.predict(side, near)
                 if observer:
                     vote['phaseProposal'] = observer.predict(side, near)
+                if fps == RELEASE_OBSERVATION_FPS:
+                    vote.update(timingProposal=vote['action'], action='hold', controlEligible=False,
+                                trainingEligible=False, evidenceOnly=True)
                 vote.update(frameId=frame['frameId'], nearFrameId=item['frame']['frameId'],
                     extClock=dict(sourceEarliest=frame['sourceEarliest'], sourceLatest=frame['sourceLatest'],
                                   availableAt=frame['stdoutReadAt']),

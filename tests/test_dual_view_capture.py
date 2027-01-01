@@ -11,6 +11,68 @@ from learning.dual_view_capture import _aligned_side, _side_for_gripper, capture
 
 
 class DemonstrationBindingTest(unittest.TestCase):
+    def test_release_timing_cannot_enable_control_or_unbounded_capture(self):
+        from learning.dual_view_capture import RELEASE_OBSERVATION_FPS
+        plan = dict(controllerProfile='dual_view_sequence_v2', seconds=5,
+                    sideSampleFps=RELEASE_OBSERVATION_FPS, poseAwareCandidates=True,
+                    ackAlignedGripperCapture=True,
+                    tableGrip=dict(action='gripper/open', cancelledClose={}))
+        self.assertEqual(side_sample_fps(plan, disk_observation=True), RELEASE_OBSERVATION_FPS)
+        with self.assertRaisesRegex(ValueError, 'requires_disk_observation'):
+            side_sample_fps(plan)
+        for change in (dict(controllerProfile='dual_view_sequence_v1'), dict(gripperSerial={}),
+                       dict(tableGrip=dict(action='gripper/open')), dict(seconds=41),
+                       dict(tableGrip=dict(action='gripper/close', cancelledClose={})),
+                       dict(ackAlignedGripperCapture=False), dict(poseAwareCandidates=False)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'requires_disk_observation'):
+                side_sample_fps(dict(plan, **change), disk_observation=True)
+
+    def test_release_wait_never_falls_back_to_old_or_late_side(self):
+        import threading
+        from learning.dual_view_capture import _release_observation_frame
+        # The last delivered side frame predates this request, even though it
+        # satisfies the ordinary freshness test. The next one arrives later.
+        item = dict(sourceEarliest=10.509, sourceLatest=10.599)
+        old = dict(frameIndex=4, sourceEarliest=10.452, sourceLatest=10.453)
+        fresh = dict(frameIndex=5, sourceEarliest=10.585, sourceLatest=10.586)
+        camera = Mock(lock=threading.RLock(), frames=[old])
+        stop = Mock()
+        stop.is_set.return_value = False
+        now = 10.633
+
+        def wait(delay):
+            nonlocal now
+            now += delay
+            if now >= 10.680:
+                camera.frames.append(fresh)
+            return False
+
+        def choose(previous=4, after=10., until=12., age=.69):
+            return _release_observation_frame(camera, stop, item, previous, after, until, age,
+                                              clock=lambda: now)
+
+        stop.wait.side_effect = wait
+        blocked = Mock()
+        blocked.acquire.return_value = False
+        with patch.object(camera, 'lock', blocked):
+            self.assertEqual(choose(until=10.65), (None, 'deadline'))
+            blocked.acquire.assert_called_once_with(timeout=10.65-now)
+            blocked.release.assert_not_called()
+            camera.check.assert_not_called()
+        self.assertEqual(choose(after=10.509), (None, 'before_off'))
+        self.assertEqual(choose(until=10.65), (None, 'deadline'))
+        self.assertEqual(choose(age=.14), (None, 'deadline'))
+        self.assertEqual(choose(), (fresh, 'matched'))
+        self.assertEqual(choose(previous=5), (None, 'deadline'))
+        camera.frames.append(dict(frameIndex=6, sourceEarliest=10.598, sourceLatest=10.600))
+        self.assertEqual(choose(), (fresh, 'matched'))
+        self.assertEqual(choose(previous=5), (None, 'outside_request'))
+        camera.check.side_effect = ValueError('recording_source_stall')
+        with self.assertRaisesRegex(ValueError, 'source_stall'):
+            choose()
+        stop.is_set.return_value = True
+        self.assertEqual(choose(), (None, 'stopped'))
+
     def test_v2_first_get_follows_off_readback_and_uses_new_side(self):
         import threading
         import time
@@ -18,7 +80,7 @@ class DemonstrationBindingTest(unittest.TestCase):
         from learning.dual_view_capture import publish_candidates
         from tests.test_v2_execution import PLAN
 
-        for mode in ('ready', 'stop', 'wrong_boot', 'timeout', 'advice',
+        for mode in ('ready', 'stop', 'wrong_boot', 'timeout', 'advice', 'timing',
                      'vlm_pass', 'vlm_hold', 'vlm_stop', 'vlm_marker'):
             run = self.root/mode
             run.mkdir()
@@ -40,6 +102,9 @@ class DemonstrationBindingTest(unittest.TestCase):
             after = None
             sample_times = []
             buffer = None
+            if mode == 'timing':
+                plan.update(sideSampleFps=16, poseAwareCandidates=True, ackAlignedGripperCapture=True,
+                            tableGrip=dict(action='gripper/open', cancelledClose={}))
             if mode == 'advice':
                 from tests.test_sequence_approach import policy as make_policy, scene
                 from learning.yolo_advice import AdviceBuffer
@@ -80,6 +145,9 @@ class DemonstrationBindingTest(unittest.TestCase):
                 self.assertLessEqual(deadline-now, 2.)
                 if mode == 'timeout':
                     raise TimeoutError('request_deadline')
+                if mode == 'timing':
+                    cam.frames.append(dict(frameId='new', frameIndex=1, sourceEarliest=now,
+                                           sourceLatest=now, stdoutReadAt=now))
                 return dict(frame={'frameId':'g'}, sourceEarliest=now, sourceLatest=now, persistedAt=now)
 
             def predict(*_, **kw):
@@ -112,7 +180,8 @@ class DemonstrationBindingTest(unittest.TestCase):
                 error = {'wrong_boot':'control_epoch_changed', 'timeout':'request_deadline'}.get(mode)
                 with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
                     capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu,
-                            advice_buffer=buffer, allow_observation_stop=mode == 'vlm_marker')
+                            advice_buffer=buffer, allow_observation_stop=mode == 'vlm_marker',
+                            observe_only=mode == 'timing')
                 if mode in ('vlm_stop', 'vlm_marker'):
                     cam.start.assert_not_called()
                     gate.assert_not_called()
@@ -120,10 +189,16 @@ class DemonstrationBindingTest(unittest.TestCase):
                 elif mode.startswith('vlm_'):
                     gate.assert_called_once()
                     self.assertEqual(ready.is_set(), mode == 'vlm_pass')
-                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout', 'advice', 'vlm_pass')))
+                self.assertEqual(near.capture.call_count, int(mode in ('ready', 'timeout', 'advice', 'vlm_pass', 'timing')))
                 self.assertTrue(json.loads(mailbox.value)['fault'])
-                if mode in ('ready', 'advice', 'vlm_pass'):
+                if mode in ('ready', 'advice', 'vlm_pass', 'timing'):
                     vote = json.loads((run/'decisions.jsonl').read_text())
+                    if mode == 'timing':
+                        self.assertEqual(vote['action'], 'hold')
+                        self.assertEqual(vote['timingProposal'], 'wrist/up')
+                        self.assertFalse(vote['controlEligible'] or vote['trainingEligible'])
+                        audit = json.loads((run/'release-pairing.jsonl').read_text())
+                        self.assertEqual((audit['reason'], audit['frameId']), ('matched', 'new'))
                     if buffer:
                         self.assertEqual(vote['action'], 'wrist/up')
                         self.assertEqual(vote['yoloAdvice']['status'], 'disagree')

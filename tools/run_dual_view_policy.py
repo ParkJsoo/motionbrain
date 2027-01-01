@@ -408,7 +408,8 @@ def main(argv=None):
         parser.error('wristHeightProposal requires --observe and developmentPick')
     if 'phaseObserver' in p and 'developmentPick' not in p and not args.observe:
         parser.error('phaseObserver requires --observe')
-    fps = side_sample_fps(p)
+    fps = side_sample_fps(p, disk_observation=args.observe and not (
+        args.live_observation or args.yolo_observer))
     sync_dispatch = p.get('syncDispatchToFrame', False)
     if type(sync_dispatch) is not bool:
         raise ValueError('invalid_dispatch_sync')
