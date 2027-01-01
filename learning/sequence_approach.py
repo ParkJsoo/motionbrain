@@ -54,8 +54,14 @@ def stable_pair(first, second, *, check_depth=False, check_side=False):
                             check_depth=check_depth, check_side=check_side)
 
 
+def _near_depth_required(f):
+    # 턱끝보다 최대 35px 아래의 말단은 이미 기둥과 겹칠 수 있다.
+    depth = f.get('distalDepth')
+    return f['sy'] >= -35 or (depth is not None and any(x >= 0 for x in depth))
+
+
 def _stable_features(a, b, *, check_depth, check_side):
-    if check_depth and a and b and (max(a['sy'], b['sy']) >= 0
+    if check_depth and a and b and (_near_depth_required(a) or _near_depth_required(b)
                                   or check_side and (side_window(a) or side_window(b))):
         if (not _depth_verified(a) or not _depth_verified(b)
                 or max(abs(x-y) for x, y in zip(a['distalDepth'], b['distalDepth'])) > JITTER):
@@ -375,12 +381,12 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         wrist_mode = self.timings.get('wrist/up', {}).get('clearanceReviewMs')
         depth_step = self.timings.get('shoulder/down', {}).get('depthStep')
         side_mode = wrist_mode or self.timings.get('elbow/up', {}).get('clearanceReviewMs')
-        depth_required = f['sy'] >= 0 or bool(side_mode and side_window(f))
+        depth_required = _near_depth_required(f) or bool(side_mode and side_window(f))
         if active_action:
             timing = self.timings.get(active_action['label'], {})
             if timing.get('nearReviewMs') or timing.get('clearanceReviewMs'):
                 start = active_action['startFeatures']
-                depth_required |= start['sy'] >= 0 or bool(side_mode and side_window(start))
+                depth_required |= _near_depth_required(start) or bool(side_mode and side_window(start))
         servo = self.timings.get('shoulder/down', {}).get('visualServo')
         if ((depth_step or wrist_mode and not servo or depth_required and (
                 servo or self.timings.get('elbow/down', {}).get('nearReviewMs')))

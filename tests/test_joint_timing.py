@@ -273,6 +273,27 @@ class TimingTest(unittest.TestCase):
                 self.assertEqual(policy.decide(dict(edge, sy=-1, distalDepth=depth),
                                                active_action=ctx)['reason'], reason)
 
+    def test_near_tip_above_top_cannot_hide_bad_depth(self):
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE)
+        policy = load_policy(plan)
+        step = SimpleNamespace(catalog=live_catalog(plan, execution_profiles(plan)))
+        f = dict(scene(sx=-9, sy=-2, nx=3.4, ny=11), objectHeight=86, distalDepth=[35,35,36])
+        for invalid in (f, dict(f, sy=-35, distalDepth=None), dict(f, sy=-36, distalDepth=[0]*3)):
+            self.assertEqual(policy.decide(invalid)['reason'], 'approach_depth_unverified')
+            self.assertFalse(_VisualStep._stable_pair(step, dict(features=invalid), dict(features=invalid)))
+            for label in ('wrist/down', 'elbow/down'):
+                ctx = dict(label=label, startFeatures=dict(f, sy=-36, distalDepth=None))
+                vote = policy.decide(invalid, active_action=ctx)
+                self.assertEqual(vote['reason'], 'approach_depth_unverified')
+                self.assertNotIn('motionDecision', vote)
+        above = dict(f, sy=-36, distalDepth=None)
+        self.assertEqual(policy.decide(above)['action'], 'elbow/down')
+        visible = dict(f, sy=-5, distalDepth=[21,22,22])
+        self.assertEqual(policy.decide(visible)['action'], 'wrist/down')
+        self.assertTrue(_VisualStep._stable_pair(step, dict(features=visible), dict(features=visible)))
+        self.assertFalse(_VisualStep._stable_pair(step, dict(features=visible),
+                         dict(features=dict(visible, distalDepth=[25]*3))))
+
     def test_near_depth_must_settle_even_if_tip_coordinates_match(self):
         plan = dict(self.plan, jointTiming=NEAR_PROFILE)
         step = SimpleNamespace(catalog=live_catalog(plan, execution_profiles(plan)))
