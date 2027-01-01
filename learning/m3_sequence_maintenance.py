@@ -659,15 +659,23 @@ def _verify_lookup_cancel(row, before, record, cursor, last, initial):
              < record['endedAtMs'] <= uptime < initial, 'v2_lookup_disarm_time_invalid')
 
     failure = row['result'].get('lookupFailure')
-    _expect(failure, 'v2_lookup_timeout_required', cause='deadline', stage='headers')
+    _require(isinstance(failure, dict), 'v2_lookup_timeout_required')
     us, poll = failure.get('elapsedUs'), failure.get('poll')
     # 실물 V2 경로의 ActionLookupWorker 제한은 160 ms, 실행기의 최대 조회 수는 200회다.
     _require(type(poll) is int and 1 <= poll <= 200
              and type(us) is int and 160_000 <= us <= (record['elapsedMs']+1)*1000, 'v2_lookup_time_invalid')
+    # 본문 수신 후 전체 조회 기한을 넘긴 경우도 취소 근거로만 대조한다.
+    # 늦은 응답은 사용하지 않고 같은 부팅에서 다시 읽은 단말 기록을 검증한다.
+    cause, stage = failure.get('cause'), failure.get('stage')
+    if (cause, stage) == ('over_budget', 'validate'):
+        _expect(record, 'v2_lookup_descent_required', motor=3, requestedPwm=178, durationMs=1100)
+        _require(poll > 1, 'v2_lookup_descent_required')
+    else:
+        _expect(failure, 'v2_lookup_timeout_required', cause='deadline', stage='headers')
     expected = BoundedActionExecutor._result(
         row['commandId'], 'outcome_unknown', 'TransientDeviceReadError', True,
         outputBaseline=dict(verifiedOffSequence=cursor, dropped=0),
-        lookupFailure=dict(cause='deadline', stage='headers', poll=poll, elapsedUs=us),
+        lookupFailure=dict(cause=cause, stage=stage, poll=poll, elapsedUs=us),
         cancelAttempted=True, cancelConfirmed=True, cancelApplied=True, cancelRecord=record)
     _require(digest(row['result']) == digest(expected)
              and digest({k: host.get(k) for k in expected}) == digest(expected)

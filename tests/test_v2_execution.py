@@ -14,7 +14,7 @@ from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.m3_sequence_maintenance import append_maintenance, check_entry, _progress
 from learning.dual_view_policy import GripperDispatchGate, VisualControl, _stop_reason, run_actions
-from learning.phase1_m3 import TARGET, USB_MODE
+from learning.phase1_m3 import EARLY_MODE, TARGET, USB_MODE
 from learning.pick_approach_audit import policy_digest
 from tests.test_action_execution import FakeClock, FakePort, LookupWorkerFixture
 from tests.test_autonomous_output import profile
@@ -117,7 +117,16 @@ class M3PilotTest(SequenceFixture):
         self.plan = dict(fixed, phase1M3Pilot=USB_MODE)
         self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
 
-    def pilot(self, change=None, label=TARGET, *, after='progress', camera_stall=False):
+    def use_early_review(self):
+        from learning.joint_timing import NEAR_PROFILE, pulse_timing
+        self.profiles = {k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
+                         for k in ('base/left', 'base/right', 'elbow/up', TARGET, 'wrist/up', 'wrist/down')}
+        self.plan.update(phase1M3Pilot=EARLY_MODE, jointTiming=NEAR_PROFILE, profiles=self.profiles)
+        self.early_digest = policy_digest(self.plan)
+        self.enterContext(patch('learning.phase1_m3.EARLY_POLICY', self.early_digest))
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+
+    def pilot(self, change=None, label=TARGET, *, after='progress', camera_stall=False, review=False):
         def sample(i, boundary):
             vote = dict(pair(label, boundary+i*.1, i + 3*len(self.port.posts)),
                         features=self.features.copy(), reason='direction',
@@ -143,6 +152,12 @@ class M3PilotTest(SequenceFixture):
             if req:
                 if camera_stall:
                     self.clock.sleep(.70)
+                    return
+                if review:
+                    self.clock.sleep(.59)
+                    self.current = dict(pair(label, ack+.3, 3), modelAction=label,
+                                        motionDecision='continue', reason='visual_continue', lastUnsafeHold=0.,
+                                        activeCommandId=req['commandId'], activeAcknowledgedAt=ack)
                     return
                 self.clock.sleep(.1)
                 self.current = dict(pair('hold', self.clock.monotonic(), 3), modelAction='hold',
@@ -224,6 +239,32 @@ class M3PilotTest(SequenceFixture):
         self.assertTrue(row['plannedStopConfirmed'])
         self.assertEqual(self.port.posts, [row['phase1M3Pilot']['request']])
         self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_early_review_stops_even_with_continue_and_observes_once(self):
+        self.use_early_review()
+        self.features.update(height=199, sy=-79)
+        row = self.pilot(review=True)
+        self.assertEqual(row['phase1M3Pilot']['policySha256'], self.early_digest)
+        self.assertEqual(row['phase1M3Pilot']['nearReviewMs'], 590)
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'near_descent_review')
+        self.assertTrue(row['plannedStopConfirmed'])
+        self.assertEqual((len(self.port.posts), self.port.stops), (1, 1))
+        self.assertEqual(self.outcome, 'phase1_m3_observed')
+
+    def test_early_review_does_not_delay_visual_braking(self):
+        self.use_early_review()
+        row = self.pilot(after='unchanged')
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'visual_brake')
+        self.assertEqual(self.outcome, 'visual_progress_unverified')
+        self.assertEqual(len(self.port.posts), 1)
+
+    def test_early_review_only_inside_fixed_window(self):
+        self.use_early_review()
+        self.features.update(sy=-76)
+        self.assert_blocked('phase1_m3_review_window_required')
+        for change in (dict(maxActions=2), dict(jointTiming='approach_m5_brake_v2')):
+            with self.assertRaisesRegex(ValueError, 'phase1_m3_policy_mismatch'):
+                live_catalog(dict(self.plan, **change), self.profiles, policy=self.policy)
 
     def test_usb_single_action_records_distinct_policy(self):
         self.use_usb()

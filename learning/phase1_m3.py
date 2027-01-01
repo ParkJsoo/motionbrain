@@ -15,6 +15,9 @@ TARGET = 'elbow/down'
 POLICY = 'b1dd984064c725c655c0e4abb9a45417070906ce875918e9a1f79e64a0347651'
 USB_MODE = 'retained_usb_v1'
 USB_POLICY = '7e71c8d071f1e7a9d606216aa193716ad3591a43b149e65a8db07f38cfe096ce'
+EARLY_MODE = 'early_review_v1'
+# 이 모드는 일반 단발과 구별하도록 정지 검사 선택까지 해시에 넣는다.
+EARLY_POLICY = 'e6d5e81c3967ccbdacefa4621097734e8069740949f7aed33489dd8b53c37e9c'
 
 
 class M3PilotCatalog(LiveApproachCatalog):
@@ -23,6 +26,7 @@ class M3PilotCatalog(LiveApproachCatalog):
     def __init__(self, plan, profiles, policy):
         fixed = dict(plan)
         mode = fixed.pop('phase1M3Pilot', None)
+        self.early_m3_review = mode == EARLY_MODE
         self.camera_boot = None
         if mode == USB_MODE:
             # 직접 포트 개방은 허용하지 않는다. 유지 중인 카메라 부팅과 세션을 대조한다.
@@ -32,6 +36,9 @@ class M3PilotCatalog(LiveApproachCatalog):
             if 'retainedPty' not in serial:
                 raise ValueError('phase1_m3_retained_camera_required')
             self.policy_sha256 = USB_POLICY
+        elif self.early_m3_review and 'gripperSerial' not in fixed:
+            fixed['phase1M3Pilot'] = mode
+            self.policy_sha256 = EARLY_POLICY
         elif mode is True and 'gripperSerial' not in fixed:
             self.policy_sha256 = POLICY
         else:
@@ -66,6 +73,8 @@ class M3PilotCatalog(LiveApproachCatalog):
             raise ValueError('phase1_m3_vote_mismatch')
         for vote in step.admission:
             f = vote['features']
+            if self.early_m3_review and not (-f['height']/2 <= f['sy'] <= -35):
+                raise ValueError('phase1_m3_review_window_required')
             if self.camera_boot is not None and not re.fullmatch(
                     self.camera_boot + r':[1-9][0-9]*', str(vote.get('nearFrameId'))):
                 raise ValueError('phase1_m3_camera_boot_mismatch')
@@ -83,6 +92,8 @@ class M3PilotCatalog(LiveApproachCatalog):
                      pairs=[[v['frameId'], v['nearFrameId']] for v in step.admission],
                      start=normalized(last['features']).tolist(), observationSha256=plan_digest(last),
                      predictedAt=step.control.clock(), evaluationEligible=False)
+        if self.early_m3_review:
+            proof['nearReviewMs'] = step.timing['earlyReviewMs']
         step.timing['phase1M3Pilot'] = proof
         self.pending = step, plan_digest(proof)
 

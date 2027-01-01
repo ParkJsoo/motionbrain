@@ -501,6 +501,31 @@ class TimingTest(unittest.TestCase):
             return step.during(request, 100.)
         return sample, step, review
 
+    def test_m3_early_review_wakes_before_visual_expiry_and_requires_post_ack_pair(self):
+        label = 'elbow/down'
+        before = dict(pair(label, 99.95, 1), features=scene(sy=-79))
+        clock = SimpleNamespace(now=100.)
+        control = VisualControl(lambda: before, .69, .69, clock=lambda: clock.now)
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        for early in (False, True):
+            catalog.early_m3_review = early
+            step = _VisualStep(control, catalog, lambda: None, None, on_off_pose=None, on_active=None,
+                               gripper_gate=None, side_stop=None, sync_dispatch=False, overlap_pose_with_capture=False,
+                               refresh_expired_dispatch=False, terminal_pick=False, close_id=None)
+            step.label, step.boundary = label, 99.
+            req = dict(kind='pulse', commandId='id')
+            clock.now = 100.
+            with patch.object(step, '_check_admission', return_value=(before, before)):
+                step.guard(None, req)
+            self.assertEqual(step.during(req, 100.), 'continue')
+            self.assertAlmostEqual(step.feedback_deadline(), 100.64)
+            self.assertAlmostEqual(step.feedback_wakeup(), 100.59 if early else 100.64)
+            clock.now = 100.59
+            self.assertEqual(step.during(req, 100.), 'cancel' if early else 'continue')
+            if early:
+                self.assertEqual(step.trace[-1]['reason'], 'near_descent_observation_missing')
+
     def test_shoulder_review_reserves_stop_time_and_keeps_visual_deadline(self):
         _, _, old = self.shoulder_review(SHOULDER_PROFILE)
         self.assertEqual(old(409), 'planned_stop')
