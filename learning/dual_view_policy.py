@@ -781,6 +781,8 @@ class _VisualStep:
                     if grip and previous and not self.catalog.regrip:
                         from learning.table_grip import after_grip
                         return after_grip(previous, pairs, self.catalog)
+                    if previous and previous.get('edgePlanned'):
+                        self.catalog.edge_observations = (previous['commandId'], previous['edgeAdmission'], pairs)
                     error = self._v2_progress_error(pairs)
                     if error:
                         return error
@@ -1128,6 +1130,7 @@ def _verify_transition(step, result, previous, closing, intentional):
                                 commandId=step.cid, angle=step.pose_checks[-1]['shoulderDeg'])
                 if getattr(step.catalog, 'edge_clearance', False) is True:
                     previous['edgePlanned'] = result.get('plannedStopConfirmed') is True
+                    previous['edgeAdmission'] = step.admission
                 if getattr(step.catalog, 'regrip', False) is True:
                     if getattr(step.catalog, 'path', None) is not None:
                         previous['alignmentHistory'] = (prior or {}).get('alignmentHistory', step.catalog.history) + [

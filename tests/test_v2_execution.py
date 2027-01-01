@@ -337,6 +337,10 @@ class M3PilotTest(SequenceFixture):
         self.assertEqual(row['clearanceReviewMs'], 440)
         self.assertEqual(row['earlyReviewMs'], 440)
         self.assertEqual(row['phase1M3Pilot']['direction'], 'elbow/up')
+        cid, before, after = self.menu.edge_observations
+        self.assertEqual(cid, row['commandId'])
+        self.assertEqual([[t['frameId'], t['nearFrameId']] for t in before], row['admissionPairs'])
+        self.assertTrue(all(t['candidateVerifiedOffAt'] > before[-1]['candidateVerifiedOffAt'] for t in after))
         self.assertEqual([req['pwm'] for req in self.port.posts], [-178])
         self.assertEqual(self.outcome, 'phase1_m3_observed')
 

@@ -99,6 +99,20 @@ def live_catalog(plan, profiles, *, policy=None):
     return catalog
 
 
+def review_edge_motion(root, config, catalog, outcome):
+    """촬영 종료 후 판독한다. 원래 보류를 통과시키거나 다음 출력을 요청하지 않는다."""
+    from learning.edge_motion import review
+    observed = getattr(catalog, 'edge_observations', None)
+    if observed:
+        command, before, after = observed
+        report = review(root, config, before, after)
+        with (root/'edge-motion.json').open('x') as evidence:
+            json.dump(dict(report, commandId=command, originalOutcome=outcome), evidence, allow_nan=False)
+        if report['motionVerified']:
+            return outcome
+    return 'edge_precision_unverified' if outcome == 'phase1_m3_observed' else outcome
+
+
 def publish_observation_pose(catalog, angle, checked_at, publish):
     """무구동 관측에도 재파지의 첫 단계 후보와 실제 정렬 이력을 전달한다."""
     if getattr(catalog, 'regrip', False) is True:
@@ -693,6 +707,9 @@ def main(argv=None):
             outcome = capture_failure
         elif outcome == 'observation_finished' and finish_observer and not finish_observer():
             outcome = 'yolo_observer_failed'
+        if (args.execute and getattr(catalog, 'edge_clearance', False) is True
+                and outcome in ('phase1_m3_observed', 'edge_clearance_unverified', 'visual_progress_unverified')):
+            outcome = review_edge_motion(root, p['external'], catalog, outcome)
         print(outcome, flush=True)
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
