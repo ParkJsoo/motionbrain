@@ -1,10 +1,11 @@
 """정지한 세 영상에서 시작하는 한 구간의 몸체 광류 대조. 실물 제어 입력은 만들지 않는다."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
 from learning.occluded_jaw import _flow, _frame, _require
+from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_side_tip
 from learning.open_side_approach import _distal_mark_pixels
 from learning.pink_prism_height import _pink_mask, open_scene_prism_candidate
 from learning.sequence_approach import JITTER
@@ -86,19 +87,30 @@ class BodyFlow:
         self.index = last
         self.stopped = False
 
+    def _motion(self, now):
+        delta = now.mark-self.origin
+        _require(abs(delta[0]) <= 30 and abs(delta[1]) <= 40, 'outside_body_segment')
+        return _flow(self.previous, now, self.previous.points)
+
+    def _reference(self, anchor, now):
+        return _flow(anchor, now, anchor.points, with_transform=True)
+
+    def _visible(self, rgb, rear, now):
+        direct = _frame(rgb)
+        _require(not direct.covered and max(abs(direct.direct-rear)) <= JITTER
+                 and max(abs(direct.mark-now.mark)) <= JITTER, 'body_tip_disagreement')
+
     def observe(self, index, rgb):
         _require(not self.stopped, 'body_track_ended')
         self.stopped = True
         _require(type(index) is int and index == self.index+1, 'body_frame_gap')
         now = _body(rgb, self.previous.mark)
         # 정지 기준에서 한 번의 근거리 이동만 다룬다. 영상 변위는 실물 각도가 아니다.
-        delta = now.mark-self.origin
-        _require(abs(delta[0]) <= 30 and abs(delta[1]) <= 40, 'outside_body_segment')
-        previous, count = _flow(self.previous, now, self.previous.points)
+        previous, count = self._motion(now)
         votes, rotations = [], []
         for anchor in self.anchors:
             try:
-                predicted, _, matrix = _flow(anchor, now, anchor.points, with_transform=True)
+                predicted, _, matrix = self._reference(anchor, now)
             except ValueError:
                 continue
             votes.append(predicted)
@@ -122,9 +134,7 @@ class BodyFlow:
             _require(box is not None and box[0]+3 <= x < box[0]+box[2]-3
                      and box[1]+3 <= y < box[1]+box[3]-3, 'body_occlusion_unconfirmed')
         else:
-            direct = _frame(rgb)
-            _require(not direct.covered and max(abs(direct.direct-rear)) <= JITTER
-                     and max(abs(direct.mark-now.mark)) <= JITTER, 'body_tip_disagreement')
+            self._visible(rgb, rear, now)
         _require(8+JITTER <= now.bottom-rear[1] <= 35-JITTER, 'body_depth_disagreement')
         self.index, self.previous = index, now
         self.stopped = False
@@ -132,3 +142,68 @@ class BodyFlow:
                     bottom=now.bottom, references=len(votes), inliers=count,
                     covered=covered, projectionSpread=uncertainty, planarRear=planar.tolist(),
                     spread=float(np.ptp(points, axis=0).max()))
+
+
+class M3BrakeFlow(BodyFlow):
+    """M3 한 구간의 정지 관측. 제동 표시는 출력 OFF나 기계 정지를 보증하지 않는다."""
+
+    def __init__(self, calibration, references, *, motion):
+        super().__init__(calibration, references)
+        # 정지 자세의 시차와 M3 하강 중의 시차를 분리한다.
+        slope = np.asarray(motion.slope, dtype=float)
+        _require(slope.shape == (2,) and np.all((0 < slope) & (slope < .25)),
+                 'invalid_m3_parallax')
+        self.slope = slope.copy()
+        self.rotation = np.eye(2)
+        self.brake = None
+        self.bottom = float(np.median([a.bottom for a in self.anchors]))
+
+    def mark_brake(self, index):
+        """이미 읽은 제동 근거 프레임에 한 번만 묶는다. 이후에는 정지 확인만 가능하다."""
+        if (self.stopped or self.brake is not None or type(index) is not int
+                or index != self.index or self.previous.mark[1]-self.origin[1] <= JITTER):
+            self.stopped = True
+            raise ValueError('invalid_m3_brake_frame')
+        self.brake = self.previous.mark.copy()
+
+    def _motion(self, now):
+        delta = now.mark-self.origin
+        start = self.origin if self.brake is None else self.brake
+        _require(abs(delta[0]) <= 30 and -JITTER <= now.mark[1]-start[1] <= 40,
+                 'outside_body_segment')
+        _require(abs(now.bottom-self.bottom-delta[1]) <= JITTER, 'm3_bottom_disagreement')
+        point, count, matrix = _flow(self.previous, now, self.previous.points, with_transform=True)
+        rotation = matrix[:, :2] @ self.rotation
+        self.rotation = rotation/np.linalg.norm(rotation[:, 0])
+        return point, count
+
+    def _reference(self, anchor, now):
+        if self.brake is None:
+            return super()._reference(anchor, now)
+        # 누적 회전은 정합 초기화에만 쓴다. 이동량은 원래 정지 기준에서 다시 측정한다.
+        r = self.rotation
+        transform = np.column_stack([r, now.mark-r@anchor.mark])
+        gray = cv2.warpAffine(now.gray, transform, now.gray.shape[::-1],
+                              flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        aligned = replace(now, gray=gray, mark=anchor.mark)
+        point, count, fit = _flow(anchor, aligned, anchor.points, with_transform=True)
+        matrix = r@fit
+        matrix[:, 2] += transform[:, 2]
+        _require(matrix[0, 0] > .97, 'flow_out_of_range')
+        return r@point+transform[:, 2], count, matrix
+
+    def _visible(self, rgb, rear, now):
+        # 앞쪽 표식은 이미 _body에서 세 밝기로 확인했다. 뒤쪽 끝만 독립 판독한다.
+        tip, mode = observe_side_tip(rgb, view_id=LEGACY_SIDE_VIEW)
+        x, y = map(round, tip)
+        _require(mode == 'paired_markers' and max(abs(np.asarray(tip)-rear)) <= JITTER
+                 and not _pink_mask(rgb[y-9:y+10, x-10:x+10]).any(), 'body_tip_disagreement')
+
+    def observe(self, index, rgb):
+        record = super().observe(index, rgb)
+        # 제동 뒤에도 뒤 턱의 전체 이동 한도를 유지한다. 기준을 새로 잡아 누적하지 않는다.
+        delta = np.asarray(record['estimatedRear'])-self.rear
+        if abs(delta[0]) > 30 or not -JITTER <= delta[1] <= 40:
+            self.stopped = True
+            raise ValueError('outside_m3_rear_segment')
+        return dict(record, afterBrake=self.brake is not None)
