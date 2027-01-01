@@ -303,6 +303,8 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    if 'm3BrakeObserver' in p and (not args.observe or args.live_observation or args.yolo_observer):
+        parser.error('m3BrakeObserver requires --observe with recorded frames only')
     if args.lateral_only_trial != ('lateralOnlyTrial' in p) or (args.lateral_only_trial and (
             args.phase1_m3_pilot or args.measure_powered_elbow or args.measure_shoulder_entry
             or args.measure_wrist_response or args.measure_elbow_response
@@ -532,7 +534,8 @@ def main(argv=None):
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
                                     'short_measurement':short_joint, 'live_observation':args.live_observation,
-                                    'side_ready':side_ready, 'advice_buffer':advice_buffer})
+                                    'side_ready':side_ready, 'advice_buffer':advice_buffer,
+                                    'observe_only':args.observe})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],

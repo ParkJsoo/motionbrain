@@ -567,7 +567,7 @@ def _initial_candidates(camera, ready, candidates, session, boot, stopping, unti
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None, side_ready=None, advice_buffer=None):
+            sample_idle_after=None, side_ready=None, advice_buffer=None, observe_only=False):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -624,6 +624,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+    if 'm3BrakeObserver' in plan and (
+            not observe_only or not sequence_v2 or gripper_gate is not None or live_observation
+            or measure_m3 or shoulder_entry or short_measurement or advice_buffer is not None
+            or candidate_mailbox is None or 'responsePolicy' not in plan):
+        raise ValueError('m3_requires_stationary_observation')
     if 'vlmStart' in plan:
         from learning.vlm_start import load_screen, screen_start, validate
         model_dir = validate(plan)
@@ -673,6 +678,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 return
         uart = GripperUart(plan['gripperSerial'], plan['gripperBootId']) if 'gripperSerial' in plan else None
         policy = None if measure_m3 else load_policy(plan)
+        brake_observer = None
+        if 'm3BrakeObserver' in plan:
+            from learning.m3_brake_observer import M3BrakeObserver
+            brake_observer = M3BrakeObserver.load(plan, policy, side_image)
         observer = WidePhaseObserver(plan) if 'phaseObserver' in plan and 'developmentPick' not in plan else None
         duration = plan['seconds']
         fps = side_sample_fps(plan)
@@ -907,6 +916,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                         camera.check()
                         publish(vote)
                 logged = vote
+                if brake_observer is not None:
+                    # 비교 결과는 기록에만 남긴다. 원래 판정과 제어 우편함은 바꾸지 않는다.
+                    logged = dict(vote, m3BrakeProposal=brake_observer.observe(
+                        camera, frame, side, vote, plan, side_image))
                 if advice_buffer is not None:
                     # Keep decidedAt and the control mailbox independent of the advisory pass.
                     detection = advice_buffer.snapshot(frame)
