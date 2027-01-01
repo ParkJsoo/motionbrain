@@ -129,11 +129,12 @@ class _SingleJawMissing(ValueError):
     """단일 전완 표식 경로에서 유효한 후보가 하나도 없는 경우."""
 
 
-def _distal_mark_pixels(hsv, component, left, tip_y, *, width, dark_fringe=None):
+def _distal_mark_pixels(hsv, component, left, tip_y, *, width, dark_fringe=None,
+                        min_saturation=55):
     # 노란 표식이 동일한 검은 턱 내부에 있어야 한다. 가까운 배경색은 제외한다.
     lo, hi = max(0, tip_y-28), min(component.shape[0], tip_y+29)
     roi = np.s_[lo:hi, left:left+width]
-    yellow = cv2.inRange(hsv[roi], (15, 55, 60), (40, 255, 255))
+    yellow = cv2.inRange(hsv[roi], (15, min_saturation, 60), (40, 255, 255))
     _, labels, stats, _ = cv2.connectedComponentsWithStats(yellow)
     marks = [(i, x, y, w, h) for i, (x, y, w, h, area) in enumerate(stats[1:], 1) if 8 <= w <= 30 and
              8 <= h <= 29 and area >= .45*w*h]

@@ -19,7 +19,7 @@ class _Body:
     bottom: int
 
 
-def _body(rgb, prior):
+def _body(rgb, prior, *, min_saturation=55):
     _require(isinstance(rgb, np.ndarray) and rgb.shape == (1080, 1920, 3)
              and rgb.dtype == np.uint8, 'side_1080p_rgb_required')
     x, y = np.rint(prior).astype(int)
@@ -38,7 +38,8 @@ def _body(rgb, prior):
         ends = stats[ids, 1]+stats[ids, 3]
         _require(len(ids) == 1 or abs(ends[0]-ends[1]) > JITTER, 'body_ambiguous')
         component = labels == ids[np.argmax(ends)]
-        pixels = _distal_mark_pixels(hsv, component, 0, 52, width=104, dark_fringe=gray[crop] < 90)
+        pixels = _distal_mark_pixels(hsv, component, 0, 52, width=104,
+                                     dark_fringe=gray[crop] < 90, min_saturation=min_saturation)
         _require(pixels is not None, 'body_mark_missing')
         my, mx = map(np.mean, pixels)
         bottom = np.where(component)[0].max()

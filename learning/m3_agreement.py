@@ -38,7 +38,9 @@ class BodyRegistration:
         return points + [955, 390], desc
 
     def estimate(self, rgb):
-        points, desc = self._crop(rgb)
+        return self.project(*self._crop(rgb))
+
+    def project(self, points, desc):
         matcher = cv2.BFMatcher()
         forward = matcher.knnMatch(self.descriptors, desc, k=2)
         back = matcher.match(desc, self.descriptors)
