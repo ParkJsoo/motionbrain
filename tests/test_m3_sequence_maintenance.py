@@ -185,10 +185,10 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.maintain(evidence('8'*32), cancelled_before=self.cancelled_pulse())
         self.assert_read_only_cli()
 
-    def lookup_cancelled(self, *, motor=3, pwm=-178, duration=1200, first=False):
+    def lookup_cancelled(self, *, motor=3, pwm=-178, duration=1200, first=False, over_budget=False):
         boot = '8'*32
         self.maintain(evidence(boot), locked_before=self.locked_m5())
-        label = 'wrist/up' if motor == 2 else 'elbow/up'
+        label = 'wrist/up' if motor == 2 else ('elbow/up' if pwm < 0 else 'elbow/down')
         row, error = self.reserve(self.db, proposal(3, bootId=boot, motor=motor, pwm=pwm, durationMs=duration))
         self.assertIsNone(error)
         cid = row['commandId']
@@ -202,6 +202,8 @@ class MaintenanceSequenceTests(unittest.TestCase):
             outputBaseline=dict(verifiedOffSequence=5, dropped=0),
             lookupFailure=dict(cause='deadline', stage='headers', poll=1 if first else 2, elapsedUs=160000),
             cancelAttempted=True, cancelConfirmed=False)
+        if over_budget:
+            pending['lookupFailure'].update(cause='over_budget', stage='validate', elapsedUs=165600)
         if first:
             self.db.save(cid, 'dispatching', BoundedActionExecutor._result(
                 cid, 'outcome_unknown', 'dispatch_reserved', True, outputBaseline=pending['outputBaseline']))
@@ -362,6 +364,47 @@ class MaintenanceSequenceTests(unittest.TestCase):
     def test_wrist_lookup_cancel_rejects_other_duration(self):
         before = self.lookup_cancelled(motor=2, pwm=178, duration=1150)
         with self.assertRaisesRegex(ValueError, 'v2_lookup_wrist_up_required'):
+            verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_late_body_descent_requires_confirmed_cancellation_and_disconnected_new_boot(self):
+        before = self.lookup_cancelled(pwm=178, duration=1100, over_budget=True)
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, '8'*32, 18)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), cancelled_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('7'*32), disconnected=False, cancelled_before=before)
+        self.assertFalse(self.maintain(evidence('7'*32), cancelled_before=before)['executionAuthorized'])
+        check_entry(self.db, '7'*32, 5)
+        self.assertEqual(self.db.records(), rows)
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+
+    def test_late_body_descent_rejects_wrong_failure_or_missing_feedback(self):
+        before = self.lookup_cancelled(pwm=178, duration=1100, over_budget=True)
+        rows = self.db.records()
+        for change in (dict(cause='deadline'), dict(stage='headers'), dict(stage='body'),
+                       dict(poll=1), dict(elapsedUs=159999), dict(elapsedUs=500000)):
+            bad, invalid = deepcopy(rows), deepcopy(before)
+            bad[-1]['result']['lookupFailure'].update(change)
+            invalid['hostAction']['lookupFailure'].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'v2_lookup_(timeout_required|descent_required|time_invalid)'):
+                verify_cancelled_before(self.db.connection, bad, {}, invalid)
+        for change in (dict(cancelApplied=False), dict(motionFeedback=[]), dict(observedRunningPairs=0)):
+            invalid = deepcopy(before)
+            invalid['hostAction'].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, invalid)
+
+    def test_late_body_rejects_m3_ascent(self):
+        before = self.lookup_cancelled(over_budget=True)
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_descent_required'):
+            verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_late_body_rejects_wrist(self):
+        before = self.lookup_cancelled(motor=2, pwm=178, over_budget=True)
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_descent_required'):
             verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
 
     def test_lookup_timeout_keeps_all_unknowns_and_permits_only_a_fresh_boot(self):
