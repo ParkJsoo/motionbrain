@@ -806,6 +806,9 @@ class BoundedActionExecutor:
                 if getattr(self.limits, 'phase1_m3_pilot', False) is True:
                     self.limits.verify_prediction(r)
                     fresh()
+                if getattr(self.limits, 'left_edge_review', False) is True:
+                    self.limits.verify_left_review(r, motion_feedback, feedback_deadline)
+                    fresh()
                 attempt.started = self._now()
                 ack = self.port.submit(r)
                 received = self._now()

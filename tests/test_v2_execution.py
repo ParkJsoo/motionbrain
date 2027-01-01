@@ -201,6 +201,75 @@ class M3PilotTest(SequenceFixture):
         self.policy.center_band = 5.7
         self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
 
+    def left_review(self):
+        self.lateral_trial()
+        self.plan.update(lateralOnlyTrial='left_review_v1', overlapPoseWithCapture=True)
+        self.enterContext(patch('tools.run_dual_view_policy.LEFT_REVIEW_POLICY', policy_digest(self.plan)))
+        self.menu = self.core.limits = live_catalog(self.plan, self.profiles, policy=self.policy)
+        self.features.update(nx=-6.2, sy=-44, distalDepth=[-24]*3)
+
+    def test_left_review_keeps_full_menu_and_rejects_right_without_substitution(self):
+        self.left_review()
+        self.assertEqual(set(self.menu.eligible_at(210.)), set(self.profiles))
+        for invalid in (dict(self.plan, maxAge=.68), dict(self.plan, overlapPoseWithCapture=False)):
+            with self.assertRaisesRegex(ValueError, 'left_review_policy_mismatch'):
+                live_catalog(invalid, self.profiles, policy=self.policy)
+        self.features.update(nx=6.2)
+        row = self.pilot(label='base/right')
+        self.assertEqual(row['reason'], 'left_review_requires_base_left')
+        self.assertFalse(self.port.posts)
+
+    def test_left_review_refuses_unknown_tip_depth(self):
+        self.left_review()
+        self.features.update(distalDepth=None)
+        row = self.pilot(label='base/left')
+        self.assertEqual(row['finalAdmissionError'], 'left_review_start_unverified')
+        self.assertFalse(self.port.posts)
+
+    def assert_left_review_blocked(self, change):
+        self.left_review()
+        row = self.pilot(change, label='base/left')
+        self.assertEqual(row['executionState'], 'not_sent')
+        self.assertFalse(self.port.posts)
+        self.assertFalse(row['dispatchAttempted'])
+        return row['finalAdmissionError']
+
+    def test_left_review_rechecks_after_lookup_delay(self):
+        self.assertEqual(self.assert_left_review_blocked(lambda: self.clock.sleep(.71)),
+                         'left_review_expired')
+
+    def test_left_review_rechecks_visual_reserve(self):
+        self.assertEqual(self.assert_left_review_blocked(lambda: self.clock.sleep(.31)),
+                         'insufficient_visual_time_before_submit')
+
+    def test_left_review_rechecks_camera_fault(self):
+        self.assertEqual(self.assert_left_review_blocked(lambda: self.current.update(fault='camera stopped')),
+                         'left_review_admission_changed')
+
+    def test_left_review_rechecks_both_frames_and_pause(self):
+        self.assertEqual(self.assert_left_review_blocked(
+            lambda: self.current['previousPair'].update(nearFrameId='changed')), 'left_review_admission_changed')
+
+    def test_left_review_rechecks_pause(self):
+        self.assertEqual(self.assert_left_review_blocked(self.gate.paused.clear), 'left_review_admission_changed')
+
+    def test_left_review_stops_on_continue_and_does_not_repeat_if_stationary(self):
+        self.left_review()
+        row = self.pilot(label='base/left', review=True, after='unchanged')
+        self.assertAlmostEqual(row['lateralReviewAt'], row['gripperPauseConfirmedAt']+.5)
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'lateral_stop_review')
+        self.assertTrue(row['plannedStopConfirmed'])
+        self.assertEqual(self.outcome, 'visual_progress_unverified')
+        self.assertEqual((len(self.port.posts), self.port.stops), (1, 1))
+
+    def test_left_review_accepts_earlier_brake_and_only_observes_next_vote(self):
+        self.left_review()
+        row = self.pilot(label='base/left', after='centered')
+        self.assertEqual(row['motionFeedback'][-1]['reason'], 'visual_brake')
+        self.assertEqual(self.outcome, 'action_budget')
+        self.assertEqual(self.current['action'], TARGET)
+        self.assertEqual([r['motor'] for r in self.port.posts], [5])
+
     def test_lateral_trial_rejects_selected_descent_without_replacement(self):
         self.lateral_trial()
         self.assertEqual(set(self.menu.eligible_at(210.)), set(self.profiles))

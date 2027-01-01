@@ -381,7 +381,7 @@ class VisualControl:
         return all(alignment_stable(a.get('features'), b.get('features')) for a, b in pairs)
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
-                 near_review_ms=None, shoulder_timing=None):
+                 near_review_ms=None, shoulder_timing=None, lateral_review_at=None):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -403,6 +403,8 @@ class VisualControl:
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
             wake = None
             review_at = None if near_review_ms is None else acknowledged + near_review_ms/1000
+            if lateral_review_at is not None:
+                review_at = lateral_review_at
             if extend_until is not None:
                 review_at = min(review_at, extend_until)
                 if now < review_at:
@@ -434,6 +436,8 @@ class VisualControl:
                     else:
                         outcome = 'planned_stop'
                         reason = 'side_clearance_review' if label in ('elbow/up', 'wrist/up') else 'near_descent_review'
+                        if lateral_review_at is not None:
+                            reason = 'lateral_stop_review'
                 else:
                     reason = 'visual_continue'
                 if outcome != 'cancel':
@@ -452,6 +456,8 @@ class VisualControl:
                 outcome = 'cancel'
                 reason = ('clearance_observation_missing' if label in ('elbow/up', 'wrist/up')
                           else 'near_descent_observation_missing')
+                if lateral_review_at is not None:
+                    reason = 'lateral_observation_missing'
             if trace is not None:
                 holds = {}
                 if wake is not None and outcome == 'continue':
@@ -976,7 +982,17 @@ class _VisualStep:
                     if any(p.get('alignmentEdge') is not False for p in self.admission):
                         options['near_review_ms'] = min(options['near_review_ms'], 500)
                     self.timing['clearanceReviewMs'] = options['near_review_ms']
-            if getattr(self.catalog, 'early_m3_review', False) is True:
+            if getattr(self.catalog, 'left_edge_review', False) is True:
+                from learning.sequence_approach import left_edge_start
+                from learning.supervised_collection import plan_digest
+                if (self.label != 'base/left' or timing.get('visualBrake') is not True
+                        or not all(left_edge_start(p['features'], self.catalog.brake_band) for p in self.admission)):
+                    self.timing['finalAdmissionError'] = 'left_review_start_unverified'
+                    raise ValueError('left_review_start_unverified')
+                # 응답이 늦어져도 정지 검사를 늦추지 않는다. 기존 영상 기한은 별도로 유지한다.
+                self.timing['lateralReviewAt'] = options['lateral_review_at'] = self.control.clock() + .5
+                self.timing['lateralObservationSha256'] = plan_digest(self.admission[1])
+            elif getattr(self.catalog, 'early_m3_review', False) is True:
                 if self.label != 'elbow/down' or timing.get('nearReviewMs') != 590:
                     raise ValueError('phase1_m3_review_timing_required')
                 self.timing['earlyReviewMs'] = options['near_review_ms'] = timing['nearReviewMs']
@@ -1034,6 +1050,8 @@ class _VisualStep:
     def feedback_wakeup(self):
         # 정지 검토 시점에 다시 판단하되, 종료 후 검증에는 원래 영상 기한을 쓴다.
         deadline = self.feedback_deadline()
+        if 'lateralReviewAt' in self.timing:
+            return min(deadline, self.timing['lateralReviewAt'])
         if self.trace and 'earlyReviewMs' in self.timing:
             return min(deadline, self.trace[0]['acknowledged'] + self.timing['earlyReviewMs']/1000)
         if self.trace and 'shoulderReviewBy' in self.trace[-1]:

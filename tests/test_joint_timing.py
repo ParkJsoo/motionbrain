@@ -105,6 +105,56 @@ class TimingTest(unittest.TestCase):
                 main(['--plan', str(path), *flags])
             self.assertIn('lateral_trial_requires_explicit_mode_and_plan', err.getvalue())
 
+    def test_left_edge_window_checks_clearance_and_direction(self):
+        from learning.sequence_approach import left_edge_start
+        f = dict(scene(sy=-44, nx=-6.2, gap=130), leftMargin=29, rightMargin=42,
+                 sideTracking='paired_markers', distalDepth=[-24]*3)
+        self.assertTrue(left_edge_start(f, 5.7))
+        for change in (dict(nx=-5.7), dict(nx=-7.8), dict(nx=6.2), dict(sy=-34),
+                       dict(leftMargin=11), dict(rightMargin=11), dict(gap=146),
+                       dict(distalDepth=[-24,-18,-24]), dict(sideTracking='other')):
+            with self.subTest(change=change):
+                self.assertFalse(left_edge_start(dict(f, **change), 5.7))
+
+    def test_left_review_wakes_from_guard_time_even_after_late_ack(self):
+        label = 'base/left'
+        f = dict(scene(sy=-44, nx=-6.2, gap=130), leftMargin=29, rightMargin=42,
+                 sideTracking='paired_markers', distalDepth=[-24]*3)
+        before = dict(pair(label, 99.95, 1), features=f)
+        plan = dict(self.plan, jointTiming=NEAR_PROFILE)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        catalog.left_edge_review = True
+        catalog.brake_band = 5.7
+        for case in ('valid', 'missing', 'unbound', 'expired', 'first_outside'):
+            now = 100.
+            sample = before
+            control = VisualControl(lambda: sample, .69, .69, clock=lambda: now)
+            step = _VisualStep(control, catalog, lambda: None, None, on_off_pose=None, on_active=None,
+                               gripper_gate=None, side_stop=None, sync_dispatch=False, overlap_pose_with_capture=False,
+                               refresh_expired_dispatch=False, terminal_pick=False, close_id=None)
+            step.label, step.boundary = label, 99.
+            req = dict(kind='pulse', commandId='id')
+            first = dict(before, features=dict(f, nx=-7.8)) if case == 'first_outside' else before
+            with patch.object(step, '_check_admission', return_value=(first, before)):
+                if case == 'first_outside':
+                    with self.assertRaisesRegex(ValueError, 'left_review_start_unverified'):
+                        step.guard(None, req)
+                    continue
+                step.guard(None, req)
+            now = ack = 100.12
+            self.assertEqual(step.during(req, ack), 'continue')
+            self.assertAlmostEqual(step.feedback_wakeup(), 100.5)
+            self.assertAlmostEqual(step.feedback_deadline(), 100.64)
+            if case != 'missing':
+                sample = dict(pair(label, 100.29, 2), modelAction=label, lastUnsafeHold=0.,
+                              motionDecision='continue', activeAcknowledgedAt=ack,
+                              activeCommandId='bad' if case == 'unbound' else 'id')
+            now = 100.65 if case == 'expired' else 100.5
+            self.assertEqual(step.during(req, ack), 'planned_stop' if case == 'valid' else 'cancel')
+            self.assertEqual(step.trace[-1]['reason'], dict(
+                valid='lateral_stop_review', missing='lateral_observation_missing',
+                unbound='unsafe_or_unbound_motion', expired='observation_expired_or_camera_stopped')[case])
+
     def test_small_shift_can_only_request_a_stop_with_consistent_edges(self):
         from learning.sequence_approach import observed_progress
         policy = load_policy(dict(self.plan, jointTiming=BRAKE_PROFILE))

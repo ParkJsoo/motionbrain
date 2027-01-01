@@ -46,6 +46,7 @@ class LiveApproachCatalog(Catalog):
 
     servo_min = SERVO_MIN
     lateral_only_trial = False
+    left_edge_review = False
 
     def __init__(self, profiles):
         super().__init__(profiles)
@@ -55,6 +56,38 @@ class LiveApproachCatalog(Catalog):
                   for label, (cmd, _, _) in self.profiles.items() if cmd['motor'] == 4]
         self.default_speed = speeds[0] if speeds and all(
             type(v) is int and v == speeds[0] for v in speeds) else None
+
+    def verify_left_review(self, request, feedback, deadline):
+        """조회 작업자 대기 중 두 관측이나 정지 기한이 바뀌면 전송하지 않는다."""
+        from learning.dual_view_policy import _VisualStep
+        from learning.supervised_collection import plan_digest
+
+        step = getattr(feedback, '__self__', None)
+        if (not isinstance(step, _VisualStep) or step.catalog is not self or step.request != request
+                or feedback != step.during or deadline != step.feedback_wakeup
+                or not step.overlap_pose_with_capture or step.gripper_gate is None):
+            raise ValueError('left_review_monitor_required')
+        try:
+            control, gate = step.control, step.gripper_gate
+            current = control.latest()
+            now = control.clock()
+            if not step.timing['gripperPauseConfirmedAt'] <= now < step.timing['lateralReviewAt']:
+                raise ValueError('left_review_expired')
+            if (not gate.requested.is_set() or not gate.paused.is_set()
+                    or plan_digest(current) != step.timing['lateralObservationSha256']
+                    or not control.admission(current, step.boundary, candidate_boundary=step.boundary)):
+                raise ValueError('left_review_admission_changed')
+            now = control.clock()
+            if not step.timing['gripperPauseConfirmedAt'] <= now < step.timing['lateralReviewAt']:
+                raise ValueError('left_review_expired')
+            for vote in (current['previousPair'], current):
+                control._check_dispatch_vote(vote, 'base/left', step.boundary, now)
+            if not finite(control.dispatch_reserve) or control.dispatch_reserve < .4:
+                raise ValueError('left_review_reserve_required')
+            step.timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(current, now)
+        except ValueError as exc:
+            step.timing['finalAdmissionError'] = str(exc)
+            raise
 
     def review(self):
         checks = {}
@@ -161,6 +194,8 @@ class LiveApproachCatalog(Catalog):
         # 정지 판단에는 여섯 방향 모두 남긴다. 제안·제출 시에만 축을 제한한다.
         if self.lateral_only_trial and command['motor'] != 5:
             raise PoseRejected('lateral_trial_requires_base')
+        if self.left_edge_review and (command['motor'], command['pwm'], command['durationMs']) != (5, 178, 1500):
+            raise PoseRejected('left_review_requires_base_left')
         if command['motor'] == 1 and command['pwm'] < 0:
             raise PoseRejected('return_path_unavailable')
         if self.sequence_v2 and not command['commandId'].startswith((V2_PREFIX, *V2_M4_IDS)):

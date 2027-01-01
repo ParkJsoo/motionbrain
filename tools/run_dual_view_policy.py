@@ -33,16 +33,24 @@ from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
 
+LEFT_REVIEW_POLICY = 'f6522f7dac34794fb01eaa5d7b017ebc8dbb55e4426beb08b60970c67df778bf'
+
+
 def live_catalog(plan, profiles, *, policy=None):
     if 'lateralOnlyTrial' in plan:
         from learning.joint_timing import NEAR_PROFILE, ONSET_MS
-        if (plan['lateralOnlyTrial'] is not True or plan.get('controllerProfile') != SEQUENCE_V2
+        from learning.pick_approach_audit import policy_digest
+        early = plan['lateralOnlyTrial'] == 'left_review_v1'
+        if ((plan['lateralOnlyTrial'] is not True and not early) or plan.get('controllerProfile') != SEQUENCE_V2
                 or plan.get('jointTiming') != NEAR_PROFILE or type(plan.get('maxActions')) is not int
                 or plan['maxActions'] != 1 or set(profiles) != set(ONSET_MS)
                 or profiles != execution_profiles(plan) or 'tableGrip' in plan or 'phase1M3Pilot' in plan):
             raise ValueError('invalid_lateral_trial')
+        if early and (plan.get('overlapPoseWithCapture') is not True or policy_digest(plan) != LEFT_REVIEW_POLICY):
+            raise ValueError('left_review_policy_mismatch')
         catalog = LiveApproachCatalog(profiles)
         catalog.lateral_only_trial = True
+        catalog.left_edge_review = early
     elif 'phase1M3Pilot' in plan:
         from learning.phase1_m3 import M3PilotCatalog
         policy = policy or load_policy(plan)
@@ -446,6 +454,8 @@ def main(argv=None):
     if args.lateral_only_trial:
         blocked.update({label: 'lateral_trial_requires_base' for label, (cmd, _, _) in catalog.profiles.items()
                         if cmd['motor'] != 5})
+        if catalog.left_edge_review:
+            blocked['base/right'] = 'left_review_requires_base_left'
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose,

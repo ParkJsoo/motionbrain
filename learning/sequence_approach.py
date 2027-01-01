@@ -94,6 +94,13 @@ def _depth_verified(f):
             and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= 35 and max(depth)-min(depth) <= 4)
 
 
+def left_edge_start(f, band):
+    """왼쪽 정렬 경계 바로 밖에서만 짧은 정지 검사를 시험한다."""
+    return (0 < -f['nx'] - band <= JITTER and f.get('sideTracking') == 'paired_markers'
+            and _depth_verified(f) and SequenceApproachPolicy._sweep_clear(f)
+            and min(f['leftMargin'], f['rightMargin']) >= 12 and 110 <= f['gap'] <= 145)
+
+
 def _side_room(f, slope):
     # 남은 깊이에 대한 여유를 평가한다. 명령 길이나 실제 도달량으로 쓰지 않는다.
     return 35-f['sx']-slope*max(0, 70-f['distalDepth'][1])
