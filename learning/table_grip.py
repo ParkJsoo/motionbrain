@@ -154,8 +154,29 @@ def stable(a, b, reason='table_close_trial'):
 
 
 def overlap(depths, height):
-    return (depths is not None and len(depths) == 3 and min(depths) >= .2*height
+    return (isinstance(depths, (list, tuple)) and len(depths) == 3 and all(finite(d) for d in depths)
+            and min(depths) >= .2*height
             and max(depths) < height-4 and max(depths)-min(depths) <= 4)
+
+
+def _two_contours(f, minimum):
+    distances = f.get('contourDistances')
+    return (isinstance(distances, (list, tuple)) and len(distances) == 2
+            and all(finite(d) and d >= minimum for d in distances))
+
+
+def close_geometry_blockers(f):
+    """닫기 전 직접 관측 조건. 가린 턱의 모의 투영은 실제 윤곽 깊이를 대체하지 않는다."""
+    failures = []
+    if f.get('bothVisible') is not True:
+        failures.append('jaw_visibility')
+    if not _two_contours(f, 12):
+        failures.append('near_clearance')
+    if not overlap(f.get('edgeOverlapDepth'), f['height']):
+        failures.append('direct_edge_overlap')
+    if not (f['width']/2-abs(f['sx']) > JITTER):
+        failures.append('side_edge_clearance')
+    return failures
 
 
 def _table_geometry(anchor, f, *, withdrawal=None):
@@ -266,14 +287,13 @@ class TableGripPolicy(SequenceApproachPolicy):
                 f['pinkBottom'] = bottom
 
     def _ready(self, f):
-        return (table_scene(self.anchor, f) and f['bothVisible'] is True
-                and overlap(f['edgeOverlapDepth'], f['height'])
-                and min(f['contourDistances']) >= 12 and f['width']/2-abs(f['sx']) > JITTER
+        return (table_scene(self.anchor, f) and not close_geometry_blockers(f)
                 and super().decide(f, eligible=[])['reason'] == 'preclose_ready')
 
     def _held(self, f):
         # 양쪽 실제 윤곽과 시연 중 보유 형상이 함께 일치해야 한다.
-        return (f['bothVisible'] and overlap(f['sideOverlapDepth'], f['height'])
+        return (f.get('bothVisible') is True and _two_contours(f, 0)
+                and overlap(f.get('sideOverlapDepth'), f['height'])
                 and max(f['contourDistances']) <= UNRESOLVED_PX
                 and f['gap'] <= f['objectWidth']+20 and bool(self.held_matches(f, normalized(f))))
 
@@ -325,7 +345,8 @@ class TableGripPolicy(SequenceApproachPolicy):
         progress = sign*(f.get('rawNear', f)['gap']-start.get('rawNear', start)['gap'])
         if (not _same_scene(start, f) or progress < self.progress-JITTER
                 or not closing and not opening_scene(self.anchor, start, f)
-                or closing and (not f['bothVisible'] or not overlap(f['edgeOverlapDepth'], f['height'])
+                or closing and (f.get('bothVisible') is not True or not _two_contours(f, 0)
+                                or not overlap(f.get('edgeOverlapDepth'), f['height'])
                                 or f['sy'] < start['sy']-4
                                 or f['gap'] < min(r['gap'] for r in self.held)-5)):
             return self.result('hold', 'grip_motion_unverified', f)
