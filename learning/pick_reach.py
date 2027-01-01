@@ -93,7 +93,7 @@ class Projection:
                 | (ny-y0 > bottom-2) | (ny < -40) | (sy < -60) | (left+nx-x0 < 12)
                 | (right-nx+x0 < 12) | (depth+4 >= f.box[3])
                 | (shoulder < 195-ANGLE_EPS) | (shoulder > 219.46+ANGLE_EPS)
-                | (np.abs(path[..., 2:]) > 30+ANGLE_EPS).any(-1)
+                | (np.abs(path[..., 2:4]) > 30+ANGLE_EPS).any(-1)
                 | (np.abs(path[..., 0]) > 3+ANGLE_EPS))
         # 기둥과 겹치는 높이에서 수평으로 지나가는 후보를 제외한다.
         # 엔진의 비구동 축 잔차와 최소 모의 회전(0.352도)을 구분한다.
