@@ -1,0 +1,102 @@
+.replayPage {
+  display: grid;
+  max-width: 1240px;
+  gap: var(--space-4);
+}
+.replayPage > select {
+  justify-self: start;
+  max-width: 100%;
+}
+.replayPanel {
+  display: grid;
+  gap: var(--space-4);
+}
+.replayTitle,
+.replaySeek,
+.replayOutputs,
+.replayActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+.replayTitle h3,
+.replayEvents h4,
+.replayAttempt h4 {
+  margin: 0;
+}
+.replayTitle span {
+  color: var(--success);
+}
+.replayTitle span[data-partial="true"],
+.replayIssues {
+  color: var(--warning);
+}
+.replayCameras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: var(--space-3);
+}
+.replayCamera {
+  margin: 0;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+}
+.replayCamera figcaption {
+  display: flex;
+  justify-content: space-between;
+  padding: var(--space-3);
+}
+.replayCamera span,
+.replayEvents time,
+.replayEvents span,
+.replayEvents small {
+  color: var(--muted);
+}
+.replayCamera > div {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 4 / 3;
+  background: var(--media);
+}
+.replayCamera img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.replaySeek input {
+  flex: 1 1 170px;
+  accent-color: var(--accent);
+}
+.replayOutputs span,
+.replayEvents,
+.replayAttempt {
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+}
+.replayOutputs b {
+  margin-left: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+.replayEvents ul {
+  max-height: 180px;
+  overflow: auto;
+}
+.replayEvents ul,
+.replayAttempt ul {
+  display: grid;
+  gap: var(--space-2);
+  list-style: none;
+  padding: 0;
+}
+.replayAttempt {
+  display: grid;
+  gap: var(--space-3);
+}
+.replayAttempt output {
+  color: var(--info);
+}

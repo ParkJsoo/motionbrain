@@ -1,3 +1,4 @@
+import { serveRecordings } from './recordings.ts'
 import { detectionSession } from '../application/detection.ts'
 import type { Detect } from '../domain/ports.ts'
 import type { Camera } from '../../contracts/manual.ts'
@@ -14,6 +15,7 @@ export function controlSocket(
   preview: Preview,
   ops: ReturnType<typeof operations>,
   detect?: Detect,
+  recordings?: SessionOptions['recordings'],
 ) {
   let closing = false
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false })
@@ -44,7 +46,7 @@ export function controlSocket(
       },
       releaseOwner() {
         owner = null
-        if (closing) ops.close()
+        if (closing) closeStores()
       },
       setMedia(value) {
         detector?.close()
@@ -52,7 +54,7 @@ export function controlSocket(
         media = value
       },
     }
-    const session = manualSession({ client, login, ops, preview, ownership })
+    const session = manualSession({ client, login, ops, preview, ownership, recordings })
     ws.on('close', () => session.disconnect())
     ws.on('error', () => session.disconnect())
     ws.on('message', (raw, binary) => {
@@ -65,8 +67,14 @@ export function controlSocket(
     })
   }
 
+  function closeStores() {
+    ops.close()
+    recordings?.archive.close()
+  }
+
   return {
     operations: ops,
+    recordings: recordings && serveRecordings(recordings.archive, ops.recordingsActor),
     frame(view: Camera | 'detection', req: IncomingMessage, res: ServerResponse) {
       res.setHeader('Cache-Control', 'no-store')
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
@@ -114,7 +122,7 @@ export function controlSocket(
     },
     close() {
       closing = true
-      if (!owner) ops.close()
+      if (!owner) closeStores()
       for (const ws of sockets.clients) ws.terminate()
       sockets.close()
     },

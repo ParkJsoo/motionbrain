@@ -38,7 +38,7 @@ export function gateway(
     return consoleHost(address.port)
   }
   const server = createServer((req, res) => {
-    if (!req.url || !req.method || req.headers.host !== host() || !['GET', 'HEAD'].includes(req.method)) {
+    if (!req.url || !req.method || req.headers.host !== host()) {
       return res.writeHead(403).end()
     }
     res.setHeader('Cache-Control', 'no-store')
@@ -46,11 +46,16 @@ export function gateway(
       'Content-Security-Policy',
       "default-src 'self'; connect-src 'self' ws://" +
         host() +
-        "; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     )
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     const path = req.url.split('?')[0]
+    if (manual?.recordings && (path === '/recordings' || path.startsWith('/recordings/'))) {
+      void manual.recordings(req, res, path)
+      return
+    }
+    if (!['GET', 'HEAD'].includes(req.method)) return res.writeHead(403).end()
     if (
       manual &&
       (path === '/manual/external' || path === '/manual/gripper' || path === '/manual/detection')

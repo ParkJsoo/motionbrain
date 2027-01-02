@@ -4,7 +4,7 @@ import type { Camera, ManualEntry, Displayed, ManualView } from '../contracts/ma
 import type { WebSocket } from 'ws'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
@@ -12,6 +12,7 @@ import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { setup, token } from './manualFixture.ts'
+import type { Recording, RecordingDetail } from '../contracts/recordings.ts'
 import { manualView } from '../contracts/manual.ts'
 
 interface Peer {
@@ -919,4 +920,192 @@ test('영상 권한과 검출 ID는 구분하며 외부 추론 대기 중에도 
   await peer.closed
   blocked.resolve()
   assert.equal((await pending).statusCode, 403)
+})
+
+async function recordingsAccess(data: Fixture, expectedRole = 'operator') {
+  const ws = data.connect('/operations')
+  await once(ws, 'open')
+  const response = once(ws, 'message')
+  ws.send(JSON.stringify({ type: 'login', token }))
+  const [raw] = await response
+  const packet = JSON.parse(String(raw))
+  assert.equal(packet.type, 'monitor')
+  assert.equal(packet.role, expectedRole)
+  if (expectedRole === 'viewer') assert.equal(packet.recordingKey, undefined)
+  else assert.match(packet.recordingKey, /^[0-9a-f-]{36}$/)
+  return { ws, headers: { 'sec-fetch-site': 'same-origin', 'x-recordings-key': packet.recordingKey ?? '' } }
+}
+
+async function finishedRecording(data: Fixture, headers: Record<string, string>) {
+  for (let i = 0; i < 60; i++) {
+    const response = await data.request('/recordings', { headers })
+    assert.equal(response.statusCode, 200)
+    const rows: Recording[] = JSON.parse(response.body.toString())
+    if (rows[0] && rows[0].status !== 'recording') {
+      const reply = await data.request('/recordings/' + rows[0].id, { headers })
+      assert.equal(reply.statusCode, 200)
+      return JSON.parse(reply.body.toString()) as RecordingDetail
+    }
+    await delay(65)
+  }
+  return assert.fail('종료한 자동 기록 없음')
+}
+
+test('평소 수동 조작의 5축 출력·명령·양안을 자동 기록하고 시도 구간을 내보낸다', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ops-demonstration-'))
+  const data = await setup(t, { recordings: dir })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { ws, headers } = await recordingsAccess(data)
+  t.after(() => ws.terminate())
+  assert.equal((await data.request('/recordings')).statusCode, 403)
+  assert.equal(
+    (await data.request('/recordings', { headers: { ...headers, 'sec-fetch-site': 'cross-site' } }))
+      .statusCode,
+    403,
+  )
+  const peer = await open(t, data)
+  await peer.wait('idle')
+  await delay(450)
+  peer.arm()
+  await peer.wait('armed')
+  for (let axis = 1; axis <= 5; axis++) {
+    peer.press(axis)
+    await peer.wait('running')
+    peer.held = null
+    peer.send({ type: 'release' })
+    await peer.wait('armed')
+  }
+  peer.send({ type: 'disarm' })
+  await peer.wait('idle')
+  const detail = await finishedRecording(data, headers)
+  const { recording, outputs, commands, frames, cursors } = detail
+  assert.deepEqual(recording.issues, [])
+  assert.equal(recording.status, 'complete')
+  assert.deepEqual(
+    cursors.map((cursor) => cursor.sequence),
+    [5, 15],
+  )
+  assert.deepEqual(
+    outputs.map((edge) => [edge.sequence, edge.motor, edge.pwm]),
+    Array.from({ length: 10 }, (_, i) => [6 + i, 1 + Math.floor(i / 2), i % 2 ? 0 : 55]),
+  )
+  assert.ok(outputs.every((edge) => edge.from !== null && edge.to !== null && edge.to >= edge.from))
+  const starts = commands.filter((event) => event.command?.fields?.lease === 'start')
+  assert.equal(starts.length, 5)
+  assert.ok(starts.every((event) => event.command?.fields?.percent === 40))
+  assert.ok(commands.some((event) => event.action === 'DISARM' && event.kind === 'accepted'))
+  assert.ok(!JSON.stringify(detail).includes('fixture-device-key'))
+  assert.ok(!JSON.stringify(detail).includes('opsSession'))
+  assert.ok(recording.to)
+  for (const view of ['external', 'gripper'] as const) {
+    const items = frames.filter((frame) => frame.view === view)
+    assert.ok(items.length >= 5)
+    assert.ok(items[0].at < recording.armAt)
+    assert.ok(items.at(-1)?.at && (items.at(-1)?.at ?? 0) > (commands.at(-1)?.at ?? 0))
+    const image = await data.request(
+      '/recordings/' + recording.id + '/frame/' + view + '/' + items[0].sequence,
+      { headers },
+    )
+    assert.equal(image.statusCode, 200)
+    assert.equal(image.body.subarray(0, 2).toString('hex'), 'ffd8')
+  }
+  const url = '/recordings/' + recording.id + '/attempts'
+  const payload = JSON.stringify({
+    from: recording.from,
+    to: recording.to,
+    outcome: 'intervention',
+    note: '물체 위치 보정',
+  })
+  assert.equal((await data.request(url, { method: 'POST', payload })).statusCode, 403)
+  const saved = await data.request(url, { method: 'POST', headers, payload })
+  assert.equal(saved.statusCode, 200, saved.body.toString())
+  const id = JSON.parse(saved.body.toString()).id
+  const destination = join(dir, 'dataset', id)
+  const manifest = JSON.parse(await readFile(join(destination, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.source, recording.id)
+  assert.equal(manifest.outcome, 'intervention')
+  assert.equal(manifest.videoCoverage, true)
+  assert.deepEqual(manifest.outputStarts, [0, 0, 0, 0, 0])
+  assert.deepEqual(manifest.outputs, outputs)
+  for (const frame of [manifest.frames[0], manifest.frames.at(-1)]) {
+    const jpeg = await readFile(join(destination, frame.file))
+    assert.equal(jpeg.subarray(0, 2).toString('hex'), 'ffd8')
+  }
+  const repeated = await data.request(url, { method: 'POST', headers, payload })
+  assert.equal(JSON.parse(repeated.body.toString()).id, id)
+  assert.equal((await finishedRecording(data, headers)).recording.attempts.length, 1)
+  const closed = once(ws, 'close')
+  ws.close()
+  await closed
+  assert.equal((await data.request('/recordings', { headers })).statusCode, 403)
+  data.role = 'viewer'
+  const viewer = await recordingsAccess(data, 'viewer')
+  t.after(() => viewer.ws.terminate())
+  assert.equal((await data.request('/recordings', { headers: viewer.headers })).statusCode, 403)
+})
+
+test('출력이 덮어써지고 카메라가 끊긴 기록을 누락으로 표시하고 DISARM을 보낸다', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ops-demonstration-gap-'))
+  const data = await setup(t, { recordings: dir })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { ws, headers } = await recordingsAccess(data)
+  t.after(() => ws.terminate())
+  const peer = await open(t, data)
+  await peer.wait('idle')
+  await delay(450)
+  peer.arm()
+  await peer.wait('armed')
+  data.outputDrop = 6
+  peer.press(2)
+  await peer.wait('running')
+  data.failCamera?.('모의 영상 중단')
+  await until(() => data.calls.some(({ cmd }) => cmd === 'disarm'))
+  const detail = await finishedRecording(data, headers)
+  assert.equal(detail.recording.status, 'partial')
+  assert.ok(detail.recording.issues.some((issue) => issue.includes('순번')))
+  assert.ok(detail.recording.issues.some((issue) => issue.includes('영상')))
+  assert.equal(detail.outputs.at(-1)?.reason, 'forced_off')
+})
+
+test('ARM 사전 조회 중 연결을 닫아도 진행 중 기록이 남지 않는다', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ops-demonstration-abort-'))
+  const data = await setup(t, { recordings: dir })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { ws, headers } = await recordingsAccess(data)
+  t.after(() => ws.terminate())
+  const peer = await open(t, data)
+  await peer.wait('idle')
+  await delay(450)
+  data.statusGate = new Promise(() => {})
+  peer.arm()
+  await peer.wait('arming')
+  peer.ws.close()
+  const detail = await finishedRecording(data, headers)
+  assert.equal(detail.recording.status, 'partial')
+  assert.equal(data.calls.length, 0)
+})
+
+test('출력 조회가 정체돼도 DISARM 응답 유실 후 새 연결에서 바로 STOP을 보낼 수 있다', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'ops-demonstration-reconnect-'))
+  const data = await setup(t, { recordings: dir })
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { ws, headers } = await recordingsAccess(data)
+  t.after(() => ws.terminate())
+  const peer = await open(t, data)
+  await peer.wait('idle')
+  await delay(450)
+  peer.arm()
+  await peer.wait('armed')
+  data.outputGate = new Promise(() => {})
+  data.lostDisarm = true
+  peer.send({ type: 'disarm' })
+  await peer.closed
+  const recovery = await open(t, data, false)
+  await recovery.wait('recovery')
+  recovery.send({ type: 'stop' })
+  await recovery.wait('idle')
+  assert.equal(data.calls.at(-1)?.cmd, 'stop')
+  const detail = await finishedRecording(data, headers)
+  assert.equal(detail.recording.status, 'partial')
+  assert.ok(detail.recording.issues.includes('종료 시 5축 OFF 미확인'))
 })

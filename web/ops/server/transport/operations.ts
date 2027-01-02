@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { Login, Journal, JournalMessage } from '../domain/ports.ts'
@@ -12,9 +13,14 @@ import { accessLimitMs, recheckAccessMs } from '../domain/control.ts'
 import { WebSocketServer, WebSocket } from 'ws'
 import { report } from '../../contracts/operations.ts'
 
-type Subscriber = Observer & { ws: WebSocket; started: boolean; tick: () => void }
+type Subscriber = Observer & { ws: WebSocket; started: boolean; recordingKey?: string; tick: () => void }
 
-export function operations(login: Login, state: ReturnType<typeof observations>, storage: Journal) {
+export function operations(
+  login: Login,
+  state: ReturnType<typeof observations>,
+  storage: Journal,
+  recordings = false,
+) {
   const { snapshot, samples, poll, observerKey } = state
   let summary: Monitor['summary'] = null,
     refreshing = false
@@ -34,6 +40,7 @@ export function operations(login: Login, state: ReturnType<typeof observations>,
       role,
       health: snapshot(),
       observerKey: observerKey(client),
+      recordingKey: client.recordingKey,
       samples,
       now: Date.now(),
       storage: storage.healthy,
@@ -72,7 +79,14 @@ export function operations(login: Login, state: ReturnType<typeof observations>,
           const account = await login(message)
           if (ws.readyState !== WebSocket.OPEN) return
           clearTimeout(deadline)
-          client = { ws, account, verified: performance.now(), tick, started: false }
+          client = {
+            ws,
+            account,
+            verified: performance.now(),
+            tick,
+            started: false,
+            recordingKey: recordings && account.canControl ? randomUUID() : undefined,
+          }
           subscribers.add(client)
           void poll()
           await refresh()
@@ -153,6 +167,19 @@ export function operations(login: Login, state: ReturnType<typeof observations>,
           return true
       }
       return false
+    },
+    recordingsActor(key: string | string[] | undefined) {
+      if (typeof key !== 'string') return null
+      for (const client of subscribers) {
+        if (
+          client.started &&
+          client.recordingKey === key &&
+          client.ws.readyState === WebSocket.OPEN &&
+          performance.now() - client.verified < accessLimitMs
+        )
+          return client.account.actor
+      }
+      return null
     },
     claim: state.claim,
     close() {

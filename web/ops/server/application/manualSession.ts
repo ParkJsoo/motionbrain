@@ -1,3 +1,5 @@
+import type { Archive, ReadOutputs } from '../domain/recordings.ts'
+import { recordingSession } from './recording.ts'
 import type { ManualView, Displayed, ManualInput } from '../../contracts/manual.ts'
 import type { Account, Check, Controller, Gesture, Login, Phase, Preview, Reading } from '../domain/ports.ts'
 import type { observations } from './observations.ts'
@@ -29,6 +31,7 @@ export interface SessionOptions {
   login: Login
   ops: Pick<ReturnType<typeof observations>, 'claim'> & { readonly healthy: boolean }
   preview: Preview
+  recordings?: { archive: Archive; read: ReadOutputs }
   ownership: {
     owns: Check
     occupied: Check
@@ -38,7 +41,8 @@ export interface SessionOptions {
   }
 }
 
-export function manualSession({ client, login, ops, preview, ownership }: SessionOptions) {
+export function manualSession({ client, login, ops, preview, ownership, recordings }: SessionOptions) {
+  let recording: ReturnType<typeof recordingSession> | undefined
   const { owns, occupied, claimOwner, releaseOwner, setMedia } = ownership
   let channel: ReturnType<SessionOptions['ops']['claim']>, device: Controller
   function relinquish() {
@@ -72,10 +76,14 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
   let displayed: Displayed | null = null,
     lastEntry = 0,
     holdReason = ''
-  const cameras = cameraSession(preview, (reason) => {
-    device.record('fault', '카메라', reason)
-    if (requiresVideo()) void finish('disarm', true)
-  })
+  const cameras = cameraSession(
+    preview,
+    (reason) => {
+      device.record('fault', '카메라', reason)
+      if (requiresVideo()) void finish('disarm', true)
+    },
+    (frame) => recording?.frame(frame),
+  )
   const requiresVideo = () => requiresLiveVideo(phase, !!session)
   function checkVideo() {
     const issue = cameras.missing(displayed)
@@ -105,6 +113,8 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
       cameraFault: cameras.failure,
       inputRejected,
       holdReason,
+      recordingNotice: recording?.notice,
+      recordingPhase: recording?.phase,
       displayConfirmed: !cameras.missing(displayed),
       entries,
     })
@@ -112,6 +122,7 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
 
   function transition(next: Phase, state: ManualView['reading'] = null) {
     generation++
+    recording?.interruptRead()
     device.cancelReads()
     pending = null
     phase = next
@@ -152,9 +163,14 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
     if (state && !readinessRequired) channel.sample(state, start)
     if (state?.off) device.record('verified', cmd.toUpperCase() + ' 종료 확인', 'IDLE · 5축 OFF', { request })
     lastMove = null
+    const cause = fault ? '구동 또는 종료 확인 중 장애' : ''
     if (closed) {
-      relinquish()
-    } else if (
+      if (state?.off) await recording?.finishAndWait(true, cause)
+      else recording?.closeUnverified(cause || '조작 연결 종료')
+      return relinquish()
+    }
+    recording?.finish(!!state?.off, cause)
+    if (
       readFailure &&
       ending &&
       cmd === 'disarm' &&
@@ -185,12 +201,18 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
       setMedia(null)
       if (session) device.record('fault', '조작 연결 종료', 'DISARM 요청')
     }
+    recording?.disconnect()
     cameras.close()
     clearInterval(timer)
     clearTimeout(loginDeadline)
     if (owns() && phase !== 'ending') {
       if (session) void finish('disarm', true)
-      else relinquish()
+      else if (recording && reading?.off) {
+        void recording.finishAndWait(true, '조작 연결 종료').then(relinquish)
+      } else {
+        recording?.closeUnverified('조작 연결 종료')
+        relinquish()
+      }
     }
     if (client.open) client.close(code)
   }
@@ -199,6 +221,7 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
     const current = generation
     const valid = () => generation === current && alive()
     const start = now()
+    recording?.interruptRead()
     pending = current
     try {
       const state = await task(valid)
@@ -227,6 +250,7 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
         channel.unavailable(reason, error instanceof ReadTimeout)
         if (phase === 'idle' || phase === 'checking' || beforeArm || (phase === 'lighting' && !session)) {
           if (phase === 'idle') holdReason = ''
+          if (beforeArm) recording?.finish(false, 'ARM 미전송')
           if (beforeArm) holdReason = 'ARM 조건 미확인 · 명령 미전송 · 다시 ARM 필요'
           transition('checking')
           return
@@ -350,6 +374,7 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
         return publish(true)
       }
       holdReason = ''
+      recording?.start()
       transition('arming')
       void perform(
         (valid) =>
@@ -407,6 +432,7 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
         } else reading = state
       })
     }
+    recording?.tick(pending === null && phase !== 'ending')
     publish()
   }
 
@@ -429,7 +455,14 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
         return disconnect()
       }
       claimOwner()
-      channel = ops.claim(account.actor, cameras)
+      if (recordings)
+        recording = recordingSession(
+          recordings.archive,
+          recordings.read,
+          account.actor,
+          () => owns() && (closed || (pending === null && phase !== 'ending')),
+        )
+      channel = ops.claim(account.actor, cameras, recording)
       device = channel.device
       verified = now()
       const state = await device.connect(() => !closed && owns())

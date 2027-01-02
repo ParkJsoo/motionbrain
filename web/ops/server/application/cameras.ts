@@ -1,3 +1,4 @@
+import type { SavedFrame } from '../domain/recordings.ts'
 import type { Preview, PreviewFrame } from '../domain/ports.ts'
 import type { Camera, Displayed, ManualView } from '../../contracts/manual.ts'
 import { randomUUID } from 'node:crypto'
@@ -5,7 +6,11 @@ import { cameraNames, cameraLimitMs } from '../../contracts/manual.ts'
 
 // The browser must acknowledge two decoded frames. Keep only timestamps
 // for older sequences, never an image backlog on the control socket.
-export function cameraSession(start: Preview, fault: (reason: string) => void) {
+export function cameraSession(
+  start: Preview,
+  fault: (reason: string) => void,
+  record?: (frame: SavedFrame) => void,
+) {
   const feeds = new Map<
     Camera,
     {
@@ -48,6 +53,7 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
       const first = times.keys().next()
       if (!first.done) times.delete(first.value)
     }
+    const bytes = Buffer.from(jpeg, 'base64')
     feeds.set(view, {
       size,
       frameKey,
@@ -55,8 +61,9 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
       sourceMs,
       ingressMs,
       times,
-      bytes: Buffer.from(jpeg, 'base64'),
+      bytes,
     })
+    record?.({ view, sequence, at: sourceMs, receivedAt: Date.now(), ingressMs, jpeg: bytes })
   }
 
   return {

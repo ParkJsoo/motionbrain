@@ -94,6 +94,7 @@ const live = { observerKey: z.uuid().nullable(), now: time, health: snapshot }
 const monitor = z.strictObject({
   type: z.literal('monitor'),
   ...live,
+  recordingKey: z.uuid().optional(),
   actor: z.string(),
   role: z.enum(['admin', 'operator', 'viewer']),
   samples: z.array(sample).max(60),

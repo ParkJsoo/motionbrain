@@ -52,6 +52,8 @@ export const manualView = z.strictObject({
   cameraFault: z.string(),
   inputRejected: z.boolean(),
   holdReason: z.string(),
+  recordingNotice: z.string().optional(),
+  recordingPhase: z.enum(['capturing', 'finishing']).optional(),
   displayConfirmed: z.boolean(),
   entries: z.array(entry),
   phase: z.enum([

@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   SlidersHorizontal,
   Logs,
+  Film,
   ShieldAlert,
   LogOut,
   Orbit,
@@ -16,12 +17,14 @@ import { useMonitor } from '../features/monitor/useMonitor'
 import { Overview } from '../pages/Overview'
 import { stamp } from '../shared/time'
 import { Inspector } from '../features/records/Inspector'
+import { Recordings } from '../pages/Recordings'
 import { Records } from '../pages/Records'
 import { MonitorWindow } from './MonitorWindow'
 
 const navigation = [
   ['home', '운영 현황', LayoutDashboard],
   ['control', '수동 조작', SlidersHorizontal],
+  ['replay', '시연 기록', Film],
   ['events', '운영 이력', Logs],
   ['incidents', '장애 관리', ShieldAlert],
 ] as const
@@ -60,6 +63,7 @@ export function Console() {
   const data = monitor
   const canControl = data && data.role !== 'viewer'
   const go = (target: Destination) => {
+    if (target === 'replay' && !data?.recordingKey) return
     if (!data || locked || (target === 'control' && !canControl)) return
     setPage(target)
     window.scrollTo(0, 0)
@@ -73,19 +77,21 @@ export function Console() {
           MotionBrain
         </div>
         <nav aria-label="관제 메뉴">
-          {navigation.map(([id, title, Icon]) => (
-            <button
-              type="button"
-              key={id}
-              disabled={!data || locked || (id === 'control' && !canControl)}
-              aria-current={page === id ? 'page' : undefined}
-              onClick={() => go(id)}
-            >
-              <Icon />
-              {title}
-              {id === 'incidents' && !!alert && <b>{alert}</b>}
-            </button>
-          ))}
+          {navigation
+            .filter(([id]) => id !== 'replay' || !!data?.recordingKey)
+            .map(([id, title, Icon]) => (
+              <button
+                type="button"
+                key={id}
+                disabled={!data || locked || (id === 'control' && !canControl)}
+                aria-current={page === id ? 'page' : undefined}
+                onClick={() => go(id)}
+              >
+                <Icon />
+                {title}
+                {id === 'incidents' && !!alert && <b>{alert}</b>}
+              </button>
+            ))}
         </nav>
         <div className="station">
           <Radio />
@@ -181,6 +187,7 @@ export function Console() {
               monitor={data}
             />
           )}
+          {data?.recordingKey && page === 'replay' && <Recordings access={data.recordingKey} />}
           {data && (page === 'events' || page === 'incidents') && (
             <Records
               key={page}

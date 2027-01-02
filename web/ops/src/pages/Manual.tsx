@@ -80,14 +80,18 @@ export function Manual({ active, overview, credential, onLock, monitor }: Props)
               <Video size={16} />
               {view.cameraFault ? '영상 중단' : receiving ? '영상 수신 중' : '영상 확인 중'}
             </span>
-            <output className={warning ? 'fail' : ''}>
+            <output className={warning || view.recordingNotice ? 'fail' : ''}>
               {warning ||
+                view.recordingNotice ||
                 (active
                   ? receiving
                     ? '카메라별 독립 수신 · 집게 영상은 요청 시각 기준'
                     : '두 영상을 확인하고 있습니다.'
                   : '제어기 연결됨 · 이 창에서 조작권 보유')}
             </output>
+            {view.recordingPhase && (
+              <span>{view.recordingPhase === 'capturing' ? '시연 자동 기록 중' : '종료 구간 저장 중'}</span>
+            )}
             <Button
               className="disconnectAction"
               onClick={() =>

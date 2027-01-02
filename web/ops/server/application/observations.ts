@@ -1,3 +1,4 @@
+import type { ClockSample, CommandEvent } from '../../contracts/recordings.ts'
 import type { Account, Controller, Journal, NewEvent, Phase, Reading } from '../domain/ports.ts'
 import type { Sample } from '../../contracts/operations.ts'
 import type { cameraSession } from './cameras.ts'
@@ -103,7 +104,11 @@ export function observations(
       controller.cancelReads()
       sample = null
     },
-    claim(actor: string, feeds: Source['feeds']) {
+    claim(
+      actor: string,
+      feeds: Source['feeds'],
+      trace?: { command(event: CommandEvent): void; clock(sample: ClockSample): void },
+    ) {
       const source: Source = { actor, feeds, id: randomUUID(), phase: null }
       generation++
       controller.cancelReads()
@@ -111,7 +116,10 @@ export function observations(
       sample = null
       append({ kind: 'session', action: '조작권 획득', detail: '제어기 확인 시작' }, source)
       return {
-        device: controller.scoped((event) => append(event, source)),
+        device: controller.scoped((event) => {
+          trace?.command({ ...event, at: Date.now() })
+          return append(event, source)
+        }, trace?.clock),
         phase(value: Phase) {
           source.phase = value
         },

@@ -1,3 +1,4 @@
+import type { ClockSample, CommandEvent } from '../../contracts/recordings.ts'
 import type { DetectionState, ImageSize } from '../../contracts/detection.ts'
 import type { Camera, ManualEntry, ManualView } from '../../contracts/manual.ts'
 import type { IncidentCode } from '../../contracts/incident.ts'
@@ -17,7 +18,12 @@ export type Gesture = {
   receipt?: Promise<number>
   lease?: { generation: number; seq: number }
 }
-export type Metadata = { request?: string | null; duration?: number; code?: IncidentCode }
+export type Metadata = {
+  request?: string | null
+  duration?: number
+  code?: IncidentCode
+  command?: CommandEvent['command']
+}
 export type NewEvent = Pick<EventRow, 'kind' | 'action' | 'detail'> & Metadata
 export type Observe = (event: NewEvent) => Promise<unknown> | undefined
 type Read = (valid: Check) => Promise<Reading>
@@ -25,7 +31,7 @@ export interface Controller {
   history: ManualEntry[]
   record(kind: ManualEntry['kind'], action: string, detail: string, metadata?: Metadata): void
   fault(action: string, error: unknown, code?: IncidentCode): void
-  scoped(observe: Observe): Controller
+  scoped(observe: Observe, clock?: (sample: ClockSample) => void): Controller
   cancelReads(): void
   monitor: Read
   standby: Read

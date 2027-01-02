@@ -1,3 +1,5 @@
+import type { AppliedOutput } from '../contracts/recordings.ts'
+import { recordingArchive } from '../server/infrastructure/recordingArchive.ts'
 import type { Detect, PreviewFrame } from '../server/domain/ports.ts'
 import type { TestContext } from 'node:test'
 import type { Server, IncomingMessage } from 'node:http'
@@ -9,7 +11,7 @@ import { createServer, request } from 'node:http'
 import { buffer } from 'node:stream/consumers'
 import { WebSocket } from 'ws'
 import { setTimeout as delay } from 'node:timers/promises'
-import { controller } from '../server/infrastructure/controller.ts'
+import { controller, outputReader } from '../server/infrastructure/controller.ts'
 import { gateway } from '../gateway.ts'
 import { manualChannel } from '../server/console.ts'
 
@@ -46,6 +48,8 @@ export interface Fixture {
   drop?: string
   badLease?: boolean
   failCamera?(reason: string): void
+  outputDrop?: number
+  outputGate?: Promise<void>
   freeze?: Camera
   externalSize?: PreviewFrame['size']
   frames?: Partial<Record<Camera, string>>
@@ -54,8 +58,8 @@ export interface Fixture {
   connect(path: string, origin?: string, authority?: string): WebSocket
   request(
     path: string,
-    options?: { method?: string; headers?: Record<string, string> },
-  ): Promise<IncomingMessage>
+    options?: { method?: string; headers?: Record<string, string>; payload?: string },
+  ): Promise<IncomingMessage & { body: Buffer }>
 }
 
 export const token = 'a'.repeat(64)
@@ -76,7 +80,17 @@ export async function listen(t: TestContext, server: Server) {
 
 export async function setup(
   t: TestContext,
-  { browser = false, path = ':memory:', detect }: { browser?: boolean; path?: string; detect?: Detect } = {},
+  {
+    browser = false,
+    path = ':memory:',
+    detect,
+    recordings,
+  }: {
+    browser?: boolean
+    path?: string
+    detect?: Detect
+    recordings?: string
+  } = {},
 ) {
   const data: Fixture = {
     origin: '',
@@ -113,6 +127,20 @@ export async function setup(
   )
   const motors = Array.from({ length: 5 }, (_, i) => ({ motor: i + 1, active: false, generation: 1 }))
   const joints = ['gripper', 'wrist', 'elbow', 'shoulder', 'base']
+  const driver: AppliedOutput[] = []
+  const bootTime = Date.now() - 5000
+  function output(motor: number, pwm: number, reason: AppliedOutput['reason'] = 'driver_write') {
+    if (!recordings) return
+    driver.push({
+      sequence: driver.length + 1,
+      atMs: Date.now() - bootTime,
+      actionOrdinal: 0,
+      motor,
+      pwm,
+      reason,
+    })
+  }
+  for (let motor = 1; motor <= 5; motor++) output(motor, 0)
   let session = '',
     seq = 0
   const port = await listen(
@@ -133,6 +161,24 @@ export async function setup(
           if (data.slowBody) res.flushHeaders()
           await delay(data.slowMs ?? 820)
         }
+        if (url.startsWith('/action_outputs?')) {
+          if (data.outputGate) await data.outputGate
+          const after = Number(new URL(url, 'http://localhost').searchParams.get('after'))
+          const last = driver.length
+          const dropped = data.outputDrop ?? 0
+          const entries = driver.slice(dropped).filter((edge) => edge.sequence > after)
+          return send({
+            bootId: data.bootId,
+            clockDomain: 'controller_boot_millis',
+            evidence: 'driver_write',
+            oldestSequence: last ? dropped + 1 : 0,
+            latestSequence: last,
+            dropped,
+            gap: after > last || (after !== 0 && after < dropped),
+            hasMore: entries.length > 8,
+            entries: entries.slice(0, 8),
+          })
+        }
         if (req.url === '/actions')
           return send({
             schemaVersion: 'motionbrain.bounded_action.v1',
@@ -151,7 +197,7 @@ export async function setup(
             bootId: data.bootId,
             ttlMs: 750,
             opsManual: data.legacy ? undefined : 1,
-            opsAtMs: 100,
+            opsAtMs: recordings ? Date.now() - bootTime : 100,
             opsArmed: !!session,
             opsRevoked: !session || !!data.revoked,
             motors,
@@ -200,7 +246,7 @@ export async function setup(
         if (p.cmd === 'arm') {
           assert.equal(p.expectedBootId, bootId)
           assert.equal(Number(p.expectedGeneration), motors[0].generation)
-          assert.equal(p.opsAtMs, '100')
+          if (!recordings) assert.equal(p.opsAtMs, '100')
           assert.match(p.opsSession, /^[a-f0-9]{32}$/)
           if (data.competingArm) {
             session = 'other'
@@ -218,6 +264,7 @@ export async function setup(
           session = ''
         }
         for (const m of motors) {
+          if (m.active) output(m.motor, 0, 'forced_off')
           m.active = false
           m.generation++
         }
@@ -234,6 +281,7 @@ export async function setup(
       assert.equal(req.url, '/joint')
       const m = motors[joints.indexOf(p.joint)]
       if (p.action === 'stop') {
+        if (m.active) output(m.motor, 0)
         assert.equal(p.expectedBootId, bootId)
         assert.equal(p.opsSession, session)
         m.active = false
@@ -248,13 +296,14 @@ export async function setup(
         return send(result)
       }
       assert.equal(p.opsSession, session)
-      assert.equal(p.opsAtMs, '100')
+      if (!recordings) assert.equal(p.opsAtMs, '100')
       assert.ok(session && Number(p.percent) > 0 && Number(p.percent) <= 100)
       if (p.lease === 'start') {
         assert.equal(p.expectedBootId, bootId)
         assert.equal(Number(p.expectedGeneration), m.generation)
         assert.ok(!motors.some((other) => other.active))
         m.active = true
+        output(m.motor, 55)
         m.generation++
         seq = 0
       } else {
@@ -325,7 +374,16 @@ export async function setup(
     const timer = setInterval(produce, 180)
     return () => clearInterval(timer)
   }
-  const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path, detect)
+  const archive = recordings ? recordingArchive(recordings) : undefined
+  const channel = manualChannel(
+    'http://127.0.0.1:' + apiPort + '/v1',
+    device,
+    preview,
+    path,
+    detect,
+    archive ? { archive, read: outputReader('127.0.0.1:' + port, bootId) } : undefined,
+  )
+
   const relay = gateway(channel, browser ? undefined : null)
   const relayPort = await listen(t, relay.server)
   t.after(() => relay.close())
@@ -336,13 +394,16 @@ export async function setup(
   // Node uses the system resolver, which may not resolve subdomains of localhost.
   data.connect = (path, origin = data.origin, authority = host) =>
     new WebSocket('ws://' + address + path, { origin, headers: { host: authority } })
-  data.request = async (path, { method = 'GET', headers } = {}) => {
-    const req = request('http://' + address + path, { method, headers: { host, ...headers } })
+  data.request = async (path, { method = 'GET', headers, payload } = {}) => {
+    const content =
+      payload === undefined
+        ? {}
+        : { 'Content-Length': Buffer.byteLength(payload), 'Content-Type': 'application/json' }
+    const req = request('http://' + address + path, { method, headers: { host, ...content, ...headers } })
     const response = once(req, 'response')
-    req.end()
+    req.end(payload)
     const [res] = await response
-    await buffer(res)
-    return res
+    return Object.assign(res, { body: await buffer(res) })
   }
   return data
 }

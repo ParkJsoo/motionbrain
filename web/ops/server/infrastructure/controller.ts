@@ -1,3 +1,5 @@
+import type { ClockSample } from '../../contracts/recordings.ts'
+import type { ReadOutputs } from '../domain/recordings.ts'
 import type { Fields, Limits } from './controllerHttp.ts'
 import type { Controller, Check, Metadata, Observe } from '../domain/ports.ts'
 import type { ManualEntry } from '../../contracts/manual.ts'
@@ -48,6 +50,59 @@ const snapshot = z.object({
   opsRevoked: z.boolean(),
   motors: z.array(z.object({ motor: z.int(), generation: uint.positive(), active: z.boolean() })).length(5),
 })
+const outputPage = z
+  .object({
+    bootId: boot,
+    clockDomain: z.literal('controller_boot_millis'),
+    evidence: z.literal('driver_write'),
+    oldestSequence: uint,
+    latestSequence: uint,
+    dropped: uint,
+    gap: z.boolean(),
+    hasMore: z.boolean(),
+    entries: z
+      .array(
+        z
+          .object({
+            sequence: uint.positive(),
+            atMs: uint,
+            actionOrdinal: uint,
+            motor: z.int().min(1).max(5),
+            pwm: z.int().min(-255).max(255),
+            reason: z.enum(['driver_write', 'forced_off']),
+          })
+          .refine((row) => row.reason !== 'forced_off' || row.pwm === 0),
+      )
+      .max(8),
+  })
+  .refine(
+    (page) =>
+      page.oldestSequence <= page.latestSequence &&
+      (page.latestSequence === 0) === (page.oldestSequence === 0) &&
+      (page.oldestSequence === 0 || page.oldestSequence === page.dropped + 1),
+  )
+
+export function outputReader(host: string, bootId: string): ReadOutputs {
+  return async (after, signal) => {
+    const raw = await exchange(
+      host,
+      '/action_outputs?after=' + after + '&limit=8',
+      null,
+      null,
+      {
+        name: '수동 기록 출력 조회',
+        requestMs: 200,
+        cycleMs: 200,
+        until: performance.now() + 200,
+      },
+      signal,
+    )
+    const result = outputPage.parse(raw)
+    check(result.bootId === bootId, '제어기 부팅 ID 변경')
+    return result
+  }
+}
+
 const motor = z.object({
   speed: z.int().min(-255).max(255),
   enabled: z.boolean(),
@@ -103,6 +158,7 @@ export function controller(
   settings: z.infer<typeof config>,
   shared: { history: ManualEntry[]; serial: number } = { history: [], serial: 0 },
   observe?: Observe,
+  clock?: (sample: ClockSample) => void,
 ): Controller {
   const { host, token, bootId } = settings
   const { history } = shared
@@ -142,11 +198,22 @@ export function controller(
   ) {
     const start = performance.now()
     const resultInfo = () => ({ request: requestId, duration: Math.round(performance.now() - start) })
-    record('sent', action, '전송 요청', { request: requestId })
+    const fields = {
+      cmd: typeof body.cmd === 'string' ? body.cmd : undefined,
+      joint: typeof body.joint === 'string' ? body.joint : undefined,
+      action: typeof body.action === 'string' ? body.action : undefined,
+      percent: typeof body.percent === 'number' ? body.percent : undefined,
+      lease: typeof body.lease === 'string' ? body.lease : undefined,
+      leaseSeq: typeof body.leaseSeq === 'number' ? body.leaseSeq : undefined,
+    }
+    record('sent', action, '전송 요청', { request: requestId, command: { path, fields } })
     try {
       const result = schema.parse(await exchange(host, path, body, token))
       verify?.(result)
-      record('accepted', action, '응답 #' + result.commandId, resultInfo())
+      record('accepted', action, '응답 #' + result.commandId, {
+        ...resultInfo(),
+        command: { path, commandId: result.commandId },
+      })
       return result.commandId
     } catch (error) {
       if (error instanceof RenewalAfterStop) {
@@ -164,12 +231,15 @@ export function controller(
   const request = (path: string, limits?: Limits) => exchange(host, path, null, null, limits, reads.signal)
 
   async function leases(limits?: Limits) {
+    const sentAt = Date.now()
     const current = snapshot.parse(await request('/manual_leases', limits))
+    const receivedAt = Date.now()
     check(current.bootId === bootId, '제어기 부팅 ID 변경')
     check(
       current.motors.every((m, i) => m.motor === i + 1),
       '축 순서 불일치',
     )
+    if (receivedAt >= sentAt) clock?.({ bootId, atMs: current.opsAtMs, sentAt, receivedAt })
     return current
   }
 
@@ -227,7 +297,7 @@ export function controller(
       if (error instanceof Error) recorded.add(error)
       record('fault', action, failureReason(error), { code })
     },
-    scoped: (observer) => controller(settings, shared, observer),
+    scoped: (observer, clockSample) => controller(settings, shared, observer, clockSample),
     monitor: (valid) => ready(valid, budget(overview)),
     standby: (valid) => ready(valid, budget(standby)),
     ready: (valid) => ready(valid),
