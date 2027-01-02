@@ -625,14 +625,15 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
     return last, end['latest'], rec['ordinal']
 
 
-def replay_postclose(profiles, start, history, *, approach_id=None):
+def replay_postclose(profiles, start, history, *, approach_id=None, correction_id=None):
     """재생 전용. 모델이 제안한 다음 행동을 허용하거나 보류한다. 실제 전송은 없다.
 
     start는 bootId, clockId, bankSha256, cursor, off, pairs(닫기 전 탁상 기준)를 포함한다.
     history의 각 원소는 result(기존 양안 실행기), off, pairs, endOff를 가진다.
     두 OFF 조회는 관측 전후의 {at, state}이다. 각 영상에 previousCommandId와
     policyAction 및 실제 action을 기록한다. 결측 시 재사용 없이 보류한다.
-    approach_id는 모의 실행기가 검증한 첫 명령이다. 이 함수는 선행 접근도 하중 지지도 인증하지 않는다.
+    approach_id와 선택적 correction_id는 모의 실행기가 검증한 선행 명령이다.
+    이 함수는 선행 접근도 하중 지지도 인증하지 않는다.
     """
     out = dict(stage='close', action='hold', complete=False, controlEligible=False, checks=[],
                visualReturnObserved=False, loadTransferVerified=False, releaseAllowed=False,
@@ -652,11 +653,13 @@ def replay_postclose(profiles, start, history, *, approach_id=None):
         _open_scene(rows[-2:], table, boundary, closing=True)
         _require(approach_id is None or (cursor and isinstance(approach_id, str) and approach_id),
                  'invalid_approach_id')
-        _stationary_context(rows[-2:], 'close', boundary, approach_id, bank)
+        _require(correction_id is None or (approach_id and isinstance(correction_id, str)
+                 and correction_id and correction_id != approach_id), 'invalid_correction_id')
+        _stationary_context(rows[-2:], 'close', boundary, correction_id or approach_id, bank)
         held = lifted = before_open = None
-        ordinal = 1 if approach_id else None
+        used = {cid for cid in (approach_id, correction_id) if cid}
+        ordinal = len(used) or None
         timing = VisualControl(None, AGE, AGE, dispatch_reserve=DISPATCH_RESERVE)
-        used = {approach_id} if approach_id else set()
         ready_at = table['decidedAt']
         for i, (stage, label) in enumerate(zip(STAGES, LABELS)):
             out['stage'] = stage

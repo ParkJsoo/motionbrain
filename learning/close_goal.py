@@ -44,6 +44,19 @@ def _deficits(f):
     return (max(0., center), max(0., imbalance), 0. if side < 0 else side+.5)
 
 
+def measurable_gain(start, end):
+    """미달한 항목 자체가 흔들림 범위를 넘어 개선돼야 한다."""
+    return any(cost > 0 and a-b > JITTER
+               for cost, a, b in zip(_deficits(start), _errors(start), _errors(end)))
+
+
+def feedback_accepts_stop(policy, label, start, end):
+    active = dict(label=label, startFeatures=start)
+    if isinstance(policy, VisualServo):
+        active['descentLimits'] = policy.descent_limits
+    return policy.decide(end, active_action=active).get('motionDecision') == 'planned_stop'
+
+
 def _forecast(policy, profile, label, current, changes):
     gains, costs, failures = [], [], set()
     for f, delta in product(current, changes):
@@ -61,16 +74,12 @@ def _forecast(policy, profile, label, current, changes):
         vote = policy.decide(future, eligible=[])
         if vote['reason'] != 'preclose_ready' or vote.get('profile') != profile:
             failures.add('projected_profile_lost')
-        else:
-            active = dict(label=label, startFeatures=f)
-            if isinstance(policy, VisualServo):
-                active['descentLimits'] = policy.descent_limits
-            if policy.decide(future, active_action=active).get('motionDecision') != 'planned_stop':
-                failures.add('projected_feedback_rejected')
+        elif not feedback_accepts_stop(policy, label, f, future):
+            failures.add('projected_feedback_rejected')
         if any(b > a for a, b in zip(before, after)):
             failures.add('deficit_increased')
         # 같은 중심 이동이 윤곽 차이에도 나타난다. 합산 점수로 흔들림을 넘지 않는다.
-        if not any(cost > 0 and a-b > JITTER for cost, a, b in zip(before, _errors(f), _errors(future))):
+        if not measurable_gain(f, future):
             failures.add('insufficient_gain')
     return dict(minGainPx=min(gains), worstDeficitsPx=_worst(costs), blockers=sorted(failures))
 
