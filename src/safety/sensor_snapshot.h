@@ -2,6 +2,7 @@
 #define SENSOR_SNAPSHOT_H
 
 #include <Arduino.h>
+#include <math.h>
 #include <stdint.h>
 
 struct SensorSnapshot {
@@ -24,6 +25,11 @@ struct SensorSnapshot {
   bool i2cSdaHigh;
   bool obstacleSafetyEnabled;
   bool vibrationSafetyEnabled;
+
+  bool hasValidImu() const {
+    return imuOk && isfinite(roll) && isfinite(pitch) && isfinite(gyroX) &&
+           isfinite(gyroY) && isfinite(gyroZ) && isfinite(vibe);
+  }
 
   SensorSnapshot()
     : connected(false)

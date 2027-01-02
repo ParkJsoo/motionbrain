@@ -3,12 +3,24 @@
 #include <string>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
+void delayMicroseconds(uint32_t us);
 class String {
   std::string value_;
 public:
   String() {}
   String(const char* value) : value_(value) {}
   String(const std::string& value) : value_(value) {}
+  String(float value, int precision) {
+    char text[80];
+    std::snprintf(text, sizeof(text), "%.*f", precision, value);
+    value_ = text;
+  }
+  template<class Number> String(Number value) : value_(std::to_string(value)) {}
+  String& operator+=(const String& value) { value_ += value.value_; return *this; }
+  String& operator+=(char* value) { value_ += value; return *this; }
+  String& operator+=(char value) { value_ += value; return *this; }
+  template<class Number> String& operator+=(Number value) { value_ += std::to_string(value); return *this; }
   String& operator+=(const char* value) { value_ += value; return *this; }
   int length() const { return static_cast<int>(value_.size()); }
   char operator[](int i) const { return value_[static_cast<size_t>(i)]; }
@@ -31,6 +43,7 @@ public:
   bool operator!=(const char* value) const { return value_ != value; }
   const char* c_str() const { return value_.c_str(); }
 };
+inline String operator+(String a, const String& b) { a += b; return a; }
 static const unsigned SERIAL_8N1 = 0;
 class HardwareSerial {
   std::string input_;

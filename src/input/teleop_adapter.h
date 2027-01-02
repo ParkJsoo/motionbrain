@@ -119,6 +119,11 @@ private:
 
   TeleopFrame lastFrame_;
   SensorSnapshot embeddedSafetySnapshot_;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  bool imuFaultInBatch_ = false;
+  uint32_t latestEmbeddedSourceMs_ = 0;
+  bool acceptEmbeddedSafety(const SensorSnapshot& sample);
+#endif
   char        lineBuffer_[LINE_BUFFER_SIZE];
   size_t      lineIndex_;
   bool        overflowDropping_;

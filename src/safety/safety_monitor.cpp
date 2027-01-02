@@ -51,9 +51,7 @@ void SafetyMonitor::update(const SensorSnapshot& snapshot) {
 
   if (!snapshot.connected || !sampleMs_ || now - sampleMs_ > SENSOR_STALE_MS) {
     nextReason = SafetyBlockReason::SENSOR_STALE;
-  } else if (!snapshot.imuOk || !isfinite(snapshot.roll) || !isfinite(snapshot.pitch) ||
-             !isfinite(snapshot.gyroX) || !isfinite(snapshot.gyroY) ||
-             !isfinite(snapshot.gyroZ) || !isfinite(snapshot.vibe)) {
+  } else if (!snapshot.hasValidImu()) {
     nextReason = SafetyBlockReason::IMU_FAULT;
   } else if (snapshot.obstacleSafetyEnabled && (!snapshot.rangeOk || !isfinite(snapshot.distanceCm))) {
     nextReason = SafetyBlockReason::RANGE_FAULT;

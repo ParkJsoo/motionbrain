@@ -212,6 +212,10 @@ void TeleopAdapter::processInput(uint16_t maxBytes) {
 }
 
 void TeleopAdapter::updateControl() {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  // main에서 안전 평가와 실행기 갱신을 끝낸 뒤에만 다음 묶음의 복구를 허용한다.
+  imuFaultInBatch_ = false;
+#endif
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
   if (motorControl_ != nullptr && motorControl_->finiteProfileOwned()) {
     resetOutputCache();
@@ -460,6 +464,21 @@ bool TeleopAdapter::parseTeleopLine(const char* line, TeleopFrame& outFrame) con
   return true;
 }
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+bool TeleopAdapter::acceptEmbeddedSafety(const SensorSnapshot& sample) {
+  // 같은 묶음에서 보류한 정상 표본도 이미 읽은 시각이다. 재수신으로
+  // 유효 시간이 연장되거나 이전 장애를 해제하지 않도록 래핑만 허용한다.
+  const uint32_t delta = sample.sourceTimestampMs - latestEmbeddedSourceMs_;
+  const bool newer = !embeddedSafetySnapshot_.connected || (delta && delta < 0x80000000U);
+  if (newer) latestEmbeddedSourceMs_ = sample.sourceTimestampMs;
+  if (!sample.hasValidImu()) {
+    imuFaultInBatch_ = true;
+    return newer || embeddedSafetySnapshot_.hasValidImu();
+  }
+  return newer && !imuFaultInBatch_;
+}
+#endif
+
 void TeleopAdapter::handleFrame(const TeleopFrame& frame, uint32_t now) {
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT || MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   // Even one deadman frame between control ticks interrupts measurement.
@@ -477,9 +496,14 @@ void TeleopAdapter::handleFrame(const TeleopFrame& frame, uint32_t now) {
   packetsReceived_++;
 
   if (frame.hasSafetySnapshot) {
-    embeddedSafetySnapshot_ = frame.safetySnapshot;
-    embeddedSafetySnapshot_.connected = true;
-    embeddedSafetySnapshot_.lastUpdateMs = now;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+    if (acceptEmbeddedSafety(frame.safetySnapshot))
+#endif
+    {
+      embeddedSafetySnapshot_ = frame.safetySnapshot;
+      embeddedSafetySnapshot_.connected = true;
+      embeddedSafetySnapshot_.lastUpdateMs = now;
+    }
     embeddedSafetyPacketsReceived_++;
   }
 
