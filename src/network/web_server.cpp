@@ -10,6 +10,7 @@
 #include "control/numeric_validation.h"
 #include "web_server.h"
 #include "wifi_latency.h"
+#include "manual_status.h"
 #include "output_page.h"
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 #include "driver_diagnostics.h"
@@ -572,35 +573,25 @@ bool MotionBrainWebServer::hasManualControlLeases() const {
   return manualLeases_.anyActive();
 }
 
+bool MotionBrainWebServer::appendManualLeases(String& json, uint32_t sampledAt) {
+  DriverLeasePort port(motorControl_);
+#if MOTIONBRAIN_OPS_MANUAL
+  const manual_control::OpsSnapshot ops{sampledAt, BoundedActions::opsManualArmed(), opsRevoked_};
+  return manual_control::appendSnapshot(json, manualLeases_, port, &ops);
+#else
+  (void)sampledAt;
+  return manual_control::appendSnapshot(json, manualLeases_, port, nullptr);
+#endif
+}
+
 void MotionBrainWebServer::handleManualLeases() {
   const uint32_t handlerAt = millis();
-  DriverLeasePort port(motorControl_);
-  manualLeases_.synchronize(port);
-  String json = "{\"schemaVersion\":\"motionbrain.manual_control_leases.v1\",\"bootId\":\"";
-  json += manualLeases_.bootId();
-  json += "\",\"ttlMs\":";
-  json += MANUAL_COMMAND_LEASE_MS;
-#if MOTIONBRAIN_OPS_MANUAL
-  json += ",\"opsAtMs\":";
-  json += handlerAt;
-  json += ",\"opsManual\":1,\"opsArmed\":";
-  json += BoundedActions::opsManualArmed() ? "true" : "false";
-  json += ",\"opsRevoked\":";
-  json += opsRevoked_ ? "true" : "false";
-#endif
-  json += ",\"motors\":[";
-  for (uint8_t motor = 1; motor <= 5; ++motor) {
-    const auto* state = manualLeases_.state(motor);
-    if (motor > 1) json += ',';
-    json += "{\"motor\":";
-    json += motor;
-    json += ",\"generation\":";
-    json += state->generation;
-    json += ",\"active\":";
-    json += state->active ? "true" : "false";
-    json += '}';
+  String json;
+  if (!appendManualLeases(json, handlerAt)) {
+    sendNoStoreHeaders(server_);
+    sendErrorJson(503, "manual_leases_unavailable");
+    return;
   }
-  json += "]}";
   server_.sendHeader("X-MB-Handler-Ms", String(handlerAt));
   server_.sendHeader("X-MB-WorkDone-Ms", String(millis()));
   sendNoStoreHeaders(server_);
@@ -1310,11 +1301,21 @@ void MotionBrainWebServer::handleCollectionObservation() {
 }
 
 void MotionBrainWebServer::handleStatus() {
+  sendNoStoreHeaders(server_);
   if (systemState_ == nullptr) {
     sendErrorJson(500, "SystemStateManager not initialized");
     return;
   }
-  sendNoStoreHeaders(server_);
+#if MOTIONBRAIN_OPS_MANUAL
+  bool includeLeases = false;
+  if (!manual_control::statusQuery(server_, includeLeases)) {
+    sendErrorJson(400, "invalid_ops_status_query"); return;
+  }
+  if (includeLeases && !motorControl_) {
+    sendErrorJson(503, "manual_status_unavailable"); return;
+  }
+  const uint32_t before = includeLeases ? collection_http::latestOutputSequence(motorControl_->outputLog()) : 0;
+#endif
   
   // 현재 상태 조회
   const char* stateString = systemState_->getStateString();
@@ -1553,7 +1554,15 @@ void MotionBrainWebServer::handleStatus() {
     dispatcher_->appendLastCommandJson(json);
   }
 
-  json += "}";
+#if MOTIONBRAIN_OPS_MANUAL
+  if (includeLeases) {
+    if (!json.concat(",\"manualLeases\":") || !appendManualLeases(json, millis()) ||
+        before != collection_http::latestOutputSequence(motorControl_->outputLog())) {
+      sendErrorJson(503, "manual_status_unavailable"); return;
+    }
+  }
+#endif
+  if (!json.concat("}")) { sendErrorJson(503, "status_unavailable"); return; }
 
   server_.send(200, "application/json", json);
 }

@@ -617,6 +617,35 @@ test('대기 중 390ms 상태 응답은 허용하고 ARM 직전 같은 지연에
   assert.deepEqual([...data.calls], [])
 })
 
+test('ARM 직전 통합 응답은 한 번만 읽고 승인 뒤에는 상태와 조작권을 새로 대조한다', async (t) => {
+  const data = await setup(t)
+  data.armSnapshot = 'valid'
+  const peer = await open(t, data)
+  await peer.wait('idle')
+  peer.arm()
+  await peer.wait('armed')
+  const index = data.reads.indexOf('/status?ops=1')
+  assert.ok(index >= 0)
+  assert.deepEqual(data.reads.slice(index, index + 3), ['/status?ops=1', '/status', '/manual_leases'])
+  assert.deepEqual(
+    data.calls.map((p) => p.cmd),
+    ['arm'],
+  )
+})
+
+test('잘못된 ARM 통합 응답은 별도 조작권 조회나 명령으로 대체하지 않는다', async (t) => {
+  for (const mode of ['wrongBoot', 'active', 'misordered', 'malformed', 'armed', 'output'] as const) {
+    const data = await setup(t)
+    data.armSnapshot = mode
+    const peer = await open(t, data)
+    await peer.wait('idle')
+    peer.arm()
+    await peer.closed
+    assert.equal(data.reads.at(-1), '/status?ops=1', mode)
+    assert.deepEqual(data.calls, [], mode)
+  }
+})
+
 test('ARM 직전 조회 둘이 각각 기한 안이어도 누름이 만료되면 자동 전송하지 않는다', async (t) => {
   const data = await setup(t)
   const peer = await open(t, data)

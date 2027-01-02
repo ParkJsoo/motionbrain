@@ -1,4 +1,5 @@
 #include "network/manual_control_lease.h"
+#include "network/manual_status.h"
 #include "motion/manual_command_direction.h"
 #include "motor/motor_driver.h"
 #include "safety/safety_monitor.h"
@@ -6,6 +7,8 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
+#include <utility>
 #include <vector>
 
 SystemStateManager systemState;
@@ -234,6 +237,92 @@ static void malformedAndFailedStart() {
   const auto count = port.dispatches; auto bad = renewal(id, 1); memset(bad.leaseId, 'a', sizeof(bad.leaseId));
   assert(!run(leases, port, bad, false) && count == port.dispatches);
 }
+struct StatusQuery {
+  std::vector<std::pair<std::string, std::string>> fields;
+  int args() const { return int(fields.size()); }
+  std::string argName(int i) const { return fields.at(i).first; }
+  std::string arg(int i) const { return fields.at(i).second; }
+};
+
+struct Json {
+  std::string text;
+  size_t limit = SIZE_MAX;
+  bool concat(const char* value) {
+    if (text.size() + strlen(value) > limit) return false;
+    text += value;
+    return true;
+  }
+  bool concat(uint32_t value) { return concat(std::to_string(value).c_str()); }
+};
+
+static void statusSnapshot() {
+  StatusQuery query;
+  bool include = true;
+  assert(manual_control::statusQuery(query, include) && !include);
+  query.fields = {{"other", "1"}};
+  assert(manual_control::statusQuery(query, include) && !include);
+  query.fields = {{"ops", "1"}};
+  assert(manual_control::statusQuery(query, include) && include);
+  for (const auto& extra : {"ops", "other"}) {
+    query.fields = {{"ops", "1"}, {extra, "1"}};
+    assert(!manual_control::statusQuery(query, include) && !include);
+  }
+  for (const auto& bad : {"", "0", "01", "1 "}) {
+    query.fields = {{"ops", bad}};
+    assert(!manual_control::statusQuery(query, include) && !include);
+  }
+  query.fields = {{"ops", std::string("1\0", 2)}};
+  assert(!manual_control::statusQuery(query, include) && !include);
+  query.fields = {{std::string("ops\0", 4), "1"}};
+  assert(!manual_control::statusQuery(query, include) && !include);
+
+  DriverPort port;
+  manual_control::Leases leases;
+  Json standalone, combined, legacy;
+  assert(!manual_control::appendSnapshot(standalone, leases, port, nullptr));
+  assert(leases.init(BOOT, port));
+  const std::string prefix = "{\"schemaVersion\":\"motionbrain.manual_control_leases.v1\",\"bootId\":\"" +
+                             std::string(BOOT) + "\",\"ttlMs\":750";
+  std::string motors = ",\"motors\":[";
+  for (int i = 1; i <= 5; ++i) {
+    if (i > 1) motors += ",";
+    motors += "{\"motor\":" + std::to_string(i) + ",\"generation\":1,\"active\":false}";
+  }
+  motors += "]}";
+  assert(manual_control::appendSnapshot(legacy, leases, port, nullptr));
+  assert(legacy.text == prefix + motors);
+  manual_control::OpsSnapshot ops{UINT32_MAX, false, true};
+  assert(manual_control::appendSnapshot(standalone, leases, port, &ops));
+  assert(standalone.text == prefix + ",\"opsAtMs\":4294967295,\"opsManual\":1,\"opsArmed\":false,\"opsRevoked\":true" + motors);
+  const std::string status = "{\"state\":\"IDLE\",\"manualLeases\":";
+  combined.text = status;
+  assert(manual_control::appendSnapshot(combined, leases, port, &ops));
+  assert(combined.text == status + standalone.text);
+  for (size_t n = 0; n < standalone.text.size(); ++n) {
+    Json limited;
+    limited.limit = n;
+    assert(!manual_control::appendSnapshot(limited, leases, port, &ops));
+  }
+  assert(!port.dispatches && !port.expiries);
+  assert(run(leases, port, start(leases, port, 3), true));
+  const uint32_t generation = leases.state(3)->generation;
+  const uint32_t accepted = leases.state(3)->acceptedAt;
+  const auto count = writes.size();
+  Json running;
+  ops = {0, true, false};
+  assert(manual_control::appendSnapshot(running, leases, port, &ops));
+  assert(running.text.find("\"opsAtMs\":0,\"opsManual\":1,\"opsArmed\":true,\"opsRevoked\":false") != std::string::npos);
+  assert(running.text.find("\"motor\":3,\"generation\":" + std::to_string(generation) +
+                           ",\"active\":true") != std::string::npos);
+  assert(leases.state(3)->acceptedAt == accepted && writes.size() == count && port.dispatches == 1);
+  assert(port.driver.hardStop(3));
+  Json stopped;
+  assert(manual_control::appendSnapshot(stopped, leases, port, &ops));
+  assert(!leases.anyActive() && leases.state(3)->generation > generation);
+  assert(manual_control::freshOpsRequest("4294967295", 348));
+  assert(!manual_control::freshOpsRequest("4294967295", 349));
+}
+
 static void clockWrapAndExhaustion() {
   DriverPort port; manual_control::Leases leases; assert(leases.init(BOOT, port));
   assert(leases.consumeOpsArm(BOOT, "1", port));
@@ -259,6 +348,6 @@ int main(int argc, char** argv) {
   else if (!strcmp(argv[1], "direction")) sequenceAndDirection();
   else if (!strcmp(argv[1], "external")) externalStopsAndOverride();
   else if (!strcmp(argv[1], "malformed")) malformedAndFailedStart();
-  else if (!strcmp(argv[1], "wrap")) clockWrapAndExhaustion();
+  else if (!strcmp(argv[1], "wrap")) { statusSnapshot(); clockWrapAndExhaustion(); }
   else assert(false);
 }

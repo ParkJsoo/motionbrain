@@ -161,8 +161,7 @@ export function controller(
   let reads = new AbortController()
   const request = (path: string, limits?: Limits) => exchange(host, path, null, null, limits, reads.signal)
 
-  async function leases(limits?: Limits) {
-    const current = snapshot.parse(await request('/manual_leases', limits))
+  function verifyLeases(current: z.infer<typeof snapshot>) {
     check(current.bootId === bootId, '제어기 부팅 ID 변경')
     check(
       current.motors.every((m, i) => m.motor === i + 1),
@@ -171,8 +170,11 @@ export function controller(
     return current
   }
 
-  async function read(armed: boolean, moving = 0, limits?: Limits) {
-    const data = status.parse(await request('/status', limits))
+  async function leases(limits?: Limits) {
+    return verifyLeases(snapshot.parse(await request('/manual_leases', limits)))
+  }
+
+  function verifyStatus(data: z.infer<typeof status>, armed: boolean, moving: number) {
     check(data.state === (armed ? 'ARMED' : 'IDLE'), '제어기 상태 불일치 · ' + data.state)
     const motors = Object.values(data.motors)
     const off = (m: z.infer<typeof motor>) => !m.enabled && !m.speed && !m.directionBits && !m.pwmDutyRaw
@@ -191,12 +193,35 @@ export function controller(
     }
   }
 
-  async function inactive(armed: boolean, limits?: Limits) {
-    const current = await leases(limits)
+  async function read(armed: boolean, moving = 0, limits?: Limits) {
+    return verifyStatus(status.parse(await request('/status', limits)), armed, moving)
+  }
+
+  function verifyInactive(current: z.infer<typeof snapshot>, armed: boolean) {
     check(
       current.opsArmed === armed && (!armed || !current.opsRevoked) && current.motors.every((m) => !m.active),
     )
     return current
+  }
+
+  async function inactive(armed: boolean, limits?: Limits) {
+    return verifyInactive(await leases(limits), armed)
+  }
+
+  // Only ARM admission may combine the reads. Older controllers ignore
+  // the query. Never replace an invalid snapshot with a later observation.
+  const armStatus = status.extend({ manualLeases: snapshot.optional() })
+  async function beforeArm(valid: Check) {
+    if (valid) check(valid(), '이전 상태 조회 종료')
+    const data = armStatus.parse(await request('/status?ops=1'))
+    verifyStatus(data, false, 0)
+    if (valid) check(valid(), '이전 상태 조회 종료')
+    const statusAt = performance.now()
+    const combined = data.manualLeases !== undefined
+    const current = data.manualLeases
+      ? verifyInactive(verifyLeases(data.manualLeases), false)
+      : await inactive(false)
+    return { current, statusAt, combined }
   }
 
   async function idle(armed: boolean, valid: Check, limits?: Limits) {
@@ -204,8 +229,7 @@ export function controller(
     const state = await read(armed, 0, limits)
     // A newer stop or owner supersedes this observation. Do not start its next GET.
     if (valid) check(valid(), '이전 상태 조회 종료')
-    const statusAt = performance.now()
-    return { state, statusAt, current: await inactive(armed, limits) }
+    return { state, current: await inactive(armed, limits) }
   }
 
   async function ready(valid: Check, limits?: Limits) {
@@ -256,20 +280,17 @@ export function controller(
     },
     async arm(begin, valid) {
       const start = performance.now()
-      const { current, statusAt } = await idle(false, valid)
+      const { current, statusAt, combined } = await beforeArm(valid)
       const leasesAt = performance.now()
       const requestId = await prepare('ARM')
       const readyAt = performance.now()
       const admission = begin()
       if ('reason' in admission) {
         const ms = (delta: number) => Math.round(delta) + 'ms'
-        const timing =
-          '/status ' +
-          ms(statusAt - start) +
-          ' · /manual_leases ' +
-          ms(leasesAt - statusAt) +
-          ' · 기록 ' +
-          ms(readyAt - leasesAt)
+        const reads = combined
+          ? '/status?ops=1 ' + ms(leasesAt - start)
+          : '/status ' + ms(statusAt - start) + ' · /manual_leases ' + ms(leasesAt - statusAt)
+        const timing = reads + ' · 기록 ' + ms(readyAt - leasesAt)
         notSent('ARM', requestId, admission.reason + ' · ' + timing)
       }
       if (!admission.session) notSent('ARM', requestId)

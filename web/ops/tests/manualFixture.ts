@@ -33,6 +33,7 @@ export interface Fixture {
   stall?: string | null
   readDelay?: Record<string, number> | null
   legacy?: boolean
+  armSnapshot?: 'valid' | 'wrongBoot' | 'active' | 'misordered' | 'malformed' | 'armed' | 'output'
   revoked?: boolean
   competingArm?: boolean
   lostDisarm?: boolean
@@ -121,15 +122,16 @@ export async function setup(
     createServer(async (req, res) => {
       const send = (value: unknown) => res.end(JSON.stringify(value))
       if (req.method === 'GET') {
-        const url = req.url
-        assert.ok(url)
-        data.reads.push(url)
+        const combined = req.url === '/status?ops=1'
+        const url = combined ? '/status' : req.url
+        assert.ok(url && req.url)
+        data.reads.push(req.url)
         res.once('close', () => {
           if (!res.writableEnded) data.cancelled.push(url)
         })
         if (data.readDelay?.[url]) await delay(data.readDelay[url])
         if (req.url === '/actions' && data.actionGate) await data.actionGate
-        if (data.slowRead === req.url || data.stall === req.url) {
+        if (data.slowRead === url || data.stall === url) {
           data.slowRead = null
           if (data.slowBody) res.flushHeaders()
           await delay(data.slowMs ?? 820)
@@ -145,27 +147,35 @@ export async function setup(
             sequenceLocked: false,
             stopOverrun: false,
           })
+        const leaseState = () => ({
+          schemaVersion: 'motionbrain.manual_control_leases.v1',
+          bootId: data.bootId,
+          ttlMs: 750,
+          opsManual: data.legacy ? undefined : 1,
+          opsAtMs: 100,
+          opsArmed: !!session,
+          opsRevoked: !session || !!data.revoked,
+          motors,
+        })
         if (req.url === '/manual_leases') {
           if (data.waitLease) await data.waitLease
-          return send({
-            schemaVersion: 'motionbrain.manual_control_leases.v1',
-            bootId: data.bootId,
-            ttlMs: 750,
-            opsManual: data.legacy ? undefined : 1,
-            opsAtMs: 100,
-            opsArmed: !!session,
-            opsRevoked: !session || !!data.revoked,
-            motors,
-          })
+          return send(leaseState())
         }
-        assert.equal(req.url, '/status')
+        assert.equal(url, '/status')
         if (data.statusGate) await data.statusGate
+        const mode = combined && data.armSnapshot
+        const observed = leaseState()
+        if (mode === 'wrongBoot') observed.bootId = 'e'.repeat(32)
+        if (mode === 'armed') observed.opsArmed = true
+        if (mode === 'misordered') observed.motors = [...motors].reverse()
+        if (mode === 'active') observed.motors = motors.map((m) => ({ ...m, active: m.motor === 5 }))
         return send({
+          manualLeases: mode === 'malformed' ? null : mode ? observed : undefined,
           schemaVersion: 'phase3.v1',
           messageType: 'status',
           state: session ? 'ARMED' : 'IDLE',
           light: data.light,
-          motorEnabled: motors.some((m) => m.active),
+          motorEnabled: mode === 'output' || motors.some((m) => m.active),
           driverDiagnostics: { firstFault: null },
           sensor: { blocked: false, faultLatched: false, simulated: false },
           teleop: { deadman: false, controlActive: false },

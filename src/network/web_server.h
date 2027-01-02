@@ -127,6 +127,7 @@ private:
   void sendErrorJson(int statusCode, const char* error, const String& details = "");
   void sendCommandResult(const CommandResult& result, const String& extraJson = "");
   bool submitManualRun(const Command& command,uint8_t motorId,bool positive,uint32_t handlerAt);
+  bool appendManualLeases(String& json, uint32_t sampledAt);
   void handleManualLeases();
 #if MOTIONBRAIN_ENABLE_WHOLE_ARM_POLICY
   void handleWholeArmAction();
