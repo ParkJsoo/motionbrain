@@ -80,8 +80,10 @@ class KinematicsLifecycleIntegrationTest(unittest.TestCase):
 
     def test_inactive_kinematics_bridge_does_not_publish_until_activated(self) -> None:
         kinematics_node = MotionBrainKinematicsNode(autostart=False)
+        self.assertFalse(kinematics_node.get_parameter("enable_ik_suggestion").value)
         kinematics_node.set_parameters(
             [
+                Parameter("enable_ik_suggestion", Parameter.Type.BOOL, True),
                 Parameter(
                     "joint_states_topic",
                     Parameter.Type.STRING,
@@ -157,6 +159,8 @@ class KinematicsLifecycleIntegrationTest(unittest.TestCase):
         self.assertTrue(messages["typed"])
         self.assertTrue(messages["json"])
         self.assertGreater(messages["typed"][-1].x_m, 0.0)
+        self.assertTrue(messages["typed"][-1].ik_enabled)
+        self.assertTrue(messages["typed"][-1].ik_reachable)
 
         messages["pose"].clear()
         messages["typed"].clear()

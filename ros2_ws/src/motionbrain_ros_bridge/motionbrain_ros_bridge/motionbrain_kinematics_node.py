@@ -35,7 +35,7 @@ class MotionBrainKinematicsNode(LifecycleNode):
         self.declare_parameter("kinematics_typed_topic", "/motionbrain/kinematics_typed")
         self.declare_parameter("frame_id", "world")
         self.declare_parameter("enable_ik_suggestion", False)
-        self.declare_parameter("target_x_m", 0.60)
+        self.declare_parameter("target_x_m", 0.26)
         self.declare_parameter("target_y_m", 0.0)
         self.declare_parameter("target_z_m", 0.18)
         self.declare_parameter("target_tool_pitch_deg", 0.0)

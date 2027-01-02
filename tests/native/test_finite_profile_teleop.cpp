@@ -47,6 +47,8 @@ static void assertMatches(const MotorControl& driver) {
 }
 
 #include "input/teleop_adapter.h"
+#include "bridge/stm32_bridge.h"
+HardwareSerial Serial2;
 #include "control/angle_controller.h"
 #include "control/shoulder_angle_controller.h"
 #include "control/command_bus.h"
@@ -72,6 +74,27 @@ static void init() {
   assert(teleop.init(&systemState, &motorControl, &motionSequence, &safetyMonitor,
                     &angleController, &shoulderAngleController, &commandBus, &dispatcher));
 }
+static void gyroSources() {
+  init();
+  Stm32Bridge bridge;
+  assert(bridge.init());
+  Serial2.append(R"({"ts_ms":0,"imu_ok":true,"gyro_z":0})" "\n");
+  bridge.update();
+  assert(bridge.getSnapshot().clock == SensorClock::STM32 && bridge.getSnapshot().gyroZPresent);
+  Serial2.append(R"({"imu_ok":true,"roll":0})" "\n");
+  bridge.update();
+  assert(bridge.getSnapshot().clock == SensorClock::RECEIPT && !bridge.getSnapshot().gyroZPresent);
+  for (unsigned seq : {1u, 2u}) {
+    auto packet = frame(false, seq);
+    packet.insert(packet.size()-2, R"(,"imu_ok":true,"range_ok":true,"vibe":0,"dist_cm":50)");
+    if (seq == 1) packet.insert(packet.size()-2, R"(,"gyro_z":0)");
+    Serial1.append(packet);
+    teleop.processInput();
+    const auto& sample = teleop.getEmbeddedSafetySnapshot();
+    assert(sample.clock == SensorClock::TELEOP && sample.gyroZPresent == (seq == 1));
+  }
+}
+
 static void batch() {
   const auto previous = teleop.getPacketsReceived();
   Serial1.append(frame(true, 1) + frame(false, 2));
@@ -171,6 +194,7 @@ static void bounded_input_budget() {
 int main(int argc, char** argv) {
   assert(argc == 2);
   if (!strcmp(argv[1], "disabled")) disabled();
+  else if (!strcmp(argv[1], "gyro")) gyroSources();
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
   else if (!strcmp(argv[1], "reserved") || !strcmp(argv[1], "running") || !strcmp(argv[1], "quiet")) transient(argv[1]);
   else if (!strcmp(argv[1], "cache")) blocked_cache();

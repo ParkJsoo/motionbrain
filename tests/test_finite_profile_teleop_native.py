@@ -27,7 +27,7 @@ class FiniteProfileTeleopNativeTest(unittest.TestCase):
                        "-I", str(ROOT / "tests/native/teleop_stubs"),
                        "-I", str(ROOT / "tests/native/stubs"), "-I", str(ROOT / "src")]
             command += [str(ROOT / p) for p in (
-                "tests/native/test_finite_profile_teleop.cpp", "src/input/teleop_adapter.cpp",
+                "tests/native/test_finite_profile_teleop.cpp", "src/bridge/stm32_bridge.cpp", "src/input/teleop_adapter.cpp",
                 "src/control/finite_profile_legacy_guard.cpp", "src/control/command_bus.cpp", "src/motor/motor_driver.cpp",
                 "src/control/finite_profile_contract.cpp", "src/control/finite_profile_executor.cpp",
                 "src/control/finite_profile_driver_bridge.cpp")]
@@ -57,6 +57,10 @@ class FiniteProfileTeleopNativeTest(unittest.TestCase):
 
     def test_uart_budget_bounds_bytes_without_losing_deadman_edge(self):
         self.run_case("budget")
+
+    def test_uart_clock_and_gyro_presence(self):
+        self.run_case("gyro", False)
+
 
 if __name__ == "__main__":
     unittest.main()

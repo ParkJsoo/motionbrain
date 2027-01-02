@@ -56,3 +56,4 @@ public:
   void append(const std::string& text) { input_ += text; }
 };
 extern HardwareSerial Serial1;
+extern HardwareSerial Serial2;

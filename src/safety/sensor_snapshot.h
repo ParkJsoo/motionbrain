@@ -5,7 +5,12 @@
 #include <math.h>
 #include <stdint.h>
 
+// A source timestamp of zero is valid at rollover. Never infer the clock from its value.
+enum class SensorClock : uint8_t { STM32, TELEOP, SIMULATED, RECEIPT };
+
 struct SensorSnapshot {
+  SensorClock clock = SensorClock::STM32;
+  bool gyroZPresent = false;
   bool connected;
   bool imuOk;
   bool rangeOk;

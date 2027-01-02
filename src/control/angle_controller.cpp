@@ -82,33 +82,52 @@ void AngleController::update(const SensorSnapshot& snapshot) {
     return;
   }
 
-  uint32_t sampleStampMs = 0;
-  if (!extractSampleStampMs(snapshot, sampleStampMs)) {
+  if (!snapshot.connected || !snapshot.imuOk || !snapshot.gyroZPresent ||
+      !isfinite(snapshot.gyroZ) ||
+      now - snapshot.lastUpdateMs > SafetyMonitor::SENSOR_STALE_MS) {
+    stopInternal(AngleControllerStopReason::SENSOR_BLOCK, "invalid base gyro sample");
     return;
   }
 
+  // Do not integrate time before this command, even with a fresh cached snapshot.
+  if (!hasSample_ && now - snapshot.lastUpdateMs > now - startedAtMs_) {
+    return;
+  }
+  const uint32_t sampleStampMs = snapshot.clock == SensorClock::RECEIPT
+    ? snapshot.lastUpdateMs : snapshot.sourceTimestampMs;
   if (!hasSample_) {
     hasSample_ = true;
+    sampleClock_ = snapshot.clock;
+    firstSampleStampMs_ = sampleStampMs;
+    firstSampleReceivedMs_ = snapshot.lastUpdateMs;
+    lastSampleReceivedMs_ = snapshot.lastUpdateMs;
     lastSampleStampMs_ = sampleStampMs;
-    processedSamples_ = 0;
     lastRateDegreesPerSecond_ = getSignedRateDegreesPerSecond(snapshot);
     systemState_->resetTimeout();
     return;
   }
 
-  if (sampleStampMs == lastSampleStampMs_) {
+  // Unsigned subtraction preserves a short interval across UINT32_MAX.
+  // A backwards jump or a stalled source must not advance the sequence.
+  const uint32_t dtMs = sampleStampMs - lastSampleStampMs_;
+  const uint32_t receiptDt = snapshot.lastUpdateMs - lastSampleReceivedMs_;
+  const uint32_t sourceElapsed = sampleStampMs - firstSampleStampMs_;
+  const uint32_t receiptElapsed = snapshot.lastUpdateMs - firstSampleReceivedMs_;
+  if (snapshot.clock != sampleClock_ || dtMs > SafetyMonitor::SENSOR_STALE_MS ||
+      receiptDt > SafetyMonitor::SENSOR_STALE_MS || dtMs > receiptDt + MAX_SOURCE_LEAD_MS ||
+      sourceElapsed > receiptElapsed + MAX_SOURCE_LEAD_MS ||
+      now - lastSampleReceivedMs_ > SafetyMonitor::SENSOR_STALE_MS) {
+    stopInternal(AngleControllerStopReason::SENSOR_BLOCK, "invalid base sample interval");
+    return;
+  }
+  if (dtMs == 0) {
     return;
   }
 
-  float dtSeconds = static_cast<float>(sampleStampMs - lastSampleStampMs_) / 1000.0f;
+  lastSampleReceivedMs_ = snapshot.lastUpdateMs;
   lastSampleStampMs_ = sampleStampMs;
-
-  if (dtSeconds <= 0.0f) {
-    return;
-  }
-
   lastRateDegreesPerSecond_ = getSignedRateDegreesPerSecond(snapshot);
-  accumulatedSignedDegrees_ += lastRateDegreesPerSecond_ * dtSeconds;
+  accumulatedSignedDegrees_ += lastRateDegreesPerSecond_ * (static_cast<float>(dtMs) / 1000.0f);
   processedSamples_++;
   systemState_->resetTimeout();
 
@@ -291,17 +310,8 @@ const char* AngleController::stopReasonToString(AngleControllerStopReason reason
   }
 }
 
-bool AngleController::extractSampleStampMs(const SensorSnapshot& snapshot, uint32_t& stampMs) const {
-  if (!snapshot.connected || snapshot.lastUpdateMs == 0) {
-    return false;
-  }
-
-  stampMs = snapshot.sourceTimestampMs != 0 ? snapshot.sourceTimestampMs : snapshot.lastUpdateMs;
-  return true;
-}
-
-float AngleController::getSignedTargetDegrees() const {
-  return direction_ == MotionDirection::LEFT ? targetDegrees_ : -targetDegrees_;
+float AngleController::inCommandDirection(float value) const {
+  return direction_ == MotionDirection::LEFT ? value : -value;
 }
 
 float AngleController::getSignedCurrentDegrees() const {
@@ -318,26 +328,22 @@ uint32_t AngleController::computeTimeoutMs(float targetDegrees) const {
 }
 
 bool AngleController::hasReachedTarget() const {
-  float signedTarget = getSignedTargetDegrees();
-  float signedCurrent = getSignedCurrentDegrees();
-  if (signedTarget >= 0.0f) {
-    return signedCurrent >= (signedTarget - TARGET_TOLERANCE_DEGREES);
-  }
-  return signedCurrent <= (signedTarget + TARGET_TOLERANCE_DEGREES);
+  // The minimum target equals the tolerance. Require actual signed progress too.
+  const float required = fmaxf(MIN_PROGRESS_FOR_FEEDBACK_DEGREES,
+                               targetDegrees_ - TARGET_TOLERANCE_DEGREES);
+  return inCommandDirection(accumulatedSignedDegrees_) >= required;
 }
 
 bool AngleController::hasRotationFeedback() const {
-  float absoluteDegrees = getAccumulatedDegrees();
-  float absoluteRate = lastRateDegreesPerSecond_ < 0.0f
-    ? -lastRateDegreesPerSecond_
-    : lastRateDegreesPerSecond_;
-  return absoluteDegrees >= MIN_PROGRESS_FOR_FEEDBACK_DEGREES ||
-         absoluteRate >= MIN_ROTATION_RATE_DPS;
+  return inCommandDirection(accumulatedSignedDegrees_) >= MIN_PROGRESS_FOR_FEEDBACK_DEGREES ||
+         inCommandDirection(lastRateDegreesPerSecond_) >= MIN_ROTATION_RATE_DPS;
 }
 
 void AngleController::stopInternal(AngleControllerStopReason reason, const char* detail) {
-  if (robotArm_ != nullptr) {
-    robotArm_->baseStop();
+  // A sequence can advance as soon as TARGET_REACHED is published.
+  if (robotArm_ == nullptr || !robotArm_->baseHardStop()) {
+    reason = AngleControllerStopReason::SENSOR_BLOCK;
+    detail = "base output cutoff failed";
   }
 
   float currentDegrees = getAccumulatedDegrees();
