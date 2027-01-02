@@ -84,11 +84,13 @@ class ProjectionTest(unittest.TestCase):
         rows[0]['modelAction'] = 'wrist/up'
         self.assertEqual(assess(p, rows, frames)['openProjection']['state'], 'unverified_window')
 
-    def test_comparison_failure_cannot_change_existing_state_or_grip_policy(self):
+    def test_projection_failure_blocks_both_review_and_standalone_close(self):
         p = approach()
         frames = [images(), images(shift=1)]
         with patch('learning.open_grasp._pixels', side_effect=ValueError):
             report = assess(p, samples(p, frames), frames)
+            vote = table().predict(*images(), eligible=['gripper/close'])
         self.assertEqual(report['openProjection']['state'], 'unverified_window')
-        self.assertEqual(report['state'], 'geometry_only')
-        self.assertNotIn('projection', observe_close(table(), *images(), eligible=['gripper/close']))
+        self.assertEqual(report['state'], 'hold')
+        self.assertIn('close_projection_unverified', report['blockers'])
+        self.assertEqual((vote['action'], vote['reason']), ('hold', 'close_projection_unverified'))

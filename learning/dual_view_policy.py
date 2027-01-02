@@ -714,7 +714,10 @@ class _VisualStep:
             from learning.m3_agreement import stable_agreement
             return stable_agreement(first, second)
         if getattr(self.catalog, 'table_grip', False) is True:
+            from learning.close_gate import verified_votes
             from learning.table_grip import stable
+            if second.get('action') == 'gripper/close' and not verified_votes((first, second)):
+                return False
             return (first.get('reason') == second.get('reason')
                     and stable(first.get('features'), second.get('features'), second.get('reason')))
         timings = getattr(self.catalog, 'timings', {})
@@ -805,6 +808,13 @@ class _VisualStep:
                     if (label == 'hold' and sample.get('profile') in ('observed_deep', 'observed_shallow')
                             and all(p.get('reason') == 'preclose_ready' and p.get('profile') == sample['profile']
                                     for p in pairs)):
+                        from learning.close_gate import verified_votes
+                        if not verified_votes(pairs):
+                            return 'close_projection_unverified'
+                        try:
+                            control.require_dispatch_reserve(sample, control.clock())
+                        except DispatchObservationExpired:
+                            return 'insufficient_dispatch_reserve'
                         return 'preclose_ready'
                     # V9만 첫 하강의 실제 진전과 다음 목표의 시작각을 모두 확인하고 이어간다.
                     follow = (previous and previous.get('depthTarget') is not None

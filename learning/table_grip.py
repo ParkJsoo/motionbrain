@@ -256,6 +256,10 @@ def _closing_progress(start, now):
 
 
 class TableGripPolicy(SequenceApproachPolicy):
+    def predict(self, side, near, **kwargs):
+        from learning.close_gate import table_vote
+        return table_vote(self, super().predict(side, near, **kwargs), near)
+
     def _observe_vote(self, side, near, close_receipt, active_action):
         if (active_action is None and close_receipt is not None and closed_by_controller(close_receipt)
                 and close_receipt['action']['record']['state'] == 'completed'

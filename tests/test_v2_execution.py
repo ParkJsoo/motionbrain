@@ -460,7 +460,7 @@ class M3PilotTest(SequenceFixture):
     def test_initial_preclose_does_not_complete_pilot(self):
         self.pilot(label='hold')
         self.assertFalse(self.port.posts)
-        self.assertEqual(self.outcome, 'preclose_ready')
+        self.assertEqual(self.outcome, 'close_projection_unverified')
 
     def test_no_new_pair_after_off(self):
         self.pilot(after='missing')

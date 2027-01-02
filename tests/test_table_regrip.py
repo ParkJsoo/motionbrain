@@ -13,7 +13,7 @@ from learning.table_regrip import BUDGET, UP, DOWN, RegripPolicy, regrip_profile
 from tests.test_action_execution import FakeClock
 from tests.test_dual_view_policy import pair
 from tests.test_relative_response_policy import artifact
-from tests.test_table_grip import opened, held, plan, menu
+from tests.test_table_grip import opened, held, plan, menu, simulated_bracket
 
 
 def unbalanced():
@@ -226,6 +226,7 @@ class RegripTest(unittest.TestCase):
             receipt = verified_close_receipt(self.boot,self.rows[-1])
         vote = self.policy.decide(f,eligible=self.labels,active_action=active,close_receipt=receipt,
                                   alignment_history=self.history)
+        simulated_bracket(vote)
         frame = dict(pair(vote['action'],self.clock.now,len(self.frames)),**vote,
                      activeCommandId=cid,activeAcknowledgedAt=ack,decidedAt=self.clock.now,
                      closeCommandId=receipt and receipt['commandId'],candidateVerifiedOffAt=self.boundary)

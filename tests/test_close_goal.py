@@ -73,7 +73,7 @@ class GoalTest(unittest.TestCase):
         self.assertIsNone(ready['nextChoice']['label'])
         with patch('learning.open_grasp._pixels', side_effect=ValueError):
             missing = self.select(frames, {})
-        self.assertEqual((missing['reason'], missing['nextChoice']['action']), ('geometry_satisfied', 'hold'))
+        self.assertEqual((missing['reason'], missing['nextChoice']['action']), ('window_blocked', 'hold'))
         self.assertEqual(self.select(frames, {}, at=11.)['nextChoice']['action'], 'hold')
         rows = self.records(frames)
         report, current = self.window(rows, frames)
@@ -91,7 +91,7 @@ class GoalTest(unittest.TestCase):
         frames = [images(offset=-51), images(offset=-51, shift=1)]
         frames[1][0].paste((180, 180, 180), (951, 732, 952, 736))
         result = self.select(frames, {})
-        self.assertEqual(result['reason'], 'geometry_satisfied')
+        self.assertEqual(result['reason'], 'window_blocked')
         choice = result['nextChoice']
         self.assertEqual((choice['action'], choice['reason']), ('hold', 'inconsistent_projection'))
 

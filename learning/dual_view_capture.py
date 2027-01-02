@@ -407,6 +407,32 @@ def verified_close_receipt(boot, result):
     return receipt
 
 
+def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidates, agreement):
+    """다음 관측에 필요한 한 쌍만 전달한다. 앞선 쌍을 재귀적으로 포함하지 않는다."""
+    previous = {key: vote[key] for key in ('action', 'extClock', 'nearClock', 'frameId', 'nearFrameId')}
+    if measure_m3:
+        previous = {key: value for key, value in vote.items() if key != 'previousPair'}
+        previous['session'] = session
+    elif response:
+        previous.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
+        if sequence_v2:
+            previous.update(features=vote.get('features'), reason=vote.get('reason'), profile=vote.get('profile'))
+            if vote['closeCommandId']:
+                previous.update(decidedAt=vote['decidedAt'], preLiftDissent=vote.get('preLiftDissent'))
+            if 'closeEvidence' in vote:
+                from learning.close_gate import STATIONARY_FIELDS
+                previous.update({k: vote[k] for k in (*STATIONARY_FIELDS, 'closeEvidence', 'modelAction',
+                                                       'eligibleActions', 'decidedAt') if k in vote})
+        for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
+            if key in vote:
+                previous[key] = vote[key]
+    if candidates:
+        previous['candidateVerifiedOffAt'] = vote.get('candidateVerifiedOffAt')
+    if agreement:
+        previous['m3Rear'] = vote.get('m3Rear')
+    return previous
+
+
 def response_vote(policy, side, near, earliest, active, close, *, measure=False, candidates=None,
                   require_candidates=False):
     # 구동 중 요청한 마지막 쌍은 늦게 도착해도 같은 닫기의 동작 감시에만 쓴다.
@@ -436,6 +462,10 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
             action = dict(action, observedAfterAckMs=int((earliest-active['after'])*1000))
         vote = policy.predict(side, near, close_receipt=close['receipt'] if close_ready else None,
                               active_action=action, **kwargs)
+    if active is None and close is None and vote.get('reason') == 'preclose_ready':
+        from learning.close_observation import measure_vote
+        evidence = measure_vote(policy, side, near, eligible=None, vote=vote)
+        vote['closeEvidence'] = {k: evidence.get(k) for k in ('features', 'projection', 'blockers')}
     if supervised and active_ready:
         vote['supervisedMotor'] = active['supervisedMotor']
     vote.update(activeCommandId=active['commandId'] if active_ready else None,
@@ -981,25 +1011,9 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                 if 'phaseProposal' in vote:
                     vote['phaseProposal']['fresh'] = usable(vote, 0, vote['decidedAt'], plan['maxAge'], plan['maxSkew'])
                 vote['previousPair'] = previous_pair
-                previous_pair = {key: vote[key] for key in ('action', 'extClock', 'nearClock', 'frameId', 'nearFrameId')}
-                if measure_m3:
-                    previous_pair = {key: value for key, value in vote.items() if key != 'previousPair'}
-                    previous_pair['session'] = session
-                elif 'responsePolicy' in plan:
-                    previous_pair.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
-                    if sequence_v2:
-                        previous_pair.update(features=vote.get('features'), reason=vote.get('reason'),
-                                             profile=vote.get('profile'))
-                        if vote['closeCommandId']:
-                            previous_pair.update(decidedAt=vote['decidedAt'],
-                                                 preLiftDissent=vote.get('preLiftDissent'))
-                    for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
-                        if key in vote:
-                            previous_pair[key] = vote[key]
-                if candidate_mailbox is not None:
-                    previous_pair['candidateVerifiedOffAt'] = vote.get('candidateVerifiedOffAt')
-                if agreement is not None:
-                    previous_pair['m3Rear'] = vote.get('m3Rear')
+                previous_pair = _previous_vote(
+                    vote, measure_m3=measure_m3, session=session, response='responsePolicy' in plan,
+                    sequence_v2=sequence_v2, candidates=candidate_mailbox is not None, agreement=agreement is not None)
                 if live_observation:
                     gripper.check_storage()
                     with camera.lock:

@@ -28,7 +28,11 @@ class _ApproachObservation(SequenceApproachPolicy):
 
 
 def observe_close(policy, side, near, *, eligible):
-    """등록된 일반 접근 또는 탁상 단독 닫기의 정지 관측만 재생한다."""
+    return measure_vote(policy, side, near, eligible=eligible)
+
+
+def measure_vote(policy, side, near, *, eligible, vote=None):
+    """정지 투표를 유지한 채 같은 두 원본의 직접 측정을 추가한다."""
     bound = (type(policy) is TableGripPolicy and getattr(policy, 'label', None) == CLOSE
              and isinstance(getattr(policy, 'anchor', None), dict))
     if ((not bound and type(policy) not in (SequenceApproachPolicy, VisualServo))
@@ -38,7 +42,8 @@ def observe_close(policy, side, near, *, eligible):
     blockers = []
     result = dict(vote=None, features=None, blockers=blockers, referenceBound=bound)
     try:
-        vote = policy.predict(side, near, eligible=eligible)
+        if vote is None:
+            vote = policy.predict(side, near, eligible=eligible)
         result['vote'] = vote
         original = vote['features']
         if not original:
@@ -50,6 +55,7 @@ def observe_close(policy, side, near, *, eligible):
             blockers.append('approach_not_ready')
         if bound:
             f = original
+            result['projection'] = vote.get('closeEvidence', {}).get('projection')
             if not table_scene(policy.anchor, f):
                 blockers.append('reference_scene_mismatch')
             if not stable(policy.anchor, f):
@@ -73,7 +79,7 @@ def observe_close(policy, side, near, *, eligible):
             blockers.append('contour_imbalance')
         result['features'] = f
         if not bound:
-            # 단면 진단이 실패해도 원래 정책·형상 판정은 변경하지 않는다.
+            # 원래 접근 투표는 보존한다. 단면이 없으면 전이는 보류한다.
             try:
                 result['projection'] = open_projection(f, observer.detection, near)
             except (AttributeError, IndexError, KeyError, TypeError, ValueError, cv2.error):

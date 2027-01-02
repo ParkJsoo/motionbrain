@@ -53,6 +53,12 @@ class TransitionTest(unittest.TestCase):
         self.assertNotIn('action', report)
         self.assertEqual(assess(p, rows, frames)['state'], 'hold')
 
+    def test_off_check_must_follow_settling_even_if_images_are_late_enough(self):
+        p, frames = approach(), [images(), images(shift=1)]
+        rows = samples(p, frames)
+        self.assertIn('not_settled', assess(p, rows, frames, settled_after=10.05)['blockers'])
+        self.assertEqual(assess(p, rows, frames, settled_after=10.)['state'], 'geometry_only')
+
     def test_early_approach_reports_geometry_even_when_unsettled(self):
         p, frames = approach(), [images(shift=7), images(shift=7)]
         rows = samples(p, frames)

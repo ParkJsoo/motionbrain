@@ -23,6 +23,16 @@ def opened():
                 nearBox=[124,99,48,70], edgeOverlapDepth=[61,61,62], sideOverlapDepth=None)
 
 
+def simulated_bracket(vote):
+    """원본을 사용하지 않는 실행기 단위 테스트에만 합성 단면을 주입한다."""
+    if vote['reason'] == 'table_close_trial':
+        f = vote['features']
+        side = dict(twoColumn='in_range', threeColumn='in_range', tipConsistent=True,
+                    threeColumnPx=f['edgeOverlapDepth'])
+        near = dict(bracketRows=14, bracketFromObjectTopPx=[0, 13], centered=True, bracketed=True)
+        vote['closeEvidence'] = dict(features=f, projection=dict(state='two_view_projection', side=side, near=near))
+
+
 def held():
     return dict(opened(), sx=0, sy=80, nx=0, ny=0, gap=60, distalDepth=[101]*3,
                 leftMargin=0, rightMargin=0, contourDistances=[1., 2.],
@@ -149,6 +159,7 @@ class TableGripTest(unittest.TestCase):
         if self.rows and self.label == CLOSE:
             receipt = verified_close_receipt(v2.BOOT, self.rows[0])
         vote = self.policy.decide(f, eligible=[self.label], active_action=active, close_receipt=receipt)
+        simulated_bracket(vote)
         frame = dict(pair(vote['action'], self.clock.now, len(self.frames)), **vote,
                      activeCommandId=cid, activeAcknowledgedAt=ack, decidedAt=self.clock.now,
                      closeCommandId=receipt and receipt['commandId'], candidateVerifiedOffAt=self.boundary)

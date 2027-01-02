@@ -826,7 +826,7 @@ class VisualSequenceTest(unittest.TestCase):
                 f(28,10,-5,30), f(17,-1,-4.5), f(20,11,-5.2), f(22,19,-5.75),
                 f(24,29,-6.2), f(26,39,-6.5), f(29,50,-7,25,43)]
         angles = [219.19]*4 + [218.32,217.7,216.99,216.22,215.52]
-        self.assertEqual(self.servo_run(path, angles), 'preclose_ready')
+        self.assertEqual(self.servo_run(path, angles), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows],
                          ['base/left', 'elbow/down', 'wrist/up'] + ['shoulder/down']*5)
         self.assertEqual(self.rows[-1]['motionFeedback'][-1]['reason'], 'visual_preclose')
@@ -846,7 +846,7 @@ class VisualSequenceTest(unittest.TestCase):
 
     def test_servo_small_shallow_target_stops_before_deep_descent(self):
         path = [self.near(18, 15, -5), self.near(20, 30, -4, height=45)]
-        self.assertEqual(self.servo_run(path, [217.7,216.98]), 'preclose_ready')
+        self.assertEqual(self.servo_run(path, [217.7,216.98]), 'close_projection_unverified')
         self.assertEqual(len(self.rows), 1)
 
     def test_servo_checks_depth_above_rim_even_outside_legacy_wrist_window(self):
@@ -952,7 +952,7 @@ class VisualSequenceTest(unittest.TestCase):
         for scenario in ('wrist_review', 'side_drift', 'centered_direct'):
             outcome = (self.centered_run(scenario) if scenario == 'centered_direct'
                        else self.run_sequence(scenario))
-            self.assertIn(outcome, ('preclose_ready', 'shoulder_reentry_observed'))
+            self.assertIn(outcome, ('close_projection_unverified', 'shoulder_reentry_observed'))
             for result, boundary in zip(self.rows, self.boundaries[1:], strict=True):
                 action = result['action']
                 wait = 1.2 if action['request']['motor'] == 4 else .6
@@ -963,13 +963,13 @@ class VisualSequenceTest(unittest.TestCase):
                              ('wrist_review_outside', 500), ('wrist_review_late', 500)]:
             with self.subTest(scenario=scenario):
                 late = scenario.endswith('_late')
-                self.assertEqual(self.run_sequence(scenario), 'unsafe_motion_before_off' if late else 'preclose_ready')
+                self.assertEqual(self.run_sequence(scenario), 'unsafe_motion_before_off' if late else 'close_projection_unverified')
                 self.assertEqual(len(self.rows), 1 if late else 2)
                 self.assertEqual(self.rows[0]['clearanceReviewMs'], ms)
                 self.assertEqual(self.rows[0]['motionFeedback'][-1]['reason'], 'side_clearance_review')
 
     def test_wrist_reentry_requires_real_gain_and_never_cycles(self):
-        self.assertEqual(self.run_sequence('wrist_gain'), 'preclose_ready')
+        self.assertEqual(self.run_sequence('wrist_gain'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up', 'wrist/down'])
         for scenario, reason, count in [('wrist_no_gain','wrist_clearance_unverified',1),
                                          ('wrist_near_still','wrist_clearance_unverified',1),
@@ -982,7 +982,7 @@ class VisualSequenceTest(unittest.TestCase):
                 self.assertEqual(len(self.rows), count)
 
     def test_center_exit_then_clear_and_realign_before_wrist_reentry(self):
-        self.assertEqual(self.run_sequence('side_drift'), 'preclose_ready')
+        self.assertEqual(self.run_sequence('side_drift'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows],
                          ['elbow/up', 'elbow/up', 'base/left', 'wrist/down', 'wrist/down'])
         self.assertEqual(len(self.boundaries), 6)
@@ -990,7 +990,7 @@ class VisualSequenceTest(unittest.TestCase):
         self.assertEqual(len(self.rows), 1)
 
     def test_side_clearance_requires_post_off_gain_before_wrist_reentry(self):
-        self.assertEqual(self.run_sequence('side_reentry'), 'preclose_ready')
+        self.assertEqual(self.run_sequence('side_reentry'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows], ['elbow/up', 'wrist/down'])
         self.assertEqual(len(self.boundaries), 3)
         self.assertEqual(self.run_sequence('side_stall'), 'side_clearance_unverified')
@@ -999,7 +999,7 @@ class VisualSequenceTest(unittest.TestCase):
         self.assertEqual(len(self.rows), 1)
 
     def test_post_off_lateral_error_changes_next_action_then_returns_to_approach(self):
-        self.assertEqual(self.run_sequence('normal'), 'preclose_ready')
+        self.assertEqual(self.run_sequence('normal'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/down', 'base/right', 'wrist/down'])
         self.assertEqual(len(self.boundaries), 4)
         self.assertEqual(len({row['commandId'] for row in self.rows}), 3)
@@ -1007,7 +1007,7 @@ class VisualSequenceTest(unittest.TestCase):
         self.assertTrue(stable_pair(*self.frames[-2:]))
 
     def test_brake_then_correct_once_after_verified_off_and_stable_overshoot(self):
-        self.assertEqual(self.run_sequence('overshoot'), 'preclose_ready')
+        self.assertEqual(self.run_sequence('overshoot'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows], ['base/right', 'base/left', 'wrist/down'])
         self.assertEqual(self.rows[0]['motionFeedback'][-1]['reason'], 'visual_brake')
         self.assertEqual(len({r['commandId'] for r in self.rows}), 3)

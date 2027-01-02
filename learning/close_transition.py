@@ -1,5 +1,6 @@
 """V2 접근 종단과 단독 닫기의 공통 영상 판정. 후보는 실행 허가가 아니다."""
 from learning.action_execution import finite
+from learning.close_gate import stationary, verified_window
 from learning.close_observation import observe_close
 from learning.dual_view_policy import DispatchObservationExpired, VisualControl, usable
 from learning.open_grasp import projection_window
@@ -32,9 +33,7 @@ def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew
             or not first['decidedAt'] < last['decidedAt'] <= decision_at
             or not control._independent(first, last)
             or first.get('eligibleActions') != last.get('eligibleActions')
-            or any(r.get('fault') or any(r.get(k) is not None for k in (
-                'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId', 'unsafeMotionCommandId',
-                'supervisedMotor'))
+            or any(not stationary(r)
                 or not usable(r, boundary, r['decidedAt'], max_age, max_skew)
                 or not usable(r, boundary, decision_at, max_age, max_skew) for r in rows)
             or any(first[k]['sourceLatest'] >= last[k]['sourceEarliest'] for k in CLOCKS)):
@@ -44,7 +43,7 @@ def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew
             control.require_dispatch_reserve(last, decision_at)
         except DispatchObservationExpired:
             blockers.append('insufficient_dispatch_reserve')
-        if settled_after is not None and (not finite(settled_after) or any(
+        if settled_after is not None and (not finite(settled_after) or boundary < settled_after or any(
                 first[k]['sourceEarliest'] <= settled_after for k in CLOCKS)):
             blockers.append('not_settled')
 
@@ -83,9 +82,12 @@ def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew
     features = [o['features'] for o in observations]
     if all(f and f.get('edgeOverlapDepth') for f in features) and not stable(*features):
         blockers.append('unstable_close_geometry')
+    if not blockers and not verified_window(observations):
+        blockers.append('close_projection_unverified')
     state = 'hold' if blockers else ('close_candidate' if bound else 'geometry_only')
     report = dict(state=state, blockers=list(dict.fromkeys(blockers)), measurements=measurements,
                   referenceBound=bound, controlEligible=False, trainingEligible=False)
     if not bound:
-        report['openProjection'] = projection_window(observations, blockers)
+        report['openProjection'] = projection_window(
+            observations, set(blockers) - {'close_projection_unverified'})
     return report, features
