@@ -194,7 +194,7 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         _votes(rows, label, boundary, now, catalog.eligible_at(measured))
         timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(rows[-1], now)
         feedback = control.feedback(label, boundary, trace, admitted_pair=rows[-1],
-                                    sequence_v2=monitor is not None, near_review_ms=review)
+                                    sequence_v2=monitor is not None, near_review_ms=review, active_context=True)
 
     def wakeup():
         deadline = trace[-1]['visualDeadline']

@@ -674,6 +674,12 @@ class TimingTest(unittest.TestCase):
     def test_shoulder_extra_review_requires_two_distinct_still_pairs(self):
         for change in (lambda s: s.pop('previousPair'),
                        lambda s: s['previousPair'].update(activeCommandId='other'),
+                       lambda s: s['previousPair'].update(activeAcknowledgedAt=99.),
+                       lambda s: s['previousPair'].update(motionDecision='cancel'),
+                       lambda s: s['previousPair'].update(modelAction='hold'),
+                       lambda s: s['previousPair'].update(lastUnsafeHold=100.01),
+                       lambda s: s['previousPair'].update(frameId='side-1'),
+                       lambda s: s['previousPair'].update(nearFrameId='near-1'),
                        lambda s: s['previousPair'].update(nearFrameId=s['nearFrameId']),
                        lambda s: s['previousPair'].update(reason='visual_brake'),
                        lambda s: s['previousPair']['extClock'].update(sourceEarliest=99.99),
@@ -686,6 +692,48 @@ class TimingTest(unittest.TestCase):
                 change(sample)
                 self.assertEqual(review(409), 'planned_stop')
 
+    def test_same_pair_cannot_rewrite_stillness_at_review(self):
+        for previous in (False, True):
+            sample, _, review = self.shoulder_review()
+            f = (sample['previousPair'] if previous else sample)['features']
+            f['sx'] = 14
+            self.assertEqual(review(350), 'continue')
+            f['sx'] = 18
+            self.assertEqual(review(409), 'cancel')
+
+    def test_shoulder_review_cannot_replace_a_previously_read_vote_with_its_summary(self):
+        sample, _, review = self.shoulder_review()
+        second = deepcopy(sample)
+        sample.clear()
+        sample.update(second['previousPair'], decidedAt=100.10)
+        sample['features'] = dict(sample['features'], sx=14.)
+        self.assertEqual(review(130), 'continue')
+        sample.clear()
+        sample.update(second)
+        self.assertEqual(review(409), 'cancel')
+        for key, value in (('lastUnsafeHold', 100.01), ('supervisedMotor', 4), ('modelDecision', 'cancel')):
+            sample, _, review = self.shoulder_review()
+            first = sample['previousPair']
+            saved = first.copy()
+            first[key] = value
+            self.assertEqual(review(350), 'continue')
+            first.clear()
+            first.update(saved)
+            self.assertEqual(review(409), 'cancel')
+
+    def test_shoulder_review_cannot_skip_back_across_a_moving_pair(self):
+        for subsequent in (False, True):
+            sample, _, review = self.shoulder_review()
+            third = deepcopy(sample)
+            sample['features']['sx'] = 14.
+            third.update(pair('shoulder/down', 100.36, 5), decidedAt=100.39)
+            if subsequent:
+                third['previousPair'].update(pair('shoulder/down', 100.351, 4))
+            self.assertEqual(review(350), 'continue')
+            sample.clear()
+            sample.update(third)
+            self.assertEqual(review(409), 'continue' if subsequent else 'cancel')
+
     def test_shoulder_extra_review_never_masks_brake_or_cancel(self):
         for change in (dict(fault=True), dict(lastUnsafeHold=100.1), dict(activeCommandId='other'),
                        dict(lastDissent={'shoulder/down':100.1}), dict(motionDecision='cancel'),
@@ -693,6 +741,7 @@ class TimingTest(unittest.TestCase):
             with self.subTest(change=change):
                 sample, _, review = self.shoulder_review()
                 self.assertEqual(review(409), 'continue')
+                sample.update(pair('shoulder/down', 100.41, 4), decidedAt=100.42)
                 sample.update(change)
                 self.assertEqual(review(430), 'planned_stop' if 'reason' in change else 'cancel')
 

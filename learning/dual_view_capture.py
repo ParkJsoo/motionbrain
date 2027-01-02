@@ -417,6 +417,9 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
         previous.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
         if sequence_v2:
             previous.update(features=vote.get('features'), reason=vote.get('reason'), profile=vote.get('profile'))
+            if vote['activeCommandId'] and vote['action'] == 'shoulder/down':
+                previous.update({k: vote[k] for k in ('activeAcknowledgedAt', 'modelAction', 'motionDecision',
+                                  'unsafeMotionCommandId', 'supervisedMotor', 'lastUnsafeHold') if k in vote})
             if vote['closeCommandId']:
                 previous.update(decidedAt=vote['decidedAt'], preLiftDissent=vote.get('preLiftDissent'))
             if 'closeEvidence' in vote:

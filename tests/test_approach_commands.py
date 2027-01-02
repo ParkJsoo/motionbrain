@@ -128,6 +128,42 @@ class RecordedCommandsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'recorded_feedback_changed'):
             self.replay(rows, result)
 
+    def test_completed_output_alone_cannot_supply_feedback_or_expiry_evidence(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                rows, result = self.recording(track_stops=True)
+                if missing:
+                    result.update(observedRunningPairs=0, motionFeedback=result['motionFeedback'][:1])
+                else:
+                    result['action']['outputOffHostBounds']['latest'] = 1.6+.69
+                item, = self.replay(rows, result)
+                self.assertEqual(item['controllerState'], 'completed')
+                self.assertEqual(item['observedPairs'], 0 if missing else 2)
+                self.assertIs(item.get('visualTerminationUnverified', False), missing)
+                self.assertEqual(item['observationExpiredAt'], (1.2 if missing else 1.6)+.69)
+                with self.assertRaisesRegex(ValueError, 'continued_after_stop'):
+                    self.replay(rows, result, result)
+                self.assertEqual(observed_changes(self.plan, rows, [item])[0]['excluded'], 'visual_termination_unverified')
+
+    def test_false_missing_feedback_marker_is_not_accepted(self):
+        rows, result = self.recording(track_stops=True)
+        result['visualTerminationUnverified'] = True
+        with self.assertRaisesRegex(ValueError, 'inconsistent_feedback_outcome'):
+            self.replay(rows, result)
+
+    def test_first_feedback_after_pulse_cannot_verify_motion(self):
+        self.command['durationMs'] = 200
+        self.catalog = Catalog(self.plan['profiles'])
+        rows, result = self.recording(track_stops=True)
+        rows.pop(2)
+        rows[-1]['previousPair'] = rows[-2]
+        result.update(motionFeedback=result['motionFeedback'][::3], observedRunningPairs=1)
+        item, = self.replay(rows, result)
+        self.assertEqual(item['observedPairs'], 1)
+        self.assertTrue(item['visualTerminationUnverified'])
+        with self.assertRaisesRegex(ValueError, 'continued_after_stop'):
+            self.replay(rows, result, result)
+
     def test_expiry_before_first_pair_does_not_count_as_agreement(self):
         rows, result = self.recording(expired=True)
         result['action']['record'].update(state='cancelled', reason='cancelled')

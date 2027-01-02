@@ -1,6 +1,7 @@
 """Two-view visual imitation and bounded, single-owner action switching."""
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -181,6 +182,62 @@ def settled_after_off(off, motor):
 
 def _separate_exposures(first, second):
     return all(first[k]['sourceLatest'] < second[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+
+
+class _MotionPairs:
+    """같은 쌍을 재조회할 수 있지만 한쪽 영상이나 시각을 바꿔 기한을 연장할 수 없다."""
+    ids = ('frameId', 'nearFrameId')
+    views = ('extClock', 'nearClock')
+    fields = (*ids, *views, 'decidedAt', 'action', 'modelAction', 'policyAction', 'motionDecision',
+              'modelDecision', 'reason', 'features', 'candidateVerifiedOffAt', 'activeCommandId',
+              'activeAcknowledgedAt', 'unsafeMotionCommandId', 'supervisedMotor', 'lastUnsafeHold', 'fault')
+
+    def __init__(self, admitted, sequence_v2):
+        self.sequence_v2 = sequence_v2
+        self.used = {(k, row.get(k)) for row in (admitted, admitted.get('previousPair') or {})
+                     for k in self.ids}
+        self.latest = tuple(admitted[k]['sourceLatest'] for k in self.views)
+        self.previous = None
+
+    def accepts(self, sample, now):
+        ids = tuple(sample.get(k) for k in self.ids)
+        if not all(isinstance(v, str) and v for v in ids):
+            return False
+        times = tuple((sample[k]['sourceEarliest'], sample[k]['sourceLatest'], sample[k]['availableAt'])
+                      for k in self.views)
+        decided = sample.get('decidedAt', max(t[2] for t in times))
+        if not finite(decided) or not max(t[2] for t in times) <= decided <= now:
+            return False
+        # 이전 쌍은 M4 시동 재검토에 함께 사용한다. 그보다 앞선 이력이나 원본 영상은 복사하지 않는다.
+        vote, before = ({k: row[k] for k in self.fields if k in row}
+                        for row in (sample, sample.get('previousPair') or {}))
+        current = vote, before
+        if self.previous == current:
+            return True
+        if (any(key in self.used for key in zip(self.ids, ids))
+                or any(t[0] <= last for t, last in zip(times, self.latest))):
+            return False
+        # 조회 사이에 여러 쌍이 도착할 수 있다. 이미 본 영상이 축약본에 다시 나오면 같은 판정이어야 한다.
+        if self.previous and any((k, before.get(k)) in self.used for k in self.ids if k in before):
+            previous = self.previous[0]
+            # V1의 축약본은 이전 영상의 추적 방식만 보존한다.
+            if not self.sequence_v2 and 'sideTracking' in (previous.get('features') or {}):
+                mode = previous['features']['sideTracking']
+                if (before.get('features') or {}).get('sideTracking') != mode:
+                    return False
+                if before['features'] == dict(sideTracking=mode):
+                    previous = dict(previous, features=before['features'])
+            if (any(before.get(k) != previous[k] for k in self.ids)
+                    or any(previous.get(k) != value for k, value in before.items())):
+                return False
+        elif self.previous and before and self.sequence_v2 and vote['action'] == 'shoulder/down':
+            # 첫 조회 이후 새로 쌓인 정지 쌍만 M4의 추가 검토 근거로 쓴다.
+            if not fresh_pair_after(before, 0, now) or not _separate_exposures(self.previous[0], before):
+                return False
+        self.used.update(zip(self.ids, ids))
+        self.latest = tuple(t[1] for t in times)
+        self.previous = deepcopy(current)
+        return True
 
 
 class DispatchObservationExpired(ValueError):
@@ -374,6 +431,16 @@ class VisualControl:
                 or any(p[k]['availableAt'] > sample['decidedAt']
                        for p in (first, sample) for k in ('extClock', 'nearClock'))
                 or first.get('activeCommandId') != sample['activeCommandId']
+                or first.get('activeAcknowledgedAt', acknowledged) != acknowledged
+                or first.get('modelAction', 'shoulder/down') != 'shoulder/down'
+                or first.get('motionDecision', 'continue') != 'continue'
+                or first.get('modelDecision', 'continue') != 'continue'
+                or not finite(first.get('lastUnsafeHold', 0))
+                or not 0 <= first.get('lastUnsafeHold', 0) <= min(start[k]['sourceEarliest'] for k in _MotionPairs.views)
+                or first.get('unsafeMotionCommandId') is not None
+                or first.get('supervisedMotor') is not None
+                or any(first.get(k) == p.get(k) for k in _MotionPairs.ids
+                       for p in (start, start.get('previousPair') or {}))
                 or first.get('action') != 'shoulder/down'
                 or first.get('reason') != 'visual_continue' or sample.get('reason') != 'visual_continue'
                 or any(p.get('candidateVerifiedOffAt') != start.get('candidateVerifiedOffAt')
@@ -393,7 +460,7 @@ class VisualControl:
 
     def feedback(self, label, boundary, trace=None, *, admitted_pair=None, sequence_v2=False,
                  near_review_ms=None, shoulder_timing=None, lateral_review_at=None, edge_review=False,
-                 m3_agreement=False):
+                 m3_agreement=False, active_context=False):
         # Only new evidence can sustain the current command. While the first
         # post-ack pair is in flight the last admitted OFF pair expires normally.
         last = self.latest() if admitted_pair is None else admitted_pair
@@ -401,6 +468,7 @@ class VisualControl:
             raise ValueError('visual_start_changed')
         admitted = min(last[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
         deadline = admitted + self.age
+        running = _MotionPairs(last, sequence_v2) if sequence_v2 or active_context else None
         if sequence_v2:
             from learning.sequence_approach import PLANNED
         # 전송 전 최종 검사 시각을 기준으로 응답 지연도 추가 관찰 예산에서 뺀다.
@@ -413,6 +481,7 @@ class VisualControl:
             nonlocal deadline, extended, observed_by_review
             sample = self.latest()
             now = self.clock()
+            post_ack = usable(sample, acknowledged, now, self.age, self.skew)
             outcome, reason = 'continue', 'awaiting_post_ack_pair'
             wake = None
             review_at = None if near_review_ms is None else acknowledged + near_review_ms/1000
@@ -428,12 +497,24 @@ class VisualControl:
                 # 늦게 깨어난 경우 첫 관측으로 이미 지난 검토 기한을 복구하지 않는다.
                 outcome = 'cancel'
                 reason = 'near_descent_observation_missing' if m3_agreement else 'clearance_observation_missing'
-            elif sequence_v2 and usable(sample, acknowledged, now, self.age, self.skew):
-                if (sample.get('activeCommandId') != request['commandId']
-                        or sample.get('activeAcknowledgedAt') != acknowledged
-                        or not finite(sample.get('lastUnsafeHold')) or sample['lastUnsafeHold'] > admitted):
-                    outcome, reason = 'cancel', 'unsafe_or_unbound_motion'
-                elif (sample.get('motionDecision') == 'planned_stop' and sample.get('reason') in PLANNED
+            elif running and not post_ack and running.previous is not None:
+                outcome, reason = 'cancel', 'unusable_pair'
+            elif running and post_ack and (
+                    sample.get('activeCommandId') != request['commandId']
+                    or sample.get('activeAcknowledgedAt') != acknowledged
+                    or not finite(sample.get('lastUnsafeHold')) or not 0 <= sample['lastUnsafeHold'] <= admitted
+                    or sample.get('unsafeMotionCommandId') is not None or sample.get('supervisedMotor') is not None
+                    or sample.get('modelAction') != sample['action']
+                    or sample.get('policyAction', sample['action']) != sample['action']
+                    or sample.get('modelDecision', sample.get('motionDecision')) != sample.get('motionDecision')
+                    or not sequence_v2 and 'motionDecision' in sample and not (
+                        sample['motionDecision'] == 'continue' and sample['action'] == label
+                        or sample['motionDecision'] == 'stop' and label == 'gripper/close'
+                        and sample['action'] == 'hold' and sample.get('reason') == 'close_stop_held_geometry_observed')
+                    or not running.accepts(sample, now)):
+                outcome, reason = 'cancel', 'unsafe_or_unbound_motion'
+            elif sequence_v2 and post_ack:
+                if (sample.get('motionDecision') == 'planned_stop' and sample.get('reason') in PLANNED
                       and sample['action'] == sample.get('modelAction') == 'hold'):
                     outcome, reason = 'planned_stop', sample['reason']
                 elif (sample.get('motionDecision') != 'continue' or sample['action'] != label
@@ -462,7 +543,7 @@ class VisualControl:
                     deadline = min(sample[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + self.age
             elif sample['lastDissent'].get(label, 0) > admitted:
                 outcome, reason = 'cancel', 'visual_dissent_latched'
-            elif usable(sample, acknowledged, now, self.age, self.skew):
+            elif post_ack:
                 if sample['action'] != label:
                     outcome, reason = 'cancel', 'visual_choice_changed'
                 else:
@@ -481,11 +562,12 @@ class VisualControl:
                 if wake is not None and outcome == 'continue':
                     holds['shoulderReviewBy'] = wake
                 if sample and 'lastUnsafeHold' in sample:
-                    holds['unsafeHoldSinceAdmission'] = sample['lastUnsafeHold'] > admitted
+                    holds['unsafeHoldSinceAdmission'] = (not finite(sample['lastUnsafeHold'])
+                                                         or not 0 <= sample['lastUnsafeHold'] <= admitted)
                 trace.append(dict(at=now, acknowledged=acknowledged, decision=outcome, reason=reason,
                                   visualDeadline=deadline,
                                   **holds,
-                                  postAckPair=usable(sample, acknowledged, now, self.age, self.skew),
+                                  postAckPair=post_ack,
                                   activeCommandId=(sample or {}).get('activeCommandId'),
                                   activeAcknowledgedAt=(sample or {}).get('activeAcknowledgedAt'),
                                   frames=[(sample or {}).get(k) for k in ('frameId', 'nearFrameId')],
@@ -1013,7 +1095,7 @@ class _VisualStep:
             self._refresh(request)
         if self.gripper_gate is not None:
             self.timing['gripperPauseConfirmedAt'] = self.control.clock()
-        options = {'sequence_v2': True} if self.sequence_v2 else {}
+        options = {'sequence_v2': True} if self.sequence_v2 else {'active_context': self.on_active is not None}
         if self.sequence_v2:
             timing = getattr(self.catalog, 'timings', {}).get(self.label, {})
             if getattr(self.catalog, 'regrip', False) is True and self.label in ('wrist/up', 'elbow/down'):
@@ -1141,6 +1223,16 @@ class _VisualStep:
                     shoulderRangeDeg=self.shoulder_range, startPoseChecks=self.pose_checks, **self.timing)
 
 
+def timely_motion_feedback(action, first):
+    """자연 종료는 첫 새 판단이 출력 종료 가능 시각보다 빨라야 한다. 확정된 정지 요청은 별도다."""
+    if first is None:
+        return False
+    rec, start = action['record'], action['startHostBounds']
+    if rec['reason'] in ('planned_stop', 'cancelled'):
+        return True
+    return first['at'] < start.get('earliest', start['latest']) + rec['elapsedMs']/1000
+
+
 def _verify_transition(step, result, previous, closing, intentional):
     """Validate actual output before publishing any evidence for a following step."""
     terminal = result['action']['record']['state']
@@ -1149,6 +1241,9 @@ def _verify_transition(step, result, previous, closing, intentional):
         if cursor is not None:
             step.timing['transitionOffSequence'] = cursor
         try:
+            first = next((v for v in step.trace if v.get('postAckPair')), None)
+            if step.on_active is not None and not timely_motion_feedback(result['action'], first):
+                step.timing['visualTerminationUnverified'] = True
             prior = previous
             previous = transition_output(result, step.label, step.request, cursor, prior)
             if step.sequence_v2:
@@ -1210,6 +1305,7 @@ def _verify_transition(step, result, previous, closing, intentional):
         if (result.get('commandId') != step.cid or result['action'].get('request') != step.request
                 or not closed_by_controller(result) or result.get('cancelConfirmed') is True and not intentional
                 or 'transitionOutputError' in step.timing
+                or 'visualTerminationUnverified' in step.timing
                 or 'observationExpiredAt' in step.timing
                 or not step.terminal_pick and terminal == 'timed_out'
                 or any('sideStop' in row for row in step.trace)):
@@ -1245,6 +1341,8 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
         return 'action_output_unverified'
     if 'observationExpiredAt' in step.timing:
         return 'observation_expired_at_terminal'
+    if step.timing.get('visualTerminationUnverified'):
+        return 'visual_termination_unverified'
     if closing:
         if not step.terminal_pick and terminal['state'] == 'timed_out':
             return 'device_stopped'

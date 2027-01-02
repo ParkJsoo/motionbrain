@@ -7,7 +7,8 @@
 from collections import Counter
 from itertools import pairwise
 
-from learning.dual_view_policy import DispatchObservationExpired, VisualControl, intentional_stop, usable
+from learning.dual_view_policy import (DispatchObservationExpired, VisualControl, intentional_stop,
+                                       timely_motion_feedback, usable)
 from learning.relative_response_policy import OPEN_START_ACTIONS
 
 
@@ -220,7 +221,8 @@ def _polls(plan, result, admitted, pairs, *, request, now, ack, off=None):
         raise ValueError('expired_admission')
     control.require_dispatch_reserve(admitted, now)
     trace = []
-    poll = control.feedback(result['actionLabel'], result['offConfirmedAt'], trace)
+    poll = control.feedback(result['actionLabel'], result['offConfirmedAt'], trace,
+                            active_context='lastUnsafeHold' in admitted)
     observed = set()
     first = None
     for saved in result['motionFeedback']:
@@ -282,11 +284,17 @@ def _feedback(plan, result, admitted, pairs):
             raise ValueError('unverified_cancel_time')
     elif 'cancelHostBounds' in result:
         raise ValueError('unexpected_cancel_time')
-    if 'observationExpiredAt' in result:
-        deadline = (last['visualDeadline'] if last else
-                    min(admitted[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + plan['maxAge'])
-        if confirmed or result['observationExpiredAt'] != deadline or off < deadline:
-            raise ValueError('unverified_terminal_expiry')
+    # 구버전 원장에 사유가 없어도 출력 완료와 구동 중 영상 확인은 별개다.
+    missing = action['record']['state'] == 'completed' and not timely_motion_feedback(action, votes['firstPostAck'])
+    if 'visualTerminationUnverified' in result and (result['visualTerminationUnverified'] is not True or not missing):
+        raise ValueError('inconsistent_feedback_outcome')
+    if missing:
+        votes['visualTerminationUnverified'] = True
+    deadline = (last['visualDeadline'] if last else
+                min(admitted[k]['sourceEarliest'] for k in ('extClock', 'nearClock')) + plan['maxAge'])
+    if 'observationExpiredAt' in result and (confirmed or result['observationExpiredAt'] != deadline or off < deadline):
+        raise ValueError('unverified_terminal_expiry')
+    if 'observationExpiredAt' in result or not attempted and off >= deadline:
         votes['observationExpiredAt'] = deadline
     return dict(votes, cancelAttempted=attempted, cancelConfirmed=confirmed)
 
@@ -461,6 +469,8 @@ def replay_commands(plan, policy, catalog, rows, report, actions):
         previous = _receipt(plan, catalog, result, admitted, previous)
         feedback = _feedback(plan, result, admitted, pairs)
         item.update(previous, **feedback, admissionPairs=frames, disagreements=window['disagreements'])
+        if i+1 < len(actions) and ('visualTerminationUnverified' in feedback or 'observationExpiredAt' in feedback):
+            raise ValueError('continued_after_stop')
         if stops is not None and feedback['cancelConfirmed']:
             if i+1 < len(actions) and not intentional_stop(result, label, feedback['lastPoll'], active_context=True):
                 raise ValueError('continued_after_stop')
@@ -510,6 +520,9 @@ def observed_changes(plan, rows, commands):
             continue
         if cmd['cancelAttempted'] or not cmd['nonzeroOutput']:
             item['excluded'] = 'cancel_attempted_or_no_output'
+            continue
+        if 'visualTerminationUnverified' in cmd or 'observationExpiredAt' in cmd:
+            item['excluded'] = 'visual_termination_unverified'
             continue
         start = frames[tuple(cmd['admissionPairs'][-1])]
         before = rows[start]

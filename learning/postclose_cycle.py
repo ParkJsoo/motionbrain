@@ -684,7 +684,7 @@ def _uninterrupted(result):
             and result['automaticRetry'] is False
             and all(result.get(k, False) is False for k in ('replayed', 'cancelAttempted', 'cancelConfirmed',
                                                            'closeTransitionBlocked'))
-            and not any(k in result for k in ('transitionOutputError', 'observationExpiredAt',
+            and not any(k in result for k in ('transitionOutputError', 'observationExpiredAt', 'visualTerminationUnverified',
                                               'recoveredAfterReadError', 'failedReadStage')))
 
 

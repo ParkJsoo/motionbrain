@@ -28,12 +28,142 @@ def pair(label, stamp, index):
                 frameId=f'side-{index}', nearFrameId=f'near-{index}')
 
 
+def running_pair(port, ack, label, stamp, index):
+    return dict(pair(label, stamp, index), activeCommandId=port.posts[-1]['commandId'], activeAcknowledgedAt=ack,
+                lastUnsafeHold=0., modelAction=label, decidedAt=stamp)
+
+
 class VisualPort(FakePort):
     def cancel(self, request):
         return dict(super().cancel(request), cancelApplied=True)
 
 
 class DualViewTest(unittest.TestCase):
+    def test_successive_running_votes_keep_v1_tracking_summary_and_v2_full_geometry(self):
+        from learning.dual_view_capture import _previous_vote
+        label = 'wrist/down'
+        for v2 in (False, True):
+            for altered in (False, True):
+                with self.subTest(v2=v2, altered=altered):
+                    start = pair(label, 99.95, 1)
+                    now = 100.2
+                    sample = dict(pair(label, 100.1, 2), activeCommandId='cmd', activeAcknowledgedAt=100.,
+                                  closeCommandId=None, motionDecision='continue', modelAction=label,
+                                  lastUnsafeHold=0., decidedAt=100.11,
+                                  features=dict(sideTracking='paired_markers', nx=1.5, sy=-75.))
+                    control = VisualControl(lambda: sample, .69, .69, clock=lambda: now)
+                    poll = control.feedback(label, 99., admitted_pair=start, sequence_v2=v2, active_context=True)
+                    self.assertEqual(poll(dict(commandId='cmd'), 100.), 'continue')
+                    before = _previous_vote(sample, measure_m3=False, session=None, response=True,
+                                            sequence_v2=v2, candidates=True, agreement=False)
+                    if altered:
+                        before['features'] = dict(before['features'], sideTracking='single_marker_wrist_contour')
+                    sample.update(pair(label, 100.3, 3), decidedAt=100.32, previousPair=before)
+                    now = 100.4
+                    self.assertEqual(poll(dict(commandId='cmd'), 100.), 'cancel' if altered else 'continue')
+
+    def test_explicit_v1_veto_cannot_be_reclassified_as_an_intentional_stop(self):
+        from learning.dual_view_capture import effective_vote
+        from learning.dual_view_policy import intentional_stop
+        for label, after, reason, valid in (
+                ('wrist/down', 'hold', 'learned_step_observed', {}),
+                ('gripper/close', 'hold', 'close_stop_held_geometry_observed', dict(motionDecision='stop')),
+                ('wrist/down', 'elbow/down', 'predicted_close_coordinate_gain', {})):
+            for command in (valid, dict(motionDecision='cancel'), dict(modelDecision='cancel')):
+                with self.subTest(label=label, after=after, command=command):
+                    start = pair(label, 99.95, 1)
+                    frame = dict(pair(after, 100.1, 2), activeCommandId='cmd', activeAcknowledgedAt=100.,
+                                 reason=reason, decidedAt=100.11, **command)
+                    effective_vote(frame, {}, .69, .69, stops={})
+                    control = VisualControl(lambda: frame, .69, .69, clock=lambda: 100.2)
+                    trace = []
+                    poll = control.feedback(label, 99., trace, admitted_pair=start, active_context=True)
+                    self.assertEqual(poll(dict(commandId='cmd'), 100.), 'cancel')
+                    result = dict(commandId='cmd', action=dict(startHostBounds=dict(latest=100.)))
+                    self.assertEqual(intentional_stop(result, label, trace[-1], active_context=True), command is valid)
+
+    def test_response_feedback_needs_bound_agreeing_votes_and_fresh_images(self):
+        label = 'wrist/down'
+        for v2 in (False, True):
+            for change in (dict(activeCommandId='other'), dict(activeAcknowledgedAt=99.99),
+                           dict(modelAction='hold'), dict(motionDecision='cancel'),
+                           dict(unsafeMotionCommandId='cmd'), dict(lastUnsafeHold=100.01),
+                           dict(decidedAt=100.5), dict(decidedAt=100.09),
+                           dict(frameId='side-1'), dict(nearFrameId='near-0')):
+                with self.subTest(v2=v2, change=change):
+                    start = dict(pair(label, 99.95, 1), previousPair=pair(label, 99.9, 0),
+                                 activeCommandId=None, lastUnsafeHold=0.)
+                    sample = dict(pair(label, 100.1, 2), activeCommandId='cmd', activeAcknowledgedAt=100.,
+                                  motionDecision='continue', modelAction=label, lastUnsafeHold=0., decidedAt=100.11)
+                    sample.update(change)
+                    control = VisualControl(lambda: sample, .69, .69, clock=lambda: 100.2)
+                    trace = []
+                    poll = control.feedback(label, 99., trace, admitted_pair=start, sequence_v2=v2, active_context=True)
+                    self.assertEqual(poll(dict(commandId='cmd'), 100.), 'cancel')
+                    self.assertEqual(trace[-1]['visualDeadline'], 99.95+.69)
+
+    def test_response_feedback_repeated_poll_cannot_renew_with_reused_frames(self):
+        label = 'wrist/down'
+        for v2 in (False, True):
+            for case in ('fresh', 'rewritten', 'one_side', 'old_pair', 'stale', 'overlap'):
+                with self.subTest(v2=v2, case=case):
+                    start = dict(pair(label, 99.95, 1), activeCommandId=None, lastUnsafeHold=0.)
+                    now, sample, trace = 100., start, []
+                    control = VisualControl(lambda: sample, .69, .69, clock=lambda: now)
+                    poll = control.feedback(label, 99., trace, admitted_pair=start, sequence_v2=v2, active_context=True)
+                    def read():
+                        return poll(dict(commandId='cmd'), 100.)
+                    def active(t, index):
+                        return dict(pair(label, t, index), activeCommandId='cmd', activeAcknowledgedAt=100.,
+                                    motionDecision='continue', modelAction=label, lastUnsafeHold=0., decidedAt=t+.01)
+                    self.assertEqual(read(), 'continue')
+                    sample, now = active(100.1, 2), 100.12
+                    self.assertEqual(read(), 'continue')
+                    now = 100.19
+                    self.assertEqual(read(), 'continue')
+                    self.assertEqual(trace[-1]['visualDeadline'], 100.1+.69)
+                    sample, now = active(100.2, 3), 100.24
+                    self.assertEqual(read(), 'continue')
+                    sample, now = dict(fresh=active(100.3, 4), rewritten=active(100.3, 3),
+                        one_side=dict(active(100.3, 4), nearFrameId='near-3'), old_pair=active(100.3, 2),
+                        stale=start, overlap=active(100.2, 4))[case], 100.34
+                    self.assertEqual(read(), 'continue' if case == 'fresh' else 'cancel')
+                    self.assertEqual(trace[-1]['visualDeadline'], (100.3 if case == 'fresh' else 100.2)+.69)
+                    if case == 'fresh':
+                        now = trace[-1]['visualDeadline']
+                        self.assertEqual(read(), 'cancel')
+
+    def test_no_transition_or_close_receipt_without_timely_ack_feedback(self):
+        for label, late in (('wrist/down', False), ('gripper/close', False),
+                            ('wrist/down', True), ('gripper/close', True)):
+            with self.subTest(label=label, late=late), tempfile.TemporaryDirectory() as tmp:
+                clock, log, ack = FakeClock(), [], []
+                port = VisualPort(clock)
+                catalog = Catalog({label: dict(command=command(*ACTIONS[label]))})
+                def active(req, vote, at):
+                    if req and late:
+                        ack.append(at)
+                        clock.sleep(.51)
+                def latest():
+                    stamp = clock.monotonic()
+                    if ack:
+                        return running_pair(port, ack[0], label, ack[0]+.51, 3)
+                    return dict(pair(label, stamp, 2), previousPair=pair(label, stamp-.01, 1),
+                                activeCommandId=None, lastUnsafeHold=0.)
+                core = BoundedActionExecutor(Path(tmp)/'commands.db', port, catalog, clock=clock)
+                try:
+                    reason = run_actions(VisualControl(latest, .69, .69, clock=clock.monotonic), catalog, core,
+                                         'a'*32, lambda: (210, clock.monotonic()), 2, log.append,
+                                         sleep=clock.sleep, on_active=active)
+                finally:
+                    core.close()
+                self.assertEqual(len(port.posts), 1)
+                self.assertEqual(log[0]['observedRunningPairs'], int(late))
+                self.assertTrue(log[0]['visualTerminationUnverified'])
+                self.assertEqual(log[0]['executionState'], 'known_terminal')
+                self.assertEqual(reason, 'visual_termination_unverified')
+                self.assertIs(log[0].get('closeTransitionBlocked', False), label == 'gripper/close')
+
     def test_late_pose_requires_new_images_under_one_off_deadline(self):
         for case in ('fresh', 'dissent', 'early_hold', 'timeout', 'transport'):
             with self.subTest(case=case):
@@ -483,6 +613,8 @@ class DualViewTest(unittest.TestCase):
         def latest():
             now = clock.monotonic()
             choice = 'hold' if active_at and now-active_at[0] >= .06 else label
+            if active_at and now > active_at[0]:
+                return running_pair(port, active_at[0], choice, now, now)
             return dict(pair(choice,now,now),previousPair=pair(label,now-.01,now-.01))
         never_ready = Mock()
         never_ready.done.return_value = False
@@ -520,6 +652,8 @@ class DualViewTest(unittest.TestCase):
                 def latest():
                     now = clock.monotonic()
                     row = dict(pair(label, now, now), previousPair=pair(label, now-.01, now-.01))
+                    if active_at and now > active_at[0]:
+                        row = running_pair(port, active_at[0], label, now, now)
                     if active_at and now >= active_at[0]+.06:
                         if lost == 'fault':
                             return dict(fault=True, action='hold')
@@ -544,11 +678,11 @@ class DualViewTest(unittest.TestCase):
                 self.assertTrue(log[0]['lookupOutstandingAtCancel'])
                 self.assertTrue(log[0]['cancelConfirmed'])
                 trace = log[0]['motionFeedback']
-                self.assertEqual(trace[-1]['reason'], 'observation_expired_or_camera_stopped')
+                self.assertEqual(trace[-1]['reason'], 'observation_expired_or_camera_stopped'
+                                 if lost == 'fault' else 'unsafe_or_unbound_motion')
                 elapsed = trace[-1]['at'] - active_at[0]
-                threshold = .06 if lost == 'fault' else .30
-                self.assertGreaterEqual(elapsed, threshold-1e-8)
-                self.assertLess(elapsed, threshold+.051)
+                self.assertGreaterEqual(elapsed, .06-1e-8)
+                self.assertLess(elapsed, .161)
                 pending.result.assert_not_called()
 
     def test_gripper_request_waits_for_release_and_stops_if_session_ends(self):
@@ -665,7 +799,7 @@ class DualViewTest(unittest.TestCase):
                 def next_sample():
                     now = clock.monotonic()
                     if ack and not gate.requested.is_set() and now >= ack[0]+.02:
-                        return pair(label,ack[0]+.02,3)
+                        return running_pair(port, ack[0], label, ack[0]+.02, 3)
                     return dict(pair(label,100.01,2),previousPair=pair(label,100.005,1))
                 def sleep(delta):
                     clock.sleep(delta)
@@ -733,7 +867,7 @@ class DualViewTest(unittest.TestCase):
                 def latest():
                     now = clock.monotonic()
                     if acknowledged and not gate.requested.is_set() and now >= acknowledged[0]+.18:
-                        return pair(label, acknowledged[0]+.01, 5)
+                        return running_pair(port, acknowledged[0], label, acknowledged[0]+.01, 5)
                     if now >= pause_at:
                         return dict(pair(label, 100.25, 4), previousPair=pair(label, 100.095, 3))
                     if now >= 100.25:

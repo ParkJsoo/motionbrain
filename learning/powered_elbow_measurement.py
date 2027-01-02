@@ -69,10 +69,10 @@ def guard_vote(vote):
 
 
 class PoweredElbowControl(VisualControl):
-    def feedback(self, label, boundary, trace=None, *, admitted_pair=None):
+    def feedback(self, label, boundary, trace=None, *, admitted_pair=None, active_context=False):
         if trace is None:
             trace = []
-        base = super().feedback(label, boundary, trace, admitted_pair=admitted_pair)
+        base = super().feedback(label, boundary, trace, admitted_pair=admitted_pair, active_context=active_context)
 
         def check(request, acknowledged):
             # Check the exact sample consumed by the ordinary feedback policy.
