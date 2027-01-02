@@ -2,6 +2,7 @@
 import numpy as np
 
 from learning.action_execution import finite
+from learning.joint_timing import ApproachGuards
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
 from learning.relative_response_policy import (APPROACH, MAX_TIP_OFFSET_PX, RelativeResponsePolicy,
                                               feature_vector, normalized, optical_profile)
@@ -316,95 +317,88 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return None
         return self._side_direction(f, eligible)
 
-    def _side_direction(self, f, eligible):
-        # 시연 한 번의 변위 대신 하강 높이당 측면 이동 방향을 비교한다.
-        # M3가 더 오른쪽으로 향할 때만 M3로 물러나 M2로 내려가는 경로를 쓴다.
+    def direction_slopes(self, labels, *, positive=True):
+        """두 영상에서 세로 진행이 같은 부호이고 검증 채널인 방향만 사용한다."""
         slopes = {}
-        for label in ('elbow/up', 'wrist/down', 'elbow/down'):
-            direction = self._direction(label)
-            if (direction is None or direction[1]*direction[3] <= 0
-                    or 3 not in self.responses[label]['progressChannels']):
-                return self.result('hold', 'side_direction_unverified', f)
-            slopes[label] = float(direction[0]/direction[1])
-        wrist = slopes['wrist/down']
-        if not 0 <= wrist < min(slopes['elbow/up'], slopes['elbow/down']):
+        for label in labels:
+            d = self._direction(label)
+            if (d is None or d[1]*d[3] <= 0 or 3 not in self.responses[label]['progressChannels']
+                    or positive and d[0]*d[1] <= 0):
+                return None
+            slopes[label] = float(d[0]/d[1])
+        return slopes
+
+    def _shoulder_supported(self):
+        d = self._direction('shoulder/down')
+        return d is not None and d[0] <= 0 and d[3] >= 0
+
+    def _side_direction(self, f, eligible):
+        return self._clearance(f, eligible, 'elbow/up', 'wrist/down', lateral=False)
+
+    def _clearance(self, f, eligible, up, down, *, lateral):
+        """이격과 재진입의 공통 여유. 허용 축별 추가 관측은 후보를 줄이기만 한다."""
+        wrist = up == 'wrist/up'
+        if wrist and (not _wrist_window(f) or not _depth_verified(f)
+                      or not any(g['profile'] == 'observed_deep' for g in self.goals)):
+            return self.result('hold', 'wrist_window_unverified', f)
+        labels = (up, 'wrist/down') if wrist else (up, 'wrist/down', 'elbow/down')
+        slopes = self.direction_slopes(labels, positive=wrist)
+        if not slopes or not wrist and not 0 <= slopes['wrist/down'] < min(slopes[up], slopes['elbow/down']):
             return self.result('hold', 'side_direction_unverified', f)
-        room = _side_room(f, wrist)
-        withdraw = room < JITTER
-        if withdraw and f['sy'] < -MAX_TIP_OFFSET_PX:
-            # 이미 기둥 위로 이격한 상태에서 추가 상승을 새로 허용하지 않는다.
+        slope = slopes['wrist/down']
+        room = _side_room(f, slope)
+        withdraw = lateral or room < JITTER
+        label = up if withdraw else down
+        if withdraw and not wrist and f['sy'] < -MAX_TIP_OFFSET_PX:
             return self.result('hold', 'side_path_unavailable', f, sideRoomPx=room,
                                blockedBy='already_above_withdrawal_window')
-        label = 'elbow/up' if withdraw else 'wrist/down'
+        if label == 'shoulder/down' and (not self._shoulder_supported() or f['sy'] >= 0
+                                         or abs(f['nx']) > self.center_band):
+            return self.result('hold', 'shoulder_reentry_unverified', f)
         if ((eligible is not None and label not in eligible)
-                or not withdraw and not _descent_room(f, self.goals, reentry_slope=wrist)):
+                or wrist and (self._sweep_clear(f) if withdraw else f['distalDepth'][1] >= 70)
+                or not withdraw and not _descent_room(f, self.goals, reentry_slope=slope)):
             return self.result('hold', 'side_path_unavailable', f)
-        return self._approach_vote(label, 'clear_before_descent' if withdraw else 'wrist_reentry', f,
-                                   sideRoomPx=room, directionSlopes=slopes)
+        reason = 'clear_before_descent' if withdraw else (
+            'shoulder_reentry' if down == 'shoulder/down' else 'wrist_reentry')
+        return self._approach_vote(label, reason, f, sideRoomPx=room, directionSlopes=slopes)
 
     def _depth_step(self, f, eligible):
         """V9은 가까운 쪽 턱의 정렬 여유가 부족하면 하강 전에 M2로 이격한다."""
         label = 'shoulder/down'
-        shoulder = self._direction(label)
-        wrist = self._direction('wrist/down')
-        if (shoulder is None or shoulder[0] > 0 or shoulder[3] < 0
-                or wrist is None or wrist[0] <= 0 or wrist[3] <= 0
-                or 3 not in self.responses['wrist/down']['progressChannels']):
+        slopes = self.direction_slopes(('wrist/down',))
+        if not self._shoulder_supported() or not slopes:
             return self.result('hold', 'side_direction_unverified', f)
-        slope = float(wrist[0]/wrist[1])
-        reserve = self.timings[label].get('centerReservePx', 0)
-        if reserve and abs(f['nx']) > self.center_band - reserve:
-            up = self._direction('wrist/up')
-            if (f['nx'] >= 0 or not _wrist_window(f) or not _depth_verified(f) or f['sy'] < 0
-                    or up is None or up[0] >= 0 or up[2] <= 0 or up[3] >= 0
-                    or 3 not in self.responses['wrist/up']['progressChannels']
-                    or not _descent_room(f, self.goals, reentry_slope=slope) or _depth_room(f) < JITTER
-                    or eligible is not None and not {'wrist/up', label}.issubset(eligible)):
-                return self.result('hold', 'side_path_unavailable', f)
-            return self.result('wrist/up', 'clear_before_descent', f,
-                               directionSlopes={'wrist/down': slope}, centerReservePx=reserve)
+        slope = slopes['wrist/down']
         if (not _wrist_window(f) or not _depth_verified(f) or f['sy'] < 0
-                or abs(f['nx']) > self.center_band or max(f['distalDepth']) >= 70
-                or not any(g['profile'] == 'observed_deep' for g in self.goals)
                 or not _descent_room(f, self.goals, reentry_slope=slope)
                 or _depth_room(f) < JITTER or eligible is not None and label not in eligible):
             return self.result('hold', 'side_path_unavailable', f)
-        return self.result(label, 'shoulder_reentry', f,
-                           sideRoomPx=min(_side_room(f, slope), _depth_room(f)),
-                           directionSlopes={'wrist/down': slope})
-
-    def _wrist_clearance(self, f, eligible, lateral):
-        """M3를 제외한 근접 경로. 한 번의 M2 왕복으로 가로 오차가 줄어든다고 가정하지 않는다."""
-        if (not _wrist_window(f) or not _depth_verified(f)
+        reserve = self.timings[label].get('centerReservePx', 0)
+        if reserve and abs(f['nx']) > self.center_band - reserve:
+            up = self._direction('wrist/up')
+            if (f['nx'] >= 0 or up is None or up[2] <= 0 or not self.direction_slopes(('wrist/up',))
+                    or eligible is not None and 'wrist/up' not in eligible):
+                return self.result('hold', 'side_path_unavailable', f)
+            return self.result('wrist/up', 'clear_before_descent', f,
+                               directionSlopes=slopes, centerReservePx=reserve)
+        if (abs(f['nx']) > self.center_band or max(f['distalDepth']) >= 70
                 or not any(g['profile'] == 'observed_deep' for g in self.goals)):
-            return self.result('hold', 'wrist_window_unverified', f)
-        slopes = {}
-        for label in ('wrist/up', 'wrist/down'):
-            direction = self._direction(label)
-            if (direction is None or direction[1]*direction[3] <= 0 or direction[0]*direction[1] <= 0
-                    or 3 not in self.responses[label]['progressChannels']):
-                return self.result('hold', 'side_direction_unverified', f)
-            slopes[label] = float(direction[0]/direction[1])
-        slope = slopes['wrist/down']
-        room = _side_room(f, slope)
-        shoulder = 'shoulder/down' in self.timings
-        withdraw = lateral or room < JITTER
-        label = 'wrist/up' if withdraw else 'wrist/down'
-        reason = 'clear_before_descent' if withdraw else 'wrist_reentry'
-        if shoulder and not withdraw:
-            # 손목 하강은 방금 확보한 여유를 되돌릴 수 있다. 시연 방향은
-            # 후보 선택에만 쓰고, 실제 가로 이동과 깊이는 정지 후 다시 측정한다.
-            label, reason = 'shoulder/down', 'shoulder_reentry'
-            direction = self._direction(label)
-            if (direction is None or direction[0] > 0 or direction[3] < 0
-                    or f['sy'] >= 0 or abs(f['nx']) > self.center_band):
-                return self.result('hold', 'shoulder_reentry_unverified', f)
-        if ((eligible is not None and label not in eligible)
-                or withdraw and self._sweep_clear(f)
-                or not withdraw and (f['distalDepth'][1] >= 70
-                                     or not _descent_room(f, self.goals, reentry_slope=slope))):
             return self.result('hold', 'side_path_unavailable', f)
-        return self._approach_vote(label, reason, f, sideRoomPx=room, directionSlopes=slopes)
+        return self.result(label, 'shoulder_reentry', f,
+                           sideRoomPx=min(_side_room(f, slope), _depth_room(f)), directionSlopes=slopes)
+
+    def _depth_required(self, guards, f, active):
+        if guards.depth_step or guards.wrist and not guards.servo:
+            return True
+        if not (guards.servo or self.timings.get('elbow/down', {}).get('nearReviewMs')):
+            return False
+        frames = [f]
+        if active:
+            timing = self.timings.get(active['label'], {})
+            if timing.get('nearReviewMs') or timing.get('clearanceReviewMs'):
+                frames.append(active['startFeatures'])
+        return any(_near_depth_required(frame) or guards.side and side_window(frame) for frame in frames)
 
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
         if self.view_id != LEGACY_SIDE_VIEW or self.calibrated_view != self.view_id:
@@ -428,26 +422,14 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'approach_clearance_unverified', f)
         if f.get('distalDepthAmbiguous'):
             return self.result('hold', 'lateral_sweep_clearance_unverified', f)
-        wrist_mode = self.timings.get('wrist/up', {}).get('clearanceReviewMs')
-        depth_step = self.timings.get('shoulder/down', {}).get('depthStep')
-        side_mode = wrist_mode or self.timings.get('elbow/up', {}).get('clearanceReviewMs')
-        depth_required = _near_depth_required(f) or bool(side_mode and side_window(f))
-        if active_action:
-            timing = self.timings.get(active_action['label'], {})
-            if timing.get('nearReviewMs') or timing.get('clearanceReviewMs'):
-                start = active_action['startFeatures']
-                depth_required |= _near_depth_required(start) or bool(side_mode and side_window(start))
-        servo = self.timings.get('shoulder/down', {}).get('visualServo')
-        if ((depth_step or wrist_mode and not servo or depth_required and (
-                servo or self.timings.get('elbow/down', {}).get('nearReviewMs')))
-                and not _depth_verified(f)):
+        guards = ApproachGuards.read(self.timings)
+        if self._depth_required(guards, f, active_action) and not _depth_verified(f):
             return self.result('hold', 'approach_depth_unverified', f)
         matched = None if returning else self._matched(f, q)
-        early = self.timings.get('elbow/up', {}).get('preemptiveClearance')
         if active_action is not None:
             if active_action['label'] in self.excluded:
                 return self.result('hold', 'interrupted_approach_direction', f)
-            if early:
+            if guards.round_trip:
                 from learning.preemptive_clearance import UP, motion_verified
                 if active_action['label'] != UP or not motion_verified(active_action['startFeatures'], f):
                     return self.result('hold', 'preemptive_motion_unverified', f)
@@ -457,16 +439,17 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                                source=matched['source'], forceVerified=False)
         if self.excluded:
             eligible = [k for k in self.labels if k not in self.excluded and (eligible is None or k in eligible)]
-        if early:
+        if guards.round_trip:
             from learning.preemptive_clearance import select
             return select(self, f, eligible)
-        if servo:
+        if guards.servo:
             return self.select_stopped(f, eligible)
-        if depth_step:
+        if guards.depth_step:
             return self._depth_step(f, eligible)
         lateral = abs(f['nx']) > self.center_band
-        if wrist_mode and not (lateral and self._sweep_clear(f)):
-            return self._wrist_clearance(f, eligible, lateral)
+        if guards.wrist and not (lateral and self._sweep_clear(f)):
+            down = 'shoulder/down' if 'shoulder/down' in self.timings else 'wrist/down'
+            return self._clearance(f, eligible, 'wrist/up', down, lateral=lateral)
         if not lateral and not returning:
             path = self._side_clearance(f, eligible)
             if path is not None:
@@ -514,18 +497,19 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         # 이격 판독이 불명확해졌다고 기존 정지 시점보다 더 오래 상승하지 않는다.
         if retreat and f['sy'] <= -35 and not self._sweep_clear(f) and not _depth_verified(f):
             return self.result('hold', 'lateral_sweep_clearance_unverified', f)
-        wrist_mode = self.timings.get('wrist/up', {}).get('clearanceReviewMs')
+        guards = ApproachGuards.read(self.timings)
+        wrist_mode = guards.wrist
         shoulder = label == 'shoulder/down' and 'shoulder/down' in self.timings
         if wrist_mode and not lateral and (label not in self.timings or not _wrist_window(f)):
             return self.result('hold', 'wrist_window_unverified', f)
-        depth_step = self.timings.get('shoulder/down', {}).get('depthStep')
+        depth_step = guards.depth_step
         if depth_step and (not _wrist_window(f)
                            or self._depth_step(start, None)['action'] != label):
             return self.result('hold', 'shoulder_reentry_unverified', f)
         if shoulder and (not _depth_verified(start) or not depth_step and start['sy'] >= 0
                          or abs(start['nx']) > self.center_band or not _wrist_window(start)):
             return self.result('hold', 'shoulder_reentry_unverified', f)
-        reentry = (label == 'wrist/down' and (wrist_mode or self.timings.get('elbow/up', {}).get('clearanceReviewMs'))
+        reentry = (label == 'wrist/down' and guards.side
                    and side_window(start))
         if (direction is None or not _same_scene(start, f)
                 or lateral and not (self._sweep_clear(start) and self._sweep_clear(f))):

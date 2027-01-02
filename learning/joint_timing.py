@@ -1,4 +1,7 @@
 """기존 V2 접근 펄스의 시간 계획. 관측이 없을 때 구동을 계속할 권한을 주지 않는다."""
+from dataclasses import dataclass
+from typing import Optional
+
 from learning.action_execution import PULSE_CUTOFF_LEAD_MS, SEQUENCE_V2, STOP_RESERVE_MS
 from learning.attended_collection_profile import ordinary_output_limits
 from learning.autonomous_output import SERVO_MIN, descent_profile
@@ -14,8 +17,56 @@ DEPTH_PROFILE = 'approach_shoulder_depth_v8'
 CENTER_PROFILE = 'approach_centered_depth_v9'
 PREEMPTIVE_PROFILE = 'approach_preemptive_clearance_v10'
 VISUAL_SERVO = 'dual_view_visual_servo'
-BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE,
-                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE, PREEMPTIVE_PROFILE, VISUAL_SERVO)
+
+
+@dataclass(frozen=True)
+class ApproachLimits:
+    """등록된 접근이 허용하는 이격 축과 하강 범위. 거리나 후보 점수를 정하지 않는다."""
+    clearance: str
+    shoulder_target: Optional[float] = None
+    quiet_review: bool = False
+    depth_step: bool = False
+    next_target: Optional[float] = None
+    round_trip: bool = False
+
+    @property
+    def wrist(self):
+        return self.clearance == 'wrist/up'
+
+
+APPROACH_LIMITS = {
+    SIDE_PROFILE: ApproachLimits('elbow/up'),
+    WRIST_PROFILE: ApproachLimits('wrist/up'),
+    SHOULDER_PROFILE: ApproachLimits('wrist/up', 218.5),
+    SHOULDER_ONSET_PROFILE: ApproachLimits('wrist/up', 218.5, quiet_review=True),
+    DEPTH_PROFILE: ApproachLimits('', 217.5, quiet_review=True, depth_step=True),
+    CENTER_PROFILE: ApproachLimits('wrist/up', 216.875, quiet_review=True, depth_step=True, next_target=216.125),
+    PREEMPTIVE_PROFILE: ApproachLimits('elbow/up', round_trip=True),
+}
+BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, *APPROACH_LIMITS, VISUAL_SERVO)
+
+
+@dataclass(frozen=True)
+class ApproachGuards:
+    """판단·구동 중 감시·정지 쌍 검증이 같은 명령표에서 읽는 관측 제약."""
+    wrist: bool
+    elbow: bool
+    depth_step: bool
+    servo: bool
+    round_trip: bool
+
+    @property
+    def side(self):
+        return self.wrist or self.elbow or self.depth_step
+
+    @classmethod
+    def read(cls, timings):
+        shoulder = timings.get('shoulder/down', {})
+        elbow = timings.get('elbow/up', {})
+        return cls(bool(timings.get('wrist/up', {}).get('clearanceReviewMs')),
+                   bool(elbow.get('clearanceReviewMs')), bool(shoulder.get('depthStep')),
+                   bool(shoulder.get('visualServo')), bool(elbow.get('preemptiveClearance')))
+
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -73,40 +124,41 @@ def check_joint_timing(plan, profiles):
         timings['wrist/up'].update(clearanceReviewMs=ONSET_MS['wrist/up'], alignmentEdgeReviewMs=500)
         timings['shoulder/down'] = descent_timing()
         return timings
-    centered = plan['jointTiming'] == CENTER_PROFILE
-    depth = plan['jointTiming'] == DEPTH_PROFILE or centered
+    limits = APPROACH_LIMITS.get(plan['jointTiming'], ApproachLimits(''))
+    centered = limits.next_target is not None
+    depth = limits.depth_step
     if centered:
         if (set(profiles) != {'shoulder/down', 'wrist/up'} or plan.get('maxActions') != 3
-                or profiles['shoulder/down'].get('nextTargetDegrees') != 216.125
+                or profiles['shoulder/down'].get('nextTargetDegrees') != limits.next_target
                 or profiles['wrist/up']['command']['pwm'] != 178):
             raise ValueError('centered_depth_profile_mismatch')
     elif depth and (set(profiles) != {'shoulder/down'} or plan.get('maxActions') != 1):
         raise ValueError('single_shoulder_descent_required')
-    shoulder = depth or plan['jointTiming'] in (SHOULDER_PROFILE, SHOULDER_ONSET_PROFILE)
+    shoulder = limits.shoulder_target is not None
     timings = {label: pulse_timing(label) for label in profiles if not (shoulder and label == 'shoulder/down')}
     if plan['jointTiming'] in BRAKING_PROFILES and not depth:
         for label, pwm in (('base/left', 178), ('base/right', -204)):
             if label not in profiles or profiles[label]['command']['pwm'] != pwm:
                 raise ValueError('joint_timing_m5_profile_mismatch')
             timings[label]['visualBrake'] = True
-    early = plan['jointTiming'] == PREEMPTIVE_PROFILE
+    early = limits.round_trip
     if early and (set(profiles) != set(ONSET_MS) or type(plan.get('maxActions')) is not int
                   or plan['maxActions'] != 1 or profiles['wrist/up']['command']['pwm'] != 178
                   or any(k in plan for k in ('phase1M3Pilot', 'm3Agreement', 'tableGrip', 'lateralOnlyTrial'))):
         raise ValueError('invalid_preemptive_clearance_profile')
-    if plan['jointTiming'] in (NEAR_PROFILE, SIDE_PROFILE, PREEMPTIVE_PROFILE):
+    if plan['jointTiming'] == NEAR_PROFILE or limits.clearance == 'elbow/up':
         for label, pwm in (('elbow/down', 178), ('wrist/down', -178)):
             if label not in profiles or profiles[label]['command']['pwm'] != pwm:
                 raise ValueError('joint_timing_descent_profile_mismatch')
             # 근접 하강에서만 기동 여유를 정지 재검토 시점으로 쓴다. 최소 구동 시간이 아니다.
             timings[label]['nearReviewMs'] = ONSET_MS[label]
-    if plan['jointTiming'] in (SIDE_PROFILE, PREEMPTIVE_PROFILE):
+    if limits.clearance == 'elbow/up':
         if 'elbow/up' not in profiles or profiles['elbow/up']['command']['pwm'] != -178:
             raise ValueError('joint_timing_clearance_profile_mismatch')
         timings['elbow/up']['clearanceReviewMs'] = ONSET_MS['elbow/up']
         if early:
             timings['elbow/up']['preemptiveClearance'] = True
-    if plan['jointTiming'] == WRIST_PROFILE or (shoulder and not depth):
+    if limits.wrist and not depth:
         descent = 'shoulder/down' if shoulder else 'wrist/down'
         if (set(profiles) != {'base/left', 'base/right', 'wrist/up', descent}
                 or profiles['wrist/up']['command']['pwm'] != 178
@@ -126,7 +178,7 @@ def check_joint_timing(plan, profiles):
             raise ValueError('joint_timing_command_mismatch')
     if shoulder:
         profile = profiles['shoulder/down']
-        target = 216.875 if centered else 217.5 if depth else 218.5
+        target = limits.shoulder_target
         if dict(command=profile['command'], motorDefaultSpeed=profile.get('motorDefaultSpeed')) not in (
                 descent_profile(target), descent_profile(target, 204)):
             raise ValueError('shoulder_reentry_profile_mismatch')
@@ -137,8 +189,8 @@ def check_joint_timing(plan, profiles):
             timings['shoulder/down']['depthStep'] = True
         if centered:
             # 두 근접 하강에서 중심 오차가 각각 0.66px, 0.59px 커졌다.
-            timings['shoulder/down'].update(centerReservePx=.7, nextTargetDegrees=216.125)
-        if plan['jointTiming'] == SHOULDER_ONSET_PROFILE or depth:
+            timings['shoulder/down'].update(centerReservePx=.7, nextTargetDegrees=limits.next_target)
+        if limits.quiet_review:
             # M4의 50ms 갱신 간격 두 번만 추가로 검토한다. 실제 쓰기 횟수는 보장하지 않는다.
             timings['shoulder/down'].update(quietReviewMs=500, stopReserveMs=STOP_RESERVE_MS)
     return timings

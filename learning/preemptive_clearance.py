@@ -123,13 +123,9 @@ def select(policy, f, eligible):
     path = policy._side_clearance(f, menu)
     if (not path or path['reason'] != 'descent_side_room_unverified' or path['rejectedLabel'] != DOWN):
         return policy.result('hold', 'preemptive_reentry_unverified', f)
-    slopes = {}
-    for label in (UP, 'wrist/up', DOWN):
-        direction = policy._direction(label)
-        if (direction is None or direction[0]*direction[1] <= 0 or direction[1]*direction[3] <= 0
-                or 3 not in policy.responses[label]['progressChannels']):
-            return policy.result('hold', 'side_direction_unverified', f)
-        slopes[label] = float(direction[0]/direction[1])
+    slopes = policy.direction_slopes((UP, 'wrist/up', DOWN))
+    if not slopes:
+        return policy.result('hold', 'side_direction_unverified', f)
     if slopes[UP] <= slopes['wrist/up']:
         return policy.result('hold', 'preemptive_gain_unverified', f)
     estimate = forecast(policy, f, slopes)
