@@ -11,6 +11,7 @@ from learning.dual_view_capture import manual_pair_sources, verified
 from learning.dual_view_policy import ACTIONS
 from learning.postclose_cycle import (LEGACY_SIDE_VIEW, assess_load_return, assess_transition, prism_pair)
 from learning.supervised_transport import SequencePort
+from learning.table_support import assess_table_support
 
 READ_ERRORS = (ValueError, IndexError, TypeError, KeyError, OSError, DeviceReadError, AttributeError, OverflowError)
 
@@ -182,7 +183,10 @@ def replay_manual(path, external, height):
         except READ_ERRORS as exc:
             result = dict(action='hold', position='unknown', releaseAllowed=False, controlEligible=False,
                           reason=_problem(exc))
-        results.append(dict(result, motor=actions[i]['motor'], count=len(pairs), angleCount=len(angles)))
+        lower = dict(result, motor=actions[i]['motor'], count=len(pairs), angleCount=len(angles))
+        if lower['motor'] == 4:
+            lower['supportReview'] = assess_table_support(lower)
+        results.append(lower)
     # 사용자가 실제로 열었던 뒤의 영상은 별도로만 비교한다.
     try:
         lo, hi = _interval(actions, release, audit)
