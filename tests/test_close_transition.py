@@ -193,6 +193,10 @@ class CaptureTest(unittest.TestCase):
         result = audit_observed_approach(self.root, **self.expected)
         self.assertEqual(self.raw.call_count, 3)
         self.assertEqual(result['recordedPrecloseHolds'], 3)
+        self.assertEqual(result['recordedPrecloseWindows'], 2)
+        self.assertEqual(result['recordedPrecloseGeometryWindows'], 1)
+        self.assertEqual(result['sideSupportPairs'], dict(supported=2, narrow=1))
+        self.assertIsNone(result['physicalSuccess'])
         self.assertEqual(result['adjacentWindows'], 2)
         self.assertEqual(result['projectionWindows'], dict(two_view_projection=1, inconsistent_projection=1))
         self.assertEqual(result['choiceWindows'], dict(review_close=1, hold=1))
@@ -206,6 +210,23 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(result['approachComparison']['reason'], 'window_blocked')
         self.assertFalse(result['controlEligible'] or result['approachToCloseVerified'])
 
+    def test_observed_recovery_counts_missing_support_without_changing_last_choice(self):
+        self.prepare_approach()
+        p = approach()
+        frames = [images(offset=x) for x in (-53, -53, -54, -44, -44)]
+        self.rows = samples(p, frames)
+        self.save()
+        self.raw.side_effect = [(*f, dict(side=str(i), near=str(i))) for i, f in enumerate(frames)]
+        result = audit_observed_approach(self.root, **self.expected)
+        self.assertEqual(result['sideSupportPairs'], dict(narrow=2, no_continuous_width=1, supported=2))
+        self.assertEqual(result['projectionWindows']['side_unobserved'], 2)
+        self.assertEqual(result['visibilityReasonsByWindow'], dict(no_supported_recovery=2))
+        self.assertNotIn('visibilityComparison', result)
+        self.assertEqual(result['approachComparison']['nextChoice']['action'], 'review_close')
+        self.assertFalse(result['approachToCloseVerified'])
+        self.assertEqual(result['commandCount'], 0)
+        self.assertIsNone(result['physicalSuccess'])
+
     def test_audit_rejects_nonadjacent_reuse_and_action_logs(self):
         raw = self.prepare_approach()
         raw[2][2]['near'] = raw[0][2]['near']
@@ -215,6 +236,21 @@ class CaptureTest(unittest.TestCase):
         (self.root/'actions.jsonl').write_text('{}\n')
         with self.assertRaisesRegex(ValueError, 'execution_evidence_required'):
             audit_observed_approach(self.root, **self.expected)
+
+    def test_tracking_veto_is_not_replaced_by_secondary_direction_score(self):
+        self.prepare_approach()
+        frames = [images(offset=-53) for _ in range(3)]
+        self.rows = samples(approach(), frames)
+        self.save()
+        self.raw.side_effect = [(*f, dict(side=str(i), near=str(i))) for i, f in enumerate(frames)]
+        checks = [dict(reason=reason, referenceAdmission=dict(reason='zero_approach_residual'))
+                  for reason in ('no_nearby_pulse', 'visibility_tracking_unverified')]
+        with patch('learning.close_transition_replay.compare_visibility', side_effect=checks):
+            result = audit_observed_approach(self.root, **self.expected)
+        self.assertEqual(result['visibilityReasonsByWindow'],
+                         dict(no_nearby_pulse=1, visibility_tracking_unverified=1))
+        self.assertEqual(result['noNearbyPulseReasons'], dict(zero_approach_residual=1))
+        self.assertEqual(result['visibilityComparison'], checks[-1])
 
     def test_audit_checks_original_plan_and_capture_writer_digest_before_scoring(self):
         self.prepare_approach()

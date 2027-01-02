@@ -92,6 +92,20 @@ def _assess(plan, policy, window, frames):
                            dispatch_reserve=plan['minDispatchVisualReserve'], settled_after=settled_after)
 
 
+def _support_state(projection):
+    """단일 영상의 관측 범위만 구분한다. 파지·접촉의 정답으로 쓰지 않는다."""
+    side = (projection or {}).get('side', {})
+    profile = side.get('profile')
+    if not profile:
+        return 'unmeasured'
+    if side['faceSupported']:
+        return 'supported'
+    widths = profile['widthPx']
+    if max(widths) == 0:
+        return 'no_continuous_width'
+    return 'narrow' if max(widths) < 3 else 'unverified_face'
+
+
 def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
     """일반 접근 관측의 연속 창을 전부 센다. 서로 겹치는 창은 독립 시행이 아니다."""
     folder = Path(folder)
@@ -104,7 +118,9 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
     projections = Counter()
     choices = Counter()
     reasons = Counter()
-    passed = 0
+    support, visibility, unavailable = Counter(), Counter(), Counter()
+    ready = [r.get('action') == 'hold' and r.get('reason') == 'preclose_ready' for r in rows]
+    passed = ready_windows = ready_passed = 0
     for index, row in enumerate(rows[1:], 1):
         current = images(folder, plan, bindings, row)
         # 두 인접 창이 공유하는 한 쌍 외에 앞선 영상의 재사용을 허용하지 않는다.
@@ -116,17 +132,33 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
         choices[comparison['nextChoice']['action']] += 1
         reasons[comparison['nextChoice']['reason']] += 1
         blockers.update(report['blockers'])
-        projections[report['openProjection']['state']] += 1
-        passed += report['state'] == 'geometry_only'
+        projection = report['openProjection']
+        projections[projection['state']] += 1
+        # 인접 창이 공유하는 영상은 한 번 센다. 시간 검사에서 탈락해도 단면 판독 분모에 남긴다.
+        first, last = projection['pairs']
+        if index == 1:
+            support[_support_state(first)] += 1
+        support[_support_state(last)] += 1
+        if projection['state'] == 'side_unobserved':
+            check = compare_visibility(policy, plan['profiles'], window[0], report, features, {})
+            report['visibilityComparison'] = check
+            visibility[check['reason']] += 1
+            if check['reason'] == 'no_nearby_pulse':
+                unavailable[check['referenceAdmission']['reason']] += 1
+        aligned = report['state'] == 'geometry_only'
+        passed += aligned
+        if ready[index-1] and ready[index]:
+            ready_windows += 1
+            ready_passed += aligned
         previous = current
     report['approachComparison'] = comparison
-    if report['openProjection']['state'] == 'side_unobserved':
-        report['visibilityComparison'] = compare_visibility(policy, plan['profiles'], window[0], report, features, {})
     report.update(source='observation', commandCount=0, terminal=None, approachToCloseVerified=False,
+                  physicalSuccess=None, sideSupportPairs=dict(support), visibilityReasonsByWindow=dict(visibility),
+                  noNearbyPulseReasons=dict(unavailable),
                   planSha256=plan_sha256, decisionsSha256=decisions_sha256,
                   decisionRows=[len(rows)-1, len(rows)], observationPairs=len(rows),
-                  recordedPrecloseHolds=sum(r.get('action') == 'hold' and r.get('reason') == 'preclose_ready'
-                                            for r in rows),
+                  recordedPrecloseHolds=sum(ready), recordedPrecloseWindows=ready_windows,
+                  recordedPrecloseGeometryWindows=ready_passed,
                   adjacentWindows=len(rows)-1, geometryOnlyWindows=passed, blockerWindows=dict(blockers),
                   projectionWindows=dict(projections), choiceWindows=dict(choices), choiceReasons=dict(reasons))
     return report
