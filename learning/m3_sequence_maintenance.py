@@ -290,13 +290,21 @@ def verify_setup(proof, boot):
             trainingEligible=False, executionAuthorized=False)
     after = proof['after']
     _require(_boot(after) == boot, 'v2_maintenance_changed')
-    if not powered:
+    if 'streamRegistration' in proof:
+        from learning.v2_read_stream import check_owners
+        registration = proof['streamRegistration']
+        _require(not powered and _hex(registration['bindingsSha256'], 64), 'stream_registration_invalid')
+        check_owners(registration['owners'], boot)
+        first, after = after, registration['final']
+        seconds = registration['inspectionSeconds']
+    elif powered:
+        _expect(proof, 'powered_idle_not_attended', expectedBoot=boot, attended=True)
+        first = proof['initialIdle']
+        seconds = proof['inspectionSeconds']
+    else:
         return
-    _expect(proof, 'powered_idle_not_attended', expectedBoot=boot, attended=True)
-    first = proof['initialIdle']
-    _require(_boot(first) == boot and first['capability'] == after['capability']
+    _require(_boot(first) == _boot(after) == boot and first['capability'] == after['capability']
              and digest(first['outputs']) == digest(after['outputs']), 'powered_idle_boot_changed')
-    seconds = proof['inspectionSeconds']
     _require(finite(seconds) and first['readDurationSeconds'] + after['readDurationSeconds'] <= seconds <= 4,
              'powered_idle_expired')
     _uptime(first['initialStatus']['uptimeMs'], after['outputStatus']['uptimeMs'], seconds)
@@ -304,6 +312,8 @@ def verify_setup(proof, boot):
     angles = [s['shoulderAngle']['angleDeg'] for group in (first, after)
               for s in (group['initialStatus'], group['outputStatus'])]
     _require(max(angles)-min(angles) <= .4, 'powered_idle_pose_changed')
+    if not powered:
+        return
     leases = proof['owners']['leases']
     _expect(leases, 'powered_idle_lease_boot', schemaVersion='motionbrain.manual_control_leases.v1', bootId=boot)
     _require(isinstance(leases['motors'], list) and len(leases['motors']) == 5, 'powered_idle_leases_missing')
@@ -317,7 +327,7 @@ def verify_setup(proof, boot):
 
 def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_connected,
                        locked_before=None, cancelled_before=None, m4_before=None,
-                       powered_idle_boot=None, attended=False):
+                       powered_idle_boot=None, attended=False, stream_evidence=None):
     """이미 부팅된 장치만 조회한다. 전원 연결 경로는 새 잠금이나 불명 출력을 정비하지 않는다."""
     powered = powered_idle_boot is not None
     _require(devices_connected is True and motor_disconnected is (not powered), 'current_setup_required')
@@ -329,6 +339,15 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
         rows, db = journal.records(), journal.connection
         resolutions = _resolutions(db)
         previous = db.execute('SELECT boot_id, proof_json FROM m3_sequence_maintenance ORDER BY rowid DESC LIMIT 1').fetchone()
+        if stream_evidence is not None:
+            from learning.v2_stream_evidence import verify_sources
+            _require(previous and not powered and cancelled_before is None and locked_before is None
+                     and m4_before is None, 'stream_separate_maintenance_required')
+            capture, output, binding = stream_evidence
+            cancelled_before = verify_sources(db, rows, resolutions, capture, output, binding)
+        elif cancelled_before is not None:
+            _require(rows and rows[-1]['result'].get('lookupFailure', {}).get('stage') != 'mbr1',
+                     'stream_originals_required')
         if powered:
             _require(previous and not db.execute(
                 'SELECT 1 FROM m3_sequence_maintenance WHERE boot_id=?', (powered_idle_boot,)).fetchone()
@@ -380,6 +399,8 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
             first = collect_after(reader)
             _require(_boot(first) == powered_idle_boot, 'powered_idle_boot_changed')
             owners = reader.idle_owners()
+        if stream_evidence is not None:
+            start = time.monotonic()
         after = collect_after(reader)
         boot = _boot(after)
         _require(all(validate_row(row)['bootId'] != boot for row in rows), 'maintenance_boot_already_seen')
@@ -400,6 +421,12 @@ def append_maintenance(journal, prior, reader, *, motor_disconnected, devices_co
             proof['manualHistorySha256'] = digest(checkpoints)
         if cancellations:
             proof['cancelledHistory'] = cancellations
+        if stream_evidence is not None:
+            owners = reader.idle_owners()
+            final = collect_after(reader)
+            proof['streamRegistration'] = dict(bindingsSha256=binding, owners=owners, final=final,
+                                               inspectionSeconds=time.monotonic()-start)
+            verify_setup(proof, boot)
         db.execute('INSERT INTO m3_sequence_maintenance VALUES (?,?,?)',
                    (boot, digest(proof), json.dumps(proof, sort_keys=True, allow_nan=False)))
         return dict(maintenanceSha256=digest(proof), commandCount=len(rows),
@@ -552,10 +579,13 @@ def _first_lookup(row):
 
 def _lookup_history(db, row):
     """미결 저장 후 실제 취소 응답만 추가된 원장 이력을 확인한다."""
-    first = _first_lookup(row)
+    stream = row['result']['lookupFailure']['stage'] == 'mbr1'
+    first = stream or _first_lookup(row)
     history = db.execute('SELECT before_json, after_json FROM action_history WHERE command_id=? '
                          'ORDER BY id DESC LIMIT ?', (row['commandId'], 4 if first else 1)).fetchall()
     pending = dict(row['result'], cancelConfirmed=False)
+    if stream:
+        del pending['cancelHostBounds']
     del pending['cancelApplied'], pending['cancelRecord']
     pending_row = dict(row, result=pending)
     _require(history and digest(_decode_json(history[0][0].encode())) == digest(pending_row)
@@ -844,7 +874,11 @@ def _verify_cancelled(row, before, boot, cursor, ordinal, history, previous):
     result = row['result']
     _expect(result, 'v2_cancel_unconfirmed', cancelAttempted=True, cancelConfirmed=True)
     if row['phase'] == 'outcome_unknown':
-        _verify_lookup_cancel(row, before, record, cursor, last, initial)
+        if result.get('lookupFailure', {}).get('stage') == 'mbr1':
+            from learning.v2_stream_maintenance import verify_stream_cancel
+            verify_stream_cancel(row, before, record, cursor, last, initial)
+        else:
+            _verify_lookup_cancel(row, before, record, cursor, last, initial)
         return last
     action = result['action']
     start, end, cancel = action['startHostBounds'], action['outputOffHostBounds'], result['cancelHostBounds']

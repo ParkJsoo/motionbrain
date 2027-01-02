@@ -2,7 +2,7 @@
 """기본은 이력 대조만 한다. --append는 새 V2 부팅의 정지 근거만 별도 추가한다.
 미결 M5 잠금, 확정 취소, 무출력 M4 잠금 후 최초 정비는 재부팅 전 GET 원본을 각각
 locked_before, cancelled_before, m4_before로 전달하는 로컬 append_maintenance 호출에서만 가능하다.
-이후 부팅부터 이 도구가 해당 근거를 재검증한다."""
+MBR1은 --stream-capture, --stream-evidence, --stream-bindings-sha256으로 원본까지 확인한다."""
 import argparse
 import json
 from pathlib import Path
@@ -27,7 +27,16 @@ def main(argv=None):
     parser.add_argument('--attended', action='store_true')
     parser.add_argument('--devices-connected', action='store_true')
     parser.add_argument('--append', action='store_true')
+    parser.add_argument('--stream-capture', type=Path)
+    parser.add_argument('--stream-evidence', type=Path)
+    parser.add_argument('--stream-bindings-sha256')
     args = parser.parse_args(argv)
+    stream = args.stream_capture, args.stream_evidence, args.stream_bindings_sha256
+    if any(v is not None for v in stream):
+        if not all(stream) or not args.append or not args.motor_disconnected:
+            parser.error('MBR1 원본·정비 폴더와 바인딩 해시를 모두 지정한 분리 정비만 가능합니다.')
+    else:
+        stream = None
     powered = args.powered_idle_boot is not None
     if (args.append != bool(args.controller_url) or powered != args.attended or powered and not args.append
             or args.append and not (args.devices_connected and (args.motor_disconnected or powered))):
@@ -61,7 +70,8 @@ def main(argv=None):
             result = append_maintenance(journal, prior, ResolutionReader(args.controller_url),
                                         motor_disconnected=args.motor_disconnected,
                                         devices_connected=args.devices_connected,
-                                        powered_idle_boot=args.powered_idle_boot, attended=args.attended)
+                                        powered_idle_boot=args.powered_idle_boot, attended=args.attended,
+                                        stream_evidence=stream)
         finally:
             journal.close()
     print(json.dumps(result))

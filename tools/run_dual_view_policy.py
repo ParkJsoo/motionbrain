@@ -437,6 +437,9 @@ def main(argv=None):
         raise ValueError('overlapping_pose_requires_ack_alignment')
     async_lookup = p.get('asyncActionLookup', False)
     stream = stream_enabled(p)
+    if stream:
+        from learning.v2_stream_maintenance import check_stream_plan
+        check_stream_plan(p, profiles)
     if type(async_lookup) is not bool:
         raise ValueError('invalid_async_action_lookup')
     if 'gripperSerial' in p:
@@ -684,6 +687,8 @@ def main(argv=None):
                         wait_for_side()
                     def record(result):
                         nonlocal measurement_status
+                        if stream:
+                            result = dict(result, streamProfile=p['jointTiming'])
                         log.write(json.dumps(result)+'\n')
                         log.flush()
                         if 'transitionOutputError' in result:

@@ -1279,10 +1279,17 @@ class _VisualStep:
         return deadline
 
     def execute(self, executor, lookup_worker, recover_cancel_reads):
+        def guard(req):
+            self.guard(executor, req)
+            if getattr(lookup_worker, 'stream', False) is True:
+                angles = [p['shoulderDeg'] for p in self.pose_checks]
+                if len(angles) < 2 or not all(map(finite, angles)) or max(angles)-min(angles) > .4:
+                    raise ValueError('stream_pose_changed')
+
         executor.propose(self.request)
         try:
             return executor.confirm(
-                self.cid, confirmed_request=self.request, dispatch_guard=lambda req: self.guard(executor, req),
+                self.cid, confirmed_request=self.request, dispatch_guard=guard,
                 motion_feedback=self.during, feedback_deadline=self.feedback_wakeup,
                 lookup_worker=lookup_worker, recover_cancel_reads=recover_cancel_reads)
         finally:
