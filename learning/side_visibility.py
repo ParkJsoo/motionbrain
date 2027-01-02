@@ -5,7 +5,7 @@ from itertools import product
 import numpy as np
 
 from learning.close_goal import (GROUPS, _project, _vector, approach_menu, candidate_exclusion,
-                                 feedback_accepts_stop, projection_blocker)
+                                 correction_supported, feedback_accepts_stop, projection_blocker)
 from learning.relative_response_policy import APPROACH
 from learning.sequence_approach import (JITTER, MIN_DIRECTION_GAIN_PX, SequenceApproachPolicy,
                                         _depth_verified, observed_progress, side_progress)
@@ -94,6 +94,7 @@ def visibility_sample(label, before, report, after):
                                        'tip_unverified', 'bracket_unverified')):
         outcome = 'unknown'
     elif (report['state'] != 'geometry_only' or projection_blocker(projection)
+          or not correction_supported(after)
           or any(p['side']['threeColumn'] != 'in_range' for p in projection['pairs'])):
         outcome = 'not_recovered'
     elif not all(_progress(a, b, label) for a, b in product(before, after)):

@@ -130,6 +130,16 @@ class VisibilityTest(unittest.TestCase):
             self.assertEqual(result['selected'], 'hold')
             self.assertEqual(result['candidates'][WRIST]['nearbyOutcomes'], {'recovered': 2, 'unknown': 1})
 
+    def test_recovery_needs_margin_and_direct_support_in_both_endpoint_frames(self):
+        frames = [recovered()]*2
+        report, end = self.case.window(self.case.records(frames), frames)
+        for change in (dict(sideProjectionProfile=None), dict(sx=end[0]['width']/2-2)):
+            sample = visibility_sample(WRIST, self.before, report, [end[0], dict(end[1], **change)])
+            self.assertEqual(sample[2], 'not_recovered')
+            result = self.compare({WRIST: [self.good, self.good, sample]})
+            self.assertEqual(result['selected'], 'hold')
+            self.assertEqual(result['candidates'][WRIST]['nearbyOutcomes'], {'recovered': 2, 'not_recovered': 1})
+
     def test_failures_and_unknown_outcomes_veto_apparent_success(self):
         for sample, reason in [(self.sample(recovered(-51)), 'motion_unverified'),
                                (self.sample(recovered(-52)), 'not_recovered'),

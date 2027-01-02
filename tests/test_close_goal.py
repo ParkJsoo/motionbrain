@@ -19,9 +19,9 @@ def pulse(motor, pwm):
     return dict(command=dict(kind='pulse', motor=motor, pwm=pwm, durationMs=1000, percent=0, targetDegrees=0))
 
 
-def raised(shift):
+def raised(shift, offset=-44):
     # 집게만 4px 올리고 물체는 원래 자리에 그린다.
-    side, near = images(shift=shift, rise=4)
+    side, near = images(shift=shift, offset=offset, rise=4)
     side.paste((180, 180, 180), (900, 646, 954, 650))
     side.paste((240, 20, 100), (900, 826, 954, 830))
     return side, near
@@ -185,7 +185,9 @@ class GoalTest(unittest.TestCase):
             report, current = self.window(rows, frames)
             self.assertEqual(report['blockers'], ['side_edge_clearance'])
             f = current[0]
-            sample = (current, [dict(f, sx=f['sx']-shift, sy=f['sy']-4)]*2)
+            end = observe_close(self.policy, *raised(0, offset=-52+shift), eligible=[WRIST])['features']
+            self.assertEqual(f['sx']-end['sx'], shift)
+            sample = (current, [end]*2)
             result = compare_goal(self.policy, self.profiles, rows[-1], report, current, {WRIST: [sample]*2})
             self.assertEqual(result['selected'], expected)
             choice = self.select(frames, {WRIST: [sample]*2})['nextChoice']
@@ -196,6 +198,34 @@ class GoalTest(unittest.TestCase):
                               {WRIST: [sample, (current, [shifted]*2)]})
         self.assertEqual(result['selected'], 'hold')
         self.assertEqual(result['candidates'][WRIST]['reason'], 'side_progress_unverified')
+
+    def test_margin_gain_without_direct_face_vetoes_winner_and_keeps_all_references(self):
+        # 좌표상 3px 개선돼도 실제 면은 두 열만 남는 경우를 포함한다.
+        frames = [images(offset=-52)]*2
+        rows = self.records(frames)
+        report, current = self.window(rows, frames)
+        good = observe_close(self.policy, *raised(0, offset=-49), eligible=[WRIST])['features']
+        pair = raised(0, offset=-49)
+        pair[0].paste((70, 70, 70), (949, 696, 952, 732))
+        thin = observe_close(self.policy, *pair, eligible=[WRIST])['features']
+        self.assertEqual((thin['sx'], thin['edgeOverlapDepth']), (good['sx'], good['edgeOverlapDepth']))
+        self.assertEqual(thin['sideProjectionProfile']['widthPx'], [2, 5, 5])
+        self.assertIsNone(thin['sideOverlapDepth'])
+        for bad in (thin, dict(good, sideProjectionProfile=None),
+                    dict(good, sideProjectionProfile=dict(good['sideProjectionProfile'], widthPx=[3, 2, 3]))):
+            refs = {WRIST: [(current, [good, good])]*2 + [(current, [good, bad])]}
+            result = compare_goal(self.policy, self.profiles, rows[-1], report, current, refs)
+            vote = result['candidates'][WRIST]
+            self.assertEqual((vote['referenceCount'], vote['nearbyCount'], vote['supportedEndCount']), (3, 3, 2))
+            self.assertFalse(vote['commandOnly']['blockers'] or vote['forecast']['blockers'])
+            self.assertEqual((result['selected'], result['reason']), ('hold', 'correction_side_support_unverified'))
+            self.assertEqual(self.select(frames, refs)['nextChoice']['action'], 'hold')
+
+    def test_unverified_winner_cannot_promote_runner_up(self):
+        partial = self.sample(nx=-7, contourDistances=[32, 46])
+        result = self.compare({WRIST: [self.sample(sideProjectionProfile=None)]*2, ELBOW: [partial]*2})
+        self.assertEqual(result['candidates'][ELBOW]['reason'], 'improves')
+        self.assertEqual((result['selected'], result['reason']), ('hold', 'correction_side_support_unverified'))
 
     def test_window_and_menu_veto_before_comparison(self):
         for frames, at in [(self.frames, 11.), ([images(offset=-53)]*2, 10.4),

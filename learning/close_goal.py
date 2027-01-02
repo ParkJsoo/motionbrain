@@ -4,6 +4,7 @@ from itertools import product
 import numpy as np
 
 from learning.dual_view_policy import Catalog
+from learning.open_grasp import supported_face
 from learning.sequence_approach import (DIRECTIONS, JITTER, LATERAL, _depth_verified, _descent_room,
                                         observed_progress, side_progress)
 from learning.table_grip import (MAX_CENTER_OFFSET_PX, MAX_CONTOUR_IMBALANCE_PX,
@@ -108,8 +109,14 @@ def candidate_exclusion(policy, current, menu, label):
     return None
 
 
+def correction_supported(after):
+    """정지한 두 관측 모두에서 우측·좌측 여유와 실제 3열 연속 면을 확인한다."""
+    return len(after) == 2 and all(f and f['width']/2-abs(f['sx']) > JITTER and supported_face(f)
+                                   for f in after)
+
+
 def _candidate(policy, profile, current, menu, label, samples):
-    result = dict(referenceCount=len(samples), nearbyCount=0)
+    result = dict(referenceCount=len(samples), nearbyCount=0, supportedEndCount=0)
     excluded = candidate_exclusion(policy, current, menu, label)
     if excluded:
         return dict(result, reason=excluded)
@@ -126,6 +133,8 @@ def _candidate(policy, profile, current, menu, label, samples):
         if any(np.max(np.abs(_vector(a)-_vector(f))) > 2*JITTER for a, f in product(before, current)):
             continue
         result['nearbyCount'] += 1
+        if correction_supported(after):
+            result['supportedEndCount'] += 1
         if not all(observed_progress(a, b, label) for a, b in pairs):
             result['reason'] = 'observed_direction_unverified'
         elif needs_side and not all(side_progress(a, b) for a, b in pairs):
@@ -173,6 +182,11 @@ def compare_goal(policy, profiles, row, report, current, references):
     winners = [label for label, score in scores.items() if score == best]
     if len(winners) > 1:
         return dict(hold, reason='tie')
+    # 기하 예측이 좋아도 주변 실측 중 한 번이라도 면을 놓쳤다면 보류한다.
+    # 실패 자료를 제거하거나 차순위 동작을 새로 선택하지 않는다.
+    winner = hold['candidates'][winners[0]]
+    if winner['supportedEndCount'] != winner['nearbyCount']:
+        return dict(hold, reason='correction_side_support_unverified')
     return dict(hold, selected=winners[0], reason='predicted_improvement')
 
 
