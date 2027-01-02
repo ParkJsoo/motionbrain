@@ -78,7 +78,7 @@ class MaintenanceSequenceTests(unittest.TestCase):
     def reserve(db, value):
         cid = value['action']['commandId']
         fingerprint = sha256(json.dumps(value['action'], sort_keys=True).encode()).hexdigest()
-        db.insert(cid, fingerprint, value, 50., {})
+        db.insert(cid, fingerprint, value, 50., BoundedActionExecutor._result(cid, 'not_sent', 'awaiting_confirmation'))
         return db.reserve(cid)
 
     def maintain(self, data=None, *, db=None, disconnected=True, connected=True, locked_before=None,
@@ -185,22 +185,29 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.maintain(evidence('8'*32), cancelled_before=self.cancelled_pulse())
         self.assert_read_only_cli()
 
-    def lookup_cancelled(self, *, motor=3, pwm=-178, duration=1200, first=False, over_budget=False):
+    def lookup_cancelled(self, *, motor=3, pwm=-178, duration=1200, first=False, over_budget=False, polled=False):
         boot = '8'*32
         self.maintain(evidence(boot), locked_before=self.locked_m5())
+        before = evidence(boot)
+        entries = before['outputs']['entries']
+        descent = first and motor == 3
+        if descent:
+            self.manual(boot=boot)
+            entries.extend(self.reader.outputs.return_value['entries'])
+        start = 2000 if descent else 1000
         label = 'wrist/up' if motor == 2 else ('elbow/up' if pwm < 0 else 'elbow/down')
         row, error = self.reserve(self.db, proposal(3, bootId=boot, motor=motor, pwm=pwm, durationMs=duration))
         self.assertIsNone(error)
         cid = row['commandId']
-        elapsed = 298 if first else 490
+        elapsed = 414 if descent else 298 if first else 490
         record = dict(row['request']['action'], ordinal=1, state='cancelled', reason='cancelled',
-                      outputOff=True, targetReached=False, startedAtMs=1000, endedAtMs=1000+elapsed,
+                      outputOff=True, targetReached=False, startedAtMs=start, endedAtMs=start+elapsed,
                       elapsedMs=elapsed, overrunMs=0)
         record['requestedPwm'] = record.pop('pwm')
         pending = BoundedActionExecutor._result(
             cid, 'outcome_unknown', 'TransientDeviceReadError', True,
-            outputBaseline=dict(verifiedOffSequence=5, dropped=0),
-            lookupFailure=dict(cause='deadline', stage='headers', poll=1 if first else 2, elapsedUs=160000),
+            outputBaseline=dict(verifiedOffSequence=len(entries), dropped=0),
+            lookupFailure=dict(cause='deadline', stage='headers', poll=1 if first or polled else 2, elapsedUs=160000),
             cancelAttempted=True, cancelConfirmed=False)
         if over_budget:
             pending['lookupFailure'].update(cause='over_budget', stage='validate', elapsedUs=165600)
@@ -210,24 +217,23 @@ class MaintenanceSequenceTests(unittest.TestCase):
         self.db.save(cid, 'outcome_unknown', pending)
         result = dict(pending, cancelConfirmed=True, cancelApplied=True, cancelRecord=record)
         self.db.save(cid, 'outcome_unknown', result)
-        before = evidence(boot)
         for key in ('initialCapability', 'capability'):
             before[key].update(sequenceLocked=True, recordCount=1)
-        entries = before['outputs']['entries']
-        for i in range(1, 6 if first else 9):
+        for i in range(1, 6 if first and not descent else 9):
             entries.append(dict(sequence=len(entries)+1, motor=motor, actionOrdinal=1,
-                                reason='driver_write', pwm=(10 if pwm > 0 else -10)*i, atMs=1000+55*i))
+                                reason='driver_write', pwm=(10 if pwm > 0 else -10)*i,
+                                atMs=start+55*i-(35 if descent else 0)))
         for motor in range(1, 6):
             entries.append(dict(sequence=len(entries)+1, motor=motor, actionOrdinal=1,
-                                reason='forced_off', pwm=0, atMs=999+elapsed))
+                                reason='forced_off', pwm=0, atMs=start+elapsed-1))
         sample = dict(at=31.32, acknowledged=31., decision='continue', unsafeHoldSinceAdmission=False,
                       modelAction=label, effectiveAction=label, postAckPair=True,
                       activeCommandId=cid, activeAcknowledgedAt=31., reason='visual_continue', frames=['a', 'b'])
         last = len(entries)
-        before.update(initialStatus=_status(boot, last, 1800), outputStatus=_status(boot, last, 1900),
+        before.update(initialStatus=_status(boot, last, start+800), outputStatus=_status(boot, last, start+900),
                       terminalRecord=dict(record, taskSuccess=None, visuallySettled=None),
                       afterDisarm=dict(at=32., boot=boot, cap=deepcopy(before['capability']),
-                                       ring=deepcopy(before['outputs']), cursor=last, state=_status(boot, last, 1700)),
+                                       ring=deepcopy(before['outputs']), cursor=last, state=_status(boot, last, start+700)),
                       hostAction=dict(result, actionLabel=label, gripperPauseConfirmedAt=30.95,
                                       observedRunningPairs=1, motionFeedback=[
                                           dict(sample, at=31., postAckPair=False, activeCommandId=None,
@@ -235,16 +241,23 @@ class MaintenanceSequenceTests(unittest.TestCase):
                                           sample]))
         return before
 
-    def first_lookup(self):
-        before = self.lookup_cancelled(motor=2, pwm=178, first=True)
+    def first_lookup(self, *, descent=False):
+        before = self.lookup_cancelled(motor=3 if descent else 2, pwm=178, duration=1100 if descent else 1200,
+                                       first=True)
         host = before['hostAction']
+        label = host['actionLabel']
+        reason = 'visual_direction_gain' if descent else 'clear_before_descent'
         frames = [[f'ext:{i}', f'near:{i}'] for i in range(4)]
         host.update(observedRunningPairs=0, offConfirmedAt=29.8, gripperPausedAt=30.91,
                     gripperReleaseAfterAckAt=31.0001, clearanceReviewMs=500, dispatchVisualRemainingMs=450.1,
                     admissionPairs=frames[:2], alignedPoseAdmissions=[frames[:2]],
                     startPoseChecks=[dict(shoulderDeg=217.7, queryStartedAt=t, offConfirmedAt=t+.01)
                                      for t in (29.98, 30.8, 30.92)])
-        first = dict(host['motionFeedback'][0], frames=frames[1], modelReason='clear_before_descent',
+        if descent:
+            host.pop('clearanceReviewMs')
+            host['startPoseChecks'].pop(1)
+            host['startPoseChecks'][1].update(queryStartedAt=30.89)
+        first = dict(host['motionFeedback'][0], frames=frames[1], modelReason=reason,
                      visualDeadline=30.71+.69)
         host['motionFeedback'] = [dict(first, at=31.+ms/1000) for ms in range(1, 220, 25)]
         decisions = before['captureDecisions'] = []
@@ -252,16 +265,154 @@ class MaintenanceSequenceTests(unittest.TestCase):
             active = i >= 2
             clock = dict(sourceEarliest=source, sourceLatest=source+.01, availableAt=source+.1)
             decision = dict(frameId=frames[i][0], nearFrameId=frames[i][1], extClock=clock, nearClock=clock.copy(),
-                            decidedAt=at, action='wrist/up', modelAction='wrist/up', candidateVerifiedOffAt=29.8,
+                            decidedAt=at, action=label, modelAction=label, candidateVerifiedOffAt=29.8,
                             features=dict(nx=5.+i),
                             lastUnsafeHold=29., lastDissent={'wrist/up': 29.}, unsafeMotionCommandId=None,
                             closeCommandId=None, activeCommandId=host['commandId'] if active else None,
                             activeAcknowledgedAt=31. if active else None, motionDecision='continue' if active else None,
-                            reason='visual_continue' if active else 'clear_before_descent')
+                            reason='visual_continue' if active else reason)
+            if descent:
+                decision['features'].update(sx=0., sy=-108., ny=36., gap=139., sideTracking='paired_markers',
+                                            sideBox=[859, 667, 62, 200])
+                if active:
+                    decision.update(observedAfterAckMs=int((source-31.)*1000), onsetPhase='starting',
+                                    measuredDeltaPx=[0., 0., i-1., 0., 0.])
             if i:
                 decision['previousPair'] = deepcopy(decisions[-1])
             decisions.append(decision)
         return before
+
+    def test_first_descent_lookup_only_reviews_late_pairs_and_preserves_unknown(self):
+        before = self.first_lookup(descent=True)
+        rows = self.db.records()
+        original = deepcopy(before)
+        self.reader.reset_mock()
+        changes = self.db.connection.total_changes
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        self.assertEqual(self.db.connection.total_changes, changes)
+        self.assertEqual(self.db.records(), rows)
+        self.assertEqual(before, original)
+        self.assertFalse(self.reader.mock_calls)
+        self.assertEqual(rows[-1]['phase'], 'outcome_unknown')
+        self.assertEqual(rows[-1]['result']['outputBaseline']['verifiedOffSequence'], 11)
+        self.assertEqual(before['hostAction']['observedRunningPairs'], 0)
+        with self.assertRaises(ValueError):
+            check_entry(self.db, '8'*32, before['afterDisarm']['cursor'])
+        self.assertEqual(self.db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('8'*32), cancelled_before=before)
+        with self.assertRaises(ValueError):
+            self.maintain(evidence('7'*32), disconnected=False, cancelled_before=before)
+
+    def test_first_elbow_lookup_keeps_earlier_running_pair_path(self):
+        for pwm, duration in ((-178, 1200), (178, 1100)):
+            self.db = self.journal()
+            before = self.lookup_cancelled(pwm=pwm, duration=duration, polled=True)
+            verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_first_lookup_rejects_duplicated_history_tail_and_changed_initial_result(self):
+        for descent in (False, True):
+            self.db = self.journal()
+            before = self.first_lookup(descent=descent)
+            rows = self.db.records()
+            verify_cancelled_before(self.db.connection, rows, {}, before)
+            self.db.connection.execute('INSERT INTO action_history(command_id,before_json,after_json) '
+                                       'SELECT command_id,before_json,after_json FROM action_history '
+                                       'WHERE command_id=? ORDER BY id LIMIT 2 OFFSET 1', (rows[-1]['commandId'],))
+            with self.subTest(descent=descent, altered='repeat'), self.assertRaisesRegex(
+                    ValueError, 'v2_lookup_dispatch_changed'):
+                verify_cancelled_before(self.db.connection, rows, {}, before)
+
+            self.db = self.journal()
+            insert = self.db.insert
+            with patch.object(self.db, 'insert', side_effect=lambda *args:
+                              insert(*args[:-1], dict(args[-1], dispatchAttempted=True))):
+                before = self.first_lookup(descent=descent)
+            with self.subTest(descent=descent, altered='initial'), self.assertRaisesRegex(
+                    ValueError, 'v2_lookup_dispatch_changed'):
+                verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+
+    def test_first_lookup_requires_matching_admission_modes_in_both_original_and_previous_pair(self):
+        for descent in (False, True):
+            self.db = self.journal()
+            before = self.first_lookup(descent=descent)
+            rows = self.db.records()
+            for key in ('nearObservationMode', 'sideObservationMode'):
+                for field in ('first', 'second', 'previous', 'both'):
+                    invalid = deepcopy(before)
+                    first, second = invalid['captureDecisions'][:2]
+                    if field in ('first', 'both'):
+                        first[key] = 'other'
+                    if field in ('previous', 'both'):
+                        second['previousPair'][key] = 'other'
+                    if field == 'second':
+                        second[key] = 'other'
+                    with self.subTest(descent=descent, key=key, field=field), self.assertRaisesRegex(
+                            ValueError, 'v2_lookup_frames_changed'):
+                        verify_cancelled_before(self.db.connection, rows, {}, invalid)
+
+    def test_first_descent_after_manual_requires_decision_before_consuming_pair(self):
+        before = self.first_lookup(descent=True)
+        host = before['hostAction']
+        host['observedRunningPairs'] = 1
+        decision = before['captureDecisions'][2]
+        sample = dict(host['motionFeedback'][-1], at=31.25, postAckPair=True, modelReason='visual_continue',
+                      reason='visual_continue', activeCommandId=host['commandId'], activeAcknowledgedAt=31.,
+                      visualDeadline=31.01+.69, frames=[decision['frameId'], decision['nearFrameId']])
+        host['motionFeedback'].append(sample)
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        for fields in (dict(at=31.23), dict(visualDeadline=31.8), dict(frames=['a', 'b'])):
+            invalid = deepcopy(before)
+            invalid['hostAction']['motionFeedback'][-1].update(fields)
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, 'v2_lookup_feedback_changed'):
+                verify_cancelled_before(self.db.connection, rows, {}, invalid)
+        for i in (2, 3):
+            for fields in (dict(observedAfterAckMs=0), dict(onsetPhase='progress'), dict(measuredDeltaPx=[999]),
+                           dict(supervisedMotor=3), dict(modelDecision='cancel'), dict(policyAction='hold')):
+                invalid = deepcopy(before)
+                invalid['captureDecisions'][i].update(fields)
+                with self.subTest(index=i, fields=fields), self.assertRaises(ValueError):
+                    verify_cancelled_before(self.db.connection, rows, {}, invalid)
+
+    def test_first_descent_lookup_rejects_forged_feedback_or_changed_history(self):
+        before = self.first_lookup(descent=True)
+        rows = self.db.records()
+        for change in (lambda b: b.pop('captureDecisions'),
+                       lambda b: b['captureDecisions'].pop(),
+                       lambda b: b['captureDecisions'][2].update(decidedAt=31.2),
+                       lambda b: b['captureDecisions'][3].update(decidedAt=30.71+.69),
+                       lambda b: b['captureDecisions'][3].update(activeCommandId='other'),
+                       lambda b: b['captureDecisions'][3].update(supervisedMotor=3),
+                       lambda b: b['captureDecisions'][3].update(modelDecision='cancel'),
+                       lambda b: b['captureDecisions'][3].update(policyAction='hold'),
+                       lambda b: b['captureDecisions'][3].update(observedAfterAckMs=0),
+                       lambda b: b['captureDecisions'][3].update(onsetPhase='progress'),
+                       lambda b: b['captureDecisions'][3]['features'].update(sx=1.),
+                       lambda b: b['captureDecisions'][3]['nearClock'].update(sourceEarliest=31.015),
+                       lambda b: b['captureDecisions'][3]['lastDissent'].update({'elbow/down': 31.}),
+                       lambda b: b['captureDecisions'][3]['previousPair'].update(nearFrameId='changed'),
+                       lambda b: b['hostAction'].update(clearanceReviewMs=500),
+                       lambda b: b['hostAction'].update(gripperPausedAt=30.94),
+                       lambda b: b['hostAction']['motionFeedback'][0].update(visualDeadline=31.5),
+                       lambda b: b['hostAction']['startPoseChecks'][1].update(queryStartedAt=30.92)):
+            invalid = deepcopy(before)
+            change(invalid)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, invalid)
+        forged = deepcopy(before)
+        del forged['captureDecisions']
+        host = forged['hostAction']
+        host['observedRunningPairs'] = 1
+        host['motionFeedback'][-1].update(postAckPair=True, reason='visual_continue',
+                                          activeCommandId=host['commandId'], activeAcknowledgedAt=31.)
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_decisions_required'):
+            verify_cancelled_before(self.db.connection, rows, {}, forged)
+        self.db.connection.execute('INSERT INTO action_history(command_id,before_json,after_json) '
+                                   'SELECT command_id,before_json,after_json FROM action_history '
+                                   'WHERE command_id=? ORDER BY id DESC LIMIT 1', (rows[-1]['commandId'],))
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_dispatch_changed'):
+            verify_cancelled_before(self.db.connection, rows, {}, before)
 
     def test_first_lookup_timeout_preserves_no_running_pairs_and_requires_new_boot(self):
         before = self.first_lookup()
@@ -648,8 +799,8 @@ class MaintenanceSequenceTests(unittest.TestCase):
                             atMs=5321 if i == 0 else 5323))
         return before
 
-    def manual(self, cursor=5, count=0, *, change=None, disarm_only=False):
-        data = evidence()
+    def manual(self, cursor=5, count=0, *, change=None, disarm_only=False, boot=BOOT):
+        data = evidence(boot)
         for key in ('initialCapability', 'capability'):
             data[key].update(recordCount=count)
         entries = [] if disarm_only else [dict(sequence=cursor+1, actionOrdinal=0, motor=2,
@@ -658,7 +809,7 @@ class MaintenanceSequenceTests(unittest.TestCase):
         entries.extend(dict(sequence=start+m, actionOrdinal=0, motor=m, pwm=0, reason='forced_off', atMs=1600)
                        for m in range(1, 6))
         data['outputs'].update(dropped=cursor, entries=entries)
-        data.update(initialStatus=_status(BOOT, start+5, 1700), outputStatus=_status(BOOT, start+5, 1800))
+        data.update(initialStatus=_status(boot, start+5, 1700), outputStatus=_status(boot, start+5, 1800))
         for entry in entries:
             entry['atMs'] += (cursor-5)*100
         for key in ('initialStatus', 'outputStatus'):
