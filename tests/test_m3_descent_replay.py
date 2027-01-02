@@ -141,8 +141,11 @@ class ReplayTest(v2.SequenceFixture):
         return self.simulate(observer, [data(0), data(0)], moving,
                              [data(12), data(20), data(20)], failure=failure)
 
-    def test_stop_then_wait_for_stable_new_pairs(self):
-        self.assertEqual(self.replay(), 'preclose_ready')
+    def test_stop_then_wait_for_stable_new_pairs_without_authorizing_close(self):
+        # M3 재생은 원래 목표 투표를 보존하지만 양안 닫기 단면을 제공하지 않는다.
+        self.assertEqual(self.replay(), 'close_projection_unverified')
+        self.assertEqual([v['reason'] for v in self.samples[-2:]], ['preclose_ready']*2)
+        self.assertTrue(all(v['action'] == 'hold' for v in self.samples[-2:]))
         self.assertEqual((len(self.port.posts), self.port.stops), (1, 1))
         self.assertTrue(self.rows[0]['plannedStopConfirmed'])
         self.assertNotIn('previousPair', self.samples[-2])
