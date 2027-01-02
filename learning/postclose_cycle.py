@@ -127,7 +127,8 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
     row = {k: sample[k] for k in (*CLOCKS, 'frameId', 'nearFrameId', 'decidedAt')}
     for key in ('stage', 'bankSha256', 'proposal', 'nearestMse',
                 'fault', 'activeCommandId', 'activeAcknowledgedAt', 'closeCommandId', 'unsafeMotionCommandId',
-                'candidateVerifiedOffAt', 'eligibleActions',
+                'motionDecision', 'modelDecision', 'supervisedMotor', 'observationExpiredAt',
+                'sideStop', 'unsafeHoldSinceAdmission', 'candidateVerifiedOffAt', 'eligibleActions',
                 'nearObservationMode', 'sideObservationMode', 'lastDissent', 'lastUnsafeHold', 'previousCommandId',
                 'policyAction', 'modelAction', 'action'):
         if key in sample:
@@ -632,9 +633,20 @@ def _off(snapshot, boot, cursor, boundary):
     return SequencePort._shoulder_angle(state)
 
 
+def _continue_observation(row):
+    """같은 행동명이 남아 있어도 명시적인 중단·위험 신호가 우선한다."""
+    return (not row.get('fault') and row.get('unsafeMotionCommandId') is None
+            and row.get('supervisedMotor') is None and row.get('unsafeHoldSinceAdmission', False) is False
+            and row.get('motionDecision', 'continue') == row.get('modelDecision', 'continue') == 'continue'
+            and 'sideStop' not in row and 'observationExpiredAt' not in row)
+
+
 def _stationary_context(rows, stage, after, parent_id, bank):
     """모든 정지 관측을 직전 명령과 연결한다. 마지막 이격 관측에는 다음 투표가 없다."""
-    _require(all(row.get('unsafeMotionCommandId') is None for row in rows), 'unsafe_motion_before_off')
+    _require(all(_continue_observation(row) for row in rows), 'unsafe_motion_before_off')
+    oldest = min(rows[0][k]['sourceEarliest'] for k in CLOCKS)
+    _require(all(finite(r.get('lastUnsafeHold')) and 0 <= r['lastUnsafeHold'] <= oldest for r in rows),
+             'approach_admission_unverified' if stage == 'approach' else 'unsafe_motion_before_off')
     _require(all(row.get('activeCommandId') is None and row.get('activeAcknowledgedAt') is None
                  and row.get('previousCommandId', '') == parent_id and row.get('stage') == stage
                  and row.get('bankSha256') == bank and row.get('candidateVerifiedOffAt') == after
@@ -646,7 +658,7 @@ def _votes(rows, label, after, now, eligible):
     _require(len(rows) >= 2 and VisualControl._independent(*rows[-2:]), 'two_independent_votes_required')
     oldest = min(rows[-2][k]['sourceEarliest'] for k in CLOCKS)
     _require(all(
-        usable(row, after, now, AGE, AGE) and row['decidedAt'] <= now
+        _continue_observation(row) and usable(row, after, now, AGE, AGE) and row['decidedAt'] <= now
         and row.get('eligibleActions') == eligible
         and isinstance(row.get('lastDissent'), dict) and finite(row['lastDissent'].get(label, 0))
         and 0 <= row['lastDissent'].get(label, 0) <= oldest
@@ -654,17 +666,70 @@ def _votes(rows, label, after, now, eligible):
         for row in rows[-2:]), 'fresh_agreeing_model_votes_required')
 
 
+def _uninterrupted(result):
+    return (result['executionState'] == 'known_terminal' and result['dispatchAttempted'] is True
+            and result['automaticRetry'] is False
+            and all(result.get(k, False) is False for k in ('replayed', 'cancelAttempted', 'cancelConfirmed',
+                                                           'closeTransitionBlocked'))
+            and not any(k in result for k in ('transitionOutputError', 'observationExpiredAt',
+                                              'recoveredAfterReadError', 'failedReadStage')))
+
+
+def _no_planned_stop(result):
+    return (result.get('plannedStopAttempted', False) is False
+            and result.get('plannedStopConfirmed', False) is False
+            and result['action']['record']['reason'] != 'planned_stop')
+
+
+def _check_feedback(result, admitted, stopped, *, approach=False):
+    """제출 쌍의 기한부터 OFF까지 이어져야 한다. 늦은 관측이나 같은 쌍으로 기한을 연장하지 않는다."""
+    invalid = 'approach_feedback_invalid' if approach else 'motion_feedback_unverified'
+    missing = 'approach_feedback_missing' if approach else invalid
+    action, feedback = result['action'], result['motionFeedback']
+    start = action['startHostBounds']
+    ack = last = start['latest']
+    end = action['outputOffHostBounds']['latest']
+    deadline = min(admitted[k]['sourceEarliest'] for k in CLOCKS) + AGE
+    previous = admitted
+    count = 0
+    observed = False
+    _require(isinstance(feedback, list), invalid)
+    for poll in feedback:
+        at, expiry = poll.get('at'), poll.get('visualDeadline')
+        _require(_continue_observation(poll) and poll.get('decision') == 'continue'
+                 and poll.get('unsafeHoldSinceAdmission') is False and poll.get('acknowledged') == ack
+                 and finite(at) and last <= at <= end and at < deadline and finite(expiry)
+                 and type(poll.get('postAckPair')) is bool, invalid)
+        last = at
+        if not poll['postAckPair']:
+            _require(not count and expiry == deadline, invalid)
+            continue
+        frames = poll['frames']
+        _require(ack < at and poll['modelAction'] == poll['effectiveAction'] == result['actionLabel']
+                 and poll.get('activeCommandId') == result['commandId']
+                 and poll.get('activeAcknowledgedAt') == ack, invalid)
+        if not count or frames != [previous['frameId'], previous['nearFrameId']]:
+            _require(_between(frames, previous, stopped),
+                     'approach_feedback_disconnected' if approach else invalid)
+            _require(max(deadline, ack + AGE, at) < expiry <= at + AGE, invalid)
+            previous = dict(frameId=frames[0], nearFrameId=frames[1])
+            count += 1
+            deadline = expiry
+        else:
+            _require(expiry == deadline, invalid)
+        observed |= at < start['earliest'] + action['record']['elapsedMs']/1000
+    reported = result.get('observedRunningPairs', count)
+    _require(observed and type(reported) is int and reported == count, missing)
+    _require(end < deadline, invalid)
+
+
 def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ordinal, stopped):
     label = LABELS[index]
     cid = result['commandId']
     a = result['action']
     req = canonical_request(a['request'])
-    _require(cid not in used and result['executionState'] == 'known_terminal'
-             and result['actionLabel'] == label and result['dispatchAttempted'] is True
-             and result['automaticRetry'] is False and not result.get('replayed')
-             and not result.get('cancelAttempted')
-             and not result.get('cancelConfirmed') and not result.get('closeTransitionBlocked')
-             and 'transitionOutputError' not in result and type(result.get('transitionOffSequence')) is int
+    _require(cid not in used and _uninterrupted(result) and result['actionLabel'] == label
+             and type(result.get('transitionOffSequence')) is int
              and result['transitionOffSequence'] == cursor
              and req == catalog.request(label, angle, boot, cid)
              and result['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in rows[-2:]],
@@ -682,11 +747,11 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
     _require(writes == a['outputLog']['entries'] and bounds['first'] == cursor+1
              and bounds['last'] == last and bounds['evidenceRef'] == 'host-journal:' + cid,
              'wrong_direction_or_output_interval')
+    _require(_no_planned_stop(result),
+             'shoulder_not_settled' if req['motor'] == 4 else 'action_not_completed')
     if req['motor'] == 4:
         # 접근 중 계획 정지는 허용해도 하중 복귀·해제에는 정착한 목표 도달이 필요하다.
-        _require(rec['targetReached'] and rec['reason'] == 'target_reached'
-                 and result.get('plannedStopAttempted', False) is False
-                 and result.get('plannedStopConfirmed', False) is False, 'shoulder_not_settled')
+        _require(rec['targetReached'] and rec['reason'] == 'target_reached', 'shoulder_not_settled')
         if cid.startswith(V2_M4_IDS):
             speed = result['m4PreflightEvidence']['fullStatusReceipt']['json']['shoulderAngle']['motorDefaultSpeed']
             _require(type(speed) is int and speed == m4_bound_speed(cid) and 1000 <= req['durationMs'] <= 1500,
@@ -705,20 +770,7 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
              and start['earliest'] <= end['earliest'] <= end['latest']
              and end['latest']-start['earliest']+.001 >= rec['elapsedMs']/1000,
              'unverified_command_time')
-    feedback = result['motionFeedback']
-    _require(isinstance(feedback, list) and feedback and all(
-        'sideStop' not in f and f['decision'] == 'continue'
-        and f['acknowledged'] == start['latest'] and finite(f['at'])
-        and start['latest'] <= f['at'] <= end['latest']
-        and type(f['postAckPair']) is bool
-        and f.get('unsafeHoldSinceAdmission') is False
-        and (not f['postAckPair'] or (f['modelAction'] == f['effectiveAction'] == label
-            and _between(f['frames'], rows[-1], stopped)
-            and f.get('activeCommandId') == cid and f.get('activeAcknowledgedAt') == f['acknowledged']))
-        for f in feedback)
-        and all(a['at'] <= b['at'] for a, b in zip(feedback, feedback[1:]))
-        and any(f['postAckPair'] and f['at'] < start['earliest']+rec['elapsedMs']/1000
-                for f in feedback), 'motion_feedback_unverified')
+    _check_feedback(result, rows[-1], stopped)
     used.add(cid)
     return last, end['latest'], rec['ordinal']
 
@@ -748,12 +800,12 @@ def replay_postclose(profiles, start, history, *, approach_id=None, correction_i
         current_state = start['off']['state']
         boundary, rows = start['off']['at'], start['pairs']
         table = rows[-1]
-        _open_scene(rows[-2:], table, boundary, closing=True)
+        _open_scene(rows, table, boundary, closing=True)
         _require(approach_id is None or (cursor and isinstance(approach_id, str) and approach_id),
                  'invalid_approach_id')
         _require(correction_id is None or (approach_id and isinstance(correction_id, str)
                  and correction_id and correction_id != approach_id), 'invalid_correction_id')
-        _stationary_context(rows[-2:], 'close', boundary, correction_id or approach_id, bank)
+        _stationary_context(rows, 'close', boundary, correction_id or approach_id, bank)
         held = lifted = before_open = None
         used = {cid for cid in (approach_id, correction_id) if cid}
         ordinal = len(used) or None

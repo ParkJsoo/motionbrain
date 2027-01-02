@@ -62,7 +62,7 @@ def sample(t, gap, rise, label, parent):
     row = dict(schema=cycle.SCHEMA, viewId=cycle.LEGACY_SIDE_VIEW, referenceHeight=180,
                 external=dict(imageSha256='a'*64, object=obj),
                 extClock=stamp, nearClock=stamp.copy(), decidedAt=t+.06, frameId=f'side:{round(t*100)}',
-                nearFrameId=f'cam:{round(t*100)}', policyAction=label, action=label, modelAction=label,
+                nearFrameId=f'cam:{round(t*100)}', policyAction=label, action=label, modelAction=label, lastUnsafeHold=0,
                 previousCommandId=parent, tipX=700, tipY=610, trackingMode='paired_markers')
     set_jaws(row, gap)
     return row
@@ -102,7 +102,7 @@ def episode(*, simulation=False, offset=0):
                       transitionOffSequence=cursor,
                       offConfirmedAt=rows[-1]['candidateVerifiedOffAt'],
                       startPoseChecks=[dict(shoulderDeg=(200,200,220,200,200)[i], offConfirmedAt=t-.01)],
-                      motionFeedback=[dict(at=t+.25, acknowledged=t+.01, decision='continue',
+                      motionFeedback=[dict(at=t+.25, acknowledged=t+.01, decision='continue', visualDeadline=t+.2+cycle.AGE,
                                            activeCommandId=cid, activeAcknowledgedAt=t+.01, unsafeHoldSinceAdmission=False,
                                            frames=[f'side:{round(t*100)+20}',f'cam:{round(t*100)+20}'],
                                            postAckPair=True, modelAction=label, effectiveAction=label)],
@@ -249,6 +249,10 @@ class PostcloseTests(unittest.TestCase):
         record = action['record']
         cid = 'auto-m4-204-'+'a'*32
         result['commandId'] = result['motionFeedback'][0]['activeCommandId'] = cid
+        poll = result['motionFeedback'][0]
+        poll['at'] += .1
+        poll['visualDeadline'] += .1
+        poll['frames'] = [f"{view}:{int(seq)+10}" for view, seq in (v.rsplit(':', 1) for v in poll['frames'])]
         action['request']['commandId'] = cid
         record.update(commandId=cid, elapsedMs=850, endedAtMs=record['startedAtMs']+850)
         bounds = action['outputSequenceBounds']
@@ -730,8 +734,10 @@ class PostcloseTests(unittest.TestCase):
 
         def feedback(request, ack):
             row = saved['motionFeedback'][0]
+            expiry = (row['visualDeadline'] if clock.now-ack >= .2
+                      else self.start['pairs'][-1]['extClock']['sourceEarliest'] + cycle.AGE)
             trace.append(dict(row, at=clock.now, acknowledged=ack, activeAcknowledgedAt=ack,
-                              postAckPair=clock.now-ack >= .2))
+                              postAckPair=clock.now-ack >= .2, visualDeadline=expiry))
             return 'continue'
 
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,8 +13,9 @@ from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
 from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, M4_SETTLE_SECONDS,
                                       MAX_STOP_DRIFT_DEG, STAGES,
-                                      _between, _check_motion, _check_pair, _check_table_pose, _jaw_transition, _open_scene,
-                                      _off, _require, _sequence, _stationary_context, _votes,
+                                      _check_feedback, _check_motion, _check_pair, _check_table_pose,
+                                      _continue_observation, _jaw_transition, _no_planned_stop, _open_scene,
+                                      _off, _require, _sequence, _stationary_context, _uninterrupted, _votes,
                                       replay_postclose, route_blockers)
 from learning.sequence_approach import JITTER
 from learning.simulated_close_goal import CorrectionFeedback, SimulatedCloseGoal, correction_progress
@@ -121,12 +122,13 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
 
     def latest():
         row = observer.latest()
-        if stage == 'correction' and row:
-            dissent = row.get('lastDissent')
-            if (not isinstance(dissent, dict) or not finite(dissent.get(label, 0)) or dissent.get(label, 0) < 0
-                    or row.get('motionDecision', 'continue') != 'continue' or row.get('policyAction', label) != label
-                    or row.get('supervisedMotor') is not None
-                    or row.get('unsafeMotionCommandId') is not None or row.get('closeCommandId') is not None):
+        if not row or not _continue_observation(row):
+            return None
+        dissent = row.get('lastDissent')
+        if not isinstance(dissent, dict) or not finite(dissent.get(label, 0)) or dissent.get(label, 0) < 0:
+            return None
+        if stage == 'correction':
+            if row.get('policyAction', label) != label or row.get('closeCommandId') is not None:
                 return None
             if row == window['pairs'][-1]:
                 if monitor.vote is not None:
@@ -221,10 +223,20 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
 
     executor.propose(request)
     result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard, motion_feedback=during,
-                              feedback_deadline=wakeup if monitor is not None else None)
+                              feedback_deadline=wakeup)
+    # 종료 조회 도중 기한을 넘겨도 OFF 영수증은 보존하되 다음 단계로 넘어가지 않는다.
+    if result['executionState'] == 'known_terminal' and trace:
+        deadline = trace[-1]['visualDeadline']
+        if result['action']['outputOffHostBounds']['latest'] >= deadline:
+            timing['observationExpiredAt'] = deadline
     return dict(result, simulation=True, actionLabel=label, motionFeedback=trace,
                 transitionOffSequence=cursor, offConfirmedAt=boundary, startPoseChecks=poses,
                 admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]], **timing)
+
+
+def _completed(result):
+    return (_uninterrupted(result) and _no_planned_stop(result)
+            and result['action']['record']['state'] == 'completed')
 
 
 def _separated_scene(rows, boundary):
@@ -275,9 +287,7 @@ def _approach_progress(approach, start, *, closing=True):
              'approach_pair_mismatch')
     dispatch = approach['action']['startHostBounds']['earliest']
     _votes(before, approach['actionLabel'], boundary, dispatch, [approach['actionLabel']])
-    oldest = min(before[0][k]['sourceEarliest'] for k in CLOCKS)
-    _require(all(finite(r.get('lastUnsafeHold')) and 0 <= r['lastUnsafeHold'] <= oldest for r in before)
-             and dispatch-min(before[-1][k]['sourceEarliest'] for k in CLOCKS) <= AGE-DISPATCH_RESERVE,
+    _require(dispatch-min(before[-1][k]['sourceEarliest'] for k in CLOCKS) <= AGE-DISPATCH_RESERVE,
              'approach_admission_unverified')
     delay = M4_SETTLE_SECONDS if approach['actionLabel'] == 'shoulder/down' else .6
     _require(min(after[0][k]['sourceEarliest'] for k in CLOCKS)
@@ -305,40 +315,14 @@ def _approach_boundary(executor, start, approach, *, closing=True, prior_cursor=
              and approach.get('transitionOffSequence', 0) == prior_cursor
              and approach['action']['record']['ordinal'] == ordinal, 'unexpected_approach_history')
     saved = executor.result(approach['commandId'])
-    _require(saved['executionState'] == 'known_terminal' and not saved.get('cancelAttempted')
-             and all(approach[k] == v for k, v in saved.items())
-             and 'transitionOutputError' not in approach and not approach.get('replayed')
+    _require(_completed(approach) and all(approach[k] == v for k, v in saved.items())
              and type(approach['observedRunningPairs']) is int and approach['observedRunningPairs'] > 0,
              'approach_not_completed')
     action = saved['action']
     req = action['request']
-    _require(req['motor'] != 1 and req['bootId'] == port.boot and action['record']['state'] == 'completed'
+    _require(req['motor'] != 1 and req['bootId'] == port.boot
              and action['record'] == port.records[req['commandId']], 'approach_not_completed')
-    ack = last = action['startHostBounds']['latest']
-    seen = set()
-    prior = approach['startPairs'][-1]
-    for row in approach['motionFeedback']:
-        _require(row['decision'] == 'continue' and 'sideStop' not in row
-                 and row.get('unsafeHoldSinceAdmission') is False
-                 and row['acknowledged'] == ack and finite(row['at'])
-                 and last <= row['at'] <= action['outputOffHostBounds']['latest']
-                 and type(row['postAckPair']) is bool, 'approach_feedback_invalid')
-        last = row['at']
-        if row['postAckPair']:
-            frames = row['frames']
-            _require(ack < row['at'] and row['modelAction'] == row['effectiveAction'] == approach['actionLabel']
-                     and row.get('activeCommandId') == req['commandId']
-                     and row.get('activeAcknowledgedAt') == ack
-                     and isinstance(frames, list) and len(frames) == 2
-                     and all(isinstance(k, str) and k for k in frames), 'approach_feedback_invalid')
-            if frames != [prior['frameId'], prior['nearFrameId']] or not seen:
-                _require(_between(frames, prior, start['pairs'][0]), 'approach_feedback_disconnected')
-                prior = dict(frameId=frames[0], nearFrameId=frames[1])
-            seen.add(tuple(frames))
-    _require(len(seen) == approach['observedRunningPairs']
-             and any(r['postAckPair'] and r['at'] < action['startHostBounds']['earliest']
-                     + action['record']['elapsedMs']/1000 for r in approach['motionFeedback']),
-             'approach_feedback_missing')
+    _check_feedback(approach, approach['startPairs'][-1], start['pairs'][0], approach=True)
     previous = transition_output(approach, approach['actionLabel'], req,
                                  action['outputSequenceBounds']['first'] - 1, None)
     _require(previous['last'] == cursor and previous['ordinal'] == len(port.records)
@@ -397,13 +381,10 @@ def _correct(profiles, start, executor, observer, approach, goal, images, report
     result = _command(executor, observer, profiles, goal.catalog, start, start, 'correction', label, start['cursor'],
                       choices=check['pairChoices'], monitor=monitor)
     report['actions'].append(result)
-    _require(result['executionState'] == 'known_terminal' and not result.get('cancelAttempted')
-             and not result.get('replayed') and result['action']['record']['state'] == 'completed',
-             'correction_not_completed')
+    _require(_completed(result), 'correction_not_completed')
     review = monitor.review_ms(label)
     action = result['action']
-    _require(result['motionFeedback'] and action['outputOffHostBounds']['latest']
-             <= result['motionFeedback'][-1]['visualDeadline']
+    _require(result['motionFeedback']
              and (review is None or action['record']['elapsedMs'] < review), 'correction_review_expired')
     result.update(startPairs=rows, observedRunningPairs=len({tuple(r['frames']) for r in result['motionFeedback']
                                                            if r['postAckPair']}))
@@ -481,8 +462,7 @@ def _simulate(profiles, start, executor, observer, approach, *, goal=None, image
             window = history[-1] if history else start
             result = _command(executor, observer, profiles, catalog, start, window, stage, label, cursor)
             actions.append(result)
-            if (result['executionState'] != 'known_terminal' or result.get('cancelAttempted')
-                    or result.get('replayed') or result['action']['record']['state'] != 'completed'):
+            if not _completed(result):
                 return dict(report, reason='command_not_completed')
             cursor = result['action']['outputSequenceBounds']['last']
             settled = deepcopy(observer.settle(stage, deepcopy(result)))
@@ -537,9 +517,7 @@ def simulate_full_cycle(profiles, initial, executor, observer, *, goal=None):
         _approach_route(remaining, initial, executor, initial['off']['state'], observer.capability(), label, reserve)
         result = _command(executor, observer, remaining, catalog, initial, initial, 'approach', label, 0, reserve=reserve)
         report['actions'].append(result)
-        _require(result['executionState'] == 'known_terminal' and not result.get('cancelAttempted')
-                 and not result.get('replayed') and result['action']['record']['state'] == 'completed',
-                 'approach_not_completed')
+        _require(_completed(result), 'approach_not_completed')
         result.update(separatedStart=True, startPairs=pairs,
                       observedRunningPairs=len({tuple(r['frames']) for r in result['motionFeedback']
                                                 if r['postAckPair']}))

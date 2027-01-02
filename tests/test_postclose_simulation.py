@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from learning.action_execution import BoundedActionExecutor
-from learning.postclose_cycle import Catalog, LABELS, STAGES, _jaw_binding
+from learning.action_execution import BoundedActionExecutor, V2_PREFIX, V2_PWM_CLOSE_PREFIX
+from learning.postclose_cycle import AGE, Catalog, LABELS, STAGES, _jaw_binding, replay_postclose
 from learning.postclose_simulation import CycleSimulationPort, cycle_blockers, simulate_postclose
 from learning.gazebo_action_port import standard_motor_coefficients
 from learning.gazebo_transport import GazeboWorld
@@ -88,6 +88,9 @@ class CycleFixture(CycleSimulationPort):
 
 class SimulatedCycleTest(unittest.TestCase):
     def setUp(self):
+        self.new_cycle()
+
+    def new_cycle(self):
         self.port = CycleFixture()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -222,6 +225,19 @@ class SimulatedCycleTest(unittest.TestCase):
         result = simulate_postclose(PROFILES, self.port.start, self.executor, self.port, approach=approach)
         self.assertEqual(result['reason'], 'approach_not_completed')
         self.assertEqual(self.port.submit_count, 1)
+
+    def test_approach_expiry_or_visual_veto_prevents_close(self):
+        approach = self.approach()
+        for change in (dict(observationExpiredAt=.2), dict(failedReadStage='action_lookup'),
+                       dict(recoveredAfterReadError=True), dict(cancelConfirmed=True),
+                       dict(motionDecision='cancel'), dict(visualDeadline=.1)):
+            with self.subTest(change=change):
+                current = deepcopy(approach)
+                target = current['motionFeedback'][-1] if change.keys() & {'motionDecision', 'visualDeadline'} else current
+                target.update(change)
+                report = simulate_postclose(PROFILES, self.port.start, self.executor, self.port, approach=current)
+                self.assertFalse(report['complete'])
+                self.assertEqual(self.port.submit_count, 1)
 
     def test_approach_count_alone_cannot_enable_close(self):
         approach = self.approach()
@@ -358,6 +374,118 @@ class SimulatedCycleTest(unittest.TestCase):
         self.assertFalse(self.cycle()['complete'])
         self.assertEqual(self.port.submit_count, 1)
         self.assertEqual(self.port.cancel_count, 1)
+
+    def test_motion_veto_overrides_unchanged_action_through_retreat(self):
+        for index, change in enumerate((dict(motionDecision='cancel'), dict(unsafeMotionCommandId='prior'),
+                                        dict(supervisedMotor=4), dict(motionDecision='planned_stop'),
+                                        dict(observationExpiredAt=1.))):
+            with self.subTest(stage=STAGES[index], change=change):
+                if index:
+                    self.new_cycle()
+                latest = self.port.latest
+
+                def veto():
+                    row = latest()
+                    if self.port.index == index and row.get('activeCommandId'):
+                        return dict(row, **change)
+                    return row
+
+                self.port.latest = veto
+                result = self.cycle()
+                self.assertFalse(result['complete'])
+                self.assertEqual((self.port.submit_count, self.port.cancel_count), (index+1, 1))
+                self.assertEqual(result['actions'][-1]['motionFeedback'][-1]['decision'], 'cancel')
+                self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_first_admission_veto_cannot_be_overwritten_by_second_vote(self):
+        self.port.start['pairs'][0]['motionDecision'] = 'cancel'
+        self.assertFalse(self.cycle()['complete'])
+        self.assertEqual(self.port.submit_count, 0)
+
+    def test_an_earlier_cancel_cannot_be_sliced_off_the_preclose_window(self):
+        rows = self.port.start['pairs']
+        rows.insert(0, dict(rows[0], motionDecision='cancel'))
+        self.assertFalse(self.cycle()['complete'])
+        self.assertEqual(self.port.submit_count, 0)
+
+    def test_stationary_unsafe_hold_including_final_window_blocks_completion(self):
+        for i in (0, 4):
+            start, steps = episode(simulation=True)
+            row = steps[i]['pairs'][-1]
+            row['lastUnsafeHold'] = row['decidedAt']-.08
+            out = replay_postclose(PROFILES, start, steps[:i+1])
+            self.assertEqual((out['action'], out['reason']), ('hold', 'unsafe_motion_before_off'))
+            self.assertFalse(out['complete'])
+        row = self.port.steps[-1]['pairs'][-1]
+        row['lastUnsafeHold'] = row['decidedAt']-.08
+        self.assertFalse(self.cycle()['complete'])
+
+    def test_unowned_planned_pulse_stop_cannot_admit_the_next_stage(self):
+        for i, cid in ((0, V2_PWM_CLOSE_PREFIX+'a'*24), (3, V2_PREFIX+'a'*32)):
+            with self.subTest(stage=STAGES[i]):
+                profiles = deepcopy(PROFILES)
+                start, steps = episode(simulation=True)
+                result = steps[i]['result']
+                action = result['action']
+                profiles[LABELS[i]]['command']['durationMs'] = 1000
+                result['commandId'] = result['motionFeedback'][0]['activeCommandId'] = cid
+                action['request'].update(commandId=cid, durationMs=1000)
+                action['record'].update(commandId=cid, durationMs=1000, reason='planned_stop')
+                action['outputSequenceBounds']['evidenceRef'] = 'host-journal:'+cid
+                for row in steps[i]['pairs']:
+                    row.update(previousCommandId=cid, closeCommandId=cid if i == 0 else None)
+                out = replay_postclose(profiles, start, steps[:i+1])
+                self.assertEqual((out['action'], out['reason']), ('hold', 'action_not_completed'))
+
+    def test_terminal_reply_at_visual_deadline_cannot_start_lift(self):
+        lookup = self.port.lookup
+
+        def delayed(req):
+            record = lookup(req)
+            if record['state'] == 'completed':
+                self.port.world.now = record['startedAtMs']/1000 + .2 + AGE
+            return record
+
+        self.port.lookup = delayed
+        report = self.cycle()
+        self.assertFalse(report['complete'])
+        self.assertEqual((self.port.submit_count, self.port.index), (1, 0))
+        receipt = report['actions'][0]
+        self.assertEqual(receipt['observationExpiredAt'], receipt['motionFeedback'][-1]['visualDeadline'])
+
+    def test_replay_rejects_unsafe_receipts_even_when_output_is_complete(self):
+        start, steps = episode(simulation=True)
+        result = steps[1]['result']
+        poll = result['motionFeedback'][0]
+        end = result['action']['outputOffHostBounds']['latest']
+        poll.update(motionDecision='continue')
+        self.assertEqual(replay_postclose(PROFILES, start, steps[:2])['action'], LABELS[2])
+        for target, changes in (
+            (result, (dict(observationExpiredAt=end), dict(recoveredAfterReadError=True),
+                      dict(failedReadStage='action_lookup'))),
+            (poll, (dict(motionDecision='cancel'), dict(modelDecision='planned_stop'),
+                    dict(supervisedMotor=4), dict(unsafeMotionCommandId='old'), dict(visualDeadline=end),
+                    dict(visualDeadline=float('nan')))),
+        ):
+            for change in changes:
+                with self.subTest(change=change):
+                    original = target.copy()
+                    target.update(change)
+                    self.assertEqual(replay_postclose(PROFILES, start, steps[:2])['action'], 'hold')
+                    target.clear()
+                    target.update(original)
+
+    def test_repeated_running_pair_cannot_extend_its_deadline_or_revert_to_admission(self):
+        start, steps = episode(simulation=True)
+        trace = steps[0]['result']['motionFeedback']
+        trace.append(dict(trace[0], at=trace[0]['at']+.05))
+        self.assertEqual(replay_postclose(PROFILES, start, steps[:1])['action'], LABELS[1])
+        for change in (dict(visualDeadline=trace[0]['visualDeadline']+.01), dict(postAckPair=False)):
+            trace[-1] = dict(trace[0], at=trace[0]['at']+.05, **change)
+            self.assertEqual(replay_postclose(PROFILES, start, steps[:1])['reason'], 'motion_feedback_unverified')
+        trace[-1] = trace[0].copy()
+        del trace[-1]['visualDeadline']
+        self.assertEqual(replay_postclose(PROFILES, start, steps[:1])['reason'], 'motion_feedback_unverified')
 
     def test_no_release_if_lower_did_not_return_object_to_table(self):
         for row in self.port.steps[2]['pairs']:
