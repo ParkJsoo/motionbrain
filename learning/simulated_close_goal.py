@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from learning.approach_feedback import feedback_vote
+from learning.close_gate import verified_window
 from learning.close_goal import (CORRECTABLE, feedback_accepts_stop, measurable_gain, projection_blocker,
                                  select_after_approach)
 from learning.close_observation import observe_close
@@ -16,8 +17,9 @@ from learning.near_gripper_tip_observer import needs_extended_tip_window
 from learning.open_grasp import projection_window
 from learning.postclose_cycle import (AGE, DISPATCH_RESERVE, _jaw_binding, _require, _sequence, prism_external)
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, observed_progress, side_progress)
+from learning.side_visibility import compare_visibility, visibility_sample, visibility_start
 from learning.stationary_pick_policy import stationary_pick_evidence
-from learning.table_grip import stable
+from learning.table_grip import overlap, stable
 from learning.visual_servo import VisualServo
 
 
@@ -44,6 +46,34 @@ def simulated_geometry(policy, row, side, near):
     return result
 
 
+def _edge_trace(features):
+    """폭 1열이 세 밝기에서 두 번 보인 경우만 모의 회복의 출발점으로 삼는다."""
+    depths = []
+    for f in features:
+        profile = (f or {}).get('sideProjectionProfile', {})
+        if (profile.get('widthPx') != [1]*3 or profile.get('twoColumnDepthPx') != [None]*3
+                or not overlap(profile.get('oneColumnDepthPx'), f['height'])):
+            return False
+        depths.extend(profile['oneColumnDepthPx'])
+    return len(depths) == 6 and max(depths)-min(depths) <= JITTER
+
+
+def _visibility_example(label, before, after):
+    """제출할 수 있었던 시작만 사용한다. 전이의 실패·판독 불가도 비교에 남긴다."""
+    def window(observations):
+        blockers = {b for o in observations for b in o['blockers']}
+        return (dict(referenceBound=False, blockers=blockers,
+                     state='geometry_only' if verified_window(observations) else 'hold',
+                     openProjection=projection_window(observations, blockers)),
+                [o['features'] for o in observations])
+
+    start, initial = window(before)
+    _require(visibility_start(start, initial, admission=True) and _edge_trace(initial)
+             and all(o['vote']['action'] == label for o in before), 'invalid_visibility_admission')
+    end, final = window(after)
+    return visibility_sample(label, initial, end, final)
+
+
 class SimulatedCloseGoal:
     """모의 비교 자료는 실행 전에 고정한다. 실물 재생의 원장 확인을 대신하지 않는다."""
 
@@ -54,6 +84,7 @@ class SimulatedCloseGoal:
         self.policy, self.profiles = deepcopy((policy, profiles))
         self.catalog = Catalog(profiles)
         self.references = {}
+        self.visibility = {}
         self.sources = set()
         groups = set()
         for example in examples:
@@ -61,14 +92,23 @@ class SimulatedCloseGoal:
             _require(isinstance(setup, str) and setup.strip() == setup and setup and (setup, label) not in groups
                      and example['command'] == profiles[label]['command'], 'invalid_simulated_reference')
             groups.add((setup, label))
+            mode = example.get('mode', 'alignment')
+            _require(mode in ('alignment', 'visibility'), 'invalid_simulated_reference')
+            # 표본의 명령만 남기면 실제로 다른 축이 선택되는 출발도 회복 근거가 된다.
+            menu = self.catalog.eligible_at(example.get('shoulderDeg')) if mode == 'visibility' else [label]
+            _require(label in menu, 'invalid_visibility_admission')
             windows = []
             for key in ('before', 'after'):
+                _require(len(example[key]) == 2, 'invalid_simulated_reference')
                 for side, near in example[key]:
                     for raw in (side.convert('RGB').tobytes(), _near_png(near)):
                         digest = hashlib.sha256(raw).hexdigest()
                         _require(digest not in self.sources, 'duplicate_reference_image')
                         self.sources.add(digest)
-                observations = [observe_close(policy, *pair, eligible=[label]) for pair in example[key]]
+                observations = [observe_close(self.policy, *pair, eligible=menu) for pair in example[key]]
+                if mode == 'visibility':
+                    windows.append(observations)
+                    continue
                 blockers = {b for o in observations for b in o['blockers']}
                 _require(len(observations) == 2 and blockers <= CORRECTABLE | {'approach_not_ready'}
                          and projection_blocker(projection_window(observations, blockers)) is None,
@@ -76,7 +116,10 @@ class SimulatedCloseGoal:
                 features = [o['features'] for o in observations]
                 _require(stable(*features), 'unstable_simulated_reference')
                 windows.append(features)
-            self.references.setdefault(label, []).append(windows)
+            if mode == 'visibility':
+                self.visibility.setdefault(label, []).append(_visibility_example(label, *windows))
+            else:
+                self.references.setdefault(label, []).append(windows)
 
     def compare(self, rows, images, angle, now, seen, *, corrected=False):
         menu = self.catalog.eligible_at(angle)
@@ -96,6 +139,16 @@ class SimulatedCloseGoal:
                                            dispatch_reserve=DISPATCH_RESERVE)
         comparison = select_after_approach(self.policy, self.profiles, votes, report, features, self.references,
                                            corrected=corrected)
+        if not corrected and report['openProjection']['state'] == 'side_unobserved':
+            recovery = compare_visibility(self.policy, self.profiles, votes, report, features, self.visibility)
+            report['visibilityComparison'] = recovery
+            # 직접 관측이 없는 시작은 보정 후보조차 만들지 않는다. 닫기는 보정 후 새 원본으로만 심사한다.
+            if (recovery['reason'] == 'supported_recovery' and _edge_trace(features)
+                    and all(row.get('stage') == 'correction' for row in rows)):
+                label = recovery['selected']
+                choice = dict(comparison['nextChoice'], action='correct', reason='simulate_visibility_recovery',
+                              label=label)
+                comparison = dict(recovery, nextChoice=choice)
         return dict(report, comparison=comparison, pairChoices=comparison['pairChoices'],
                     profile=votes[-1].get('profile')), features
 

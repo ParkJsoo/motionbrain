@@ -266,7 +266,33 @@ def _separated_scene(rows, boundary):
     return samples
 
 
-def _approach_progress(approach, start, *, closing=True):
+def _edge_scene(rows, boundary):
+    """모의 보정 직전 전용. 직접 겹침은 미관측으로 두고 턱끝 깊이로 접근 진전만 확인한다."""
+    _require(len(rows) == 2 and VisualControl._independent(*rows), 'two_approach_pairs_required')
+    _sequence(*rows)
+    samples = []
+    for row in rows:
+        obj = _check_pair(row, rows[-1], boundary)
+        _jaw_transition(row, released=True)
+        x, y, w, h = obj['bbox']
+        nx, ny, gap = row['near']['state']
+        evidence = row['jawEvidence']
+        depth = evidence['sideDistalDepthPx']
+        distances = evidence['nearContourDistancesPx']
+        _require(row.get('stage') == 'correction' and evidence['sideJawComponentVerified'] is True
+                 and evidence['sideOverlapDepthPx'] is None and row['near']['nearClosingVisibilityGate']['passed'] is True
+                 and isinstance(depth, list) and len(depth) == 3 and all(map(finite, depth))
+                 and max(depth)-min(depth) <= 4 and min(depth) > 0 and max(depth) < h-4
+                 and min(distances) >= 12, 'unverified_recovery_edge')
+        samples.append(dict(obj=(x+w/2, y, y+h), nx=nx, ny=ny, gap=gap, depth=depth, top=y, contours=distances))
+    a, b = samples
+    _require(all(abs(a[k]-b[k]) <= JITTER for k in ('nx', 'ny', 'gap'))
+             and all(abs(x-y) <= JITTER for key in ('obj', 'depth', 'contours')
+                     for x, y in zip(a[key], b[key])), 'approach_scene_unstable')
+    return samples
+
+
+def _approach_progress(approach, start, *, goal=None):
     separated = approach.get('separatedStart') is True
     _require(approach['actionLabel'] == 'elbow/down' or
              (separated and approach['actionLabel'] == 'shoulder/down'), 'unsupported_simulated_approach')
@@ -280,7 +306,10 @@ def _approach_progress(approach, start, *, closing=True):
             _check_pair(row, table, boundary)
     else:
         initial = _open_scene(before, table, boundary, closing=False)
-    final = _open_scene(after, table, start['off']['at'], closing=closing)
+    if goal is not None and goal.visibility and all(r['jawEvidence']['sideOverlapDepthPx'] is None for r in after):
+        final = _edge_scene(after, start['off']['at'])
+    else:
+        final = _open_scene(after, table, start['off']['at'], closing=goal is None)
     _sequence(before[-1], after[0])
     _require(approach['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in before]
              and all(r.get('previousCommandId') == approach['commandId'] for r in after),
@@ -302,7 +331,7 @@ def _approach_progress(approach, start, *, closing=True):
                      and gain+new['top']-old['top'] > JITTER, 'no_approach_progress')
 
 
-def _approach_boundary(executor, start, approach, *, closing=True, prior_cursor=0):
+def _approach_boundary(executor, start, approach, *, goal=None, prior_cursor=0):
     port = executor.port
     cursor = start['cursor']
     _require(len(port.entries) == cursor and port.active is None, 'unexpected_simulation_output')
@@ -329,7 +358,7 @@ def _approach_boundary(executor, start, approach, *, closing=True, prior_cursor=
              and previous['clock'] == port.host_clock_id and previous['off'] <= start['off']['at'],
              'stale_approach_boundary')
     if not prior_cursor:
-        _approach_progress(approach, start, closing=closing)
+        _approach_progress(approach, start, goal=goal)
     if prior_cursor or approach.get('separatedStart') is True:
         first = _off(start['off'], port.boot, cursor, previous['off'])
         last = _off(start['endOff'], port.boot, cursor, start['pairs'][-1]['decidedAt'])
@@ -371,6 +400,9 @@ def _correct(profiles, start, executor, observer, approach, goal, images, report
     check, before = goal.compare(rows, images, angle, executor.clock.monotonic(), seen)
     report['goalChecks'].append(check)
     choice = check['comparison']['nextChoice']
+    if any(r['jawEvidence']['sideOverlapDepthPx'] is None for r in rows):
+        _require(choice['action'] == 'correct' and choice['reason'] == 'simulate_visibility_recovery',
+                 'recovery_held')
     if choice['action'] == 'review_close':
         return start, None
     _require(choice['reason'] != 'correction_vote_disagreement', 'correction_vote_disagreement')
@@ -428,7 +460,7 @@ def _simulate(profiles, start, executor, observer, approach, *, goal=None, image
         cursor = start['cursor']
         _require(start['clockId'] == executor.port.host_clock_id and start['bootId'] == executor.port.boot,
                  'changed_simulation_clock')
-        approach_id = _approach_boundary(executor, start, approach, closing=goal is None)
+        approach_id = _approach_boundary(executor, start, approach, goal=goal)
         prefix = [approach] if approach_id else []
         _check_history(executor.port, prefix)
         report.update(approachBound=bool(approach_id), approachCommandId=approach_id)
