@@ -11,6 +11,11 @@ const outcomes: Record<Attempt['outcome'], string> = {
   unknown: '판정 보류',
 }
 const cameraNames = { external: '외부 카메라', gripper: '집게 카메라' }
+const candidateStatus = {
+  pending: '데이터셋 후보 저장 중',
+  saved: '데이터셋 후보로 자동 저장됨 · 결과 미분류',
+  failed: '데이터셋 후보 자동 저장 실패',
+}
 const statuses = { complete: '기록 완료', partial: '일부 기록 누락', recording: '기록 중' }
 
 async function recordingRequest(path: string, access: string, signal?: AbortSignal, payload?: Attempt) {
@@ -191,6 +196,11 @@ function Replay({
         </h3>
         <span data-partial={row.status === 'partial'}>{statuses[row.status]}</span>
       </div>
+      {row.candidate && (
+        <output className="replayCandidate" data-partial={row.candidate === 'failed'}>
+          {candidateStatus[row.candidate]}
+        </output>
+      )}
       {row.issues.length > 0 && <p className="replayIssues">{row.issues.join(' · ')}</p>}
       <div className="replayCameras">
         {(['external', 'gripper'] as const).map((view) => (
@@ -269,80 +279,82 @@ function Replay({
           </ul>
         </details>
       )}
-      <form
-        className="replayAttempt"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void save()
-        }}
-      >
-        <h4>시도 구간 저장</h4>
-        <div className="replayActions">
-          <Button
-            onClick={() => {
-              pause()
-              setFrom(at)
-            }}
-          >
-            현재 위치를 시작으로
-          </Button>
-          <Button
-            onClick={() => {
-              pause()
-              setTo(at)
-            }}
-          >
-            현재 위치를 끝으로
-          </Button>
-          <span>
-            {offset(from, row.from)} ~ {offset(to, row.from)}
-          </span>
-        </div>
-        <div className="replayActions">
-          <Select
-            label="시도 결과"
-            value={outcome}
-            onChange={(event) => setOutcome(event.target.value as Attempt['outcome'])}
-          >
-            {Object.entries(outcomes).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </Select>
-          <TextField
-            label="시도 메모"
-            placeholder="시도 메모"
-            value={note}
-            maxLength={300}
-            onChange={(event) => setNote(event.target.value)}
-          />
-          <Button variant="primary" type="submit" disabled={saving || from >= to || to - from > 120_000}>
-            {saving ? '저장 중' : '데이터셋에 담기'}
-          </Button>
-        </div>
-        <output aria-live="polite">
-          {notice || (to - from > 120_000 ? '시도 구간은 최대 120초입니다.' : '')}
-        </output>
-        {row.attempts.length > 0 && (
-          <ul aria-label="저장한 시도">
-            {row.attempts.map((item) => (
-              <li key={item.id}>
-                <Button
-                  onClick={() => {
-                    setFrom(item.from)
-                    setTo(item.to)
-                    jump(item.from)
-                  }}
-                >
-                  {offset(item.from, row.from)} ~ {offset(item.to, row.from)}
-                </Button>{' '}
-                {outcomes[item.outcome]} {item.note}
-              </li>
-            ))}
-          </ul>
-        )}
-      </form>
+      <details className="replayAttempt">
+        <summary>구간 선택 및 결과 분류</summary>
+        <form
+          className="replayAttemptForm"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void save()
+          }}
+        >
+          <div className="replayActions">
+            <Button
+              onClick={() => {
+                pause()
+                setFrom(at)
+              }}
+            >
+              현재 위치를 시작으로
+            </Button>
+            <Button
+              onClick={() => {
+                pause()
+                setTo(at)
+              }}
+            >
+              현재 위치를 끝으로
+            </Button>
+            <span>
+              {offset(from, row.from)} ~ {offset(to, row.from)}
+            </span>
+          </div>
+          <div className="replayActions">
+            <Select
+              label="시도 결과"
+              value={outcome}
+              onChange={(event) => setOutcome(event.target.value as Attempt['outcome'])}
+            >
+              {Object.entries(outcomes).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </Select>
+            <TextField
+              label="시도 메모"
+              placeholder="시도 메모"
+              value={note}
+              maxLength={300}
+              onChange={(event) => setNote(event.target.value)}
+            />
+            <Button variant="primary" type="submit" disabled={saving || from >= to || to - from > 120_000}>
+              {saving ? '저장 중' : '선택 구간 별도 저장'}
+            </Button>
+          </div>
+          <output aria-live="polite">
+            {notice || (to - from > 120_000 ? '시도 구간은 최대 120초입니다.' : '')}
+          </output>
+          {row.attempts.length > 0 && (
+            <ul aria-label="저장한 시도">
+              {row.attempts.map((item) => (
+                <li key={item.id}>
+                  <Button
+                    onClick={() => {
+                      setFrom(item.from)
+                      setTo(item.to)
+                      jump(item.from)
+                    }}
+                  >
+                    {offset(item.from, row.from)} ~ {offset(item.to, row.from)}
+                  </Button>{' '}
+                  {outcomes[item.outcome]} {item.note}
+                </li>
+              ))}
+            </ul>
+          )}
+        </form>
+      </details>
     </section>
   )
 }
@@ -353,6 +365,14 @@ export function Recordings({ access }: { access: string }) {
   const [detail, setDetail] = useState<RecordingDetail>()
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
+  const [listRevision, refreshList] = useState(0)
+  const waiting = rows.some((row) => row.candidate === 'pending' || row.status === 'recording')
+  const selectedRow = rows.find((row) => row.id === selected)
+  useEffect(() => {
+    if (!waiting) return
+    const timer = setInterval(() => refreshList((value) => value + 1), 1100)
+    return () => clearInterval(timer)
+  }, [waiting])
   useEffect(() => {
     const stop = new AbortController()
     setError('')
@@ -361,13 +381,13 @@ export function Recordings({ access }: { access: string }) {
       .then((data: Recording[]) => {
         if (stop.signal.aborted) return
         setRows(data)
-        select((previous) => previous || data.find((row) => row.status !== 'recording')?.id || '')
+        select((previous) => previous || (data[0]?.status === 'recording' ? '' : data[0]?.id || ''))
       })
       .catch((failure) => {
         if (!stop.signal.aborted) setError(failure.message)
       })
     return () => stop.abort()
-  }, [access, revision])
+  }, [access, listRevision, revision])
   useEffect(() => {
     if (!selected) return
     const stop = new AbortController()
@@ -397,6 +417,7 @@ export function Recordings({ access }: { access: string }) {
           {rows.map((row) => (
             <option key={row.id} value={row.id} disabled={row.status === 'recording'}>
               {stamp(row.armAt, true)} · {row.actor} · {statuses[row.status]}
+              {row.candidate === 'saved' ? ' · 자동 저장됨' : ''}
             </option>
           ))}
         </Select>
@@ -404,7 +425,11 @@ export function Recordings({ access }: { access: string }) {
       {detail?.recording.id === selected && (
         <Replay
           key={selected}
-          data={detail}
+          data={
+            selectedRow
+              ? { ...detail, recording: { ...detail.recording, candidate: selectedRow.candidate } }
+              : detail
+          }
           access={access}
           refresh={async () => setRevision((value) => value + 1)}
         />

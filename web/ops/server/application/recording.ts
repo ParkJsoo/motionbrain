@@ -191,7 +191,17 @@ export function recordingSession(archive: Archive, read: ReadOutputs, actor: str
       }
       write((id) => ({
         type: 'start',
-        recording: { id, from, armAt, to: null, actor, status: 'recording', issues: [], attempts: [] },
+        recording: {
+          id,
+          from,
+          armAt,
+          to: null,
+          actor,
+          status: 'recording',
+          issues: [],
+          candidate: null,
+          attempts: [],
+        },
       }))
       if (baseline) {
         const checkpoint = baseline

@@ -20,6 +20,7 @@ export type Recording = {
   to: number | null
   status: 'recording' | 'complete' | 'partial'
   issues: string[]
+  candidate: 'pending' | 'saved' | 'failed' | null
   attempts: { id: string; from: number; to: number; outcome: Attempt['outcome']; note: string }[]
 }
 export type FrameIndex = {

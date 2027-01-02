@@ -936,12 +936,12 @@ async function recordingsAccess(data: Fixture, expectedRole = 'operator') {
   return { ws, headers: { 'sec-fetch-site': 'same-origin', 'x-recordings-key': packet.recordingKey ?? '' } }
 }
 
-async function finishedRecording(data: Fixture, headers: Record<string, string>) {
+async function finishedRecording(data: Fixture, headers: Record<string, string>, waitForCandidate = false) {
   for (let i = 0; i < 60; i++) {
     const response = await data.request('/recordings', { headers })
     assert.equal(response.statusCode, 200)
     const rows: Recording[] = JSON.parse(response.body.toString())
-    if (rows[0] && rows[0].status !== 'recording') {
+    if (rows[0] && rows[0].status !== 'recording' && (!waitForCandidate || rows[0].candidate !== 'pending')) {
       const reply = await data.request('/recordings/' + rows[0].id, { headers })
       assert.equal(reply.statusCode, 200)
       return JSON.parse(reply.body.toString()) as RecordingDetail
@@ -977,10 +977,23 @@ test('평소 수동 조작의 5축 출력·명령·양안을 자동 기록하고
   }
   peer.send({ type: 'disarm' })
   await peer.wait('idle')
-  const detail = await finishedRecording(data, headers)
+  const detail = await finishedRecording(data, headers, true)
   const { recording, outputs, commands, frames, cursors } = detail
   assert.deepEqual(recording.issues, [])
   assert.equal(recording.status, 'complete')
+  assert.equal(recording.candidate, 'saved')
+  assert.equal(recording.attempts.length, 0)
+  const inbox = join(dir, 'dataset', 'inbox', recording.id)
+  const automatic = JSON.parse(await readFile(join(inbox, 'manifest.json'), 'utf8'))
+  assert.equal(automatic.collection, 'automatic_candidate')
+  assert.equal(automatic.outcome, 'unknown')
+  assert.equal(automatic.source, recording.id)
+  assert.deepEqual(automatic.outputs, outputs)
+  assert.deepEqual(
+    new Set(automatic.frames.map((frame: { view: string }) => frame.view)),
+    new Set(['external', 'gripper']),
+  )
+  assert.equal((await readFile(join(inbox, automatic.frames[0].file))).subarray(0, 2).toString('hex'), 'ffd8')
   assert.deepEqual(
     cursors.map((cursor) => cursor.sequence),
     [5, 15],
@@ -1024,6 +1037,7 @@ test('평소 수동 조작의 5축 출력·명령·양안을 자동 기록하고
   const manifest = JSON.parse(await readFile(join(destination, 'manifest.json'), 'utf8'))
   assert.equal(manifest.source, recording.id)
   assert.equal(manifest.outcome, 'intervention')
+  assert.equal(manifest.collection, 'selected_attempt')
   assert.equal(manifest.videoCoverage, true)
   assert.deepEqual(manifest.outputStarts, [0, 0, 0, 0, 0])
   assert.deepEqual(manifest.outputs, outputs)
@@ -1082,6 +1096,7 @@ test('ARM 사전 조회 중 연결을 닫아도 진행 중 기록이 남지 않�
   peer.ws.close()
   const detail = await finishedRecording(data, headers)
   assert.equal(detail.recording.status, 'partial')
+  assert.equal(detail.recording.candidate, null)
   assert.equal(data.calls.length, 0)
 })
 

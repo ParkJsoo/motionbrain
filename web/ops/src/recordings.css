@@ -29,7 +29,8 @@
   color: var(--success);
 }
 .replayTitle span[data-partial="true"],
-.replayIssues {
+.replayIssues,
+.replayCandidate[data-partial="true"] {
   color: var(--warning);
 }
 .replayCameras {
@@ -93,9 +94,13 @@
   list-style: none;
   padding: 0;
 }
-.replayAttempt {
+.replayAttemptForm {
   display: grid;
   gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+.replayCandidate {
+  color: var(--success);
 }
 .replayAttempt output {
   color: var(--info);
