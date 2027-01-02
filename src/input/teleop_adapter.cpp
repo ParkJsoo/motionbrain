@@ -447,6 +447,8 @@ bool TeleopAdapter::parseTeleopLine(const char* line, TeleopFrame& outFrame) con
       return false;
     }
     safetySnapshot.connected = true;
+    safetySnapshot.gyroZPresent = hasGyroZ;
+    safetySnapshot.clock = SensorClock::TELEOP;
     safetySnapshot.sourceTimestampMs = outFrame.sourceTimestampMs;
     safetySnapshot.obstacleSafetyEnabled = false;
     safetySnapshot.vibrationSafetyEnabled = false;

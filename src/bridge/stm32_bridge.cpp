@@ -182,6 +182,8 @@ const char* Stm32Bridge::getSimulationModeString() const {
 void Stm32Bridge::setSimulatedSnapshot(const SensorSnapshot& snapshot, uint32_t packetPeriodMs) {
   simulatedSnapshot_ = snapshot;
   simulatedSnapshot_.connected = true;
+  simulatedSnapshot_.gyroZPresent = true;
+  simulatedSnapshot_.clock = SensorClock::SIMULATED;
   simulatedSnapshot_.imuOk = snapshot.imuOk;
   simulatedSnapshot_.rangeOk = snapshot.rangeOk;
   simulatedPacketPeriodMs_ = packetPeriodMs > 0 ? packetPeriodMs : DEFAULT_SIM_PACKET_PERIOD_MS;
@@ -293,8 +295,9 @@ bool Stm32Bridge::parseSensorLine(const char* line, SensorSnapshot& parsedSnapsh
   candidate.lastUpdateMs = millis();
 
   bool hasTimestamp = extractUInt32(json, "ts_ms", candidate.sourceTimestampMs);
-  bool hasImuOk = extractBool(json, "imu_ok", candidate.imuOk);
-  bool hasRangeOk = extractBool(json, "range_ok", candidate.rangeOk);
+  if (!hasTimestamp) candidate.clock = SensorClock::RECEIPT;
+  extractBool(json, "imu_ok", candidate.imuOk);
+  extractBool(json, "range_ok", candidate.rangeOk);
   bool hasRoll = extractFloat(json, "roll", candidate.roll);
   bool hasPitch = extractFloat(json, "pitch", candidate.pitch);
   bool hasGyroX = extractFloat(json, "gyro_x", candidate.gyroX);
@@ -307,6 +310,7 @@ bool Stm32Bridge::parseSensorLine(const char* line, SensorSnapshot& parsedSnapsh
     return false;
   }
 
+  candidate.gyroZPresent = hasGyroZ;
   parsedSnapshot = candidate;
   return true;
 }

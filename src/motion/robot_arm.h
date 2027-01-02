@@ -66,6 +66,7 @@ public:
   bool baseLeft(uint8_t percent = DEFAULT_SPEED);
   bool baseRight(uint8_t percent = DEFAULT_SPEED);
   bool baseStop();
+  bool baseHardStop();
 
   // ===== 전체 =====
   bool stopAll();

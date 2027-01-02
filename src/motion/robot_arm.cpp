@@ -126,6 +126,10 @@ bool RobotArm::baseStop() {
   return result;
 }
 
+bool RobotArm::baseHardStop() {
+  return motorControl_ != nullptr && motorControl_->hardStop(MotorControl::MOTOR_5);
+}
+
 // ===== 전체 =====
 
 bool RobotArm::stopAll() {

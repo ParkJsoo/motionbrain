@@ -75,14 +75,19 @@ private:
   uint32_t startedAtMs_;
   uint32_t timeoutMs_;
   uint32_t lastTransitionMs_;
+  SensorClock sampleClock_ = SensorClock::STM32;
+  // Allow bounded UART delivery jitter, never a fresh allowance per sample.
+  static constexpr uint32_t MAX_SOURCE_LEAD_MS = 20;
+  uint32_t firstSampleStampMs_ = 0;
+  uint32_t firstSampleReceivedMs_ = 0;
+  uint32_t lastSampleReceivedMs_ = 0;
   uint32_t lastSampleStampMs_;
   uint32_t processedSamples_;
   bool hasSample_;
   float lastRateDegreesPerSecond_;
   AngleControllerStopReason lastStopReason_;
 
-  bool extractSampleStampMs(const SensorSnapshot& snapshot, uint32_t& stampMs) const;
-  float getSignedTargetDegrees() const;
+  float inCommandDirection(float value) const;
   float getSignedCurrentDegrees() const;
   float getSignedRateDegreesPerSecond(const SensorSnapshot& snapshot) const;
   uint32_t computeTimeoutMs(float targetDegrees) const;
