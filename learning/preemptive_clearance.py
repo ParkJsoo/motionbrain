@@ -1,6 +1,7 @@
 """측면 겹침이 남아 있는 동안 한 번의 이격만 검증한다. 재하강·닫기는 별도 판단이다."""
 from itertools import product
 
+from learning.action_execution import finite
 from learning.open_grasp import supported_face
 from learning.sequence_approach import (JITTER, _depth_verified, _jaw, _wrist_window,
                                         observed_progress, side_progress)
@@ -51,8 +52,8 @@ def select(policy, f, eligible):
         slopes[label] = float(direction[0]/direction[1])
     # 같은 깊이를 되찾을 때 소진하는 폭을 빼고도 이득이 있는 방향만 검토한다.
     # 동률 또는 전용 제동을 검증하지 않은 방향이 우세하면 대체 동작 없이 멈춘다.
-    # 3열 지지를 유지하는 동안 쓸 수 있는 깊이만 고려한다. 선형 방향을
-    # 가정한 낙관적 상한도 흔들림 이하면 효과를 구분할 수 없다.
+    # 3열 지지를 유지하며 턱끝과 말단 깊이가 함께 변하는 선형 가정에서만
+    # 성립하는 상한이다. 정지 후에는 각각의 실제 변화를 별도로 검사한다.
     headroom = min(min(f['sideProjectionProfile']['supportedDepthPx']), min(f['distalDepth'])+1) - .2*f['height']
     gain = headroom * (slopes[UP]-slopes[DOWN])
     if slopes[UP] <= slopes['wrist/up'] or gain <= JITTER:
@@ -72,10 +73,15 @@ def stable_support(a, b):
 
 def improved(before, after, slope):
     """전후 두 쌍의 모든 조합에서 원래 깊이까지 되돌아가는 비용을 뺀 이득을 본다."""
-    if len(before) != 2 or len(after) != 2 or not stable_support(*before) or not stable_support(*after):
+    if (not finite(slope) or slope <= 0 or len(before) != 2 or len(after) != 2
+            or not stable_support(*before) or not stable_support(*after)):
         return False
     for a, b in product(before, after):
-        cost = slope * (max(a['distalDepth'])-min(b['distalDepth']))
+        # 시연 기울기는 Δsx/Δsy다. 물체 상단이나 암부 경계의 이동으로
+        # 복귀 거리가 작아 보일 때도 기존 깊이 손실과 턱끝 이동을 모두 반영한다.
+        rise = max(max(a['distalDepth'])-min(b['distalDepth']),
+                   a['sy']-b['sy'], _jaw(a)[1]-_jaw(b)[1])
+        cost = slope * rise
         gain = min(b['width']/2-b['sx'] - (a['width']/2-a['sx']),
                    a['sx']-b['sx'], _jaw(a)[0]-_jaw(b)[0])
         if not (motion_verified(a, b) and observed_progress(a, b, UP) and side_progress(a, b)

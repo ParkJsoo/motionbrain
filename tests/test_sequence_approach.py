@@ -1079,6 +1079,19 @@ class VisualSequenceTest(unittest.TestCase):
             self.assertEqual([r['actionLabel'] for r in self.rows], ['elbow/up'])
             self.assertEqual(self.rows[0]['clearanceReviewMs'], 440)
 
+    def test_preemptive_return_cost_includes_relative_and_absolute_jaw_rise(self):
+        from learning.preemptive_clearance import improved, stable_support
+        a, b = self.supported_scene(23, 32, 30), self.supported_scene(19, 23, 24)
+        self.assertTrue(improved([a, a], [b, b], .2))
+        # 깊이는 9px 줄지만 한 영상에서만 턱끝이 10px 상승한다. 순이득은 정확히 2px.
+        for changed in (dict(b, sy=22, sideBox=[760, 641, 60, 180]),
+                        dict(b, sideBox=[760, 639, 60, 180]),
+                        dict(b, distalDepth=[49]*3)):
+            self.assertTrue(stable_support(b, changed))
+            self.assertFalse(improved([a, a], [b, changed], .2))
+        for slope in (0, -1, True, None, float('nan'), float('inf')):
+            self.assertFalse(improved([a, a], [b, b], slope))
+
     def test_preemptive_bad_stationary_vote_and_false_margin_gain(self):
         from learning.dual_view_capture import _previous_vote
         from learning.dual_view_policy import _VisualStep
