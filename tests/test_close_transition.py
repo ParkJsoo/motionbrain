@@ -1,6 +1,7 @@
 """원본에 기초한 형상, 시간, 실제 제출과 사후 종료를 서로 대신할 수 없다."""
 from contextlib import redirect_stdout
 from copy import deepcopy
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from learning.close_transition import assess_close_window
-from learning.close_transition_replay import _window, replay_close_transition
+from learning.close_transition_replay import _window, audit_observed_approach, replay_close_transition
 from learning.table_grip import CLOSE
 from tests.test_close_observation import approach, images, table
 from tests.test_dual_view_policy import pair
@@ -152,6 +153,8 @@ class CaptureTest(unittest.TestCase):
 
     def save(self):
         (self.root/'decisions.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in self.rows))
+        self.expected = dict(plan_sha256=hashlib.sha256((self.root/'plan.json').read_bytes()).hexdigest(),
+                             decisions_sha256=hashlib.sha256((self.root/'decisions.jsonl').read_bytes()).hexdigest())
 
     def test_observation_is_never_an_executed_transition(self):
         out = io.StringIO()
@@ -161,6 +164,52 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(result['source'], 'observation')
         self.assertEqual(result['commandCount'], 0)
         self.assertFalse(result['approachToCloseVerified'] or result['controlEligible'])
+        with self.assertRaisesRegex(ValueError, 'approach_observation_required'):
+            audit_observed_approach(self.root, **self.expected)
+
+    def prepare_approach(self):
+        from tests.test_v2_execution import PLAN
+        p = approach()
+        self.enterContext(patch('learning.close_transition_replay.load_policy', return_value=p))
+        (self.root/'plan.json').write_text(json.dumps(dict(PLAN, gripperBootId='camera', profiles={})))
+        frames = [images(), images(shift=1), images(offset=-53)]
+        self.rows = samples(p, frames)
+        self.save()
+        return [(*f, dict(side=str(i), near=str(i))) for i, f in enumerate(frames)]
+
+    def test_approach_counts_all_windows_but_keeps_the_last_hold(self):
+        self.raw.side_effect = self.prepare_approach()
+        result = audit_observed_approach(self.root, **self.expected)
+        self.assertEqual(self.raw.call_count, 3)
+        self.assertEqual(result['recordedPrecloseHolds'], 3)
+        self.assertEqual(result['adjacentWindows'], 2)
+        self.assertEqual(result['geometryOnlyWindows'], 1)
+        self.assertEqual(result['decisionRows'], [2, 3])
+        self.assertEqual(result['state'], 'hold')
+        self.assertEqual(result['blockerWindows'], dict(direct_edge_overlap=1, side_edge_clearance=1))
+        self.assertEqual(result['approachComparison']['reason'], 'window_blocked')
+        self.assertFalse(result['controlEligible'] or result['approachToCloseVerified'])
+
+    def test_audit_rejects_nonadjacent_reuse_and_action_logs(self):
+        raw = self.prepare_approach()
+        raw[2][2]['near'] = raw[0][2]['near']
+        self.raw.side_effect = raw
+        with self.assertRaisesRegex(ValueError, 'reused_image'):
+            audit_observed_approach(self.root, **self.expected)
+        (self.root/'actions.jsonl').write_text('{}\n')
+        with self.assertRaisesRegex(ValueError, 'execution_evidence_required'):
+            audit_observed_approach(self.root, **self.expected)
+
+    def test_audit_checks_original_plan_and_capture_writer_digest_before_scoring(self):
+        self.prepare_approach()
+        for name in ('plan.json', 'decisions.jsonl'):
+            path = self.root/name
+            original = path.read_bytes()
+            path.write_bytes(original+b' ' if name == 'plan.json' else b''.join(original.splitlines(True)[:-1]))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'digest_changed'):
+                audit_observed_approach(self.root, **self.expected)
+            path.write_bytes(original)
+        self.raw.assert_not_called()
 
     def test_repeated_content_and_session_splice_rejected(self):
         self.raw.side_effect = [(*images(), dict(side=str(i), near='duplicate')) for i in range(2)]

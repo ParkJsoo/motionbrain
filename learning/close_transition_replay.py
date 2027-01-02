@@ -1,4 +1,5 @@
 """저장된 V2 촬영 하나의 마지막 접근 판단 또는 단독 닫기 제출 직전을 원본에서 재판독한다."""
+from collections import Counter
 from pathlib import Path
 
 from learning.action_execution import SEQUENCE_V2
@@ -8,7 +9,7 @@ from learning.artifacts import _decode_json
 from learning.close_goal import CORRECTABLE, compare_goal
 from learning.close_transition import evaluate_window
 from learning.close_transition_evidence import verify_outputs
-from learning.dual_view_capture import load_policy
+from learning.dual_view_capture import load_policy, verified
 from learning.perception_replay import images, key, read, require
 from learning.pick_approach_audit import policy_digest
 from learning.postclose_cycle import M4_SETTLE_SECONDS
@@ -39,14 +40,17 @@ def _window(rows, actions, closing):
     return rows[-2:], rows[-1]['decidedAt'], off + delay
 
 
-def _capture(folder, journal, before, after):
-    plan = read(folder/'plan.json')
+def _capture(folder, journal, before, after, *, expected=None):
+    def raw(name):
+        return verified(folder/name, expected[name]) if expected is not None else (folder/name).read_bytes()
+
+    plan = _decode_json(raw('plan.json'))
     require(plan['controllerProfile'] == SEQUENCE_V2 and not any(
         k in plan for k in ('phase1M3Pilot', 'm3Agreement', 'lateralOnlyTrial')), 'unsupported_profile')
     policy = load_policy(plan)
     closing = type(policy) is TableGripPolicy and policy.label == CLOSE
     require(closing or type(policy) in (SequenceApproachPolicy, VisualServo), 'unsupported_policy')
-    rows = [_decode_json(line) for line in (folder/'decisions.jsonl').read_bytes().splitlines()]
+    rows = [_decode_json(line) for line in raw('decisions.jsonl').splitlines()]
     require(len(rows) >= 2, 'insufficient_observations')
     _frames(rows, folder.name, plan['gripperBootId'])
     log = folder/'actions.jsonl'
@@ -71,19 +75,51 @@ def _capture(folder, journal, before, after):
 
 
 def _evaluate(folder, plan, policy, bindings, window, seen):
-    selected, decision_at, settled_after = window
-    image_pairs, sources = [], []
-    for row in selected:
-        side, near, hashes = images(folder, plan, bindings, row)
-        sources.append(hashes)
-        image_pairs.append((side, near))
-    require(all(sources[0][k] != sources[1][k] for k in ('side', 'near')), 'duplicate_image')
-    hashes = {h for pair in sources for h in pair.values()}
+    frames = [images(folder, plan, bindings, row) for row in window[0]]
+    hashes = {h for _, _, pair in frames for h in pair.values()}
     require(seen.isdisjoint(hashes), 'reused_image')
     seen.update(hashes)
+    return _assess(plan, policy, window, frames)
+
+
+def _assess(plan, policy, window, frames):
+    selected, decision_at, settled_after = window
+    image_pairs = [(side, near) for side, near, _ in frames]
+    sources = [hashes for _, _, hashes in frames]
+    require(all(sources[0][k] != sources[1][k] for k in ('side', 'near')), 'duplicate_image')
     return evaluate_window(policy, selected, image_pairs, decision_at=decision_at,
                            max_age=plan['maxAge'], max_skew=plan['maxSkew'],
                            dispatch_reserve=plan['minDispatchVisualReserve'], settled_after=settled_after)
+
+
+def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
+    """일반 접근 관측의 연속 창을 전부 센다. 서로 겹치는 창은 독립 시행이 아니다."""
+    folder = Path(folder)
+    expected = {'plan.json': plan_sha256, 'decisions.jsonl': decisions_sha256}
+    plan, policy, rows, actions, bindings, closing = _capture(folder, None, None, None, expected=expected)
+    require(not actions and not closing, 'approach_observation_required')
+    previous = images(folder, plan, bindings, rows[0])
+    seen = set(previous[2].values())
+    blockers = Counter()
+    passed = 0
+    for index, row in enumerate(rows[1:], 1):
+        current = images(folder, plan, bindings, row)
+        # 두 인접 창이 공유하는 한 쌍 외에 앞선 영상의 재사용을 허용하지 않는다.
+        require(seen.isdisjoint(current[2].values()), 'reused_image')
+        seen.update(current[2].values())
+        window = rows[index-1:index+1], row['decidedAt'], None
+        report, features = _assess(plan, policy, window, (previous, current))
+        blockers.update(report['blockers'])
+        passed += report['state'] == 'geometry_only'
+        previous = current
+    report['approachComparison'] = compare_goal(policy, plan['profiles'], rows[-1], report, features, {})
+    report.update(source='observation', commandCount=0, terminal=None, approachToCloseVerified=False,
+                  planSha256=plan_sha256, decisionsSha256=decisions_sha256,
+                  decisionRows=[len(rows)-1, len(rows)], observationPairs=len(rows),
+                  recordedPrecloseHolds=sum(r.get('action') == 'hold' and r.get('reason') == 'preclose_ready'
+                                            for r in rows),
+                  adjacentWindows=len(rows)-1, geometryOnlyWindows=passed, blockerWindows=dict(blockers))
+    return report
 
 
 def _references(plan, folder, setup, references, journal, seen, first_row, query_actions):

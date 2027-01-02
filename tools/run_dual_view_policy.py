@@ -266,6 +266,8 @@ def main(argv=None):
     parser.add_argument('--live-observation', action='store_true',
                         help='observe from validated memory while archiving both views asynchronously')
     modes.add_argument('--observe', action='store_true')
+    parser.add_argument('--check-close', action='store_true',
+                        help='V2 일반 접근 --observe 종료 후 원본에서 닫기 조건을 대조한다. 구동 허가 없음')
     parser.add_argument('--yolo-observer', type=Path,
                         help='compare external detections with --observe decisions in a separate process')
     modes.add_argument('--execute', action='store_true')
@@ -296,6 +298,8 @@ def main(argv=None):
     parser.add_argument('--part-overlay', action='store_true', help='show part contours and landmarks in the Rerun viewer')
     parser.add_argument('--rviz-trace', type=Path, help='write a read-only RViz trace under .local')
     args = parser.parse_args(argv)
+    if args.check_close and (not args.observe or args.live_observation or args.yolo_observer):
+        parser.error('--check-close requires --observe with the disk recorder only')
     if args.yolo_observer and (not args.observe or args.live_observation):
         parser.error('--yolo-observer requires --observe with the disk recorder')
     if args.live_observation and (not args.observe or args.rerun_url or args.rviz_trace):
@@ -440,6 +444,12 @@ def main(argv=None):
     if args.measure_powered_elbow != ('poweredElbowMeasurement' in p):
         raise ValueError('powered_elbow_requires_explicit_mode_and_plan')
     controller_profile = p.get('controllerProfile', 'dual_view_timer_v1')
+    if args.check_close:
+        from learning.sequence_approach import SequenceApproachPolicy as ApproachPolicy
+        from learning.visual_servo import VisualServo
+        if (controller_profile != SEQUENCE_V2 or type(policy) not in (ApproachPolicy, VisualServo)
+                or any(k in p for k in ('phase1M3Pilot', 'm3Agreement', 'lateralOnlyTrial', 'tableGrip'))):
+            parser.error('--check-close requires a standard V2 approach')
     if controller_profile != 'dual_view_timer_v1' and (
             args.measure_powered_elbow or args.measure_shoulder_entry or short_joint):
         raise ValueError('sequence_measurement_unsupported')
@@ -549,12 +559,13 @@ def main(argv=None):
             requested = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
             paused = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
             gripper_gate = GripperDispatchGate(requested, paused, paused_at=paused_at, refreshing=refreshing)
+        decision_digest = ctx.RawArray('c', 65) if args.check_close else None
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
                                     'short_measurement':short_joint, 'live_observation':args.live_observation,
                                     'side_ready':side_ready, 'advice_buffer':advice_buffer,
-                                    'observe_only':args.observe})
+                                    'observe_only':args.observe, 'decision_digest':decision_digest})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
@@ -729,6 +740,18 @@ def main(argv=None):
             outcome = capture_failure
         elif outcome == 'observation_finished' and finish_observer and not finish_observer():
             outcome = 'yolo_observer_failed'
+        if args.check_close and outcome == 'observation_finished':
+            from learning.artifacts import StorageError
+            from learning.close_transition_replay import audit_observed_approach
+            try:
+                report = audit_observed_approach(root, plan_sha256=digest,
+                                                 decisions_sha256=decision_digest.value.decode('ascii'))
+                encoded = json.dumps(report, allow_nan=False, sort_keys=True)
+                with (root/'close-window.json').open('x') as evidence:
+                    evidence.write(encoded + '\n')
+                print(encoded, flush=True)
+            except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError, StorageError):
+                outcome = 'close_observation_failed'
         if (args.execute and getattr(catalog, 'edge_clearance', False) is True
                 and outcome in ('phase1_m3_observed', 'edge_clearance_unverified', 'visual_progress_unverified')):
             outcome = review_edge_motion(root, p['external'], catalog, outcome)

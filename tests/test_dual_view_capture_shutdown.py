@@ -1,4 +1,4 @@
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -162,6 +162,39 @@ class CaptureShutdownTests(unittest.TestCase):
         self.assertEqual(runner.main(['--plan', str(self.plan), '--observe']), 1)
         self.assertEqual(json.loads(self.output.getvalue())['reason'], 'instruction_missing')
         self.ctx.Process.assert_not_called()
+
+    def test_close_check_is_disk_observation_only(self):
+        for mode in ([], ['--execute'], ['--observe', '--live-observation'],
+                     ['--observe', '--yolo-observer', 'file'], ['--observe']):
+            with self.subTest(mode=mode), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                runner.main(['--plan', str(self.plan), '--check-close', *mode])
+        self.ctx.Process.assert_not_called()
+
+    def test_close_check_after_capture_never_dispatches_or_overrides_failure(self):
+        from types import SimpleNamespace
+        from tests.test_close_observation import approach
+        self.plan.write_text(json.dumps(self._wrist_plan()))
+        self.ctx.RawValue.side_effect = lambda *args: SimpleNamespace(value=0)
+        self.ctx.RawArray.return_value.value = b'f'*64
+        self.child.start.side_effect = lambda: self.ctx.Process.call_args.kwargs['kwargs']['side_ready'].set()
+        args = ['--plan', str(self.plan), '--observe', '--check-close']
+        hold = dict(state='hold', controlEligible=False)
+        with patch.object(runner, 'load_policy', return_value=approach()), \
+                patch.object(runner, 'BoundedActionHTTP'), patch.object(runner, 'IdlePose') as pose, \
+                patch.object(runner, 'publish_candidates'), patch.object(runner, 'BoundedActionExecutor') as executor, \
+                patch('learning.close_transition_replay.audit_observed_approach', side_effect=[hold, ValueError()]) as audit:
+            pose.return_value.return_value = (219., time.monotonic())
+            for child_exit, expected in ((1, 1), (0, 0), (0, 1)):
+                self.child.exitcode = child_exit
+                self.child.is_alive.side_effect = [True, False, False]
+                self.assertEqual(runner.main(args), expected)
+                if child_exit:
+                    audit.assert_not_called()
+            executor.assert_not_called()
+            self.assertEqual(audit.call_args.kwargs, dict(
+                plan_sha256=hashlib.sha256(self.plan.read_bytes()).hexdigest(), decisions_sha256='f'*64))
+        self.assertEqual(self.output.getvalue().splitlines()[-1], 'close_observation_failed')
+        self.assertEqual([json.loads(f.read_bytes()) for f in self.root.glob('*/close-window.json')], [hold])
 
     def test_v2_early_camera_exit_preserves_failure_without_publishing_candidates(self):
         self.plan.write_text(json.dumps(self._wrist_plan()))

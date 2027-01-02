@@ -619,7 +619,7 @@ def _initial_candidates(camera, ready, candidates, session, boot, stopping, unti
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None, side_ready=None, advice_buffer=None, observe_only=False):
+            sample_idle_after=None, side_ready=None, advice_buffer=None, observe_only=False, decision_digest=None):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -676,6 +676,10 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             or any(context is not None for context in (context_mailbox, active_mailbox, candidate_mailbox, gripper_gate))):
         raise ValueError('decoded_side_callback_requires_observation_only')
     sequence_v2 = plan.get('controllerProfile') == SEQUENCE_V2
+    if decision_digest is not None and (not observe_only or not sequence_v2 or gripper_gate is not None
+                                        or measure_m3 or live_observation):
+        raise ValueError('decision_digest_requires_v2_disk_observation')
+    running_digest = hashlib.sha256() if decision_digest is not None else None
     if 'm3BrakeObserver' in plan and (
             not observe_only or not sequence_v2 or gripper_gate is not None or live_observation
             or measure_m3 or shoulder_entry or short_measurement or advice_buffer is not None
@@ -1010,8 +1014,11 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
                     # Keep decidedAt and the control mailbox independent of the advisory pass.
                     detection = advice_buffer.snapshot(frame)
                     logged = dict(vote, yoloAdvice=advise(policy, vote, frame, detection, side, plan))
-                log.write(json.dumps(logged, allow_nan=False)+'\n')
+                line = json.dumps(logged, allow_nan=False)+'\n'
+                log.write(line)
                 log.flush()
+                if running_digest is not None:
+                    running_digest.update(line.encode())
                 if not live_observation:
                     publish(vote)
                 if on_decoded_side is not None:
@@ -1066,6 +1073,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             raise ValueError('m3_tracking_failed_evidence_only')
         if emitted == 0 and not stopping.is_set():
             raise ValueError("no_paired_observations")
+        if running_digest is not None:
+            decision_digest.value = running_digest.hexdigest().encode()
     finally:
         try:
             publish_fault()

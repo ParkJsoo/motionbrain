@@ -178,10 +178,13 @@ class DemonstrationBindingTest(unittest.TestCase):
                         load.side_effect = lambda _: (run/'stop-observation').touch()
                     gate = stack.enter_context(patch('learning.vlm_start.screen_start', side_effect=screen))
                 error = {'wrong_boot':'control_epoch_changed', 'timeout':'request_deadline'}.get(mode)
+                digest = ctx.RawArray('c', 65) if mode == 'ready' else None
                 with self.assertRaisesRegex((ValueError, TimeoutError), error) if error else nullcontext():
                     capture(plan, run, 's', stop, mailbox, side_ready=ready, candidate_mailbox=menu,
                             advice_buffer=buffer, allow_observation_stop=mode == 'vlm_marker',
-                            observe_only=mode == 'timing')
+                            observe_only=mode in ('ready', 'timing'), decision_digest=digest)
+                if digest is not None:
+                    self.assertEqual(digest.value.decode(), hashlib.sha256((run/'decisions.jsonl').read_bytes()).hexdigest())
                 if mode in ('vlm_stop', 'vlm_marker'):
                     cam.start.assert_not_called()
                     gate.assert_not_called()
