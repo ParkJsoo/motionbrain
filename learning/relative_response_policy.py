@@ -15,6 +15,7 @@ SCHEMA = 'motionbrain.relative_response_policy.v1'
 COORDS = ('sx', 'sy', 'nx', 'ny', 'gap')
 APPROACH = ('wrist/up', 'wrist/down', 'elbow/up', 'elbow/down', 'shoulder/down')
 OPEN_START_ACTIONS = (*APPROACH, 'base/left', 'base/right')
+MAX_TIP_OFFSET_PX = 35
 
 
 def distal_depth(rgb, box, *, left_margin=25):
@@ -50,7 +51,7 @@ def optical_profile(f, *, use_shallow_color_core=False):
     sx, sy, nx, ny, gap = (f[k] for k in COORDS)
     depths = f['distalDepth']
     if (not depths or abs(nx) > 8 or f['height'] <= max(depths)+4
-            or not 8 <= min(depths)-sy or max(depths)-sy > 35):
+            or not 8 <= min(depths)-sy or max(depths)-sy > MAX_TIP_OFFSET_PX):
         return None
     margin = min(f['leftMargin'], f['rightMargin'])
     shallow_height = f['objectHeight']

@@ -467,10 +467,12 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
             action = dict(action, observedAfterAckMs=int((earliest-active['after'])*1000))
         vote = policy.predict(side, near, close_receipt=close['receipt'] if close_ready else None,
                               active_action=action, **kwargs)
-    if active is None and close is None and vote.get('reason') == 'preclose_ready':
+    if active is None and close is None and vote.get('reason') in ('preclose_ready', 'approach_depth_unverified'):
+        from learning.close_gate import near_depth_limit
         from learning.close_observation import measure_vote
-        evidence = measure_vote(policy, side, near, eligible=None, vote=vote)
-        vote['closeEvidence'] = {k: evidence.get(k) for k in ('features', 'projection', 'blockers')}
+        if vote['reason'] == 'preclose_ready' or near_depth_limit(vote):
+            evidence = measure_vote(policy, side, near, eligible=None, vote=vote)
+            vote['closeEvidence'] = {k: evidence.get(k) for k in ('features', 'projection', 'blockers')}
     if supervised and active_ready:
         vote['supervisedMotor'] = active['supervisedMotor']
     vote.update(activeCommandId=active['commandId'] if active_ready else None,

@@ -204,6 +204,8 @@ def select_after_approach(policy, profiles, rows, report, current, references, *
 
     if report['referenceBound']:
         return result('hold', 'standalone_close')
+    if report.get('stationaryHold') == 'side_edge_clearance':
+        return result('hold', 'side_edge_clearance')
     projection = report['openProjection']
     blocker = projection_blocker(projection)
     if blocker:

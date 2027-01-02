@@ -90,11 +90,18 @@ def open_projection(f, near, image):
                 controlEligible=False, trainingEligible=False, evaluationEligible=False)
 
 
+def near_projection_stable(pairs, features):
+    spans = [p['near']['bracketFromObjectTopPx'] for p in pairs]
+    return (pairs[0]['near']['centered'] == pairs[1]['near']['centered']
+            and (not all(spans) or all(abs(a-b) <= JITTER for a, b in zip(*spans)))
+            and abs(pairs[0]['near']['bracketRows']-pairs[1]['near']['bracketRows']) <= JITTER
+            and all(abs(a-b) <= JITTER for a, b in zip(*(f['contourDistances'] for f in features))))
+
+
 def projection_window(observations, blockers):
     """영상 단면이 안정적인지와 접근 정책이 멈춘 이유를 나란히 보존한다."""
     pairs = [o.get('projection') for o in observations]
     features = [o['features'] for o in observations]
-    spans = [p['near']['bracketFromObjectTopPx'] if p else None for p in pairs]
     # 이 목록 이외의 신호(시각·출처·관측 불일치 등)는 해석하지 않는다.
     visual = {'approach_not_ready', 'center_offset', 'contour_imbalance', 'side_edge_clearance',
               'direct_edge_overlap', 'jaw_visibility', 'near_clearance'}
@@ -110,11 +117,7 @@ def projection_window(observations, blockers):
             abs(a-b) > JITTER for key in ('supportedDepthPx', 'widthPx')
             for a, b in zip(*(p['side']['profile'][key] for p in pairs))):
         state = 'inconsistent_projection'
-    elif (not alignment_stable(*features)
-          or pairs[0]['near']['centered'] != pairs[1]['near']['centered']
-          or (all(spans) and any(abs(a-b) > JITTER for a, b in zip(*spans)))
-          or abs(pairs[0]['near']['bracketRows']-pairs[1]['near']['bracketRows']) > JITTER
-          or any(abs(a-b) > JITTER for a, b in zip(*(f['contourDistances'] for f in features)))):
+    elif not alignment_stable(*features) or not near_projection_stable(pairs, features):
         state = 'inconsistent_projection'
     else:
         state = pairs[-1]['state']

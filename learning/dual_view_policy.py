@@ -867,6 +867,20 @@ class _VisualStep:
                 label = sample['action']
                 if self.sequence_v2:
                     pairs = control.admission(sample, boundary)
+                    if (pairs and label == 'hold' and previous is None and not grip
+                            and not getattr(self.catalog, 'm3_agreement', False)
+                            and not getattr(self.catalog, 'edge_clearance', False)
+                            and not getattr(self.catalog, 'phase1_m3_pilot', False)
+                            and not getattr(self.catalog, 'lateral_only_trial', False)):
+                        from learning.close_gate import edge_hold
+                        if (edge_hold(pairs, [p.get('closeEvidence') for p in pairs])
+                                and pairs[1]['decidedAt'] <= control.clock()
+                                and all(usable(p, boundary, p['decidedAt'], control.age, control.skew) for p in pairs)):
+                            try:
+                                control.require_dispatch_reserve(sample, control.clock())
+                            except DispatchObservationExpired:
+                                return 'insufficient_dispatch_reserve'
+                            return 'side_edge_clearance'
                     after_close = grip and previous and previous['label'] == 'gripper/close'
                     if after_close:
                         self.close_pairs = pairs

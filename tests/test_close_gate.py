@@ -4,7 +4,8 @@ import json
 from types import SimpleNamespace
 import unittest
 
-from learning.close_gate import verified_window
+from learning.close_gate import edge_hold, near_depth_limit, verified_window
+from learning.close_goal import select_after_approach
 from learning.dual_view_capture import _previous_vote, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
 from learning.table_grip import CLOSE
@@ -18,6 +19,97 @@ def vote(policy, pair, menu):
 
 
 class GateTest(unittest.TestCase):
+    @staticmethod
+    def edge_pair(extra, shift=0):
+        # 기둥 안쪽에 한 열만 걸친 턱. 바깥쪽 두 열의 끝만 한 행씩 바꾼다.
+        side, near = images(offset=-53, shift=shift)
+        jaw = side.crop((953, 700, 1221, 736))
+        side.paste((180,)*3, (954, 700, 1221, 736))
+        side.paste((240, 20, 100), (953, 700, 954, 736))
+        side.paste(jaw, (953, 688))
+        side.paste((30,)*3, (970, 724, 972, 724+extra))
+        return side, near
+
+    def test_one_row_jitter_preserves_votes_and_holds_at_the_same_edge(self):
+        p = approach()
+        p.timings = {'elbow/down': {'nearReviewMs': 100}}
+        for heights in ((17, 17), (17, 18), (18, 17), (18, 18)):
+            frames = [self.edge_pair(n, i) for i, n in enumerate(heights)]
+            rows = samples(p, frames)
+            self.assertEqual([r['reason'] for r in rows],
+                             ['preclose_ready' if n == 17 else 'approach_depth_unverified' for n in heights])
+            report = assess(p, rows, frames)
+            self.assertEqual(report['state'], 'hold')
+            self.assertEqual(report['stationaryHold'], 'side_edge_clearance')
+            self.assertNotIn('stationaryHold', assess(p, rows, frames, at=10.55))
+            self.assertNotIn('stationaryHold', assess(p, rows, frames, settled_after=9.6))
+            choice = select_after_approach(p, {}, rows, report, [], {})['nextChoice']
+            self.assertEqual((choice['action'], choice['reason']), ('hold', 'side_edge_clearance'))
+            for row, pair in zip(rows, frames):
+                row.update(vote(p, pair, []))
+            rows[1]['previousPair'] = _previous_vote(rows[0], measure_m3=False, session='test',
+                                                     response=True, sequence_v2=True, candidates=True,
+                                                     agreement=False)
+            payload = json.dumps(rows[1], allow_nan=False)
+            self.assertLess(len(payload.encode()), 8192)
+            now = 10.4
+            control = VisualControl(lambda: json.loads(payload), .69, .69, clock=lambda: now, dispatch_reserve=.4)
+            catalog = SimpleNamespace(sequence_v2=True, profiles={}, eligible_at=lambda angle: [], timings=p.timings)
+            step = _VisualStep(control, catalog, lambda: (214., 10.), None, lambda *args: None,
+                               None, None, None, False, False, False, False, None)
+            self.assertEqual(step.select(None, set(), None), 'side_edge_clearance')
+            now = 10.55
+            self.assertEqual(step.select(None, set(), None), 'insufficient_dispatch_reserve')
+            self.assertFalse(verified_window([r['closeEvidence'] for r in rows]))
+
+    def test_edge_diagnosis_requires_both_stationary_observations_and_keeps_depth_limit(self):
+        p = approach()
+        p.timings = {'elbow/down': {'nearReviewMs': 100}}
+        frames = [self.edge_pair(17), self.edge_pair(18, 1)]
+        rows = samples(p, frames)
+        evidence = [vote(p, pair, [])['closeEvidence'] for pair in frames]
+        self.assertTrue(edge_hold(rows, evidence))
+        for change in (dict(activeCommandId='moving'), dict(closeCommandId='closed'), dict(fault=True),
+                       dict(modelAction='base/right'), dict(candidateVerifiedOffAt=9.), dict(eligibleActions=['x']),
+                       dict(decidedAt=rows[1]['decidedAt'])):
+            self.assertFalse(edge_hold([dict(rows[0], **change), rows[1]], evidence))
+        for delta in (33.5, 34., 35., 35.5, 36., 36.5):
+            f = dict(rows[0]['features'], distalDepth=[90]*3, sy=90-delta)
+            self.assertEqual(near_depth_limit(dict(rows[0], features=f)), 34 <= delta <= 36)
+        for change in (dict(distalDepth=None), dict(distalDepth=[84, 90, 90]), dict(distalDepthAmbiguous=True),
+                       dict(sx=0), dict(distalDepth=[90, float('nan'), 90])):
+            self.assertFalse(near_depth_limit(dict(rows[0], features=dict(rows[0]['features'], **change))))
+        self.assertFalse(edge_hold(rows, [None, evidence[1]]))
+        evidence[0]['features']['sy'] += .5
+        self.assertFalse(edge_hold(rows, evidence))
+        # ACK가 오기 전에도 active 문맥에서는 정지 관측을 새로 만들지 않는다.
+        pending = dict(after=11., commandId='pending')
+        self.assertNotIn('closeEvidence', response_vote(p, *frames[1], 10.1, pending, None))
+
+    def test_edge_hold_does_not_hide_near_object_or_bracket_changes(self):
+        p = approach()
+        p.timings = {'elbow/down': {'nearReviewMs': 100}}
+        for height in (17, 18):
+            frames = [self.edge_pair(17), self.edge_pair(height)]
+            rows = samples(p, frames)
+            evidence = [vote(p, pair, [])['closeEvidence'] for pair in frames]
+            self.assertTrue(edge_hold(rows, evidence))
+            for field in ('bracketRows', 'bracketFromObjectTopPx', 'contourDistances'):
+                altered = deepcopy(evidence)
+                if field == 'contourDistances':
+                    altered[1]['features'][field][0] += 3
+                elif field == 'bracketRows':
+                    altered[1]['projection']['near'][field] += 3
+                else:
+                    altered[1]['projection']['near'][field][0] += 3
+                self.assertFalse(edge_hold(rows, altered))
+            frames[1][1].paste((240, 20, 100), (137, 98, 183, 160))
+            rows = samples(p, frames)
+            self.assertEqual([r['features']['objectWidth'] for r in rows], [40, 46])
+            evidence = [vote(p, pair, [])['closeEvidence'] for pair in frames]
+            self.assertFalse(edge_hold(rows, evidence))
+            self.assertNotIn('stationaryHold', assess(p, rows, frames))
+
     def test_isolated_horizontal_rows_cannot_supply_the_jaw_face(self):
         for count in (1, 2, 3):
             frames = [images(), images(shift=1)]

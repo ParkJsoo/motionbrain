@@ -1,6 +1,6 @@
 """V2 접근 종단과 단독 닫기의 공통 영상 판정. 후보는 실행 허가가 아니다."""
 from learning.action_execution import finite
-from learning.close_gate import stationary, verified_window
+from learning.close_gate import edge_hold, stationary, verified_window
 from learning.close_observation import observe_close
 from learning.dual_view_policy import DispatchObservationExpired, VisualControl, usable
 from learning.open_grasp import projection_window
@@ -88,6 +88,9 @@ def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew
     report = dict(state=state, blockers=list(dict.fromkeys(blockers)), measurements=measurements,
                   referenceBound=bound, controlEligible=False, trainingEligible=False)
     if not bound:
+        visual = {'approach_not_ready', 'approach_profile_changed', 'direct_edge_overlap', 'side_edge_clearance'}
+        if settled_after is None and set(blockers) <= visual and edge_hold(rows, observations):
+            report['stationaryHold'] = 'side_edge_clearance'
         report['openProjection'] = projection_window(
             observations, set(blockers) - {'close_projection_unverified'})
     return report, features

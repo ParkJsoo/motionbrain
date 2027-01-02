@@ -3,7 +3,7 @@ import numpy as np
 
 from learning.action_execution import finite
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
-from learning.relative_response_policy import (APPROACH, RelativeResponsePolicy,
+from learning.relative_response_policy import (APPROACH, MAX_TIP_OFFSET_PX, RelativeResponsePolicy,
                                               feature_vector, normalized, optical_profile)
 
 
@@ -102,7 +102,7 @@ def _depth_verified(f):
     """세 밝기 기준의 측정이 일치하고 같은 턱끝을 가리키는지 확인한다."""
     depth = f.get('distalDepth')
     return (not f.get('distalDepthAmbiguous') and depth is not None and len(depth) == 3 and np.isfinite(depth).all()
-            and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= 35 and max(depth)-min(depth) <= 4)
+            and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= MAX_TIP_OFFSET_PX and max(depth)-min(depth) <= 4)
 
 
 def left_edge_start(f, band):
@@ -160,13 +160,18 @@ def _wrist_window(f):
             and 110 <= f['gap'] <= 145 and abs(f['nx']) <= 8 and f['ny'] < 44)
 
 
-def alignment_stable(start, now):
+def alignment_geometry_stable(start, now):
+    """좌표와 물체 크기의 변화만 비교한다. 턱끝 자체의 유효성은 별도다."""
     # 중심이 그대로여도 물체가 커지면서 양쪽 턱 여유가 동시에 줄 수 있다.
     geometry = ('leftMargin', 'rightMargin', 'objectWidth', 'objectHeight', 'nearTop')
-    return (_stable_features(start, now, check_depth=True, check_side=True)
-            and _depth_verified(start) and _depth_verified(now)
+    return (_stable_features(start, now, check_depth=False, check_side=False)
             and all(abs(a-b) <= JITTER for a,b in zip(start['distalDepth'], now['distalDepth']))
             and all(abs(now[k] - start[k]) <= JITTER for k in geometry))
+
+
+def alignment_stable(start, now):
+    return bool(start and now and _depth_verified(start) and _depth_verified(now)
+                and alignment_geometry_stable(start, now))
 
 
 def _descent_room(f, goals, *, reentry_slope=None):
