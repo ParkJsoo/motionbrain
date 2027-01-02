@@ -865,8 +865,8 @@ class VisualSequenceTest(unittest.TestCase):
     def test_servo_reaches_small_demo_after_lateral_approach_and_repeated_settled_steps(self):
         f = self.near
         path = [scene(sy=-70, nx=-12, ny=10), scene(sy=-70, nx=-2, ny=10),
-                f(28,10,-5,30), f(17,-1,-4.5), f(20,11,-5.2), f(22,19,-5.75),
-                f(24,29,-6.2), f(26,39,-6.5), f(29,50,-7,25,43)]
+                f(28,10,-5,30), f(13,-1,-1), f(16,11,-1.5), f(18,19,-1.95),
+                f(20,29,-2.2), f(22,39,-2.5), f(25,50,-3,25,43)]
         angles = [219.19]*4 + [218.32,217.7,216.99,216.22,215.52]
         self.assertEqual(self.servo_run(path, angles), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows],
@@ -877,17 +877,17 @@ class VisualSequenceTest(unittest.TestCase):
 
     def test_servo_measured_drift_also_brakes_running_action(self):
         f = self.near
-        path = [f(18,0,-4.5), f(20,11,-6), f(22,22,-6.3)]
+        path = [f(13,0,-1), f(15,11,-2.5), f(17,22,-2.5)]
         self.assertEqual(self.servo_run(path, [217.7,217,216.3]), 'action_budget')
         self.assertEqual(self.active_context['descentLimits'][1], 1.5)
-        now = f(20,11,-6.7)
+        now = f(15,11,-2.85)
         vote = self.policy.decide(now, active_action=self.active_context)
         self.assertEqual(vote['motionDecision'], 'planned_stop')
         invalid = dict(self.active_context, descentLimits=[0,0,0])
         self.assertEqual(self.policy.decide(now, active_action=invalid)['reason'], 'descent_limits_unverified')
 
     def test_servo_small_shallow_target_stops_before_deep_descent(self):
-        path = [self.near(18, 15, -5), self.near(20, 30, -4, height=45)]
+        path = [self.near(18, 15, -3), self.near(20, 30, -3, height=45)]
         self.assertEqual(self.servo_run(path, [217.7,216.98]), 'close_projection_unverified')
         self.assertEqual(len(self.rows), 1)
 
@@ -907,13 +907,13 @@ class VisualSequenceTest(unittest.TestCase):
     def test_servo_fails_closed_on_stalled_angle_drift_or_repeated_withdrawal(self):
         f = self.near
         for path, angles, expected in (
-            ([f(22,19,-5.75), f(24,29,-6)], [217.7,217.4], 'shoulder_progress_unverified'),
-            ([f(22,19,-5.75), f(27,29,-6)], [217.7,217], 'observed_drift_exceeds_clearance'),
-            ([f(22,19,-5.75), f(24,29,-6.85), f(26,39,-7.15)],
+            ([f(18,19,-2), f(20,29,-2.3)], [217.7,217.4], 'shoulder_progress_unverified'),
+            ([f(16,19,-2), f(21,29,-2.3)], [217.7,217], 'observed_drift_exceeds_clearance'),
+            ([f(18,19,-1), f(20,29,-2.3), f(22,39,-3.05)],
              [217.7,217,216.3], 'observed_drift_exceeds_clearance'),
-            ([f(18,0,-5.5), f(20,11,-7.5), f(5,-35,-5,14), f(18,3,-6.7)],
+            ([f(14,0,-1), f(26,10,-3), f(22,7,-2.5,18), f(13,3,-2.5,14)],
              [218.5,217.7,217.7,217.7], 'observed_drift_exceeds_clearance'),
-            ([f(28,10,-5,30), f(17,0,-4), f(21,11,-7.5)], [219,219,218.3], 'hold_or_uncommissioned'),
+            ([f(28,10,-5,30), f(13,0,-1), f(24,11,-3)], [219,219,218.3], 'hold_or_uncommissioned'),
         ):
             with self.subTest(expected=expected):
                 self.assertEqual(self.servo_run(path, angles), expected)
