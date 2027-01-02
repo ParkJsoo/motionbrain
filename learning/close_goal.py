@@ -16,17 +16,17 @@ SCALARS = ('sx', 'sy', 'nx', 'ny', 'gap', 'width', 'height', 'leftMargin', 'righ
 GROUPS = {'distalDepth': 3, 'edgeOverlapDepth': 3, 'contourDistances': 2}
 
 
-def _vector(f):
-    return np.array([f[k] for k in SCALARS] + [x for k in GROUPS for x in f[k]], dtype=float)
+def _vector(f, groups=GROUPS):
+    return np.array([f[k] for k in SCALARS] + [x for k in groups for x in f[k]], dtype=float)
 
 
-def _project(f, change):
-    values = (_vector(f) + change).tolist()
+def _project(f, change, groups=GROUPS):
+    values = (_vector(f, groups) + change).tolist()
     predicted = dict(f, **dict(zip(SCALARS, values)))
     # 색상 코어는 해당 원본에서만 측정된다. 미래 영상의 높이를 이 값으로 대체하지 않는다.
     predicted.pop('shallowColorCoreHeight', None)
     pos = len(SCALARS)
-    for k, n in GROUPS.items():
+    for k, n in groups.items():
         predicted[k] = values[pos:pos+n]
         pos += n
     return predicted
@@ -91,19 +91,26 @@ def _worst(costs):
     return dict(center=center, imbalance=imbalance, side=side)
 
 
-def _candidate(policy, profile, current, menu, label, samples):
-    result = dict(referenceCount=len(samples), nearbyCount=0)
+def candidate_exclusion(policy, current, menu, label):
     if label in LATERAL:
-        return dict(result, reason='lateral_excluded')
+        return 'lateral_excluded'
     if label.startswith('shoulder/'):
-        return dict(result, reason='dynamic_target_excluded')
+        return 'dynamic_target_excluded'
     if label not in policy.responses or policy._direction(label) is None:
-        return dict(result, reason='direction_unverified')
+        return 'direction_unverified'
     if isinstance(policy, VisualServo) and any(policy.select_stopped(f, menu)['action'] != label for f in current):
-        return dict(result, reason='servo_context_unverified')
+        return 'servo_context_unverified'
     if label.endswith('/down') and not all(abs(f['nx']) <= policy.center_band and _descent_room(f, policy.goals)
                                           for f in current):
-        return dict(result, reason='descent_room_unverified')
+        return 'descent_room_unverified'
+    return None
+
+
+def _candidate(policy, profile, current, menu, label, samples):
+    result = dict(referenceCount=len(samples), nearbyCount=0)
+    excluded = candidate_exclusion(policy, current, menu, label)
+    if excluded:
+        return dict(result, reason=excluded)
     if not samples:
         return dict(result, reason='no_reference')
 
@@ -131,6 +138,15 @@ def _candidate(policy, profile, current, menu, label, samples):
     return dict(result, forecast=forecast, reason='rejected' if forecast['blockers'] else 'improves')
 
 
+def approach_menu(profiles, row):
+    menu = row['eligibleActions']
+    catalog = Catalog(profiles)
+    if (not isinstance(menu, list) or not all(isinstance(label, str) for label in menu)
+            or len(set(menu)) != len(menu) or not set(menu) <= set(DIRECTIONS) & catalog.profiles.keys()):
+        raise ValueError('invalid_approach_menu')
+    return menu
+
+
 def compare_goal(policy, profiles, row, report, current, references):
     """검증된 같은 정책·명령의 배치별 전후 두 쌍을 입력받는다. 정지의 개선량은 0이다."""
     hold = dict(selected='hold', candidates={}, controlEligible=False, trainingEligible=False,
@@ -139,11 +155,7 @@ def compare_goal(policy, profiles, row, report, current, references):
         return dict(hold, reason='standalone_close')
     if set(report['blockers']) - CORRECTABLE:
         return dict(hold, reason='window_blocked')
-    menu = row['eligibleActions']
-    catalog = Catalog(profiles)
-    if (not isinstance(menu, list) or not all(isinstance(label, str) for label in menu)
-            or len(set(menu)) != len(menu) or not set(menu) <= set(DIRECTIONS) & catalog.profiles.keys()):
-        raise ValueError('invalid_approach_menu')
+    menu = approach_menu(profiles, row)
     if not report['blockers']:
         return dict(hold, reason='geometry_satisfied')
     hold['stopDeficitsPx'] = _worst([_deficits(f) for f in current])

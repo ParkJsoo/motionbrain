@@ -6,16 +6,18 @@ from learning.action_execution import SEQUENCE_V2
 from learning.action_journal import journal_snapshot
 from learning.approach_feedback import replay_feedback
 from learning.artifacts import _decode_json
-from learning.close_goal import CORRECTABLE, projection_blocker, select_after_approach
+from learning.close_goal import CORRECTABLE, approach_menu, projection_blocker, select_after_approach
 from learning.close_transition import evaluate_window
 from learning.close_transition_evidence import verify_outputs
 from learning.dual_view_capture import load_policy, verified
+from learning.dual_view_policy import Catalog
 from learning.perception_replay import images, key, read, require
 from learning.pick_approach_audit import policy_digest
 from learning.postclose_cycle import M4_SETTLE_SECONDS
 from learning.table_cycle_audit import _frames
 from learning.table_grip import CLOSE, TableGripPolicy
 from learning.sequence_approach import SequenceApproachPolicy
+from learning.side_visibility import compare_visibility, visibility_sample, visibility_start
 from learning.visual_servo import VisualServo
 
 
@@ -120,6 +122,8 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
         passed += report['state'] == 'geometry_only'
         previous = current
     report['approachComparison'] = comparison
+    if report['openProjection']['state'] == 'side_unobserved':
+        report['visibilityComparison'] = compare_visibility(policy, plan['profiles'], window[0], report, features, {})
     report.update(source='observation', commandCount=0, terminal=None, approachToCloseVerified=False,
                   planSha256=plan_sha256, decisionsSha256=decisions_sha256,
                   decisionRows=[len(rows)-1, len(rows)], observationPairs=len(rows),
@@ -130,7 +134,7 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
     return report
 
 
-def _references(plan, folder, setup, references, journal, seen, first_row, query_actions):
+def _references(plan, folder, setup, references, journal, seen, first_row, query_actions, *, visibility=False):
     """한 배치·명령당 한 회차의 마지막 펄스만 사용한다. 지정한 자료 하나라도 불명확하면 중단한다."""
     require(setup and setup.strip() == setup and journal is not None, 'reference_context_required')
     sessions, groups = {folder.name}, set()
@@ -166,6 +170,25 @@ def _references(plan, folder, setup, references, journal, seen, first_row, query
             delay = M4_SETTLE_SECONDS if previous['request']['motor'] == 4 else .6
             settled = previous['outputOffHostBounds']['latest'] + delay
         windows = ((admission, start, settled), _window(rows, actions, False))
+        if visibility:
+            angle = last['startPoseChecks'][-1]['shoulderDeg']
+            require(label in Catalog(source['profiles']).eligible_at(angle), 'invalid_visibility_pose')
+            before_report, initial = _evaluate(path, source, policy, bindings, windows[0], seen)
+            require(visibility_start(before_report, initial, admission=True)
+                    and all(r['action'] == label and r.get('motionDecision', 'continue') == 'continue'
+                            and label in approach_menu(source['profiles'], r)
+                            for r in admission), 'invalid_visibility_admission')
+            end_report, final = _evaluate(path, source, policy, bindings, windows[1], seen)
+            # 시각이나 원본 대조 오류는 비교 자체를 중단한다. 정상 판독의 결측은 분모에 남긴다.
+            for row in windows[1][0]:
+                approach_menu(source['profiles'], row)
+                require(row.get('motionDecision', 'continue') == 'continue', 'invalid_visibility_endpoint')
+            require(set(end_report['blockers']) <= CORRECTABLE | {
+                'approach_not_ready', 'direct_edge_overlap', 'near_clearance', 'jaw_visibility',
+                'approach_profile_changed', 'unstable_close_geometry', 'observation_unavailable',
+                'direct_geometry_unavailable', 'missing_geometry'}, 'invalid_visibility_endpoint')
+            samples.setdefault(label, []).append(visibility_sample(label, initial, end_report, final))
+            continue
         pair = []
         for window in windows:
             report, features = _evaluate(path, source, policy, bindings, window, seen)
@@ -202,8 +225,14 @@ def replay_close_transition(folder, *, journal=None, before=None, after=None, co
     if references or setup is not None or reference_journal is not None:
         require(compare_approach and references and not closing, 'unexpected_references')
     if compare_approach:
-        samples = _references(plan, folder, setup, references, reference_journal, seen, rows[0], actions) if references else {}
-        report['approachComparison'] = select_after_approach(policy, plan['profiles'], selected, report, features, samples)
+        visibility = report.get('openProjection', {}).get('state') == 'side_unobserved'
+        samples = _references(plan, folder, setup, references, reference_journal, seen, rows[0], actions,
+                              visibility=visibility) if references else {}
+        if visibility:
+            report['visibilityComparison'] = compare_visibility(policy, plan['profiles'], selected, report,
+                                                                 features, samples)
+        report['approachComparison'] = select_after_approach(policy, plan['profiles'], selected, report, features,
+                                                             {} if visibility else samples)
     # 취소·완료는 사후 사실이다. 사전 형상 판정에 넣거나 다음 명령을 만들지 않는다.
     report.update(source='observation' if not actions else 'close' if closing else 'approach',
                   commandCount=len(actions), terminal=actions[-1]['action']['record']['state'] if actions else None,
