@@ -6,6 +6,7 @@ in receipts. No redirects, proxies, retries, legacy /shoulder fallback or arm AP
 from __future__ import annotations
 
 import copy
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,25 @@ from learning.action_execution import (AUTO_M4_PREFIX, M3_OUTPUT_CUTOFF_MS, M3_O
                                        sequence_approach, v2_m4_scale_matches, wrist_setup)
 from learning.artifacts import _decode_json
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, _NoRedirect, _object
+
+
+class _ActionConnection(http.client.HTTPConnection):
+    """Send small command forms in one write to the single-client controller."""
+
+    def _send_output(self, message_body=None, encode_chunked=False):
+        # Only this port's POST opener uses this class. Keep the standard
+        # header builder and framing. Never fall back after a send starts.
+        if type(message_body) is bytes and not encode_chunked and len(message_body) <= 1024:
+            wire = b"\r\n".join((*self._buffer, b"", message_body))
+            self._buffer.clear()
+            self.send(wire)
+            return
+        super()._send_output(message_body, encode_chunked=encode_chunked)
+
+
+class _ActionHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_ActionConnection, req)
 
 
 class BoundedActionHTTP:
@@ -43,7 +63,7 @@ class BoundedActionHTTP:
         self._prepared = None
         self._prepared_cancel = self._prepared_stop = None
         self.m4_preflight_evidence = None
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _ActionHandler())
 
     def preflight(self, request):
         with self._deadline(4 if self.allow_rolled_history else 3):

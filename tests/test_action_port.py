@@ -1,15 +1,16 @@
 """Loopback HTTP contract checks, never a controller or deployed service."""
+import http.client
 import json
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from learning.action_port import BoundedActionHTTP
+from learning.action_port import BoundedActionHTTP, _ActionConnection
 from learning.action_execution import BoundedActionExecutor
 from learning.device_adapter import DeviceReadError
 from tests.test_action_execution import FakeClock, FakePort, limits, request
@@ -110,6 +111,34 @@ class ClosePreflightTest(unittest.TestCase):
         opened = dict(action, commandId='seq-v2-'+'b'*32, pwm=153)
         self.assertEqual(port.preflight(opened)['verifiedOffSequence'], 5)
         port.opener.open.assert_not_called()
+
+
+class ActionWriteTest(unittest.TestCase):
+    @staticmethod
+    def writes(connection, path, body, **options):
+        client = connection('unused.invalid')
+        client.sock = Mock()
+        client.request('POST', path, body=body, headers={'Content-Type': 'application/x-www-form-urlencoded'},
+                       **options)
+        return [call.args[0] for call in client.sock.sendall.call_args_list]
+
+    def test_single_write_matches_stdlib_wire_including_form_boundaries(self):
+        for path in ('/actions', '/actions/stop', '/actions/cancel', '/command'):
+            for body in (b'cmd=disarm', b'bootId=a&commandId=b%2Fc', b'x' * 1024):
+                with self.subTest(path=path, size=len(body)):
+                    expected = self.writes(http.client.HTTPConnection, path, body)
+                    self.assertEqual(self.writes(_ActionConnection, path, body), [b''.join(expected)])
+        for body, opts in [(b'x' * 1025, {}), ([b'a', b'b'], {'encode_chunked': True})]:
+            self.assertEqual(self.writes(_ActionConnection, '/actions', body, **opts),
+                             self.writes(http.client.HTTPConnection, '/actions', body, **opts))
+
+    def test_failed_write_never_replayed(self):
+        port = BoundedActionHTTP('http://unused.invalid', writes_enabled=True)
+        with patch.object(_ActionConnection, 'send', side_effect=OSError('partial')) as send:
+            with self.assertRaisesRegex(DeviceReadError, 'bounded_post_unverified'):
+                port._post(port._request('/actions/cancel', {'commandId': 'test'}, TOKEN))
+            self.assertEqual(send.call_count, 1)
+            self.assertTrue(send.call_args.args[0].endswith(b'\r\n\r\ncommandId=test'))
 
 
 class ActionHTTPTest(unittest.TestCase):
