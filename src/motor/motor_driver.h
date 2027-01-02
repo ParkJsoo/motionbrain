@@ -286,6 +286,9 @@ public:
 
 private:
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
+  bool pulseTargetsMatch() const;
+#endif
   bool writeBoundedPwm(uint8_t motor, int16_t speed, bounded::OutputReason reason);
   void publishBoundedCutoff();
 #endif

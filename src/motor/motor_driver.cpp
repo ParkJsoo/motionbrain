@@ -788,8 +788,16 @@ void MotorControl::update() {
     return;
   }
   
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
+  // 다른 축의 목표까지 먼저 확인해야 어느 방향 핀도 바꾸지 않고 취소할 수 있다.
+  if (!pulseTargetsMatch()) {
+    if (BoundedActions::active()) BoundedActions::cancel(bounded::Reason::StateChanged);
+    else hardStopAll();
+    return;
+  }
+#endif
   uint32_t currentTime = millis();
-  
+
   // 모든 모터에 대해 점진적 속도 변경 처리
   for (uint8_t i = 0; i < NUM_MOTORS; i++) {
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2

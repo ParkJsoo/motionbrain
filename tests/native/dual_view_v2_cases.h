@@ -565,6 +565,42 @@ static int sequenceV2(const char* mode) {
     assert(BoundedActions::submit(bad).code == SubmitCode::Invalid);
   }
   assert(writes.size() == 5);
+  unsigned pulseMotor = 0, change = 0;
+  if (std::sscanf(mode, "pulse-owner-%u-%u", &pulseMotor, &change) == 2) {
+    r.motor = pulseMotor;
+    r.pwm = pulseMotor == 1 || pulseMotor == 3 ? 15 : -15;
+    const auto a = BoundedActions::submit(r);
+    assert(a.code == SubmitCode::Accepted);
+    if (change) {
+      motorControl.update();
+      assert(duty[pulseMotor-1] == 10);
+      nowMs += 50;
+      timer.callback(nullptr);
+    }
+    if (change == 4) {
+      // 즉시 정지 뒤 원래 목표를 재설정해도 기존 원장과 타이머로 재시작할 수 없다.
+      assert(motorControl.hardStop(r.motor));
+      assert(motorControl.setSpeed(r.motor, r.pwm));
+    }
+    const auto before = writes.size();
+    // 첫 구동 전 역전, 구동 중 과대·다른 축·감속 목표로 교체.
+    if (change == 0) assert(motorControl.setSpeed(r.motor, -r.pwm));
+    if (change == 1) assert(motorControl.setSpeed(r.motor, 2*r.pwm));
+    if (change == 2) assert(motorControl.setSpeed(r.motor == 2 ? 3 : 2, r.pwm));
+    if (change == 3) assert(motorControl.setSpeed(r.motor, r.pwm/2));
+    if (change == 3) assert(!BoundedActions::stopTarget(*a.record));
+    else motorControl.update();
+    for (size_t i = before; i < writes.size(); ++i) assert(!writes[i].pwm);
+    assert(a.record->state == State::Cancelled && a.record->reason == Reason::StateChanged);
+    assert(a.record->outputOff && !motorControl.hasPendingOutput() && executor->sequenceLocked());
+    assert(!BoundedActions::active() && writes.size() == before+5);
+    for (auto output : duty) assert(!output);
+    assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
+    r.commandId[38] = '2';
+    assert(BoundedActions::submit(r).code == SubmitCode::SafetyBlocked);
+    assert(executor->registry().count() == 1 && writes.size() == before+5);
+    return 0;
+  }
   if (is("sequence-last-expiry")) {
     r.pwm = -255;
     r.durationMs = 1000;
@@ -746,15 +782,19 @@ static int sequenceV2(const char* mode) {
     assert(a.code == SubmitCode::Accepted && a.record->ordinal == i+1);
     assert(executor->graspRampActive(i+1) == (ramp && !i));
     assert(!executor->graspRampActive(i+2));
-    if (grasp) {
+    if (r.kind == Kind::Pulse) {
       const auto cutoff = sequenceCutoff(r);
       const auto ordinal = a.record->ordinal;
-      assert(executor->gripperOutputAllowed(ordinal, begin, cutoff, r.pwm) == (r.motor == 1));
-      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff, -r.pwm));
-      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff, -154));
-      assert(!executor->gripperOutputAllowed(ordinal+1, begin, cutoff, r.pwm));
-      assert(!executor->gripperOutputAllowed(ordinal, begin+1, cutoff, r.pwm));
-      assert(!executor->gripperOutputAllowed(ordinal, begin, cutoff+1, r.pwm));
+      const int sign = r.pwm > 0 ? 1 : -1;
+      assert(executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor, r.pwm));
+      assert(executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor, sign));
+      assert(!executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor, 0));
+      assert(!executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor, -r.pwm));
+      assert(!executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor, r.pwm+sign));
+      assert(!executor->pulseOutputAllowed(ordinal, begin, cutoff, r.motor == 1 ? 2 : 1, r.pwm));
+      assert(!executor->pulseOutputAllowed(ordinal+1, begin, cutoff, r.motor, r.pwm));
+      assert(!executor->pulseOutputAllowed(ordinal, begin+1, cutoff, r.motor, r.pwm));
+      assert(!executor->pulseOutputAllowed(ordinal, begin, cutoff+1, r.motor, r.pwm));
     }
     if (!first) first = a.record;
     else assert(!BoundedActions::stopTarget(*first) && !BoundedActions::cancelTarget(*first));
@@ -822,7 +862,7 @@ static int sequenceV2(const char* mode) {
     }
     assert(a.record->outputOff && a.record->state != State::Running);
     assert(!executor->graspRampActive(a.record->ordinal));
-    assert(!executor->gripperOutputAllowed(a.record->ordinal, begin, sequenceCutoff(r), r.pwm));
+    assert(!executor->pulseOutputAllowed(a.record->ordinal, begin, sequenceCutoff(r), r.motor, r.pwm));
     for (auto output : duty) assert(output == 0);
     assert(!BoundedActions::stopTarget(*a.record) && !BoundedActions::cancelTarget(*a.record));
     assert(executor->find(first->request.bootId, first->request.commandId).record == first);

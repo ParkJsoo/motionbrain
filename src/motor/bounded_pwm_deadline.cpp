@@ -26,6 +26,9 @@ struct Deadline {
   wrist_trace::Cutoff cut{};
 #endif
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+#if !MOTIONBRAIN_MANUAL_ONLY
+  uint64_t pulseEpoch = 0;
+#endif
   struct Manual {
     uint32_t acceptedAt;
     uint8_t channel;
@@ -151,6 +154,10 @@ bool MotorControl::armBoundedDeadline(uint8_t motor, uint32_t startMs, uint32_t 
   const bool available = !guard.motor && (millis() - startMs < durationMs);
   if (available) {
     guard.motor = motor;
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
+    // HardwarePort::start가 이 기한을 등록한 직후 한 번만 setSpeed를 호출한다.
+    guard.pulseEpoch = controlEpoch(motor) + 1;
+#endif
     guard.channel = PWM_CHANNELS[motor-1];
     guard.start = guard.lastService = startMs;
     guard.duration = durationMs;
@@ -160,7 +167,33 @@ bool MotorControl::armBoundedDeadline(uint8_t motor, uint32_t startMs, uint32_t 
   return available;
 }
 
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
+// 제어 루프에서만 설정하는 축·시작·기한과 목표를 대조한다. 타이머가
+// 변경하는 만료 여부는 PWM 쓰기 직전 잠금 안에서 별도로 확인한다.
+bool MotorControl::pulseTargetsMatch() const {
+  const auto* owner = BoundedActions::executor();
+  if (!owner || !owner->active()) return !actionOrdinal_;
+  const auto* record = owner->registry().at(owner->activeOrdinal()-1);
+  if (!record || record->ordinal != actionOrdinal_) return false;
+  const auto& r = record->request;
+  if (record->state != bounded::State::Running || r.kind != bounded::Kind::Pulse) return true;
+  if (guard.motor != r.motor || guard.pulseEpoch != controlEpoch(r.motor) ||
+      guard.start != record->startedAtMs ||
+      guard.duration != bounded::sequenceCutoff(r)) return false;
+  for (uint8_t i = 0; i < NUM_MOTORS; ++i) {
+    if (indexToMotorId(i) == r.motor) {
+      if (targetSpeed_[i] != r.pwm) return false;
+    } else if (targetSpeed_[i] || currentSpeed_[i] || enabled_[i]) return false;
+  }
+  return true;
+}
+#endif
+
 bool MotorControl::serviceBoundedDeadline() {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2 && !MOTIONBRAIN_MANUAL_ONLY
+  // 목표 교체 직후 계획 정지나 자연 종료가 먼저 처리돼도 완료로 남기지 않는다.
+  if (!pulseTargetsMatch()) return false;
+#endif
 #if MOTIONBRAIN_WRIST_STAGE_TRACE
   const uint64_t entered = wrist_trace::now();
 #endif
@@ -222,8 +255,8 @@ bool MotorControl::writeBoundedPwm(uint8_t motor, int16_t speed, bounded::Output
 #else
   const auto* owner = BoundedActions::executor();
   const bool allowed = !speed || manual || (actionOrdinal_ && guard.motor == motor && !guard.expired &&
-      (motor != MOTOR_1 || (owner && owner->gripperOutputAllowed(
-          actionOrdinal_, guard.start, guard.duration, speed))));
+      (motor == MOTOR_4 || (owner && owner->pulseOutputAllowed(
+          actionOrdinal_, guard.start, guard.duration, motor, speed))));
 #endif
 #elif MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   const bool allowed = !speed || (guard.motor == MOTOR_3 && motor == MOTOR_3 &&

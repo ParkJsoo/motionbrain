@@ -147,6 +147,11 @@ class BoundedShoulderNativeTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self.v2_case(mode), [])
 
+    def test_v2_changed_pulse_cancels_before_next_output_or_planned_stop(self):
+        for motor, change in itertools.product((1, 2, 3, 5), range(5)):
+            with self.subTest(motor=motor, change=change):
+                self.assertEqual(self.v2_case(f'pulse-owner-{motor}-{change}'), [])
+
     def test_v2_ui_lease_and_sequence_ownership(self):
         for mode in ('manual', 'manual-conflict', 'route-failure'):
             with self.subTest(mode=mode):

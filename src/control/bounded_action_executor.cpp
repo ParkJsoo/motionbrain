@@ -262,11 +262,13 @@ bool Executor::graspRampActive(uint32_t ordinal) const {
   return r.motor == 1 && r.pwm == -GRASP_PWM && r.durationMs == GRASP_DURATION_MS && hasGraspRampId(r);
 }
 
-bool Executor::gripperOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff, int16_t pwm) const {
+bool Executor::pulseOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff,
+                                  uint8_t motor, int16_t pwm) const {
   if (!active_ || active_->state != State::Running || active_->ordinal != ordinal ||
       active_->startedAtMs != start) return false;
   const auto& r = active_->request;
-  if (r.motor != 1 || !validRequest(r) || sequenceCutoff(r) != cutoff) return false;
+  if (r.kind != Kind::Pulse || r.motor != motor || !validRequest(r) || sequenceCutoff(r) != cutoff)
+    return false;
   return r.pwm < 0 ? pwm < 0 && pwm >= r.pwm : pwm > 0 && pwm <= r.pwm;
 }
 
