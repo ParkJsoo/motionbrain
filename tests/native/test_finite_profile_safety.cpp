@@ -4,6 +4,7 @@
 #include "motion/motion_sequence.h"
 #include "control/event_log.h"
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #include <vector>
 
@@ -28,11 +29,62 @@ void ledcWrite(uint8_t channel, uint32_t duty) {
   assert(channel < 5 && duty <= 255);
   writes.push_back({channel, duty, systemState.getState()});
 }
+static SensorSnapshot healthy() {
+  SensorSnapshot snapshot;
+  snapshot.connected = snapshot.imuOk = snapshot.rangeOk = true;
+  snapshot.lastUpdateMs = nowMs;
+  snapshot.distanceCm = 50;
+  return snapshot;
+}
 static void initialize() {
   assert(motorControl.init());
   safetyMonitor.init(&systemState, &motorControl, &motionSequence);
+  safetyMonitor.update(healthy());
   assert(systemState.transitionTo(SystemState::IDLE));
   assert(systemState.arm());
+}
+static void staleAdmission(bool wrap) {
+  if (wrap) nowMs = UINT32_MAX - 100;
+  initialize();
+  SensorSnapshot sample = healthy();
+  nowMs += SafetyMonitor::SENSOR_STALE_MS;
+  assert(!safetyMonitor.isMotionBlocked());
+  ++nowMs; // HTTP handling delayed the next loop update.
+  assert(!motorControl.setSpeed(2, 30));
+  assert(!motorControl.hasPendingOutput());
+  assert(safetyMonitor.getBlockReason() == SafetyBlockReason::SENSOR_STALE);
+  assert(!strcmp(safetyMonitor.getBlockReasonString(), "SENSOR_STALE"));
+  assert(systemState.getState() == SystemState::ARMED); // query has no side effects
+  safetyMonitor.update(sample);
+  assert(systemState.getState() == SystemState::IDLE);
+  safetyMonitor.update(healthy());
+  assert(!safetyMonitor.isMotionBlocked());
+  assert(systemState.arm() && motorControl.setSpeed(2, 30));
+}
+static void missingSample() {
+  assert(motorControl.init());
+  safetyMonitor.init(&systemState, &motorControl, &motionSequence);
+  assert(safetyMonitor.isMotionBlocked());
+  assert(safetyMonitor.getBlockReason() == SafetyBlockReason::SENSOR_STALE);
+}
+static void invalidTelemetry() {
+  initialize();
+  for (float bad : {NAN, INFINITY, -INFINITY}) {
+    for (auto field : {&SensorSnapshot::gyroX, &SensorSnapshot::gyroY, &SensorSnapshot::gyroZ,
+                       &SensorSnapshot::pitch, &SensorSnapshot::roll, &SensorSnapshot::vibe}) {
+      auto sample = healthy();
+      sample.*field = bad;
+      safetyMonitor.update(sample);
+      assert(safetyMonitor.getBlockReason() == SafetyBlockReason::IMU_FAULT);
+    }
+    auto range = healthy();
+    range.distanceCm = bad;
+    safetyMonitor.update(range);
+    assert(safetyMonitor.getBlockReason() == SafetyBlockReason::RANGE_FAULT);
+    range.obstacleSafetyEnabled = false;
+    safetyMonitor.update(range);
+    assert(!safetyMonitor.isMotionBlocked());
+  }
 }
 static void legacy() {
   initialize();
@@ -102,13 +154,6 @@ static void timeout(bool wrap) {
   assert(motorControl.getSpeed(2) == 0);
   assert(systemState.arm()); verifyOldLeaseBlocked(lease);
 }
-static SensorSnapshot healthy() {
-  SensorSnapshot snapshot;
-  snapshot.connected = snapshot.imuOk = snapshot.rangeOk = true;
-  snapshot.lastUpdateMs = nowMs;
-  snapshot.distanceCm = 50;
-  return snapshot;
-}
 static void blockClear() {
   const uint32_t lease = start();
   SensorSnapshot snapshot = healthy(); snapshot.distanceCm = 10;
@@ -124,7 +169,21 @@ static void vibration() {
   safetyMonitor.update(snapshot); safetyMonitor.update(snapshot);
   assert(systemState.getState() == SystemState::FAULT && motorControl.getSpeed(2) == 0);
   snapshot.vibe = 0;
+  snapshot.sourceTimestampMs = UINT32_MAX - 2;
   for (unsigned i = 0; i < 3; ++i) safetyMonitor.update(snapshot);
+  assert(safetyMonitor.getBlockReason() == SafetyBlockReason::VIBRATION);
+  ++snapshot.sourceTimestampMs;
+  safetyMonitor.update(snapshot);
+  snapshot.imuOk = false;
+  safetyMonitor.update(snapshot);
+  snapshot.imuOk = true;
+  for (uint32_t time : {1000000u, 1000001u, 0u, 1000002u, 0u, 1u, UINT32_MAX, 0u}) {
+    snapshot.sourceTimestampMs = time;
+    safetyMonitor.update(snapshot);
+    assert(safetyMonitor.getBlockReason() == SafetyBlockReason::VIBRATION);
+  }
+  snapshot.sourceTimestampMs = 1;
+  safetyMonitor.update(snapshot);
   assert(systemState.enterSafe()); safetyMonitor.update(snapshot);
   assert(!safetyMonitor.isMotionBlocked() && systemState.arm());
   verifyOldLeaseBlocked(lease);
@@ -149,6 +208,10 @@ static void foreignManager() {
 int main(int argc, char** argv) {
   assert(argc == 2);
   if (strcmp(argv[1], "legacy") == 0) legacy();
+  else if (!strcmp(argv[1], "missing")) missingSample();
+  else if (!strcmp(argv[1], "stale")) staleAdmission(false);
+  else if (!strcmp(argv[1], "stale-wrap")) staleAdmission(true);
+  else if (!strcmp(argv[1], "invalid-sample")) invalidTelemetry();
 #if MOTIONBRAIN_ENABLE_FINITE_PROFILE_DRIVER
   else if (strcmp(argv[1], "reserved") == 0) disarm(false);
   else if (strcmp(argv[1], "running") == 0) disarm(true);

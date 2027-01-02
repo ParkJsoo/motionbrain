@@ -53,6 +53,8 @@ private:
   bool vibrationActive_;
   uint8_t vibrationHighSamples_;
   uint8_t vibrationLowSamples_;
+  uint32_t sampleMs_;
+  uint32_t lastClearSourceMs_;
   uint32_t lastSafetyEventMs_;
 
   bool shouldForceImmediateStop() const;

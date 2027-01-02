@@ -1,4 +1,5 @@
 #include "safety/safety_monitor.h"
+#include <math.h>
 #include "control/event_log.h"
 #include "debug/debug_log.h"
 #include "motor/motor_driver.h"
@@ -16,6 +17,8 @@ SafetyMonitor::SafetyMonitor()
   , vibrationActive_(false)
   , vibrationHighSamples_(0)
   , vibrationLowSamples_(0)
+  , sampleMs_(0)
+  , lastClearSourceMs_(0)
   , lastSafetyEventMs_(0) {}
 
 extern EventLog eventLog;
@@ -32,6 +35,7 @@ void SafetyMonitor::init(SystemStateManager* systemState, MotorControl* motorCon
 
 void SafetyMonitor::update(const SensorSnapshot& snapshot) {
   uint32_t now = millis();
+  sampleMs_ = snapshot.lastUpdateMs;
   SafetyBlockReason nextReason = SafetyBlockReason::NONE;
   const bool faultLatchedNow = latchedFault_ &&
                                latchedFaultReason_ == SafetyBlockReason::VIBRATION &&
@@ -45,15 +49,32 @@ void SafetyMonitor::update(const SensorSnapshot& snapshot) {
     latchedFaultReason_ = SafetyBlockReason::NONE;
   }
 
-  if (snapshot.vibrationSafetyEnabled) {
+  if (!snapshot.connected || !sampleMs_ || now - sampleMs_ > SENSOR_STALE_MS) {
+    nextReason = SafetyBlockReason::SENSOR_STALE;
+  } else if (!snapshot.imuOk || !isfinite(snapshot.roll) || !isfinite(snapshot.pitch) ||
+             !isfinite(snapshot.gyroX) || !isfinite(snapshot.gyroY) ||
+             !isfinite(snapshot.gyroZ) || !isfinite(snapshot.vibe)) {
+    nextReason = SafetyBlockReason::IMU_FAULT;
+  } else if (snapshot.obstacleSafetyEnabled && (!snapshot.rangeOk || !isfinite(snapshot.distanceCm))) {
+    nextReason = SafetyBlockReason::RANGE_FAULT;
+  }
+
+  if (nextReason != SafetyBlockReason::NONE) {
+    vibrationLowSamples_ = 0;
+  } else if (snapshot.vibrationSafetyEnabled) {
     if (snapshot.vibe >= VIBRATION_FAULT_ENTER_THRESHOLD) {
       if (vibrationHighSamples_ < 255) {
         vibrationHighSamples_++;
       }
       vibrationLowSamples_ = 0;
     } else if (snapshot.vibe <= VIBRATION_FAULT_CLEAR_THRESHOLD) {
-      if (vibrationLowSamples_ < 255) {
-        vibrationLowSamples_++;
+      // 진입 시 차단 속도는 유지하고 해제 근거만 서로 다른 연속 표본으로 제한한다.
+      const uint32_t delta = snapshot.sourceTimestampMs - lastClearSourceMs_;
+      if (!vibrationLowSamples_ || delta != 0) {
+        // 송신 측 재시작으로 시각이 역행하면 이전 해제 표본과 합산하지 않는다.
+        if (delta >= 0x80000000u) vibrationLowSamples_ = 0;
+        lastClearSourceMs_ = snapshot.sourceTimestampMs;
+        if (vibrationLowSamples_ < VIBRATION_CLEAR_SAMPLES) vibrationLowSamples_++;
       }
       vibrationHighSamples_ = 0;
     } else {
@@ -74,16 +95,12 @@ void SafetyMonitor::update(const SensorSnapshot& snapshot) {
     vibrationHighSamples_ = 0;
   }
 
-  if (!snapshot.connected || snapshot.lastUpdateMs == 0 || (now - snapshot.lastUpdateMs) > SENSOR_STALE_MS) {
-    nextReason = SafetyBlockReason::SENSOR_STALE;
-  } else if (!snapshot.imuOk) {
-    nextReason = SafetyBlockReason::IMU_FAULT;
-  } else if (snapshot.obstacleSafetyEnabled && !snapshot.rangeOk) {
-    nextReason = SafetyBlockReason::RANGE_FAULT;
-  } else if (vibrationActive_) {
-    nextReason = SafetyBlockReason::VIBRATION;
-  } else if (snapshot.obstacleSafetyEnabled && snapshot.distanceCm > 0.0f && snapshot.distanceCm < OBSTACLE_STOP_CM) {
-    nextReason = SafetyBlockReason::OBSTACLE;
+  if (nextReason == SafetyBlockReason::NONE) {
+    if (vibrationActive_) {
+      nextReason = SafetyBlockReason::VIBRATION;
+    } else if (snapshot.obstacleSafetyEnabled && snapshot.distanceCm > 0.0f && snapshot.distanceCm < OBSTACLE_STOP_CM) {
+      nextReason = SafetyBlockReason::OBSTACLE;
+    }
   }
 
   if (nextReason == SafetyBlockReason::VIBRATION) {
@@ -134,15 +151,19 @@ void SafetyMonitor::update(const SensorSnapshot& snapshot) {
 }
 
 bool SafetyMonitor::isMotionBlocked() const {
-  return blocked_;
+  return getBlockReason() != SafetyBlockReason::NONE;
 }
 
 SafetyBlockReason SafetyMonitor::getBlockReason() const {
-  return blockReason_;
+  // HTTP 처리 중에도 표본이 만료된다. 다음 update()의 정지 처리는 그대로 남긴다.
+  if (blocked_) return blockReason_;
+  if (!sampleMs_ || millis() - sampleMs_ > SENSOR_STALE_MS)
+    return SafetyBlockReason::SENSOR_STALE;
+  return SafetyBlockReason::NONE;
 }
 
 const char* SafetyMonitor::getBlockReasonString() const {
-  return reasonToString(blockReason_);
+  return reasonToString(getBlockReason());
 }
 
 bool SafetyMonitor::hasLatchedFault() const {

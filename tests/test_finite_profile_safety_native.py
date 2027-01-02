@@ -52,6 +52,18 @@ class FiniteProfileSafetyNativeTest(unittest.TestCase):
     def test_default_disabled_keeps_legacy_stop_timing(self):
         self.run_case("legacy", "default")
 
+    def test_no_motion_before_first_valid_sample(self):
+        self.run_case("missing", "default")
+
+    def test_stale_sample_blocks_between_loop_updates(self):
+        self.run_case("stale", "default")
+
+    def test_stale_admission_across_clock_wrap(self):
+        self.run_case("stale-wrap", "default")
+
+    def test_rejects_nonfinite_safety_telemetry(self):
+        self.run_case("invalid-sample")
+
     def test_core_only_keeps_legacy_stop_timing(self):
         self.run_case("legacy", "core")
 
