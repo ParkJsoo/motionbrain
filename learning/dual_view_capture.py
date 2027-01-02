@@ -423,6 +423,8 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
                 from learning.close_gate import STATIONARY_FIELDS
                 previous.update({k: vote[k] for k in (*STATIONARY_FIELDS, 'closeEvidence', 'modelAction',
                                                        'eligibleActions', 'decidedAt') if k in vote})
+        elif 'sideTracking' in (vote.get('features') or {}):
+            previous['features'] = dict(sideTracking=vote['features']['sideTracking'])
         for key in ('nearObservationMode', 'sideObservationMode', 'alignmentEdge'):
             if key in vote:
                 previous[key] = vote[key]

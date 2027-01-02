@@ -182,12 +182,13 @@ class TimingTest(unittest.TestCase):
         policy.bounds[0, 2] = -.093
         after = dict(scene(sx=-18, sy=-70, nx=-29, ny=11, gap=132.7),
                      width=58, height=182, leftMargin=9, rightMargin=71,
-                     objectWidth=36, objectHeight=51, distalDepth=[-49])
+                     objectWidth=36, objectHeight=51, distalDepth=[-49]*3)
         start = dict(after, nx=13.18, leftMargin=55, rightMargin=29)
         self.assertEqual(policy.decide(after)['action'], 'base/left')
         self.assertEqual(policy.decide(after, eligible=['base/right', 'wrist/down'])['action'], 'hold')
         for change in (dict(nx=-32), dict(ny=100), dict(gap=129), dict(leftMargin=6),
-                       dict(distalDepth=[0]), dict(sy=-30), dict(objectWidth=41), dict(sx=50)):
+                       dict(distalDepth=[-49]), dict(distalDepth=[0]*3), dict(sy=-30),
+                       dict(objectWidth=41), dict(sx=50)):
             self.assertEqual(policy.decide(dict(after, **change))['action'], 'hold')
         ctx = dict(label='base/right', startFeatures=start)
         stop = policy.decide(after, active_action=ctx)

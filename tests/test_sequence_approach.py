@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from learning.dual_view_capture import effective_vote, load_policy
 from learning.dual_view_policy import Catalog, GripperDispatchGate, VisualControl, _VisualStep, run_actions
@@ -35,6 +36,42 @@ def policy():
 
 
 class DirectionTest(unittest.TestCase):
+    def test_same_distal_ambiguity_blocks_lateral_selection_and_motion_across_policies(self):
+        from learning.visual_servo import VisualServo
+        from tests.test_closed_gripper_perception import near_image
+        from tests.test_open_side_approach import scene as side_image
+        from tests.test_relative_response_policy import fixture
+
+        data = artifact()
+        a, b = VisualSequenceTest.near(18, 0, -4.5), VisualSequenceTest.near(21, 11, -5.2)
+        data['closeGoals'].append(dict(profile='observed_deep', point=[.5, .28, -.02, .24], source='deep'))
+        data['descentResponses'] = [dict(source='sample', before=[a, a], after=[b, b])]
+        servo = VisualServo(data, approach_evaluation='close_coordinates')
+        servo.timings = {'shoulder/down': dict(visualServo=True)}
+        near = Image.fromarray(near_image(left=90, right=210, end=110)[:, :, ::-1])
+        for model in (fixture(), policy(), servo):
+            for top in (512, 594):
+                frame = side_image(747, top, 186)
+                start = model.observe(Image.fromarray(frame), near)
+                self.assertEqual(start['distalDepth'], [-21]*3 if top == 512 else None)
+                self.assertEqual(model.decide(start)['action'], 'base/right')
+                active = dict(label='base/right', startFeatures=start)
+                for case in ('threshold', 'clipped', 'reentry', 'below_window'):
+                    with self.subTest(model=type(model).__name__, top=top, case=case):
+                        image = frame.copy()
+                        if case in ('reentry', 'below_window'):
+                            end = top + (16 if case == 'reentry' else 153)
+                            image[490:end, 880:890] = 38
+                            image[end-6:end, 800:890] = 38
+                        else:
+                            end = top+16 if case == 'threshold' else top+135
+                            image[490:end, 800:807] = 78 if case == 'threshold' else 38
+                        observed = model.observe(Image.fromarray(image), near)
+                        self.assertEqual(model.decide(observed)['action'], 'hold')
+                        self.assertEqual(model.decide(observed, active_action=active)['action'], 'hold')
+                        self.assertEqual(model.decide(start, active_action=dict(active, startFeatures=observed))['action'],
+                                         'hold')
+
     def test_tracking_change_is_not_a_stable_scene_or_motion(self):
         p = policy()
         start = dict(scene(), sideTracking='paired_markers')
@@ -453,7 +490,10 @@ class DirectionTest(unittest.TestCase):
         ctx = dict(label='elbow/up', startFeatures=start)
         raised = dict(start, sy=-16, ny=32)
         self.assertEqual(p.decide(raised, active_action=ctx)['motionDecision'], 'continue')
-        clear = dict(raised, sy=-40)
+        clear = dict(raised, sy=-40, distalDepth=[-20]*3)
+        missing = dict(clear, distalDepth=None)
+        self.assertEqual(p.decide(missing, active_action=ctx)['action'], 'hold')
+        self.assertEqual(p.decide(missing)['action'], 'hold')
         self.assertEqual(p.decide(clear, active_action=ctx)['motionDecision'], 'planned_stop')
         self.assertEqual(p.decide(clear)['action'], 'base/right')
         self.assertEqual(p.decide(dict(clear, distalDepth=[1,2,3]))['action'], 'hold')
@@ -644,7 +684,8 @@ class VisualSequenceTest(unittest.TestCase):
             for _ in range(2):
                 self.publish(self.path[len(self.rows)])
             return
-        pos = [scene(), scene(sy=-35, ny=9, nx=12), scene(sy=-35, ny=9, nx=1),
+        pos = [scene(), dict(scene(sy=-35, ny=9, nx=12), distalDepth=[-15]*3),
+               dict(scene(sy=-35, ny=9, nx=1), distalDepth=[-15]*3),
                dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
         state = pos[len(self.rows)]
         if self.scenario.startswith('side_'):
@@ -688,7 +729,7 @@ class VisualSequenceTest(unittest.TestCase):
                 x = 12.5
             state = scene(sy=-70, nx=x) if len(self.rows) < 3 else pos[-1]
             if len(self.rows) == 3 and self.scenario == 'overshoot_after_wrist':
-                state = scene(sy=-40, nx=10)
+                state = dict(scene(sy=-40, nx=10), distalDepth=[-20]*3)
         if self.rows and self.scenario == 'unchanged':
             state = pos[0]
         self.publish(state)
@@ -713,7 +754,7 @@ class VisualSequenceTest(unittest.TestCase):
             self.assertIn(request['motor'], (2,3) if self.scenario.startswith('side_') else (2,5))
         if self.scenario == 'dispatch_drift' and self.rows:
             for _ in range(2):
-                self.publish(scene(sy=-35, ny=9, nx=12, sx=12))
+                self.publish(dict(scene(sy=-35, ny=9, nx=12, sx=12), distalDepth=[-15]*3))
 
     def confirm(self, cid, *, confirmed_request, dispatch_guard, motion_feedback, **kwargs):
         request = confirmed_request
@@ -730,7 +771,8 @@ class VisualSequenceTest(unittest.TestCase):
             target = [self.deep(43,28,39), self.path[2], self.path[3],
                       self.deep(12,-35,20), self.deep(22,1,31)][len(self.rows)]
         else:
-            target = [scene(sy=-40, ny=9), scene(sy=-35, ny=9, nx=1), scene(sy=9, ny=15)][len(self.rows)]
+            target = [scene(sy=-40, ny=9), dict(scene(sy=-35, ny=9, nx=1), distalDepth=[-15]*3),
+                      scene(sy=9, ny=15)][len(self.rows)]
         if self.scenario.startswith('overshoot') and not self.rows:
             target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
         if self.scenario.startswith('side_') and not self.scenario.startswith('side_drift'):
@@ -1023,7 +1065,8 @@ class VisualSequenceTest(unittest.TestCase):
         step = Mock(catalog=Mock(brake_band=4.))
         last = dict(label='base/right', start=scene(sy=-70, nx=13), planned=False, correcting=False)
         step.previous = dict(label='wrist/down', start=scene(sy=-70), commandId='w', lastLateral=last)
-        pairs = [dict(action='base/left', features=scene(sy=-40, nx=-10), unsafeMotionCommandId=None)
+        pairs = [dict(action='base/left', features=dict(scene(sy=-40, nx=-10), distalDepth=[-20]*3),
+                      unsafeMotionCommandId=None)
                  for _ in range(2)]
         self.assertEqual(_VisualStep._v2_progress_error(step, pairs), 'lateral_correction_unverified')
         last['planned'] = True

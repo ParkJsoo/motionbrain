@@ -2,14 +2,18 @@ import unittest
 
 import cv2
 import numpy as np
+from PIL import Image
 
-from learning.dual_view_policy import ACTIONS
+from learning.dual_view_capture import _previous_vote
+from learning.dual_view_policy import ACTIONS, VisualControl
 from learning.near_gripper_tip_observer import shallow_color_core_height
 from learning.relative_response_policy import SCHEMA, RelativeResponsePolicy
+from tests.test_closed_gripper_perception import near_image
+from tests.test_open_side_approach import scene
 
 
 def features(sx=4., sy=-120., nx=0., ny=-18., gap=120.):
-    return dict(sx=sx, sy=sy, nx=nx, ny=ny, gap=gap, width=60., height=180.,
+    return dict(sx=sx, sy=sy, nx=nx, ny=ny, gap=gap, width=60., height=180., sideBox=[783, 655, 60, 180],
                 distalDepth=None, leftMargin=25, rightMargin=25, nearTop=8, objectWidth=45, objectHeight=45)
 
 
@@ -131,6 +135,73 @@ class RelativeResponseTest(unittest.TestCase):
         ctx=dict(label='wrist/down',startFeatures=start)
         self.assertEqual(p.decide(features(sy=-113),active_action=ctx)['action'],'wrist/down')
         self.assertEqual(p.decide(features(sy=-113,ny=-15),active_action=ctx)['reason'],'learned_step_observed')
+
+    def test_active_approach_rejects_reversal_in_either_view_or_absolute_tip(self):
+        for mode in ('demonstrated_goal', 'close_coordinates'):
+            policy = RelativeResponsePolicy(artifact(), approach_evaluation=mode)
+            start = features()
+            active = dict(label='wrist/down', startFeatures=start)
+            self.assertEqual(policy.decide(features(sy=-122), active_action=active)['action'], 'wrist/down')
+            for change in (dict(sy=-130), dict(sy=-113, ny=-21), dict(sideBox=[783, 652, 60, 180])):
+                with self.subTest(mode=mode, change=change):
+                    vote = policy.decide(dict(start, **change), active_action=active)
+                    self.assertEqual((vote['action'], vote['reason']), ('hold', 'visual_motion_reversed'))
+            for change in (dict(sideObservationMode='open_start'), dict(sideBox=[790, 655, 60, 180]),
+                           dict(sideBox=None), dict(sideBox=[783, 655, 60])):
+                vote = policy.decide(dict(start, sy=-113, ny=-15, **change), active_action=active)
+                self.assertEqual((vote['action'], vote['reason']), ('hold', 'visual_motion_context_changed'))
+
+    def test_tracking_change_in_observed_images_stops_active_wrist(self):
+        policy = fixture()
+        frame = scene(747, 594, 186)
+        near = Image.fromarray(near_image(left=100, right=220, end=110)[:, :, ::-1])
+        start = policy.observe(Image.fromarray(frame), near)
+        self.assertEqual(start['sideTracking'], 'paired_markers')
+        self.assertEqual(policy.decide(start)['action'], 'wrist/down')
+        cv2.circle(frame, (1154, 353), 20, (238, 238, 238), -1)
+        cv2.ellipse(frame, (961, 475), (15, 8), 0, 0, 360, (141, 87, 121), -1)
+        active = dict(label='wrist/down', startFeatures=start)
+        vote = policy.predict(Image.fromarray(frame), near, active_action=active)
+        self.assertEqual(vote['features']['sideTracking'], 'single_marker_wrist_contour')
+        self.assertEqual((vote['action'], vote['reason']), ('hold', 'visual_motion_context_changed'))
+
+    def test_v1_previous_vote_preserves_only_tracking_for_admission(self):
+        control = VisualControl(None, .69, .69, clock=lambda: 1.3)
+
+        def sample(t, mode):
+            clock = dict(sourceEarliest=t, sourceLatest=t+.01, availableAt=t+.02)
+            f = features()
+            if mode:
+                f['sideTracking'] = mode
+            return dict(action='wrist/down', features=f, extClock=clock, nearClock=clock,
+                        frameId=f'side:{t}', nearFrameId=f'near:{t}', activeCommandId=None,
+                        closeCommandId=None, candidateVerifiedOffAt=.9)
+
+        for before, after, accepted in (('paired', 'paired', True), ('paired', 'single', False),
+                                        (None, 'paired', False), ('paired', None, False), (None, None, True)):
+            previous = _previous_vote(sample(1., before), measure_m3=False, session=None, response=True,
+                                      sequence_v2=False, candidates=True, agreement=False)
+            self.assertEqual(previous.get('features'), dict(sideTracking=before) if before else None)
+            current = dict(sample(1.2, after), previousPair=previous)
+            self.assertEqual(bool(control.admission(current, .9, candidate_boundary=.9)), accepted)
+
+    def test_lateral_overlap_blocks_selection_and_braking_credit_without_fallback(self):
+        policy = fixture()
+        for label, nx in (('base/left', -10.), ('base/right', 12.)):
+            start = dict(features(nx=nx, sy=-35.), distalDepth=[-15]*3)
+            self.assertEqual(policy.decide(start)['action'], label)
+            active = dict(label=label, startFeatures=start)
+            for sy, depth in ((-10., [17]*3), (-34., None), (-35., None), (-60., None), (-35., [-2, 0, -1]),
+                              (-35., [-1, -2]), (-35., [-1, float('nan'), -2]),
+                              (-35., [-15, -10, -15]), (-35., [-30]*3)):
+                with self.subTest(label=label, sy=sy):
+                    observed = dict(start, sy=sy, distalDepth=depth)
+                    for vote in (policy.decide(observed), policy.decide(observed, eligible=[label]),
+                                 policy.decide(dict(observed, nx=0.), active_action=active)):
+                        self.assertEqual((vote['action'], vote['reason']),
+                                         ('hold', 'lateral_sweep_clearance_unverified'))
+            reverse = policy.decide(dict(start, nx=nx*1.5), active_action=active)
+            self.assertEqual((reverse['action'], reverse['reason']), ('hold', 'visual_motion_reversed'))
 
     def test_active_close_does_not_reapply_open_jaw_admission(self):
         policy = RelativeResponsePolicy(artifact(), check_shallow_color_core=True)

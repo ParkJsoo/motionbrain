@@ -108,6 +108,19 @@ class ApproachReplayTest(unittest.TestCase):
         self.assertEqual(self.replay(rows)['skipped'], {'start_changed': 1})
         self.assertEqual(self.replay(rows, 'elbow/down')['disagreementCounts'], {'1': 1})
 
+    def test_v1_tracking_history_matches_the_vote_seen_by_the_controller(self):
+        tracked = dict(self.state, sideTracking='paired_markers')
+        rows = self.rows(tracked, tracked)
+        prior = rows[1]['previousPair']
+        for altered in (None, dict(sideTracking='single_marker_wrist_contour')):
+            prior['features'] = altered
+            with self.assertRaisesRegex(ValueError, 'broken_observation_history'):
+                self.replay(rows)
+        prior['features'] = dict(sideTracking=tracked['sideTracking'])
+        self.assertEqual(self.replay(rows)['compared'], 1)
+        rows[1]['features'] = dict(tracked, sideTracking='single_marker_wrist_contour')
+        self.assertEqual(self.replay(rows)['skipped'], {'ineligible_pair': 1})
+
     def test_hold_or_missing_features_do_not_count_as_agreement(self):
         hold = features(sx=6, sy=32, ny=18)
         rows = self.rows(hold, hold, hold)

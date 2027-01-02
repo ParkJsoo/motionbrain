@@ -104,7 +104,7 @@ class M3PilotTest(SequenceFixture):
         self.gate = GripperDispatchGate(threading.Event(), threading.Event(), paused_at=SimpleNamespace(value=0.))
         self.features = dict(sx=0, sy=-55, nx=0, ny=10, width=50, height=150, gap=130,
                              leftMargin=20, rightMargin=30, sideTracking='paired_markers',
-                             sideBox=[500, 500, 50, 150], distalDepth=None)
+                             sideBox=[500, 500, 50, 150], distalDepth=[-34]*3)
 
     def use_usb(self):
         camera = 'c'*32
@@ -365,7 +365,7 @@ class M3PilotTest(SequenceFixture):
 
     def test_early_review_stops_even_with_continue_and_observes_once(self):
         self.use_early_review()
-        self.features.update(height=199, sy=-79)
+        self.features.update(height=199, sy=-79, distalDepth=None)
         row = self.pilot(review=True)
         self.assertEqual(row['phase1M3Pilot']['policySha256'], self.early_digest)
         self.assertEqual(row['phase1M3Pilot']['nearReviewMs'], 590)
@@ -396,7 +396,7 @@ class M3PilotTest(SequenceFixture):
 
     def test_early_review_only_inside_fixed_window(self):
         self.use_early_review()
-        self.features.update(sy=-76)
+        self.features.update(sy=-76, distalDepth=None)
         self.assert_blocked('phase1_m3_review_window_required')
         for change in (dict(maxActions=2), dict(jointTiming='approach_m5_brake_v2')):
             with self.assertRaisesRegex(ValueError, 'phase1_m3_policy_mismatch'):
@@ -515,7 +515,11 @@ class M3PilotTest(SequenceFixture):
         self.assert_blocked('phase1_m3_prediction_changed', lambda: self.clock.sleep(.60))
 
     def test_separation_required(self):
-        self.features.update(sy=-34)
+        self.features.update(sy=-34, distalDepth=[-14]*3)
+        self.assert_blocked('phase1_m3_start_unverified')
+
+    def test_missing_depth_inside_sweep_window_blocks_pilot(self):
+        self.features.update(distalDepth=None)
         self.assert_blocked('phase1_m3_start_unverified')
 
     def test_changed_direction_prediction(self):

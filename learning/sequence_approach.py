@@ -1,6 +1,7 @@
 """V2 접근 전용. 시연에서 방향을 얻고 남은 오차는 매번 영상에서 다시 읽는다."""
 import numpy as np
 
+from learning.action_execution import finite
 from learning.open_side_approach import LEGACY_SIDE_VIEW, observe_open_side
 from learning.relative_response_policy import (APPROACH, RelativeResponsePolicy,
                                               feature_vector, normalized, optical_profile)
@@ -98,7 +99,7 @@ def _brake_cue(start, now, label):
 def _depth_verified(f):
     """세 밝기 기준의 측정이 일치하고 같은 턱끝을 가리키는지 확인한다."""
     depth = f.get('distalDepth')
-    return (depth is not None and len(depth) == 3 and np.isfinite(depth).all()
+    return (not f.get('distalDepthAmbiguous') and depth is not None and len(depth) == 3 and np.isfinite(depth).all()
             and 8 <= min(depth)-f['sy'] and max(depth)-f['sy'] <= 35 and max(depth)-min(depth) <= 4)
 
 
@@ -216,8 +217,14 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
 
     @staticmethod
     def _sweep_clear(f):
-        # 기존 광학 창의 말단-턱끝 차이 상한 35 px까지 고려한다. 실제 여유 거리는 별도 확인한다.
-        return f['sy'] <= -35 and (not f['distalDepth'] or max(f['distalDepth']) < 0)
+        # 턱끝이 판독 창보다 위에 있고 창도 비어 있을 때만 말단 미검출을 허용한다.
+        depth = f['distalDepth']
+        if f.get('distalDepthAmbiguous'):
+            return False
+        if depth is None:
+            return f['sy'] < -60
+        return (f['sy'] <= -35 and isinstance(depth, (list, tuple)) and len(depth) == 3
+                and all(finite(d) and d < 0 for d in depth) and _depth_verified(f))
 
     def _return_view(self, f, q):
         # 오른쪽 구동 한 건에서 실제 관찰한 중심 통과~정지 구간(픽셀, 흔들림 2px 포함).
@@ -380,6 +387,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                     return self.result('hold', 'visual_motion_context_changed', f)
         if min(f['leftMargin'], f['rightMargin']) < 3 or f['sy'] >= f['height']*.45:
             return self.result('hold', 'approach_clearance_unverified', f)
+        if f.get('distalDepthAmbiguous'):
+            return self.result('hold', 'lateral_sweep_clearance_unverified', f)
         wrist_mode = self.timings.get('wrist/up', {}).get('clearanceReviewMs')
         depth_step = self.timings.get('shoulder/down', {}).get('depthStep')
         side_mode = wrist_mode or self.timings.get('elbow/up', {}).get('clearanceReviewMs')
@@ -447,6 +456,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         direction = self._direction(label) if label in DIRECTIONS else None
         retreat = (label in ('wrist/up', 'elbow/up') and abs(start['nx']) > self.center_band
                    and not self._sweep_clear(start))
+        # 이격 판독이 불명확해졌다고 기존 정지 시점보다 더 오래 상승하지 않는다.
+        if retreat and f['sy'] <= -35 and not self._sweep_clear(f) and not _depth_verified(f):
+            return self.result('hold', 'lateral_sweep_clearance_unverified', f)
         wrist_mode = self.timings.get('wrist/up', {}).get('clearanceReviewMs')
         shoulder = label == 'shoulder/down' and 'shoulder/down' in self.timings
         if wrist_mode and not lateral and (label not in self.timings or not _wrist_window(f)):
@@ -460,7 +472,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'shoulder_reentry_unverified', f)
         reentry = (label == 'wrist/down' and (wrist_mode or self.timings.get('elbow/up', {}).get('clearanceReviewMs'))
                    and side_window(start))
-        if direction is None or not _same_scene(start, f) or lateral and not self._sweep_clear(f):
+        if (direction is None or not _same_scene(start, f)
+                or lateral and not (self._sweep_clear(start) and self._sweep_clear(f))):
             return self.result('hold', 'visual_motion_context_changed', f)
         slope = direction[0]/direction[1] if reentry else None
         movement = feature_vector(f)-feature_vector(start)

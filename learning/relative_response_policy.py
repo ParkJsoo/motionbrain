@@ -4,6 +4,7 @@ import math
 import cv2
 import numpy as np
 
+from learning.action_execution import finite
 from learning.dual_view_policy import ACTIONS
 from learning.near_gripper_tip_observer import (NearGripperTipObserver, observe_open_start,
                                                 shallow_color_core_height)
@@ -18,20 +19,30 @@ OPEN_START_ACTIONS = (*APPROACH, 'base/left', 'base/right')
 
 def distal_depth(rgb, box, *, left_margin=25):
     """Measure the distal dark region relative to the object's upper boundary."""
-    x, y, _, _ = box
-    if y < 60 or x < left_margin or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]:
-        return None
+    return _distal_observation(rgb, box, left_margin=left_margin)[0]
+
+
+def _distal_observation(rgb, box, *, left_margin=25):
+    """깊이와 판독 불명 여부를 반환한다. 창에 암부가 없는 경우만 빈 창으로 구분한다."""
+    x, y, width, height = box
+    if (y < 60 or x < left_margin or y+135 > rgb.shape[0] or x+130 > rgb.shape[1]
+            or y+height > rgb.shape[0] or x+width > rgb.shape[1]):
+        return None, True
+    # 창 밖에서 연결된 턱이 기둥 아래쪽으로 돌아들어올 수도 있어 물체 전체 높이로 대조한다.
+    dark = bool(np.any(rgb[y:y+height, x:x+width].max(axis=2) < 95))
     patch = rgb[y-60:y+135, x-left_margin:x+130].max(axis=2)
     depths = []
     for threshold in (65, 80, 95):
         _, _, stats, _ = cv2.connectedComponentsWithStats(np.uint8(patch < threshold))
         if len(stats) < 2:
-            return None
-        _, top, _, height, area = stats[1+np.argmax(stats[1:, 4])]
-        if area < 200 or top + height >= patch.shape[0]:
-            return None
-        depths.append(int(top + height - 61))
-    return depths if max(depths)-min(depths) <= 4 else None
+            return None, dark or bool(np.any(patch < 95))
+        _, top, _, size, area = stats[1+np.argmax(stats[1:, 4])]
+        if area < 200 or top + size >= patch.shape[0]:
+            return None, True
+        depths.append(int(top + size - 61))
+    if max(depths)-min(depths) > 4:
+        return None, True
+    return depths, max(depths) < 0 and dark
 
 
 def optical_profile(f, *, use_shallow_color_core=False):
@@ -77,6 +88,29 @@ def close_coordinate_errors(f, delta=(0, 0, 0, 0, 0)):
 
 def feature_vector(f):
     return np.array([f[k] for k in COORDS], dtype=float)
+
+
+def _sweep_clear(f):
+    from learning.sequence_approach import SequenceApproachPolicy
+    return (all(finite(m) and m >= 3 for m in (f['leftMargin'], f['rightMargin']))
+            and SequenceApproachPolicy._sweep_clear(f))
+
+
+def _approach_veto(label, start, now, movement, delta, channels):
+    """진행 판정과 재선택 전에 기존 접근의 관측 불연속·역행을 차단한다."""
+    from learning.sequence_approach import JITTER, LATERAL, _jaw, _same_scene
+    if (start.get('sideTracking') != now.get('sideTracking')
+            or any(not isinstance(box, (tuple, list)) or len(box) != 4 or not all(map(finite, box))
+            for box in (start.get('sideBox'), now.get('sideBox'))) or not _same_scene(start, now)):
+        return 'visual_motion_context_changed'
+    lateral = label in LATERAL
+    if lateral and not (_sweep_clear(start) and _sweep_clear(now)):
+        return 'lateral_sweep_clearance_unverified'
+    sign = 1 if label.endswith(('/down', '/left')) else -1
+    if (sign*movement[2 if lateral else 1] < -JITTER
+            or not lateral and sign*(_jaw(now)[1]-_jaw(start)[1]) < -JITTER
+            or any(movement[i]*np.sign(delta[i]) < -JITTER for i in channels)):
+        return 'visual_motion_reversed'
 
 
 def normalized(f):
@@ -141,7 +175,7 @@ class RelativeResponsePolicy:
                     or str(exc) != 'side_forearm_pair_missing_or_ambiguous'):
                 raise
             observed = observe_open_start_side(rgb)
-        return self._features_from_side(rgb, near, observed)
+        return dict(self._features_from_side(rgb, near, observed), sideTracking=observed['trackingMode'])
 
     def _features_from_side(self, rgb, near, observed, *, tip_observer=None, closing=False):
         image = cv2.cvtColor(np.asarray(near.convert('RGB')), cv2.COLOR_RGB2BGR)
@@ -162,10 +196,13 @@ class RelativeResponsePolicy:
         left, right = (g['components'][k]['bbox'] for k in ('left', 'right'))
         bx, by, bw, bh = g['object']['bbox']
         box = observed['box']
+        depths, ambiguous = _distal_observation(rgb, box)
         features = dict(zip(COORDS, [*observed['sideOffsetPx'], *g['state']]),
                     width=box[2], height=box[3], sideBox=box, objectWidth=bw, objectHeight=bh,
                     leftMargin=bx-left[0]-left[2], rightMargin=right[0]-bx-bw,
-                    nearTop=by-max(left[1]+left[3], right[1]+right[3]), distalDepth=distal_depth(rgb, box))
+                    nearTop=by-max(left[1]+left[3], right[1]+right[3]), distalDepth=depths)
+        if ambiguous and features['sy'] <= -35:
+            features['distalDepthAmbiguous'] = True
         if fallback:
             features['nearObservationMode'] = 'open_start'
         if hasattr(self, 'grip_geometry'):
@@ -249,6 +286,10 @@ class RelativeResponsePolicy:
             delta = np.array(model['delta'])
             # Only channels with resolvable displacement can measure completion.
             channels = model['progressChannels']
+            if label in OPEN_START_ACTIONS:
+                veto = _approach_veto(label, start, f, movement, delta, channels)
+                if veto:
+                    return self.result('hold', veto, f)
             if (channels and all(f.get(k) == start.get(k) for k in modes)
                     and all(movement[i]/delta[i] >= model['stepFraction'] for i in channels)):
                 return self.result('hold', 'learned_step_observed', f, measuredProgress=[
@@ -278,7 +319,7 @@ class RelativeResponsePolicy:
                 return self.result('gripper/close', 'preclose_dual_view_match', f,
                                    source=self.goals[i]['source'], profile=close_profile, forceVerified=False)
         if abs(f['nx']) > self.center_band:
-            if f['sy'] >= 0 or min(f['leftMargin'], f['rightMargin']) < 3:
+            if not _sweep_clear(f):
                 return self.result('hold', 'lateral_sweep_clearance_unverified', f)
             lateral = [label for label in ('base/left','base/right') if eligible is None or label in eligible]
             if not lateral:

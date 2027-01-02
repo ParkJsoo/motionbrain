@@ -152,7 +152,9 @@ def replay_approach(plan, policy, rows, *, session, excluded=None):
     for first, last in pairwise(rows):
         prior = last.get('previousPair')
         if (not prior or any(prior[k] != first[k] for k in required)
-                or any(prior.get(k) != first.get(k) for k in context)):
+                or any(prior.get(k) != first.get(k) for k in context)
+                or (prior.get('features') or {}).get('sideTracking')
+                != (first.get('features') or {}).get('sideTracking')):
             raise ValueError('broken_observation_history')
         # Clearing the command slot does not establish a new stationary pose.
         if _in_motion(first):
