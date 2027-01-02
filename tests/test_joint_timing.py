@@ -489,6 +489,28 @@ class TimingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_policy(plan)
 
+    def test_centered_audit_reconstructs_two_targets_in_order_and_at_every_read(self):
+        from learning.close_transition_evidence import _centered_commands
+        plan = dict(self.centered_plan(), controllerBootId="b"*32)
+        catalog = live_catalog(plan, execution_profiles(plan))
+
+        def step(label, angle, nonce):
+            return dict(actionLabel=label, commandId=catalog.command_id(label, nonce*32),
+                        startPoseChecks=[dict(shoulderDeg=angle), dict(shoulderDeg=angle+.01)])
+
+        wrist = step('wrist/up', 217.70, 'c')
+        first = step('shoulder/down', 217.70, 'a')
+        second = step('shoulder/down', 216.99, 'b')
+        for prefix in ([], [wrist]):
+            result = _centered_commands(plan, prefix+[first, second])
+            self.assertEqual([c['targetDegrees'] for c in result[-2:]], [216.875, 216.125])
+        for steps in ([second], [first, first], [first, wrist], [first, second, second],
+                      [step('wrist/up', 216.99, 'd')], [dict(first, startPoseChecks=[])],
+                      [step('shoulder/down', 217.4, 'e'), step('shoulder/down', 217., 'f')],
+                      [first, dict(second, startPoseChecks=first['startPoseChecks'][:1]+second['startPoseChecks'][1:])]):
+            with self.assertRaises(ValueError):
+                _centered_commands(plan, steps)
+
     def test_centered_step_restores_margin_without_a_lateral_sweep(self):
         policy = load_policy(self.centered_plan())
         f = dict(scene(sx=22.5, sy=19, nx=-5.67, ny=23, gap=133), objectHeight=68, distalDepth=[39]*3)

@@ -3,12 +3,14 @@ from learning.action_execution import (SEQUENCE_V2, V2_SERVO_IDS, check_v2_shoul
                                        finite, output_snapshot_cursor, selected_outputs, timer_won_planned_stop)
 from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
+from learning.autonomous_output import LiveApproachCatalog
 from learning.device_adapter import DeviceReadError
+from learning.joint_timing import CENTER_PROFILE, check_joint_timing
 from learning.dual_view_capture import verified_close_receipt
 from learning.dual_view_policy import VisualControl, settled_after_off, transition_output, usable
 from learning.m3_sequence_maintenance import _request
 from learning.perception_replay import bind_action, key, require
-from learning.postclose_cycle import CLOCKS, DISPATCH_RESERVE
+from learning.postclose_cycle import CLOCKS, DISPATCH_RESERVE, M4_MIN_DELTA
 from learning.sequence_approach import DIRECTIONS
 from learning.shoulder_route_data import OUTPUT_CAPACITY, idle_angle
 from learning.table_grip import CLOSE, TableGripCatalog
@@ -93,6 +95,38 @@ def _terminal(result, record, closing, cursor, rows, indices, control):
         verified_close_receipt(record['bootId'], result)
 
 
+def _centered_commands(plan, actions):
+    """V9 실제 제출 순서와 모든 시작각을 대조한다. 두 번째 목표를 첫 하강에 허용하지 않는다."""
+    catalog = LiveApproachCatalog(plan['profiles'])
+    catalog.sequence_v2 = True
+    catalog.timings = check_joint_timing(plan, plan['profiles'])
+    label = 'shoulder/down'
+    targets = [plan['profiles'][label]['command']['targetDegrees'], catalog.timings[label]['nextTargetDegrees']]
+    commands = []
+    previous_angle = None
+    for i, step in enumerate(actions):
+        action = step['actionLabel']
+        command = plan['profiles'][action]['command']
+        if action == label:
+            require(targets, 'excess_descent')
+            command = dict(command, targetDegrees=targets.pop(0))
+        else:
+            require(i == 0 and action == 'wrist/up', 'invalid_centered_sequence')
+        checks = step['startPoseChecks']
+        expected = dict(command, bootId=plan['controllerBootId'], commandId=step['commandId'])
+        require(len(checks) >= 2, 'missing_centered_pose_checks')
+        for check in checks:
+            angle = check['shoulderDeg']
+            require(finite(angle) and (previous_angle is None or previous_angle - angle > M4_MIN_DELTA)
+                    and catalog.request(action, angle, plan['controllerBootId'], step['commandId']) == expected
+                    and (action == label or catalog._command_at(label, angle)['targetDegrees'] == targets[0]),
+                    'centered_target_mismatch')
+        if action == label:
+            previous_angle = checks[-1]['shoulderDeg']
+        commands.append(command)
+    return commands
+
+
 def verify_outputs(plan, rows, actions, journal, before, after):
     """정지 조회 사이의 모든 명령과 출력을 검증한다. 관측과 종료 판정은 호출자가 맡는다."""
     try:
@@ -111,7 +145,9 @@ def verify_outputs(plan, rows, actions, journal, before, after):
         ordinal, cursor = before['cap']['recordCount'], before['cursor']
         earliest_off_check = before['at']
         previous, writes = None, []
-        for result in actions:
+        centered = plan.get('jointTiming') == CENTER_PROFILE
+        commands = _centered_commands(plan, actions) if centered else None
+        for i, result in enumerate(actions):
             label, cid = result['actionLabel'], result['commandId']
             row, action = journal[cid], result['action']
             req = _request(row, boot)
@@ -125,7 +161,7 @@ def verify_outputs(plan, rows, actions, journal, before, after):
                     and record['ordinal'] == ordinal+1
                     and result['admissionPairs'] == result['alignedPoseAdmissions'][-1],
                     'unbound_record')
-            command = plan['profiles'][label]['command']
+            command = commands[i] if centered else plan['profiles'][label]['command']
             if closing:
                 angle = result['startPoseChecks'][-1]['shoulderDeg']
                 require(TableGripCatalog(plan).eligible_at(angle) == [CLOSE], 'table_pose_changed')
