@@ -156,6 +156,49 @@ class MotionBrainKinematicsTest(unittest.TestCase):
         self.assertAlmostEqual(pose.x_m, 0.28, places=2)
         self.assertAlmostEqual(pose.z_m, 0.07, places=2)
 
+    def assert_ik_round_trip(self, angles):
+        goal = forward_kinematics(angles)
+        self.assertTrue(goal.within_joint_limits)
+        solution = inverse_kinematics(
+            goal.x_m, goal.y_m, goal.z_m, target_tool_pitch_rad=goal.pitch_rad,
+        )
+        self.assertTrue(solution.reachable, (angles, solution))
+        self.assertEqual(joint_limit_violations(solution.joint_angles), ())
+        pose = forward_kinematics(solution.joint_angles)
+        self.assertLess(math.dist((goal.x_m, goal.y_m, goal.z_m), (pose.x_m, pose.y_m, pose.z_m)), 1e-12)
+        self.assertAlmostEqual(math.remainder(pose.pitch_rad - goal.pitch_rad, math.tau), 0, places=12)
+        return solution
+
+    def test_ik_uses_other_elbow_only_when_required(self):
+        self.assertGreater(inverse_kinematics(.28, 0, .07).joint_angles.elbow_pitch, 0)
+        solution = self.assert_ik_round_trip(JointAngles(*map(math.radians, (0, 60, -40, -60))))
+        self.assertAlmostEqual(math.degrees(solution.joint_angles.elbow_pitch), -40)
+        # Both branches require an elbow outside the control limits.
+        rejected = inverse_kinematics(.21, 0, .07)
+        self.assertFalse(rejected.reachable)
+        self.assertEqual(rejected.reason, "joint_limit_violation")
+        self.assertIn("elbow_pitch_joint", rejected.joint_limit_violations)
+
+    def test_ik_control_workspace_grid(self):
+        # Same forward-facing, above-table sample used for the FK/IK audit.
+        for shoulder in range(-80, 81, 10):
+            for elbow in range(-80, 81, 10):
+                for wrist in range(-80, 81, 10):
+                    if not elbow or abs(shoulder + elbow + wrist) > 90:
+                        continue
+                    angles = JointAngles(*map(math.radians, (30, shoulder, elbow, wrist)))
+                    pose = forward_kinematics(angles)
+                    if pose.radial_reach_m > 0 and pose.z_m >= 0:
+                        self.assert_ik_round_trip(angles)
+
+    def test_ik_extended_and_joint_limit_roundoff(self):
+        for shoulder in range(-13, 90):
+            self.assert_ik_round_trip(JointAngles(shoulder_pitch=math.radians(shoulder)))
+        for degrees in [(30, 90, -90, -90), (0, 30, -90, -30), (0, 0, 90, -90)]:
+            self.assert_ik_round_trip(JointAngles(*map(math.radians, degrees)))
+        for target in (.31 + 1e-9, .13 - 1e-9):
+            self.assertEqual(inverse_kinematics(target, 0, .07).reason, "outside_workspace")
+
     def test_inverse_kinematics_outside_workspace(self) -> None:
         solution = inverse_kinematics(2.0, 0.0, 0.09)
 

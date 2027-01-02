@@ -222,25 +222,35 @@ def inverse_kinematics(
     distance = math.sqrt(distance_sq)
     min_reach = abs(l1 - l2)
     max_reach = l1 + l2
-    reachable = min_reach <= distance <= max_reach
+    # Allow only arithmetic roundoff at the two workspace boundaries.
+    distance_tol = 8 * math.ulp(max_reach)
+    reachable = min_reach - distance_tol <= distance <= max_reach + distance_tol
 
     cos_elbow_raw = (distance_sq - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)
     cos_elbow = min(max(cos_elbow_raw, -1.0), 1.0)
-    elbow = math.atan2(math.sqrt(max(0.0, 1.0 - cos_elbow * cos_elbow)), cos_elbow)
-    shoulder = math.atan2(wrist_z, wrist_radius) - math.atan2(
-        l2 * math.sin(elbow),
-        l1 + l2 * math.cos(elbow),
-    )
-    wrist = target_tool_pitch_rad - shoulder - elbow
+    # Near full extension, acos magnifies tiny errors in the cosine.
+    magnitude = 0.0 if abs(distance - max_reach) <= distance_tol else math.acos(cos_elbow)
 
-    angles = JointAngles(
-        base_yaw=yaw,
-        shoulder_pitch=shoulder,
-        elbow_pitch=elbow,
-        wrist_pitch=wrist,
-        gripper=0.0,
-    )
+    def candidate(elbow: float) -> JointAngles:
+        shoulder = math.atan2(wrist_z, wrist_radius) - math.atan2(
+            l2 * math.sin(elbow), l1 + l2 * math.cos(elbow),
+        )
+        wrist = normalize_angle(target_tool_pitch_rad - shoulder - elbow)
+        angles = JointAngles(yaw, shoulder, elbow, wrist)
+        # Snap only numerical noise at a joint stop, never a physically invalid pose.
+        bounded = clamp_to_joint_limits(angles)
+        if all(abs(a - b) <= 1e-12 for a, b in zip(angles.as_list(), bounded.as_list())):
+            return bounded
+        return angles
+
+    # Keep the existing positive branch and diagnostics when both/neither work.
+    angles = candidate(magnitude)
     violations = joint_limit_violations(angles)
+    if reachable and violations:
+        other = candidate(-magnitude)
+        if not joint_limit_violations(other):
+            angles = other
+            violations = ()
     reason = "ok"
     if not reachable:
         reason = "outside_workspace"
