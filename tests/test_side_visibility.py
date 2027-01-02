@@ -58,6 +58,49 @@ class VisibilityTest(unittest.TestCase):
         self.case.policy.responses[WRIST]['delta'][0] = 4
         self.assertEqual(self.compare({WRIST: good})['selected'], 'hold')
 
+    def test_nearby_deep_reference_is_uncollectable_even_outside_matched_goal(self):
+        policy = self.case.policy
+        policy.timings = {'elbow/down': dict(nearReviewMs=590)}
+        policy.center_band = 5.7
+        self.current[0].update(sx=31, width=64, nx=-2.7, sy=39, distalDepth=[74]*3)
+        self.current[1].update(sx=30.5, width=65, nx=-2.5, sy=40, distalDepth=[74]*3)
+        result = self.compare({})
+        self.assertEqual((result['selected'], result['reason']), ('hold', 'no_nearby_pulse'))
+        info = result['referenceAdmission']
+        self.assertEqual(info['boundsPx']['nx'][0], -4.25)
+        self.assertAlmostEqual(info['boundsPx']['nx'][1], 1.3)
+        self.assertEqual(info['boundsPx']['sx'], [27., 34.5])
+        self.assertEqual(info['boundsPx']['sy'], [36., 43.])
+        self.assertEqual(info['middleDepthBoundsPx'], [70., 78.])
+        # 3px 중심 오차로 원래는 제출되던 장면에서도 넓은 중심 띠와 깊은 창이면 정지한다.
+        self.assertEqual(policy.decide(self.before[0], eligible=[WRIST])['reason'], 'no_visual_direction_gain')
+        for label, setting in [('elbow/up', 'clearanceReviewMs'), ('wrist/up', 'clearanceReviewMs'),
+                               ('shoulder/down', 'visualServo'), ('shoulder/down', 'depthStep')]:
+            policy.timings[label] = {setting: 1}
+            self.assertEqual(self.compare({})['referenceAdmission']['state'], 'undetermined')
+            del policy.timings[label]
+        for f in self.current:
+            f['distalDepth'] = [73]*3
+        self.assertEqual(self.compare({})['referenceAdmission']['state'], 'undetermined')
+
+    def test_tracking_change_cannot_support_recovery_and_preserves_denominator(self):
+        fallback = 'single_marker_wrist_contour'
+        self.current[1]['sideTracking'] = fallback
+        result = self.compare({WRIST: [self.good]*2})
+        self.assertEqual(result['sideTracking'], ['paired_markers', fallback])
+        self.assertEqual((result['selected'], result['reason']), ('hold', 'visibility_tracking_unverified'))
+        self.assertEqual(result['suppliedOutcomes'][WRIST], {'recovered': 2})
+        self.current[1]['sideTracking'] = 'paired_markers'
+        frames = [recovered()]*2
+        report, after = self.case.window(self.case.records(frames), frames)
+        for index in (0, 1):
+            before_, after_ = deepcopy((self.before, after))
+            (before_, after_)[index][0]['sideTracking'] = fallback
+            bad = visibility_sample(WRIST, before_, report, after_)
+            result = self.compare({WRIST: [self.good, self.good, bad]})
+            self.assertEqual(result['selected'], 'hold')
+            self.assertEqual(result['candidates'][WRIST]['nearbyOutcomes'], {'recovered': 2, 'unknown': 1})
+
     def test_failures_and_unknown_outcomes_veto_apparent_success(self):
         for sample, reason in [(self.sample(recovered(-51)), 'motion_unverified'),
                                (self.sample(recovered(-52)), 'not_recovered'),

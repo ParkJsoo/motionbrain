@@ -6,12 +6,14 @@ import numpy as np
 
 from learning.close_goal import (GROUPS, _project, _vector, approach_menu, candidate_exclusion,
                                  feedback_accepts_stop, projection_blocker)
-from learning.sequence_approach import JITTER, _depth_verified, observed_progress, side_progress
-from learning.table_grip import centered, close_geometry_blockers
+from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified,
+                                        observed_progress, side_progress)
+from learning.table_grip import MAX_CENTER_OFFSET_PX, centered, close_geometry_blockers
 
 # 시작에 없는 겹침 깊이는 거리와 변위 양쪽에서 제외한다. 회복은 실제 종단 영상에서만 센다.
 OBSERVED = {k: n for k, n in GROUPS.items() if k != 'edgeOverlapDepth'}
 MISSING = {'direct_edge_overlap', 'side_edge_clearance'}
+NEARBY_PX = 2*JITTER
 
 
 def visibility_start(report, features, *, admission=False):
@@ -27,6 +29,44 @@ def _margin(f):
     return f['width']/2-abs(f['sx'])
 
 
+def _paired(features):
+    return all(f and f.get('sideTracking') == 'paired_markers' for f in features)
+
+
+def _reference_admission(policy, current):
+    """현재 두 쌍 모두에 가까운 제출 장면에서 일반 접근의 펄스 선택이 불가능한 경우만 판별한다."""
+    unknown = dict(state='undetermined')
+    if type(policy) is not SequenceApproachPolicy:
+        return unknown
+    timing = policy.timings
+    shoulder = timing.get('shoulder/down', {})
+    if (shoulder.get('depthStep') or shoulder.get('visualServo')
+            or any(timing.get(k, {}).get('clearanceReviewMs') for k in ('wrist/up', 'elbow/up'))
+            or not timing.get('elbow/down', {}).get('nearReviewMs')
+            or not any(g['profile'] == 'observed_deep' for g in policy.goals)):
+        return unknown
+
+    # _nearby의 교집합에 제출 전 중심 조건을 추가한다. 이 안에서 후퇴 분기도 없어야 한다.
+    bounds = {k: [max(f[k] for f in current)-NEARBY_PX, min(f[k] for f in current)+NEARBY_PX]
+              for k in ('sx', 'sy', 'nx', 'ny', 'gap', 'objectHeight')}
+    lo, hi = bounds['nx']
+    bounds['nx'] = [max(lo, -MAX_CENTER_OFFSET_PX), min(hi, MAX_CENTER_OFFSET_PX)]
+    if (any(a > b for a, b in bounds.values()) or max(map(abs, bounds['nx'])) > policy.center_band
+            or bounds['sy'][0] < 0 or bounds['objectHeight'][0] <= 50):
+        return unknown
+    # 깊은 접근에서 _residual은 축별 구간까지의 차이다. 세로축은 말단 깊이의 양 끝도 대조한다.
+    # 두 끝의 잔차가 모두 0이면 내부에서도 모든 방향의 내적이 0이다.
+    depths = [f['distalDepth'][1] for f in current]
+    depth_bounds = [max(depths)-NEARBY_PX, min(depths)+NEARBY_PX]
+    for index, depth in product((0, 1), depth_bounds):
+        point = {k: limits[index] for k, limits in bounds.items()}
+        point.update(width=current[0]['width'], distalDepth=[depth]*3)
+        if np.any(policy._residual(point)):
+            return unknown
+    return dict(state='no_nearby_pulse', reason='zero_approach_residual',
+                boundsPx=bounds, middleDepthBoundsPx=depth_bounds)
+
+
 def _progress(a, b, label):
     return (observed_progress(a, b, label) and side_progress(a, b)
             and abs(a['gap']-b['gap']) <= JITTER and _margin(b)-_margin(a) > JITTER)
@@ -35,8 +75,9 @@ def _progress(a, b, label):
 def visibility_sample(label, before, report, after):
     """출발로만 근접도를 정한다. 회복 실패와 판독 불가도 해당 배치의 한 표다."""
     projection = report['openProjection']
-    if projection['state'] in ('unverified_window', 'inconsistent_projection', 'tip_unverified',
-                               'bracket_unverified'):
+    if (not _paired(before) or not _paired(after)
+            or projection['state'] in ('unverified_window', 'inconsistent_projection',
+                                       'tip_unverified', 'bracket_unverified')):
         outcome = 'unknown'
     elif (report['state'] != 'geometry_only' or projection_blocker(projection)
           or any(p['side']['threeColumn'] != 'in_range' for p in projection['pairs'])):
@@ -49,7 +90,7 @@ def visibility_sample(label, before, report, after):
 
 
 def _nearby(before, current):
-    return all(np.max(np.abs(_vector(a, OBSERVED)-_vector(f, OBSERVED))) <= 2*JITTER
+    return all(np.max(np.abs(_vector(a, OBSERVED)-_vector(f, OBSERVED))) <= NEARBY_PX
                for a, f in product(before, current))
 
 
@@ -120,6 +161,12 @@ def compare_visibility(policy, profiles, rows, report, current, references):
     if not visibility_start(report, current) or any(r.get('motionDecision', 'continue') != 'continue' for r in rows):
         return dict(result, reason='visibility_start_unverified')
     menu = approach_menu(profiles, rows[-1])
+    result['referenceAdmission'] = _reference_admission(policy, current)
+    result['sideTracking'] = [f.get('sideTracking') for f in current]
+    if not _paired(current):
+        return dict(result, reason='visibility_tracking_unverified')
+    if result['referenceAdmission']['state'] == 'no_nearby_pulse':
+        return dict(result, reason='no_nearby_pulse')
     profile = rows[-1]['profile']
     label, reason, result['candidates'] = _rank(policy, profile, current, menu, references)
     if label != 'hold':
