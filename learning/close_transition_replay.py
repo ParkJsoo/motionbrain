@@ -6,7 +6,7 @@ from learning.action_execution import SEQUENCE_V2
 from learning.action_journal import journal_snapshot
 from learning.approach_feedback import replay_feedback
 from learning.artifacts import _decode_json
-from learning.close_goal import CORRECTABLE, compare_goal
+from learning.close_goal import CORRECTABLE, projection_blocker, select_after_approach
 from learning.close_transition import evaluate_window
 from learning.close_transition_evidence import verify_outputs
 from learning.dual_view_capture import load_policy, verified
@@ -102,6 +102,8 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
     seen = set(previous[2].values())
     blockers = Counter()
     projections = Counter()
+    choices = Counter()
+    reasons = Counter()
     passed = 0
     for index, row in enumerate(rows[1:], 1):
         current = images(folder, plan, bindings, row)
@@ -110,18 +112,21 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
         seen.update(current[2].values())
         window = rows[index-1:index+1], row['decidedAt'], None
         report, features = _assess(plan, policy, window, (previous, current))
+        comparison = select_after_approach(policy, plan['profiles'], window[0], report, features, {})
+        choices[comparison['nextChoice']['action']] += 1
+        reasons[comparison['nextChoice']['reason']] += 1
         blockers.update(report['blockers'])
         projections[report['openProjection']['state']] += 1
         passed += report['state'] == 'geometry_only'
         previous = current
-    report['approachComparison'] = compare_goal(policy, plan['profiles'], rows[-1], report, features, {})
+    report['approachComparison'] = comparison
     report.update(source='observation', commandCount=0, terminal=None, approachToCloseVerified=False,
                   planSha256=plan_sha256, decisionsSha256=decisions_sha256,
                   decisionRows=[len(rows)-1, len(rows)], observationPairs=len(rows),
                   recordedPrecloseHolds=sum(r.get('action') == 'hold' and r.get('reason') == 'preclose_ready'
                                             for r in rows),
                   adjacentWindows=len(rows)-1, geometryOnlyWindows=passed, blockerWindows=dict(blockers),
-                  projectionWindows=dict(projections))
+                  projectionWindows=dict(projections), choiceWindows=dict(choices), choiceReasons=dict(reasons))
     return report
 
 
@@ -164,7 +169,8 @@ def _references(plan, folder, setup, references, journal, seen, first_row, query
         pair = []
         for window in windows:
             report, features = _evaluate(path, source, policy, bindings, window, seen)
-            require(set(report['blockers']) <= CORRECTABLE | {'approach_not_ready'}, 'invalid_reference_window')
+            require(set(report['blockers']) <= CORRECTABLE | {'approach_not_ready'}
+                    and projection_blocker(report['openProjection']) is None, 'invalid_reference_window')
             pair.append(features)
         samples.setdefault(label, []).append(pair)
     return samples
@@ -197,7 +203,7 @@ def replay_close_transition(folder, *, journal=None, before=None, after=None, co
         require(compare_approach and references and not closing, 'unexpected_references')
     if compare_approach:
         samples = _references(plan, folder, setup, references, reference_journal, seen, rows[0], actions) if references else {}
-        report['approachComparison'] = compare_goal(policy, plan['profiles'], selected[-1], report, features, samples)
+        report['approachComparison'] = select_after_approach(policy, plan['profiles'], selected, report, features, samples)
     # 취소·완료는 사후 사실이다. 사전 형상 판정에 넣거나 다음 명령을 만들지 않는다.
     report.update(source='observation' if not actions else 'close' if closing else 'approach',
                   commandCount=len(actions), terminal=actions[-1]['action']['record']['state'] if actions else None,

@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from learning.close_goal import compare_goal
+from learning.close_goal import compare_goal, select_after_approach
 from learning.close_observation import observe_close
 from learning.close_transition import evaluate_window
 from learning.close_transition_replay import replay_close_transition
@@ -57,6 +57,68 @@ class GoalTest(unittest.TestCase):
     def compare(self, references):
         return compare_goal(self.policy, self.profiles, self.rows[-1], self.report, self.current, references)
 
+    def select(self, frames, references, *, corrected=False, at=10.4):
+        rows = self.records(frames)
+        report, current = self.window(rows, frames, at)
+        comparison = select_after_approach(self.policy, self.profiles, rows, report, current, references,
+                                           corrected=corrected)
+        choice = comparison['nextChoice']
+        self.assertFalse(choice['controlEligible'] or choice['trainingEligible'] or choice['evaluationEligible'])
+        return comparison
+
+    def test_close_review_requires_fresh_projection_even_with_satisfied_geometry(self):
+        frames = [images(), images(shift=1)]
+        ready = self.select(frames, {}, corrected=True)
+        self.assertEqual((ready['selected'], ready['nextChoice']['action']), ('hold', 'review_close'))
+        self.assertIsNone(ready['nextChoice']['label'])
+        with patch('learning.open_grasp._pixels', side_effect=ValueError):
+            missing = self.select(frames, {})
+        self.assertEqual((missing['reason'], missing['nextChoice']['action']), ('geometry_satisfied', 'hold'))
+        self.assertEqual(self.select(frames, {}, at=11.)['nextChoice']['action'], 'hold')
+        rows = self.records(frames)
+        report, current = self.window(rows, frames)
+        for pair in report['openProjection']['pairs']:
+            pair['side'].update(threeColumn='unobserved', threeColumnPx=None)
+        choice = select_after_approach(self.policy, self.profiles, rows, report, current, {})['nextChoice']
+        self.assertEqual((choice['action'], choice['reason']), ('hold', 'close_projection_unverified'))
+        for menu in ([WRIST, WRIST], {WRIST: False}):
+            for row in rows:
+                row['eligibleActions'] = menu
+            with self.assertRaisesRegex(ValueError, 'invalid_approach_menu'):
+                select_after_approach(self.policy, self.profiles, rows, report, current, {})
+
+    def test_three_column_drift_vetoes_close_despite_stable_edge(self):
+        frames = [images(offset=-51), images(offset=-51, shift=1)]
+        frames[1][0].paste((180, 180, 180), (951, 732, 952, 736))
+        result = self.select(frames, {})
+        self.assertEqual(result['reason'], 'geometry_satisfied')
+        choice = result['nextChoice']
+        self.assertEqual((choice['action'], choice['reason']), ('hold', 'inconsistent_projection'))
+
+    def test_individual_nearby_reference_can_leave_residual_despite_shared_winner(self):
+        # 12px 배치는 8px에서만 근접 자료다. 3px 개선 뒤에도 5px가 남는다.
+        extra = ([observe_close(self.policy, *pair, eligible=[WRIST])['features']]*2
+                 for pair in (images(shift=12), raised(9)))
+        result = self.select([images(shift=7), images(shift=8)], {WRIST: [self.sample()]*2+[tuple(extra)]})
+        self.assertEqual(result['pairChoices'], [WRIST, WRIST])
+        self.assertFalse(any(result['candidates'][WRIST]['forecast']['worstDeficitsPx'].values()))
+        self.assertEqual(result['nextChoice']['reason'], 'predicted_residual')
+
+    def test_one_correction_needs_full_predicted_alignment_and_a_measured_bracket(self):
+        good = [self.sample()]*2
+        partial = [self.sample(nx=-7, contourDistances=[32, 46])]*2
+        for refs, spent, reason in [({}, False, 'no_supported_improvement'),
+                                    ({WRIST: good, ELBOW: good}, False, 'tie'),
+                                    ({WRIST: partial}, False, 'predicted_residual'),
+                                    ({WRIST: good}, True, 'correction_budget_spent')]:
+            choice = self.select(self.frames, refs, corrected=spent)['nextChoice']
+            self.assertEqual((choice['action'], choice['label'], choice['reason']), ('hold', None, reason))
+        with patch('learning.open_grasp._pixels', side_effect=ValueError):
+            result = self.select(self.frames, {WRIST: good})
+        self.assertEqual((result['selected'], result['nextChoice']['action']), (WRIST, 'hold'))
+        unobserved = self.select([images(offset=-53)]*2, {WRIST: good})['nextChoice']
+        self.assertEqual((unobserved['action'], unobserved['reason']), ('hold', 'side_unobserved'))
+
     def test_rank_by_worst_gain_then_reobserve_without_promoting_close(self):
         old = deepcopy((self.rows, self.report, self.current))
         partial = self.sample(nx=-7, contourDistances=[32, 46])
@@ -93,6 +155,7 @@ class GoalTest(unittest.TestCase):
         good = self.sample()
         self.assertEqual(self.compare({WRIST: [good]*2, ELBOW: [good]*2})['reason'], 'tie')
         for change, reason in [(dict(edgeOverlapDepth=[10]*3), 'projected_geometry_lost'),
+                               (dict(gap=135), 'projected_gap_changed'),
                                (dict(sx=26), 'deficit_increased'),
                                (dict(ny=47), 'projected_profile_lost'),
                                (dict(nx=-8, contourDistances=[31, 47]), 'insufficient_gain')]:
@@ -125,6 +188,8 @@ class GoalTest(unittest.TestCase):
             sample = (current, [dict(f, sx=f['sx']-shift, sy=f['sy']-4)]*2)
             result = compare_goal(self.policy, self.profiles, rows[-1], report, current, {WRIST: [sample]*2})
             self.assertEqual(result['selected'], expected)
+            choice = self.select(frames, {WRIST: [sample]*2})['nextChoice']
+            self.assertEqual(choice['action'], 'correct' if shift == 3 else 'hold')
         # 물체만 오른쪽으로 3px 이동해 상대 오차가 줄어든 경우.
         shifted = dict(sample[1][0], sideBox=[903, 650, 54, 180])
         result = compare_goal(self.policy, self.profiles, rows[-1], report, current,
@@ -192,7 +257,11 @@ class ReferenceTest(unittest.TestCase):
     def test_verified_window_adapter_and_no_option_keeps_legacy_report(self):
         original = replay_close_transition(Path('query'))
         report = self.replay()
-        self.assertEqual(report.pop('approachComparison')['selected'], WRIST)
+        comparison = report.pop('approachComparison')
+        self.assertEqual(comparison['selected'], WRIST)
+        self.assertEqual(comparison['pairChoices'], [WRIST, WRIST])
+        choice = comparison['nextChoice']
+        self.assertEqual((choice['action'], choice['label'], choice['controlEligible']), ('correct', WRIST, False))
         self.assertEqual(report, original)
 
     def test_changed_pulse_reused_image_and_setup_or_session_rejected(self):

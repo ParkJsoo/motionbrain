@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -122,6 +123,9 @@ class CorrectedCycleTest(unittest.TestCase):
                 self.assertEqual([a['actionLabel'] for a in report['actions']], ['shoulder/down', winner, *LABELS])
                 self.assertEqual([a['action']['record']['ordinal'] for a in report['actions']], list(range(1, 8)))
                 self.assertEqual([c['state'] for c in report['goalChecks']], ['hold', 'geometry_only'])
+                choices = [c['comparison']['nextChoice'] for c in report['goalChecks']]
+                self.assertEqual([(v['action'], v['label']) for v in choices],
+                                 [('correct', winner), ('review_close', None)])
                 self.assertEqual(report['goalChecks'][0]['comparison']['selected'], winner)
                 self.assertEqual(report['goalChecks'][0]['pairChoices'], [winner, winner])
                 active = [r for r in report['actions'][1]['motionFeedback'] if r['postAckPair']]
@@ -137,7 +141,27 @@ class CorrectedCycleTest(unittest.TestCase):
         out = self.run_cycle()
         self.assertTrue(out['complete'], out['reason'])
         self.assertIsNone(out['correctionCommandId'])
+        self.assertEqual(out['goalChecks'][0]['comparison']['nextChoice']['action'], 'review_close')
         self.assertEqual(self.port.submit_count, 6)
+
+    def test_missing_projection_vetoes_both_alignment_and_predicted_correction(self):
+        for aligned in (True, False):
+            self.setup_cycle(aligned=aligned)
+            with patch('learning.open_grasp._pixels', side_effect=ValueError):
+                out = self.run_cycle()
+            self.assertEqual((out['reason'], self.port.submit_count), ('correction_held', 1))
+            comparison = out['goalChecks'][0]['comparison']
+            self.assertEqual(comparison['selected'], 'hold' if aligned else WRIST)
+            self.assertEqual(comparison['nextChoice']['action'], 'hold')
+
+    def test_two_column_replay_proposal_cannot_bypass_simulation_scene_check(self):
+        # 2열만으로도 변위는 비교할 수 있지만 모의 제출 경계는 접근의 3열 증거를 요구한다.
+        self.setup_cycle()
+        pairs = [images(offset=-52), images(offset=-52, shift=1)]
+        self.port.render(self.goal, self.port.adjust, pairs)
+        out = self.run_cycle()
+        self.assertEqual((out['reason'], self.port.submit_count), ('approach_geometry_unverified', 1))
+        self.assertNotIn('goalChecks', out)
 
     def test_no_reference_or_no_room_keeps_gripper_open(self):
         for count, capacity, reason, submitted in [(1, 7, 'correction_held', 1), (2, 6, 'return_path_unavailable', 0)]:
@@ -162,6 +186,7 @@ class CorrectedCycleTest(unittest.TestCase):
         self.port.render(self.goal, self.port.adjust, [frames(7)[0], frames(8)[1]])
         out = self.run_cycle()
         self.assertEqual(out['goalChecks'][0]['pairChoices'], [WRIST, 'hold'])
+        self.assertEqual(out['goalChecks'][0]['comparison']['nextChoice']['action'], 'hold')
         self.assertEqual((out['reason'], self.port.submit_count), ('correction_vote_disagreement', 1))
 
     def test_no_correction_vote_injection_stale_or_foreign_images(self):
@@ -309,6 +334,9 @@ class CorrectedCycleTest(unittest.TestCase):
                     w['pairs'][0]['modelAction'] = 'hold'
                 out = self.run_cycle()
                 self.assertEqual((out['reason'], self.port.submit_count), (reason, 2))
+                if case == 'miss':
+                    choice = out['goalChecks'][-1]['comparison']['nextChoice']
+                    self.assertEqual((choice['action'], choice['reason']), ('hold', 'correction_budget_spent'))
                 self.assertFalse(out['sameEpisodeSimulationComplete'])
 
     def test_no_completion_with_foreign_parent_or_changed_output(self):

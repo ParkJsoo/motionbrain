@@ -167,6 +167,11 @@ class CaptureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'approach_observation_required'):
             audit_observed_approach(self.root, **self.expected)
 
+    def test_standalone_close_is_not_an_approach_choice(self):
+        comparison = replay_close_transition(self.root, compare_approach=True)['approachComparison']
+        self.assertEqual(comparison['nextChoice']['reason'], 'standalone_close')
+        self.assertEqual(comparison['nextChoice']['action'], 'hold')
+
     def prepare_approach(self):
         from tests.test_v2_execution import PLAN
         p = approach()
@@ -184,6 +189,9 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(result['recordedPrecloseHolds'], 3)
         self.assertEqual(result['adjacentWindows'], 2)
         self.assertEqual(result['projectionWindows'], dict(two_view_projection=1, inconsistent_projection=1))
+        self.assertEqual(result['choiceWindows'], dict(review_close=1, hold=1))
+        self.assertEqual(result['choiceReasons'], dict(aligned_projection=1, inconsistent_projection=1))
+        self.assertEqual(result['approachComparison']['nextChoice']['action'], 'hold')
         self.assertEqual(result['openProjection']['state'], 'inconsistent_projection')
         self.assertEqual(result['geometryOnlyWindows'], 1)
         self.assertEqual(result['decisionRows'], [2, 3])

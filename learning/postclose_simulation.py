@@ -386,10 +386,12 @@ def _correct(profiles, start, executor, observer, approach, goal, images, report
     angle = _off(start['endOff'], start['bootId'], start['cursor'], rows[-1]['decidedAt'])
     check, before = goal.compare(rows, images, angle, executor.clock.monotonic(), seen)
     report['goalChecks'].append(check)
-    if check['state'] == 'geometry_only':
+    choice = check['comparison']['nextChoice']
+    if choice['action'] == 'review_close':
         return start, None
-    label = check['comparison']['selected']
-    _require(label != 'hold', 'correction_held')
+    _require(choice['reason'] != 'correction_vote_disagreement', 'correction_vote_disagreement')
+    _require(choice['action'] == 'correct', 'correction_held')
+    label = choice['label']
     _stationary_context(rows, 'correction', start['off']['at'], approach['commandId'], start['bankSha256'])
     monitor = CorrectionFeedback(goal, rows[-1], before[-1], seen)
     result = _command(executor, observer, profiles, goal.catalog, start, start, 'correction', label, start['cursor'],
@@ -418,9 +420,11 @@ def _correct(profiles, start, executor, observer, approach, goal, images, report
     _open_scene(after, rows[-1], final['off']['at'], closing=False)
     end_angle = _off(final['endOff'], start['bootId'], final['cursor'], after[-1]['decidedAt'])
     _check_table_pose(profiles, start, angle, end_angle, executor.port.shoulder_angle())
-    check, observed = goal.compare(after, settled.get('imagePairs'), end_angle, executor.clock.monotonic(), seen)
+    check, observed = goal.compare(after, settled.get('imagePairs'), end_angle, executor.clock.monotonic(), seen,
+                                   corrected=True)
     report['goalChecks'].append(check)
-    _require(check['state'] == 'geometry_only' and check['profile'] == report['goalChecks'][0]['profile'],
+    _require(check['comparison']['nextChoice']['action'] == 'review_close'
+             and check['profile'] == report['goalChecks'][0]['profile'],
              'correction_goal_not_met')
     correction_progress(goal.policy, before, observed, label)
     return final, cid

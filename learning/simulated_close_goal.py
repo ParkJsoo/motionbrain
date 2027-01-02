@@ -7,11 +7,13 @@ import cv2
 import numpy as np
 
 from learning.approach_feedback import feedback_vote
-from learning.close_goal import CORRECTABLE, compare_goal, feedback_accepts_stop, measurable_gain
+from learning.close_goal import (CORRECTABLE, feedback_accepts_stop, measurable_gain, projection_blocker,
+                                 select_after_approach)
 from learning.close_observation import observe_close
 from learning.close_transition import evaluate_window
 from learning.dual_view_policy import Catalog, usable
 from learning.near_gripper_tip_observer import needs_extended_tip_window
+from learning.open_grasp import projection_window
 from learning.postclose_cycle import (AGE, DISPATCH_RESERVE, _jaw_binding, _require, _sequence, prism_external)
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, observed_progress, side_progress)
 from learning.stationary_pick_policy import stationary_pick_evidence
@@ -67,15 +69,16 @@ class SimulatedCloseGoal:
                         _require(digest not in self.sources, 'duplicate_reference_image')
                         self.sources.add(digest)
                 observations = [observe_close(policy, *pair, eligible=[label]) for pair in example[key]]
-                _require(len(observations) == 2 and all(
-                    set(o['blockers']) <= CORRECTABLE | {'approach_not_ready'} for o in observations),
-                    'invalid_simulated_reference')
+                blockers = {b for o in observations for b in o['blockers']}
+                _require(len(observations) == 2 and blockers <= CORRECTABLE | {'approach_not_ready'}
+                         and projection_blocker(projection_window(observations, blockers)) is None,
+                         'invalid_simulated_reference')
                 features = [o['features'] for o in observations]
                 _require(stable(*features), 'unstable_simulated_reference')
                 windows.append(features)
             self.references.setdefault(label, []).append(windows)
 
-    def compare(self, rows, images, angle, now, seen):
+    def compare(self, rows, images, angle, now, seen, *, corrected=False):
         menu = self.catalog.eligible_at(angle)
         votes = []
         _require(images is not None and len(images) == len(rows) == 2, 'missing_goal_images')
@@ -91,13 +94,10 @@ class SimulatedCloseGoal:
             votes.append(dict(row, **vote, modelAction=vote['action'], eligibleActions=menu))
         report, features = evaluate_window(self.policy, votes, images, decision_at=now, max_age=AGE, max_skew=AGE,
                                            dispatch_reserve=DISPATCH_RESERVE)
-        comparison = compare_goal(self.policy, self.profiles, votes[-1], report, features, self.references)
-        # 두 쌍을 합친 최악값의 순위와 각 쌍 단독 순위가 다르면 제출하지 않는다.
-        choices = []
-        if comparison['selected'] != 'hold':
-            choices = [compare_goal(self.policy, self.profiles, row, report, [f], self.references)['selected']
-                       for row, f in zip(votes, features)]
-        return dict(report, comparison=comparison, pairChoices=choices, profile=votes[-1].get('profile')), features
+        comparison = select_after_approach(self.policy, self.profiles, votes, report, features, self.references,
+                                           corrected=corrected)
+        return dict(report, comparison=comparison, pairChoices=comparison['pairChoices'],
+                    profile=votes[-1].get('profile')), features
 
 
 def correction_progress(policy, before, after, label):

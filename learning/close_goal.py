@@ -78,6 +78,8 @@ def _forecast(policy, profile, label, current, changes):
             failures.add('projected_feedback_rejected')
         if any(b > a for a, b in zip(before, after)):
             failures.add('deficit_increased')
+        if abs(future['gap']-f['gap']) > JITTER:
+            failures.add('projected_gap_changed')
         # 같은 중심 이동이 윤곽 차이에도 나타난다. 합산 점수로 흔들림을 넘지 않는다.
         if not measurable_gain(f, future):
             failures.add('insufficient_gain')
@@ -137,12 +139,13 @@ def compare_goal(policy, profiles, row, report, current, references):
         return dict(hold, reason='standalone_close')
     if set(report['blockers']) - CORRECTABLE:
         return dict(hold, reason='window_blocked')
-    if not report['blockers']:
-        return dict(hold, reason='geometry_satisfied')
     menu = row['eligibleActions']
     catalog = Catalog(profiles)
-    if len(set(menu)) != len(menu) or not set(menu) <= set(DIRECTIONS) & catalog.profiles.keys():
+    if (not isinstance(menu, list) or not all(isinstance(label, str) for label in menu)
+            or len(set(menu)) != len(menu) or not set(menu) <= set(DIRECTIONS) & catalog.profiles.keys()):
         raise ValueError('invalid_approach_menu')
+    if not report['blockers']:
+        return dict(hold, reason='geometry_satisfied')
     hold['stopDeficitsPx'] = _worst([_deficits(f) for f in current])
     scores = {}
     for label in menu:
@@ -157,3 +160,62 @@ def compare_goal(policy, profiles, row, report, current, references):
     if len(winners) > 1:
         return dict(hold, reason='tie')
     return dict(hold, selected=winners[0], reason='predicted_improvement')
+
+
+def projection_blocker(projection):
+    """여유가 부족해도 2열이 직접 관측되면 비교한다. 3열이 보이면 두 쌍에서 일치해야 한다."""
+    if projection['state'] not in ('two_view_projection', 'side_out_of_range'):
+        return projection['state']
+    pairs = projection['pairs']
+    if not all(p['side']['twoColumn'] == 'in_range' for p in pairs):
+        return 'side_out_of_range'
+    a, b = (p['side'] for p in pairs)
+    if a['threeColumn'] != b['threeColumn']:
+        return 'inconsistent_projection'
+    if a['threeColumn'] == 'out_of_range':
+        return 'side_out_of_range'
+    if a['threeColumn'] == 'in_range' and any(
+            abs(x-y) > JITTER for x, y in zip(a['threeColumnPx'], b['threeColumnPx'])):
+        return 'inconsistent_projection'
+    return None
+
+
+def select_after_approach(policy, profiles, rows, report, current, references, *, corrected=False):
+    """evaluate_window의 동일한 두 쌍에서 다음 단계를 고른다. 닫기 심사와 제출은 별개다."""
+    comparison = compare_goal(policy, profiles, rows[-1], report, current, references)
+    individual = []
+
+    def result(action, reason, label=None):
+        choice = dict(action=action, reason=reason, label=label, controlEligible=False,
+                      trainingEligible=False, evaluationEligible=False)
+        return dict(comparison, nextChoice=choice, pairChoices=[v['selected'] for v in individual])
+
+    if report['referenceBound']:
+        return result('hold', 'standalone_close')
+    projection = report['openProjection']
+    blocker = projection_blocker(projection)
+    if blocker:
+        return result('hold', blocker)
+    if set(report['blockers']) - CORRECTABLE:
+        return result('hold', 'window_blocked')
+    if report['state'] == 'geometry_only':
+        if (projection['state'] != 'two_view_projection'
+                or not all(p['near']['centered'] and p['side']['threeColumn'] == 'in_range'
+                           for p in projection['pairs'])):
+            return result('hold', 'close_projection_unverified')
+        return result('review_close', 'aligned_projection')
+    if corrected:
+        return result('hold', 'correction_budget_spent')
+    label = comparison['selected']
+    if label == 'hold':
+        return result('hold', comparison['reason'])
+    # 공동 최악값의 승자가 어느 한 쌍에서 동률이거나 밀려도 보정하지 않는다.
+    individual = [compare_goal(policy, profiles, row, report, [f], references)
+                  for row, f in zip(rows, current)]
+    if any(v['selected'] != label for v in individual):
+        return result('hold', 'correction_vote_disagreement')
+    # 보정은 한 번뿐이다. 일부 개선만 예측된 경우 재시도를 전제로 움직이지 않는다.
+    if any(any(v['candidates'][label]['forecast']['worstDeficitsPx'].values())
+           for v in [comparison, *individual]):
+        return result('hold', 'predicted_residual')
+    return result('correct', 'predicted_alignment', label)
