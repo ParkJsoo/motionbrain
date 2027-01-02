@@ -629,10 +629,16 @@ class VisualSequenceTest(unittest.TestCase):
         if scenario.startswith('side_early'):
             self.limits = self.menu
             budget = 2 if scenario == 'side_early_repeat' else 1
-            self.policy.responses['elbow/up']['delta'][0] = -7
+            self.policy.clearance_angles = [220., 220.]
+            self.policy.clearance_trials = [([self.boundary_scene(31, 29, 30)]*2,
+                                             [self.boundary_scene(13, 17, 24)]*2,
+                                             [self.boundary_scene(17, 29, 30)]*2)]
 
             def pose():
                 pose.cursor = self.cursor + int(bool(self.rows) and scenario == 'side_early_cursor')
+                if (scenario == 'side_early_pose' and self.rows
+                        or scenario == 'side_early_initial' and not self.boundaries):
+                    return 225., self.clock.now
                 return self.pose()
             pose.cursor = None if scenario == 'side_early_missing' else self.cursor
         if scenario.startswith('wrist_shoulder_depth'):
@@ -687,6 +693,13 @@ class VisualSequenceTest(unittest.TestCase):
                     sideProjectionProfile=dict(threeColumnDepthPx=depth, twoColumnDepthPx=depth,
                                                supportedDepthPx=depth, widthPx=[30-x]*3))
 
+    @classmethod
+    def boundary_scene(cls, x, y, ny):
+        f = cls.supported_scene(x, y, ny)
+        f.update(width=68, sideBox=[760, 640, 68, 180])
+        f['sideProjectionProfile']['widthPx'] = [34-x]*3
+        return f
+
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
         if self.scenario.startswith(('centered', 'servo')):
@@ -718,8 +731,8 @@ class VisualSequenceTest(unittest.TestCase):
         if self.scenario.startswith('side_'):
             state = [self.deep(47,34,41), self.deep(10,1,30), self.deep(31,45,42)][len(self.rows)]
             if self.scenario.startswith('side_early'):
-                end_x = 19 if self.scenario == 'side_early_cost' else 16
-                state = self.supported_scene(end_x, 20, 24) if self.rows else self.supported_scene(23, 32, 30)
+                end_x = {'side_early_cost': 26, 'side_early_short': 15}.get(self.scenario, 13)
+                state = self.boundary_scene(end_x, 17, 24) if self.rows else self.boundary_scene(30, 29, 30)
                 if self.rows and self.scenario == 'side_early_lost':
                     state['sideOverlapDepth'] = None
             if self.scenario == 'side_stall' and self.rows:
@@ -812,7 +825,7 @@ class VisualSequenceTest(unittest.TestCase):
         if self.scenario.startswith('side_') and not self.scenario.startswith('side_drift'):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
             if self.scenario.startswith('side_early'):
-                target = self.supported_scene(19, 26, 27)
+                target = self.boundary_scene(26, 23, 27)
         if self.scenario.startswith('wrist_'):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario.startswith('wrist_shoulder_depth'):
@@ -1122,16 +1135,39 @@ class VisualSequenceTest(unittest.TestCase):
             self.run_sequence('side_early_missing')
         for scenario, expected in [('side_early', 'preemptive_clearance_observed'),
                                    ('side_early_cursor', 'preemptive_gain_unverified'),
+                                   ('side_early_pose', 'preemptive_pose_changed'),
+                                   ('side_early_short', 'preemptive_gain_unverified'),
                                    ('side_early_cost', 'preemptive_gain_unverified'),
                                    ('side_early_lost', 'preemptive_gain_unverified')]:
             self.assertEqual(self.run_sequence(scenario), expected)
             self.assertEqual([r['actionLabel'] for r in self.rows], ['elbow/up'])
             self.assertEqual(self.rows[0]['clearanceReviewMs'], 440)
 
+    def test_preemptive_boundary_shared_with_reference_policy(self):
+        from learning.joint_timing import SIDE_PROFILE, check_joint_timing
+        self.assertEqual(self.run_sequence('side_early'), 'preemptive_clearance_observed')
+        start, raised, _ = self.policy.clearance_trials[0]
+        query = self.boundary_scene(30, 29, 30)
+        self.assertEqual(self.policy.decide(query)['action'], 'elbow/up')
+        start[0]['nx'], raised[0]['nx'] = -2.5, -4.25
+        self.assertEqual(self.policy.decide(dict(query, nx=-1.))['action'], 'hold')
+        start[0]['nx'], raised[0]['nx'] = -3., -3.
+        choices = {k: dict(command=v[0]) for k, v in self.menu.profiles.items() if k != 'wrist/up'}
+        self.policy.timings = check_joint_timing(
+            dict(jointTiming=SIDE_PROFILE, responsePolicy={}, controllerProfile='dual_view_sequence_v2',
+                 maxActions=2), choices)
+        self.assertEqual(self.policy.decide(start[0])['action'], 'elbow/up')
+        self.assertEqual(self.policy.decide(raised[0])['action'], 'wrist/down')
+        self.assertEqual(self.policy.decide(query)['reason'], 'descent_side_room_unverified')
+        with self.assertRaisesRegex(ValueError, 'preemptive_pose_changed'):
+            self.run_sequence('side_early_initial')
+        self.assertFalse(self.rows)
+
     def test_preemptive_return_cost_includes_relative_and_absolute_jaw_rise(self):
         from learning.preemptive_clearance import improved, stable_support
         a, b = self.supported_scene(23, 32, 30), self.supported_scene(19, 23, 24)
         self.assertTrue(improved([a, a], [b, b], .2))
+        self.assertFalse(improved([a, a], [b, b], .2, near_cost=1.2))
         # 깊이는 9px 줄지만 한 영상에서만 턱끝이 10px 상승한다. 순이득은 정확히 2px.
         for changed in (dict(b, sy=22, sideBox=[760, 641, 60, 180]),
                         dict(b, sideBox=[760, 639, 60, 180]),

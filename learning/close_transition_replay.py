@@ -56,11 +56,14 @@ def _capture(folder, journal, before, after, *, expected=None):
     log = folder/'actions.jsonl'
     actions = []
     if log.exists():
-        actions = [_decode_json(line) for line in log.read_bytes().splitlines()]
-        require(actions and all(p is not None for p in (journal, before, after)), 'execution_evidence_required')
+        require(all(p is not None for p in (journal, before, after)), 'execution_evidence_required')
+        actions = [_decode_json(line) for line in raw('actions.jsonl').splitlines()]
+        require(actions, 'execution_evidence_required')
+        snapshots = [read(path) if expected is None else _decode_json(verified(path, expected[name]))
+                     for name, path in (('before', before), ('after', after))]
         with journal_snapshot(journal) as (records, _, exists):
             require(exists, 'journal_missing')
-            verify_outputs(plan, rows, actions, {r['commandId']: r for r in records}, read(before), read(after))
+            verify_outputs(plan, rows, actions, {r['commandId']: r for r in records}, *snapshots)
     else:
         require(all(p is None for p in (journal, before, after)) and
                 all(not r.get('activeCommandId') and not r.get('closeCommandId') for r in rows),

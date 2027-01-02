@@ -125,6 +125,9 @@ def load_policy(plan):
         from learning.table_grip import grip_contract
         grip_contract(plan)
     timings = check_joint_timing(plan, plan.get('profiles'))
+    preemptive = timings.get('elbow/up', {}).get('preemptiveClearance')
+    if 'preemptiveReferences' in plan and not preemptive:
+        raise ValueError('unexpected_clearance_references')
     if 'forearmApproachObserver' in plan:
         if any(k in plan for k in ('responsePolicy', 'developmentPick', 'phaseObserver', 'wristHeightProposal', 'examples')):
             raise ValueError('forearm_observer_requires_standalone_plan')
@@ -176,6 +179,9 @@ def load_policy(plan):
             Catalog({label: policy.responses[label] for label in plan['profiles']})
             policy.labels = sorted(plan['profiles'])
             policy.timings = timings
+            if preemptive:
+                from learning.clearance_reference import load_trials
+                policy.clearance_trials, policy.clearance_angles = load_trials(plan, policy)
             return policy
         for label, profile in plan['profiles'].items():
             if label not in policy.responses or profile['command'] != policy.responses[label]['command']:
@@ -423,6 +429,8 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
             if vote['closeCommandId']:
                 previous.update(decidedAt=vote['decidedAt'], preLiftDissent=vote.get('preLiftDissent'))
             if 'closeEvidence' in vote or 'preemptiveBracket' in (vote.get('features') or {}):
+                if 'clearanceEstimate' in vote:
+                    previous['clearanceEstimate'] = vote['clearanceEstimate']
                 from learning.close_gate import STATIONARY_FIELDS
                 previous.update({k: vote[k] for k in (*STATIONARY_FIELDS, 'closeEvidence', 'modelAction',
                                                        'eligibleActions', 'decidedAt') if k in vote})

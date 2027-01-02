@@ -710,12 +710,13 @@ def stable_sequence_pair(catalog, first, second):
     timings = getattr(catalog, 'timings', {})
     if _preemptive(catalog):
         from learning.close_gate import stationary
-        from learning.preemptive_clearance import UP, stable_support
+        from learning.preemptive_clearance import UP, same_estimate, stable_support
         if not all(stationary(p) for p in (first, second)):
             return False
         if any(p.get('action') != 'hold' for p in (first, second)):
             return (all(p.get('action') == UP and p.get('reason') == 'clear_before_descent'
                         for p in (first, second))
+                    and same_estimate(first, second)
                     and stable_support(first.get('features'), second.get('features')))
     if getattr(catalog, 'edge_clearance', False) is True:
         from learning.edge_clearance import stable
@@ -949,11 +950,17 @@ class _VisualStep:
                         return error
                     if previous and 'preemptiveStarts' in previous:
                         from learning.preemptive_clearance import END_REASONS, improved
+                        from learning.postclose_cycle import M4_MIN_DELTA
+                        estimate = previous['clearanceEstimate']
+                        angles = previous['clearanceAngles'] + [self.starting_angle]
+                        if not all(map(finite, angles)) or max(angles)-min(angles) > M4_MIN_DELTA:
+                            return 'preemptive_pose_changed'
                         if (previous['last'] != _clearance_cursor(self.off_pose)
                                 or not previous['preemptivePlanned']
                                 or not all(p.get('reason') in END_REASONS for p in pairs)
                                 or not improved(previous['preemptiveStarts'], [p['features'] for p in pairs],
-                                                previous['wristSlope'])):
+                                                estimate['side'], near_cost=estimate['near'], drift=estimate['drift'],
+                                                reentry_slope=previous['wristSlope'])):
                             return 'preemptive_gain_unverified'
                         return 'preemptive_clearance_observed'
                     self.selected_scene = sample
@@ -1011,6 +1018,12 @@ class _VisualStep:
         angle, proved_at = self.off_pose()
         if _preemptive(self.catalog) and _clearance_cursor(self.off_pose) != self.start_cursor:
             raise ValueError('preemptive_cursor_changed')
+        if _preemptive(self.catalog):
+            from learning.postclose_cycle import M4_MIN_DELTA
+            angles = [self.starting_angle, angle, *self.selected_scene['clearanceEstimate']['angles'],
+                      *(p['shoulderDeg'] for p in self.pose_checks)]
+            if not all(map(finite, angles)) or max(angles)-min(angles) > M4_MIN_DELTA:
+                raise ValueError('preemptive_pose_changed')
         if not self._shoulder_after(angle):
             raise ValueError('shoulder_progress_unverified')
         self.pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
@@ -1352,6 +1365,9 @@ def _verify_transition(step, result, previous, closing, intentional):
                     previous['sideClearance'] = True
                     if getattr(step.catalog, 'timings', {}).get(step.label, {}).get('preemptiveClearance'):
                         previous['preemptiveStarts'] = [p['features'] for p in step.admission]
+                        previous['clearanceEstimate'] = step.admission[1]['clearanceEstimate']
+                        previous['clearanceAngles'] = [step.starting_angle, *previous['clearanceEstimate']['angles'],
+                                                       *(p['shoulderDeg'] for p in step.pose_checks)]
                         previous['preemptivePlanned'] = result.get('plannedStopConfirmed') is True
                     if step.label == 'wrist/up' or 'preemptiveStarts' in previous:
                         previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']

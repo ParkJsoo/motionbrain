@@ -261,6 +261,25 @@ class TimingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'invalid_preemptive_clearance_profile'):
                 load_policy(dict(plan, **changes))
 
+    def test_preemptive_missing_reference_blocks_before_capture(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from learning.instruction_guard import APPROACH
+        from tools import run_dual_view_policy as runner
+        helper = self.plan['responsePolicy']
+        plan = dict(self.plan, jointTiming=PREEMPTIVE_PROFILE, maxActions=1, seconds=10,
+                    helper=helper['artifact'], helperSha256=helper['sha256'], taskInstruction=APPROACH)
+        path = Path(helper['artifact']).with_name('plan.json')
+        path.write_text(json.dumps(plan))
+        with patch.object(runner, 'capture_parent') as capture, redirect_stdout(StringIO()) as log:
+            self.assertEqual(runner.main(['--plan', str(path), '--execute']), 1)
+        capture.assert_not_called()
+        result = json.loads(log.getvalue())
+        self.assertEqual(result['commissioned'], [])
+        self.assertEqual(result['executionBlocked']['elbow/up'], 'preemptive_reference_missing')
+        with self.assertRaisesRegex(ValueError, 'unexpected_clearance_references'):
+            load_policy(dict(self.plan, preemptiveReferences=[]))
+
     def test_preemptive_selection_uses_both_images_and_competing_directions(self):
         from tests.test_close_observation import images
         from learning.preemptive_clearance import stable_support
@@ -280,12 +299,29 @@ class TimingTest(unittest.TestCase):
             return policy.predict(*pair_at(offset))
 
         weak = frame(-49)
-        self.assertEqual((weak['action'], weak['reason']), ('hold', 'preemptive_gain_unverified'))
-        self.assertAlmostEqual(weak['netGainUpperPx'], 22*(4/17-6/30))
-        policy.responses['elbow/up']['delta'][0] = -7
+        self.assertEqual((weak['action'], weak['reason']), ('hold', 'preemptive_reference_missing'))
+        # 합성한 정착 전이로만 경로를 시험한다. 구형 시연의 -4/-17은 그대로 둔다.
+        start = weak['features']
+        def point(x, dy):
+            p = deepcopy(start)
+            p.update(sx=x, sy=p['sy']-dy, ny=p['ny']-dy/2, nearTop=p['nearTop']-dy/2)
+            for k in ('edgeOverlapDepth', 'sideOverlapDepth', 'distalDepth'):
+                p[k] = [v-dy for v in p[k]]
+            p['sideProjectionProfile'].update(threeColumnDepthPx=p['sideOverlapDepth'],
+                twoColumnDepthPx=p['edgeOverlapDepth'], supportedDepthPx=p['sideOverlapDepth'],
+                widthPx=[27-x]*3)
+            return p
+
+        policy.clearance_angles = [215., 215.]
+        trial = ([start]*2, [point(6, 12)]*4, [point(11, 0)]*2)
+        costly = (trial[0], trial[1], [point(20, 0)]*2)
+        policy.clearance_trials = [trial, costly]
+        self.assertEqual(frame(-49)['reason'], 'preemptive_gain_unverified')
+        policy.clearance_trials = [trial]
         vote = frame(-49)
         self.assertEqual((vote['action'], vote['reason']), ('elbow/up', 'clear_before_descent'))
         self.assertEqual(vote['descentSideRoomPx'], -14)
+        self.assertAlmostEqual(vote['clearanceEstimate']['netGainPx'], 11.)
         f = vote['features']
         self.assertEqual(f['sideProjectionProfile']['widthPx'], [5]*3)
         self.assertTrue(stable_support(f, f))

@@ -36,7 +36,7 @@ def _decision(vote):
     return dict(action=vote['action'], reason=vote['reason'], motionDecision=vote.get('motionDecision'))
 
 
-def _settled_windows(folder, plan, policy, rows, actions):
+def _settled_windows(folder, plan, policy, rows, actions, *, expected=None):
     """실행기가 소비한 정지 관측만 연결한다. 새 기록 누락을 마지막 영상으로 메우지 않는다."""
     path = folder/'settled-pairs.jsonl' if folder is not None else None
     marked = any('settledCaptureUntil' in a for a in actions)
@@ -45,8 +45,9 @@ def _settled_windows(folder, plan, policy, rows, actions):
     require(marked and path is not None and path.is_file() and not path.is_symlink(), 'missing_settled_receipt')
     digest = folder/'settled-pairs.sha256'
     raw = path.read_bytes()
-    require(digest.is_file() and not digest.is_symlink() and
-            digest.read_text() == hashlib.sha256(raw).hexdigest(), 'settled_receipt_changed')
+    checksum = hashlib.sha256(raw).hexdigest()
+    require(digest.is_file() and not digest.is_symlink() and digest.read_text() == checksum
+            and (expected is None or expected['settled-pairs.jsonl'] == checksum), 'settled_receipt_changed')
     receipts = [_decode_json(line) for line in raw.splitlines()]
     expected = [(i, a) for i, a in enumerate(actions) if a['actionLabel'] in PULSES]
     require([r['commandId'] for r in receipts] == [a['commandId'] for _, a in expected],

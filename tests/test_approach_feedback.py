@@ -82,6 +82,10 @@ class FeedbackReplayTest(unittest.TestCase):
             (folder/'settled-pairs.sha256').write_text(hashlib.sha256(text.encode()).hexdigest())
 
         write(json.dumps(receipt))
+        from learning.approach_feedback import _settled_windows
+        with self.assertRaisesRegex(ValueError, 'settled_receipt_changed'):
+            _settled_windows(folder, self.plan, self.policy, self.rows, [self.result],
+                             expected={'settled-pairs.jsonl': '0'*64})
         terminal = run()['samples'][0]['terminal']
         self.assertEqual(terminal['settledPairs'], receipt['pairs'])
         self.assertEqual(terminal['earliestEndpointAfterOffMs'], 700.)

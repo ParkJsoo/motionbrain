@@ -494,6 +494,8 @@ def main(argv=None):
     if getattr(catalog, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance'):
         blocked.update({label: 'preemptive_clearance_requires_elbow_up'
                         for label in catalog.profiles if label != 'elbow/up'})
+        if not policy.clearance_trials:
+            blocked['elbow/up'] = 'preemptive_reference_missing'
     if args.phase1_m3_pilot:
         blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != catalog.target})
     if args.m3_agreement:
@@ -519,6 +521,8 @@ def main(argv=None):
         return 1
     if not (args.observe or args.execute):
         return 0
+    if args.execute and blocked.get('elbow/up') == 'preemptive_reference_missing':
+        return 1
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
                          or not os.environ.get('MOTIONBRAIN_HTTP_TOKEN')):
         raise ValueError('execution_requires_confirmed_plan_profiles_and_token')
