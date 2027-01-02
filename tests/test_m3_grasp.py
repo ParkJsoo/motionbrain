@@ -1,6 +1,8 @@
 """분할 닫기, 하강 전 중단과 들기 전 관측의 인과 경계를 검사한다."""
 from copy import deepcopy
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from learning import postclose_cycle as cycle
 from learning.device_adapter import DeviceReadError
@@ -8,7 +10,7 @@ from tests.test_m3_fusion import check, shifted_views
 from tests.test_m3_load_return import reading, record
 from tests.test_m3_repeat_input import repeated
 from tests.test_postclose_cycle import sample, set_jaws
-from tools.replay_m3_load_return import align
+from tools.replay_m3_load_return import align, replay
 
 
 def split():
@@ -32,6 +34,46 @@ class PreLift(unittest.TestCase):
         self.before, self.ring, self.reads = split()
         self.stops = align(self.before, self.ring, self.reads)
         self.rows = deepcopy(shifted_views())
+
+    def test_pre_lift_replay_bounds_image_selection_before_decoding(self):
+        def decode(folder, plan, stops, height):
+            self.assertEqual(stops, self.stops[:3])
+            return [r for r in self.rows if r['decidedAt'] <= stops[-1]['until']]
+
+        plan = dict(controllerBootId=self.before['boot'], controllerProfile='dual_view_sequence_v2')
+        args = (Path('synthetic'), self.before, self.ring, self.reads, 180)
+        with patch('tools.replay_m3_load_return.capture.read', return_value=plan), \
+                patch('tools.replay_m3_load_return._rows', side_effect=decode):
+            result = replay(*args, pre_lift_only=True)
+            with self.assertRaisesRegex(ValueError, 'incompatible_replay_stages'):
+                replay(*args, pre_lift_only=True, manual_opening=True)
+        self.assertEqual(result['scope'], 'pre_lift_only')
+        self.assertEqual(result['reason'], 'before_lift')
+        self.assertEqual(result['preLift'], check(self, self.stops, self.rows)['preLift'])
+        self.assertFalse(result['windows'])
+
+    def test_near_proximity_does_not_replace_missing_side_evidence(self):
+        for depth, reason in [(None, 'unobserved'), ([10]*3, 'out_of_range'), ([], 'invalid_measurement')]:
+            rows = deepcopy(self.rows)
+            row = rows[4]
+            row['jawEvidence']['sideOverlapDepthPx'] = depth
+            row['jawBinding'] = cycle._jaw_binding(row)
+            pre = check(self, self.stops, rows)['preLift']
+            self.assertEqual(pre['state'], 'hold')
+            self.assertEqual(pre['pairIssues'], {'postclose_side_overlap_unverified': 1})
+            channels = pre['channels']
+            self.assertEqual(channels['nearProximity'], {'both': pre['count']})
+            self.assertEqual(channels['sideOverlap'][reason], 1)
+            self.assertFalse(channels['controlEligible'] or channels['trainingEligible']
+                             or channels['evaluationEligible'])
+
+    def test_reopening_is_chronological_and_does_not_include_lift(self):
+        set_jaws(self.rows[3], 64)
+        set_jaws(self.rows[4], 58)
+        set_jaws(self.rows[5], 59)
+        data = check(self, self.stops, self.rows)['preLift']['channels']
+        self.assertEqual(data['maxReopeningPx'], 2)
+        self.assertEqual(data['objectShiftXRangePx'], [0, 0])
 
     def test_close_prefix_is_independent_of_the_lift_and_return(self):
         self.reads.append(reading(6460, 5))
@@ -116,6 +158,8 @@ class PreLift(unittest.TestCase):
             self.assertEqual(pre['state'], 'hold')
             self.assertEqual(pre['pairIssues'], {issue: 1})
             self.assertEqual(pre['passedPairs'], pre['count']-1)
+            self.assertEqual(pre['channels']['unverifiedPairs'], 1)
+            self.assertNotIn('maxReopeningPx', pre['channels'])
 
     def test_late_pair_can_veto_before_lift(self):
         # 마지막 OFF 조회 뒤, 들기 전까지 들어온 한 쪽 턱 이탈도 제외하지 않는다.

@@ -120,12 +120,7 @@ def images(folder, plan, bindings, v):
             and meta['imageFile'] == f'frame-{int(number):04d}.bgra.lzbitmap', 'external_frame_mismatch')
     path, binding = bindings[near_id]
     record = binding['record']
-    jpeg = _decode_json(verified(path/'esp32-frame.json', binding['metadataSha256']))
-    frame_info, _, _ = _validate_frame(path, jpeg, verified(path/'esp32-frame.jpg', binding['imageSha256']),
-                                       session, persisted=True)
-    require(frame_info['frameId'] == near_id and jpeg['persistedAt'] == record['persistedAt']
-            and jpeg['requestStartedAt'] <= record['sourceEarliest'] <= record['sourceLatest'] <= jpeg['receivedAt'],
-            'jpeg_binding_changed')
+    # 선택 행에 뒤 단계의 영상 ID가 섞여도 원본 디코드 전에 시각 대조를 끝낸다.
     require(record['hostClockId'] == session and record['frame']['frameId'] == near_id
             and all(record['context'].get(k) == val for k, val in plan['scene'].items()), 'near_frame_mismatch')
     for clock, source, received in ((v['extClock'], meta, 'stdoutReadAt'),
@@ -134,6 +129,13 @@ def images(folder, plan, bindings, v):
                 and clock['availableAt'] == source[received]
                 and 0 <= clock['sourceEarliest'] <= clock['sourceLatest']
                 <= clock['availableAt'] <= v['decidedAt'], 'clock_mismatch')
+    jpeg = _decode_json(verified(path/'esp32-frame.json', binding['metadataSha256']))
+    require(jpeg['sessionId'] == jpeg['hostClockId'] == session and jpeg['persistedAt'] == record['persistedAt']
+            and jpeg['requestStartedAt'] <= record['sourceEarliest'] <= record['sourceLatest']
+            <= jpeg['receivedAt'] <= jpeg['persistedAt'], 'jpeg_binding_changed')
+    frame_info, _, _ = _validate_frame(path, jpeg, verified(path/'esp32-frame.jpg', binding['imageSha256']),
+                                       session, persisted=True)
+    require(frame_info['frameId'] == near_id, 'jpeg_binding_changed')
     side = side_image(c, meta, plan['external'])
     near = gripper_image(path, binding)
     return side, near, dict(side=meta['imageSha256'], near=binding['imageSha256'])

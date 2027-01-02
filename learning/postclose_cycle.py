@@ -302,7 +302,7 @@ def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_refer
         return dict(accepted=False, stage=stage, reason=str(exc))
 
 
-def _jaw_transition(row, *, released):
+def _jaw_distances(row):
     evidence = row.get('jawEvidence')
     if not isinstance(evidence, dict) or row.get('jawBinding') != _jaw_binding(row):
         raise _HoldRejected('jaw_evidence_unbound', row)
@@ -311,6 +311,24 @@ def _jaw_transition(row, *, released):
             or not isinstance(distances, list) or len(distances) != 2
             or not all(finite(v) and v >= 0 for v in distances)):
         raise _HoldRejected('jaw_contours_unverified', row)
+    return distances
+
+
+def _side_overlap_status(row):
+    """같은 쌍의 결합 확인 후에만 호출한다. 미검출과 측정값 미달을 구별한다."""
+    evidence = row['jawEvidence']
+    if evidence.get('sideJawComponentVerified') is not True:
+        return 'component_unverified'
+    depths = evidence.get('sideOverlapDepthPx')
+    if depths is None:
+        return 'unobserved'
+    if (not isinstance(depths, list) or len(depths) != 3 or not all(finite(d) for d in depths)):
+        return 'invalid_measurement'
+    return 'in_range' if overlap(depths, row['external']['object']['bbox'][3]) else 'out_of_range'
+
+
+def _jaw_transition(row, *, released):
+    distances = _jaw_distances(row)
     if released:
         if min(distances) <= UNRESOLVED_PX:
             raise _HoldRejected('released_contours_not_clear', row, distancesPx=distances)
@@ -318,9 +336,7 @@ def _jaw_transition(row, *, released):
     if max(distances) > UNRESOLVED_PX:
         reason = 'one_sided_close' if min(distances) <= UNRESOLVED_PX else 'both_jaws_distant'
         raise _HoldRejected(reason, row, distancesPx=distances)
-    depths = evidence.get('sideOverlapDepthPx')
-    if (evidence.get('sideJawComponentVerified') is not True or not isinstance(depths, list)
-            or not all(finite(d) for d in depths) or not overlap(depths, row['external']['object']['bbox'][3])):
+    if _side_overlap_status(row) != 'in_range':
         raise _HoldRejected('postclose_side_overlap_unverified', row)
 
 

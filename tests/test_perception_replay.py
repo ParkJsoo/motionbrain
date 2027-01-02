@@ -44,6 +44,24 @@ def snapshot(at):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_future_binding_or_jpeg_is_rejected_before_pixel_read(self):
+        selected = dict(vote(1), nearFrameId='boot:8')
+        external = dict(frameId='s:1', metadataFile='frame-0001.json', imageFile='frame-0001.bgra.lzbitmap',
+                        sourceEarliest=1., sourceLatest=1.02, stdoutReadAt=1.03)
+        plan = dict(gripperBootId='boot', scene={})
+        jpeg = dict(sessionId='s', hostClockId='s', requestStartedAt=8., receivedAt=8.02, persistedAt=8.03)
+        for when, reason in [(8, 'clock_mismatch'), (1, 'jpeg_binding_changed')]:
+            record = dict(hostClockId='s', frame=dict(frameId='boot:8'), context={},
+                          sourceEarliest=when, sourceLatest=when+.02, persistedAt=when+.03)
+            binding = dict(record=record, metadataSha256='meta', imageSha256='raw')
+            with self.subTest(when=when), patch('learning.perception_replay.read', return_value=external), \
+                    patch('learning.perception_replay.verified', return_value=json.dumps(jpeg).encode()) as read, \
+                    patch('learning.perception_replay._validate_frame') as decode:
+                with self.assertRaisesRegex(ValueError, reason):
+                    images(Path('s'), plan, {'boot:8': (Path('near'), binding)}, selected)
+                decode.assert_not_called()
+                self.assertFalse(any(call.args[1] == 'raw' for call in read.call_args_list))
+
     def test_components_and_visible_mask(self):
         im = sample()
         g, mask = near_geometry(im)

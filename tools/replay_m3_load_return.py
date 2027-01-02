@@ -258,18 +258,26 @@ def _rows(folder, plan, stops, height, *, since=None):
     return rows
 
 
-def load_observations(folder, before, log, readings, height, *, snapshots=()):
+def load_observations(folder, before, log, readings, height, *, snapshots=(), pre_lift_only=False):
     plan = capture.read(folder/'plan.json')
     require(plan['controllerBootId'] == before['boot'] and plan['controllerProfile'] == SEQUENCE_V2
             and not (folder/'actions.jsonl').exists(), 'manual_v2_capture_required')
     stops = align(before, log, readings, snapshots=snapshots)
+    if pre_lift_only:
+        # 전체 출력 이력으로 첫 들기의 시작 경계만 확정한다. 분할 닫기는 한 파지로 유지한다.
+        stops = list(takewhile(lambda s: s['stage'] in ('table', 'close'), stops))
+        require(len(stops) >= 2 and stops[-1]['stage'] == 'close', 'missing_close')
     return stops, _rows(folder, plan, stops, height)
 
 
-def replay(folder, before, log, readings, height, *, snapshots=(), manual_opening=False):
+def replay(folder, before, log, readings, height, *, snapshots=(), manual_opening=False, pre_lift_only=False):
+    require(not (manual_opening and pre_lift_only), 'incompatible_replay_stages')
     snapshots = tuple(snapshots)
-    stops, rows = load_observations(folder, before, log, readings, height, snapshots=snapshots)
+    stops, rows = load_observations(folder, before, log, readings, height, snapshots=snapshots,
+                                    pre_lift_only=pre_lift_only)
     report = assess_m3_return(stops, rows)
+    if pre_lift_only:
+        report['scope'] = 'pre_lift_only'
     if manual_opening:
         # 개방 뒤 원본이나 조회가 손상돼도 개방 직전까지의 판정은 보존한다.
         try:
@@ -298,13 +306,15 @@ def main():
                         help='시작과 최종 출력 기록 사이의 원장. 저장 순서대로 반복 지정한다.')
     parser.add_argument('--readback', required=True, type=Path)
     parser.add_argument('--reference-height', required=True, type=int)
-    parser.add_argument('--manual-opening', action='store_true', help='하강 직후 수동 M1 개방 한 구간을 따로 대조한다.')
+    stages = parser.add_mutually_exclusive_group()
+    stages.add_argument('--manual-opening', action='store_true', help='하강 직후 수동 M1 개방 한 구간을 따로 대조한다.')
+    stages.add_argument('--pre-lift-only', action='store_true', help='출력 이력 대조 후 첫 들기 전까지의 영상만 판독한다.')
     args = parser.parse_args()
     try:
         report = replay(args.capture, capture.read(args.before), _ring(args.output_snapshot),
                         [_decode_json(line) for line in args.readback.read_bytes().splitlines()],
                         args.reference_height, snapshots=[_ring(p) for p in args.intermediate_snapshot],
-                        manual_opening=args.manual_opening)
+                        manual_opening=args.manual_opening, pre_lift_only=args.pre_lift_only)
     except (KeyError, ValueError, TypeError, IndexError, OSError, DeviceReadError,
             AttributeError, OverflowError) as exc:
         report = hold(str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'invalid_replay')

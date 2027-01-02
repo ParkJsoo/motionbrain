@@ -12,6 +12,7 @@ from learning import postclose_cycle as cycle
 from learning.action_execution import finite
 from learning.m4_round_trip import sensor_degrees
 from learning.pre_lift import stability
+from learning.stationary_pick_policy import UNRESOLVED_PX
 
 
 def require(test, reason):
@@ -338,6 +339,35 @@ def _close_segment(stop):
                 after=stop['after'], until=stop['until'], offSamples=len(stop['samples']))
 
 
+def _grip_channels(table, validated, count):
+    """정착 후 들기 전의 동일 표본에서 근접·측면을 따로 센다. 빠진 쌍을 건너뛰어 변화를 추정하지 않는다."""
+    near, side = Counter(), Counter()
+    gaps, shifts, distances = [], [], []
+    for row in validated:
+        try:
+            left, right = cycle._jaw_distances(row)
+        except ValueError:
+            continue
+        proximity = (left <= UNRESOLVED_PX, right <= UNRESOLVED_PX)
+        near[('neither', 'one', 'both')[sum(proximity)]] += 1
+        side[cycle._side_overlap_status(row)] += 1
+        gaps.append(row['near']['state'][2])
+        shifts.append(row['external']['object']['center'][0]-table['center'][0])
+        distances.append((left, right))
+    missing = count-len(gaps)
+    result = dict(pairs=count, unverifiedPairs=missing, nearProximity=dict(near), sideOverlap=dict(side),
+                  controlEligible=False, trainingEligible=False, evaluationEligible=False)
+    if not missing and len(gaps) >= 2:
+        minimum = gaps[0]
+        reopening = 0.
+        for gap in gaps[1:]:
+            minimum = min(minimum, gap)
+            reopening = max(reopening, gap-minimum)
+        result.update(maxReopeningPx=reopening, objectShiftXRangePx=[min(shifts), max(shifts)],
+                      contourRangesPx=[[min(v), max(v)] for v in zip(*distances)])
+    return result
+
+
 def _pre_lift(table_stop, close, rows):
     """마지막 닫기까지의 정보로만 영상상 들기 후보를 판정한다. 실제 구동 권한은 없다."""
     out = dict(state='hold', closeCursor=close['cursor'], controlEligible=False,
@@ -364,18 +394,20 @@ def _pre_lift(table_stop, close, rows):
         out.update(count=len(observed), bracketedPairs=len(views), evidenceAvailableAt=at,
                    frames=[[r['frameId'], r['nearFrameId']] for r in observed])
         issues = Counter()
-        objects = []
+        objects, validated = [], []
         for r in observed:
             try:
                 require(not r.get('perceptionIssue'), r.get('perceptionIssue'))
                 obj = cycle._check_pair(r, table, close['after'])
+                validated.append(r)
                 cycle._held(r)
                 cycle._jaw_transition(r, released=False)
                 require(r['near']['state'][2] < table['near']['state'][2], 'gap_did_not_decrease')
                 objects.append(obj)
             except ValueError as exc:
                 issues[str(exc)] += 1
-        out.update(passedPairs=len(objects), pairIssues=dict(issues))
+        out.update(passedPairs=len(objects), pairIssues=dict(issues),
+                   channels=_grip_channels(base, validated, len(observed)))
         require(not issues, 'grip_not_continuous')
         require(len(views) >= 2, 'two_new_pairs_required')
         require(cycle._maximum_gap(observed) <= cycle.AGE
