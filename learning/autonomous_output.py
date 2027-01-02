@@ -110,7 +110,7 @@ class LiveApproachCatalog(Catalog):
         profile = dict(command=dict(command, targetDegrees=timing['nextTargetDegrees']))
         if lo is not None:
             profile['shoulderRangeDeg'] = [lo, hi]
-        return Catalog({'shoulder/down': profile})
+        return Catalog({'shoulder/down': profile}, excluded=self.excluded.intersection({'shoulder/down'}))
 
     def _visual_descent(self):
         timing = getattr(self, 'timings', {}).get('shoulder/down', {})

@@ -40,14 +40,14 @@ def _window(rows, actions, closing):
     return rows[-2:], rows[-1]['decidedAt'], settled_after_off(off, last['action']['request']['motor'])
 
 
-def _capture(folder, journal, before, after, *, expected=None):
+def _capture(folder, journal, before, after, *, expected=None, policy_loader=None):
     def raw(name):
         return verified(folder/name, expected[name]) if expected is not None else (folder/name).read_bytes()
 
     plan = _decode_json(raw('plan.json'))
     require(plan['controllerProfile'] == SEQUENCE_V2 and not any(
         k in plan for k in ('phase1M3Pilot', 'm3Agreement', 'lateralOnlyTrial')), 'unsupported_profile')
-    policy = load_policy(plan)
+    policy = (load_policy if policy_loader is None else policy_loader)(plan)
     closing = type(policy) is TableGripPolicy and policy.label == CLOSE
     require(closing or type(policy) in (SequenceApproachPolicy, VisualServo), 'unsupported_policy')
     rows = [_decode_json(line) for line in raw('decisions.jsonl').splitlines()]

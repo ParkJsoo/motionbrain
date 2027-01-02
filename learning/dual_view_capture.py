@@ -119,8 +119,8 @@ def manual_pair_sources(episode_file, episode, side, near, at, plan):
     return side_image(side_path.parent, frame, plan['external']), near_path.parent, binding
 
 
-def load_policy(plan):
-    from learning.approach_selection import exclusions
+def load_policy(plan, *, landmarks_only=False):
+    from learning.approach_selection import approach_mode, exclusions
     restricted = exclusions(plan)
     from learning.joint_timing import check_joint_timing
     if 'tableGrip' in plan:
@@ -183,9 +183,16 @@ def load_policy(plan):
             policy.excluded = restricted
             policy.stop_at_side_window = plan.get('approachSelection', {}).get('stopAtSideWindow', False)
             policy.timings = timings
+            mode = approach_mode(plan)
             if preemptive:
                 from learning.clearance_reference import load_trials
-                policy.clearance_trials, policy.clearance_angles = load_trials(plan, policy)
+                if mode == 'prediction' and plan['motionReferences'] and not plan.get('preemptiveReferences'):
+                    raise ValueError('prediction_round_trip_required')
+                policy.clearance_trials, policy.clearance_angles = load_trials(plan, policy, verified=bool(mode))
+            if mode == 'prediction' and not landmarks_only:
+                from learning.approach_outcome import MotionPolicy
+                policy.motion = MotionPolicy(plan, policy, calibration=preemptive)
+                policy.predictive_approach = True
             return policy
         for label, profile in plan['profiles'].items():
             if label not in policy.responses or profile['command'] != policy.responses[label]['command']:
@@ -280,8 +287,10 @@ def _read_context(mailbox, session, boot):
     return value
 
 
-def publish_candidates(mailbox, session, boot, labels, verified_off_at, *, alignment_history=None):
+def publish_candidates(mailbox, session, boot, labels, verified_off_at, *, alignment_history=None, angle=None):
     value = dict(session=session, boot=boot, labels=labels, after=verified_off_at)
+    if angle is not None:
+        value['angle'] = angle
     if alignment_history is not None:
         value['alignmentHistory'] = alignment_history
     _send_context(mailbox, value)
@@ -427,6 +436,8 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
         previous.update(activeCommandId=vote['activeCommandId'], closeCommandId=vote['closeCommandId'])
         if sequence_v2:
             previous.update(features=vote.get('features'), reason=vote.get('reason'), profile=vote.get('profile'))
+            if 'motionEstimate' in vote:
+                previous['motionEstimate'] = vote['motionEstimate']
             if vote['activeCommandId'] and vote['action'] == 'shoulder/down':
                 previous.update({k: vote[k] for k in ('activeAcknowledgedAt', 'modelAction', 'motionDecision',
                                   'unsafeMotionCommandId', 'supervisedMotor', 'lastUnsafeHold') if k in vote})
@@ -444,6 +455,8 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
             if key in vote:
                 previous[key] = vote[key]
     if candidates:
+        if 'candidateShoulderDeg' in vote:
+            previous['candidateShoulderDeg'] = vote['candidateShoulderDeg']
         previous['candidateVerifiedOffAt'] = vote.get('candidateVerifiedOffAt')
     if agreement:
         previous['m3Rear'] = vote.get('m3Rear')
@@ -471,6 +484,8 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
         # A supervised action is only a timing boundary. Keep the OFF observer
         # and its candidates unchanged so its dissent still stops the trial.
         kwargs = {'eligible': candidates['labels']} if candidates is not None and (active is None or supervised) else {}
+        if 'eligible' in kwargs and 'angle' in candidates and active is None and not close_ready:
+            kwargs['motion_pose'] = dict(session=candidates['session'], angle=candidates['angle'])
         if 'eligible' in kwargs and 'alignmentHistory' in candidates and not close_ready:
             kwargs['alignment_history'] = candidates['alignmentHistory']
         action = active['action'] if active_ready and not measure and not supervised else None
@@ -496,6 +511,8 @@ def response_vote(policy, side, near, earliest, active, close, *, measure=False,
     if candidates is not None:
         vote['eligibleActions'] = candidates['labels']
         vote['candidateVerifiedOffAt'] = candidates['after']
+        if 'angle' in candidates:
+            vote['candidateShoulderDeg'] = candidates['angle']
     return vote
 
 

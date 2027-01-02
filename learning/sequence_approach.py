@@ -212,6 +212,7 @@ def corrective_pair(prior, pairs, band):
 class SequenceApproachPolicy(RelativeResponsePolicy):
     """시연 속도와 별개의 새 명령에 시연 한 번의 전체 변위를 예측값으로 쓰지 않는다."""
 
+    motion = None
     excluded = frozenset()
     stop_at_side_window = False
 
@@ -400,7 +401,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 frames.append(active['startFeatures'])
         return any(_near_depth_required(frame) or guards.side and side_window(frame) for frame in frames)
 
-    def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
+    def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False,
+               motion_pose=None):
         if self.view_id != LEGACY_SIDE_VIEW or self.calibrated_view != self.view_id:
             return self.result('hold', 'response_model_view_mismatch', f)
         if (close_receipt is not None or compare_goal_set or f.get('nearObservationMode')
@@ -439,6 +441,29 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                                source=matched['source'], forceVerified=False)
         if self.excluded:
             eligible = [k for k in self.labels if k not in self.excluded and (eligible is None or k in eligible)]
+        vote = self._stopped(f, eligible, guards, returning)
+        if self.motion is None or vote['action'] == 'hold':
+            return vote
+        if eligible is None or vote['action'] not in eligible:
+            return self.result('hold', 'prediction_menu_unverified', f)
+        return self.motion.select(self, self.stopped_candidates(vote), motion_pose)
+
+    def stopped_candidates(self, vote):
+        if vote['action'] == 'hold':
+            return []
+        f = vote['features']
+        # 일반 접근의 양수 후보에도 각자 동일한 하강 여유 검사를 적용한다.
+        # 이격·재진입 전용 경로는 단일 후보이며 거부된 경로에 다른 축을 열지 않는다.
+        candidates = [vote]
+        for label, score in vote.get('directionScores', {}).items():
+            if label != vote['action'] and score > MIN_DIRECTION_GAIN_PX:
+                other = self._approach_vote(label, vote['reason'], f, residualPx=vote['residualPx'],
+                                            directionScores=vote['directionScores'])
+                if other['action'] == label:
+                    candidates.append(other)
+        return candidates
+
+    def _stopped(self, f, eligible, guards, returning):
         if guards.round_trip:
             from learning.preemptive_clearance import select
             return select(self, f, eligible)

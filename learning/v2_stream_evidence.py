@@ -12,6 +12,7 @@ import re
 import sqlite3
 import stat
 import time
+from types import SimpleNamespace
 
 from learning.action_execution import SEQUENCE_V2, canonical_request, checked_record, finite, output_snapshot_cursor
 from learning.action_journal import ResolutionReader, digest, journal_snapshot, validate_row
@@ -94,6 +95,72 @@ def _verify_clock(clock, source, available, at):
              'frame_clock_changed')
 
 
+def _reference_sessions(plan, session, predicted):
+    """V10 전이와 V4 왕복은 서로 다른 촬영에서 얻어야 한다. 경로는 열지 않는다."""
+    from learning.joint_timing import PREEMPTIVE_PROFILE
+
+    names = ['motionReferences'] if predicted else []
+    if plan['jointTiming'] == PREEMPTIVE_PROFILE:
+        names.append('preemptiveReferences')
+    else:
+        _require('preemptiveReferences' not in plan, 'motion_references_changed')
+    seen = {session}
+    for name in names:
+        refs = plan.get(name)
+        _require(isinstance(refs, list) and refs, 'motion_references_changed')
+        for ref in refs:
+            _require(isinstance(ref, dict) and isinstance(ref.get('folder'), str), 'motion_references_changed')
+            key = Path(ref['folder']).name
+            _require(key and key not in seen, 'motion_references_changed')
+            seen.add(key)
+
+
+def _approach(plan, session, request, host, pair):
+    """예측과 수집의 공통 진입 근거를 대조한다. 참조 파일을 다시 열거나 결과를 학습하지 않는다."""
+    from learning.approach_outcome import same_prediction
+    from learning.approach_references import context_key
+    from learning.approach_selection import approach_mode, exclusions
+    from learning.close_gate import stationary
+    from learning.dual_view_policy import VisualControl, stable_sequence_pair, usable
+    from learning.joint_timing import check_joint_timing
+
+    predicted = approach_mode(plan) == 'prediction'
+    _reference_sessions(plan, session, predicted)
+    label, angle = host['actionLabel'], host.get('candidateShoulderDeg')
+    allowed = set(plan['profiles']) - exclusions(plan)
+    checks = host.get('startPoseChecks')
+    _require(isinstance(checks, list) and len(checks) >= 2 and all(isinstance(c, dict) for c in checks),
+             'motion_pose_changed')
+    angles = [angle, *(c.get('shoulderDeg') for c in checks)]
+    _require(label in allowed and all(finite(a) and 0 < a < 360 for a in angles)
+             and max(angles)-min(angles) <= .4,
+             'motion_pose_changed')
+    command = {k: v for k, v in request.items() if k not in ('bootId', 'commandId')}
+    menu = pair[0].get('eligibleActions')
+    catalog = SimpleNamespace(timings=check_joint_timing(plan, plan['profiles']))
+    _require(isinstance(menu, list) and len(menu) == len(allowed)
+             and all(isinstance(k, str) for k in menu) and set(menu) == allowed
+             and digest(command) == digest(plan['profiles'][label]['command'])
+             and all(v.get('action') == v.get('modelAction') == label and stationary(v) for v in pair)
+             and VisualControl._independent(*pair) and stable_sequence_pair(catalog, *pair),
+             'motion_prediction_changed')
+    for vote in pair:
+        _require(vote.get('eligibleActions') == menu
+                 and vote['candidateVerifiedOffAt'] == host['offConfirmedAt']
+                 and usable(vote, host['offConfirmedAt'], checks[-1]['offConfirmedAt'], plan['maxAge'], plan['maxSkew'])
+                 and digest(vote.get('candidateShoulderDeg')) == digest(angle), 'motion_prediction_changed')
+    if not predicted:
+        return
+    _require(same_prediction(*pair), 'motion_prediction_changed')
+    context = context_key(plan, label, angle)
+    pose = dict(session=session, angle=angle)
+    for vote in pair:
+        estimate = vote['motionEstimate']
+        _require(digest(estimate['pose']) == digest(pose)
+                 and digest(estimate['command']) == digest(command)
+                 and estimate['context'] == context, 'motion_prediction_changed')
+
+
 def _originals(folder, row):
     """호스트 로그 전체와 해당 명령의 두 진입 쌍부터 마지막 구동 판독까지 고정한다."""
     files = {}
@@ -141,6 +208,14 @@ def _originals(folder, row):
              and all(a['decidedAt'] < b['decidedAt'] for a, b in zip(selected, selected[1:]))
              and len({f for p in ids[start:stop] for f in p}) == 2*len(selected),
              'duplicate_or_reordered_frame')
+    if 'motionReferences' not in plan:
+        _require(not any(k in v for v in votes for k in ('motionEstimate', 'predictedGainsPx', 'predictionHolds')),
+                 'motion_prediction_changed')
+    if 'motionReferences' in plan or 'referenceCollection' in plan:
+        _require(all(a.get('approachPlanSha256') == files['plan.json'] for a in actions), 'motion_plan_hash_changed')
+        _approach(plan, folder.name, row['request']['action'], host, selected[:2])
+    else:
+        _require(not any('approachPlanSha256' in a for a in actions), 'motion_plan_missing')
 
     near = {}
     for block in folder.iterdir():

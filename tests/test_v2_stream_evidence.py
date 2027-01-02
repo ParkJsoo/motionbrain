@@ -1,5 +1,7 @@
 """모의 조회와 임시 원장·합성 파일로만 취소 증거 고정과 재검증을 시험한다."""
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -96,6 +98,42 @@ class EvidenceFixture(unittest.TestCase):
     def write_votes(self, votes):
         (self.capture/'decisions.jsonl').write_bytes(b''.join((json.dumps(v)+'\n').encode() for v in votes))
 
+    def bind_plan(self, plan):
+        raw = json.dumps(plan).encode()
+        self.host['approachPlanSha256'] = sha256(raw).hexdigest()
+        (self.capture/'plan.json').write_bytes(raw)
+        (self.capture/'actions.jsonl').write_text(json.dumps(self.host)+'\n')
+
+    def approach(self, *, collect=False, v10=False):
+        from learning.approach_references import context_key
+        from learning.dual_view_capture import _previous_vote
+        self.plan.update(external=dict(viewConfigurationId='mock'), scene=dict(object='sample'),
+                         responsePolicy=dict(sha256='1'*64), maxActions=1,
+                         approachSelection=dict(excluded=['elbow/down'], stopAtSideWindow=True))
+        if collect:
+            self.plan['referenceCollection'] = True
+        else:
+            self.plan['motionReferences'] = [dict(folder='do-not-open')]
+        if v10:
+            from tests.test_approach_contracts import edge
+            self.plan.update(jointTiming=PREEMPTIVE_PROFILE, preemptiveReferences=[dict(folder='round-trip')])
+            self.host['lookupProfile' if self.http else 'streamProfile'] = PREEMPTIVE_PROFILE
+        self.host['candidateShoulderDeg'] = angle = 210.1
+        label = self.host['actionLabel']
+        for i, vote in enumerate(self.votes):
+            vote.update(candidateShoulderDeg=angle, eligibleActions=sorted(set(self.plan['profiles'])-{'elbow/down'}))
+            if v10:
+                vote.update(features=edge(30), clearanceEstimate=dict(
+                    netGainPx=13., side=.2, near=.3, drift=1., trials=[0], angles=[210., 210.1]))
+            if not collect:
+                vote['motionEstimate'] = dict(status='predicted', gainPx=12.+i,
+                    pose=dict(session=self.capture.name, angle=angle), context=context_key(self.plan, label, angle),
+                    command=deepcopy(self.plan['profiles'][label]['command']))
+        self.votes[1]['previousPair'] = _previous_vote(self.votes[0], measure_m3=False, session=None,
+            response=True, sequence_v2=True, candidates=True, agreement=False)
+        self.bind_plan(self.plan)
+        self.write_votes(self.votes)
+
     def save(self):
         return proof.save_after_disarm(self.reader, self.request, self.out)
 
@@ -116,6 +154,65 @@ class EvidenceFixture(unittest.TestCase):
 
 class HttpEvidenceTests(EvidenceFixture):
     http = True
+
+    def test_collection_and_prediction_require_exact_original_plan_bytes(self):
+        self.approach(collect=True)
+        sha = self.save()
+        with self.assertRaisesRegex(ValueError, 'motion_plan_hash_changed'):
+            (self.capture/'plan.json').write_bytes(json.dumps(self.plan).encode()+b' ')
+            self.preserve(sha)
+        stripped = dict(self.plan)
+        del stripped['referenceCollection']
+        (self.capture/'plan.json').write_text(json.dumps(stripped))
+        with self.assertRaisesRegex(ValueError, 'motion_plan_missing'):
+            self.preserve(sha)
+        self.bind_plan(self.plan)
+        without = dict(self.host)
+        del without['approachPlanSha256']
+        (self.capture/'actions.jsonl').write_text(json.dumps(dict(without, commandId='prior'))+'\n'
+                                                  + json.dumps(self.host)+'\n')
+        with self.assertRaisesRegex(ValueError, 'motion_plan_hash_changed'):
+            self.preserve(sha)
+        (self.capture/'actions.jsonl').write_text(json.dumps(without)+'\n')
+        with self.assertRaisesRegex(ValueError, 'motion_plan_hash_changed'):
+            self.preserve(sha)
+        self.bind_plan(self.plan)
+        changed = deepcopy(self.votes)
+        changed[1]['candidateShoulderDeg'] = 210.2
+        self.write_votes(changed)
+        with self.assertRaisesRegex(ValueError, 'motion_prediction_changed'):
+            self.preserve(sha)
+        self.reader.lookup.assert_called_once_with(self.request)
+        self.write_votes(self.votes)
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['hostAction'], self.host)
+
+    def test_predictive_http_requires_both_stationary_estimates_bound_to_request(self):
+        self.approach()
+        sha = self.save()
+        for change in (lambda v: v.pop('motionEstimate'),
+                       lambda v: v['motionEstimate'].update(gainPx=0.),
+                       lambda v: v['motionEstimate']['pose'].update(session='other'),
+                       lambda v: v['motionEstimate']['pose'].update(angle=210.2),
+                       lambda v: v['motionEstimate']['command'].update(pwm=178),
+                       lambda v: v['motionEstimate']['command'].update(percent=False),
+                       lambda v: v['motionEstimate'].update(context='2'*64),
+                       lambda v: v.update(candidateShoulderDeg=210.2),
+                       lambda v: v.update(supervisedMotor=3),
+                       lambda v: v.update(motionDecision='cancel'),
+                       lambda v: v.update(modelAction='hold'),
+                       lambda v: v['eligibleActions'].append('elbow/down')):
+            for indices in ((0,), (1,), (0, 1)):
+                votes = deepcopy(self.votes)
+                for i in indices:
+                    change(votes[i])
+                self.write_votes(votes)
+                with self.subTest(change=change, indices=indices), self.assertRaisesRegex(ValueError, 'motion_'):
+                    self.preserve(sha)
+        self.reader.lookup.assert_called_once_with(self.request)
+        self.write_votes(self.votes)
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['captureDecisions'], self.votes)
 
     def test_http_visual_cancel_with_outstanding_get_keeps_existing_procedure(self):
         legacy = m3.MaintenanceSequenceTests()
@@ -158,6 +255,75 @@ class HttpEvidenceTests(EvidenceFixture):
 
 
 class StreamEvidenceTests(EvidenceFixture):
+    def test_predictive_mbr1_rejects_removed_plan_or_changed_pose_before_io(self):
+        self.approach()
+        sha = self.save()
+        plan = self.capture/'plan.json'
+        for change in (lambda p: p.pop('motionReferences'), lambda p: p.update(motionReferences=[]),
+                       lambda p: p.update(preemptiveReferences=[]), lambda p: p.update(scene={}),
+                       lambda p: p['approachSelection'].update(excluded=['elbow/up'])):
+            changed = deepcopy(self.plan)
+            change(changed)
+            plan.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'motion_'):
+                self.preserve(sha)
+        plan.write_text(json.dumps(self.plan))
+        actions = self.capture/'actions.jsonl'
+        for change in (lambda h: h.pop('candidateShoulderDeg'),
+                       lambda h: h.update(candidateShoulderDeg=210.2),
+                       lambda h: h['startPoseChecks'][0].update(shoulderDeg=209.6)):
+            changed = deepcopy(self.host)
+            change(changed)
+            actions.write_text(json.dumps(changed)+'\n')
+            with self.assertRaisesRegex(ValueError, 'motion_'):
+                self.preserve(sha)
+        self.reader.lookup.assert_called_once_with(self.request)
+        actions.write_text(json.dumps(self.host)+'\n')
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['hostAction'], self.host)
+
+    def test_v10_prediction_requires_separate_round_trip_and_transition_sessions(self):
+        self.approach(v10=True)
+        sha = self.save()
+        for change in (dict(preemptiveReferences=[]), dict(motionReferences=[]),
+                       dict(preemptiveReferences=self.plan['motionReferences']),
+                       dict(preemptiveReferences=[dict(folder='other/do-not-open')]),
+                       dict(motionReferences=[dict(folder=self.capture.name)]),
+                       dict(motionReferences=self.plan['motionReferences']*2),
+                       dict(preemptiveReferences=self.plan['preemptiveReferences']*2)):
+            self.bind_plan(dict(self.plan, **change))
+            with self.assertRaisesRegex(ValueError, 'motion_references_changed'):
+                self.preserve(sha)
+        # 계획과 호스트 해시를 함께 다시 써도 두 예측에 기록된 V4 왕복 근거가 다르다.
+        self.bind_plan(dict(self.plan, preemptiveReferences=[dict(folder='another-round-trip')]))
+        with self.assertRaisesRegex(ValueError, 'motion_prediction_changed'):
+            self.preserve(sha)
+        self.reader.lookup.assert_called_once_with(self.request)
+        self.bind_plan(self.plan)
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['hostAction'], self.host)
+
+    def test_v10_collection_requires_round_trip_without_transition_or_prediction(self):
+        self.approach(v10=True, collect=True)
+        sha = self.save()
+        for change in (lambda p: p.pop('preemptiveReferences'), lambda p: p.pop('approachSelection'),
+                       lambda p: p.update(motionReferences=[dict(folder='other')]),
+                       lambda p: p.update(referenceCollection=1)):
+            changed = deepcopy(self.plan)
+            change(changed)
+            self.bind_plan(changed)
+            with self.assertRaisesRegex(ValueError, 'motion_|invalid_reference_collection'):
+                self.preserve(sha)
+        self.bind_plan(self.plan)
+        for key in ('motionEstimate', 'predictedGainsPx', 'predictionHolds'):
+            self.write_votes([dict(self.votes[0], **{key: {}}), self.votes[1]])
+            with self.assertRaisesRegex(ValueError, 'motion_prediction_changed'):
+                self.preserve(sha)
+        self.write_votes(self.votes)
+        self.reader.lookup.assert_called_once_with(self.request)
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['captureDecisions'], self.votes)
+
     def test_full_chain_with_real_journal_and_no_post_ack_frames(self):
         with journal_snapshot(self.path) as original:
             binding = self.preserve(self.save())

@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from learning.action_execution import (BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2,
                                        V2_M4_DESCENT_PERCENT, finite, v2_m4_scale_matches)
 from learning.action_lookup_worker import ActionLookupWorker
-from learning.approach_selection import exclusions, verify_history
+from learning.approach_selection import approach_mode, exclusions, verify_history
 from learning.v2_read_stream import endpoint as stream_endpoint
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -30,7 +30,7 @@ from learning.dual_view_capture import (CaptureActivity, capture, load_policy, p
 from learning.dual_view_policy import Catalog, GripperDispatchGate, PoseRejected, VisualControl, run_actions
 from learning.external_media import _mount_fd
 from learning.instruction_guard import PARTIAL_RELEASE, instruction_hold
-from learning.joint_timing import BRAKING_PROFILES, check_joint_timing
+from learning.joint_timing import APPROACH_LIMITS, BRAKING_PROFILES, check_joint_timing
 from learning import shoulder_entry_measurement, wrist_response_measurement
 from learning.supervised_transport import SequencePort
 
@@ -116,6 +116,17 @@ def live_catalog(plan, profiles, *, policy=None):
             if plan.get('jointTiming') in BRAKING_PROFILES:
                 policy = policy or load_policy(plan)
                 catalog.brake_band = policy.center_band
+                catalog.standard_approach = type(catalog) is LiveApproachCatalog and plan['jointTiming'] in APPROACH_LIMITS
+                catalog.motion = getattr(policy, 'motion', None)
+                catalog.approach_mode = approach_mode(plan)
+                catalog.predictive_approach = catalog.approach_mode == 'prediction'
+                if catalog.approach_mode and APPROACH_LIMITS[plan['jointTiming']].clearance == 'elbow/up':
+                    from learning.v2_stream_maintenance import check_stream_plan
+                    check_stream_plan(plan, profiles)
+                    if plan.get('v2ReadStream') is not True and not catalog.http_receipts:
+                        raise ValueError('timed_approach_lookup_required')
+                if 'motionReferences' in plan and catalog.motion is None:
+                    raise ValueError('prediction_policy_required')
                 if catalog.timings.get('shoulder/down', {}).get('visualServo'):
                     catalog.descent_limits = policy.descent_limits
     return catalog
@@ -144,6 +155,8 @@ def publish_observation_pose(catalog, angle, checked_at, publish):
             return publish(labels, checked_at, alignment_history=motion_samples(catalog.history))
     else:
         labels = catalog.eligible_at(angle)
+    if getattr(catalog, 'standard_approach', False) is True:
+        return publish(labels, checked_at, angle=angle)
     return publish(labels, checked_at)
 
 
@@ -287,6 +300,8 @@ def main(argv=None):
     parser.add_argument('--yolo-observer', type=Path,
                         help='compare external detections with --observe decisions in a separate process')
     modes.add_argument('--execute', action='store_true')
+    parser.add_argument('--collect-reference', action='store_true',
+                        help='별도 고정한 기준 시험에만 사용한다. 실행에는 --execute와 계획 해시도 필요하다.')
     parser.add_argument('--m3-agreement', action='store_true',
                         help='두 위치 추정이 일치하는 고정 장면의 M3 단발 접근')
     modes.add_argument('--replay-approach', action='store_true',
@@ -331,6 +346,9 @@ def main(argv=None):
     raw = args.plan.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     p = _decode_json(raw)
+    collection = approach_mode(p) == 'collection'
+    if args.collect_reference != collection:
+        parser.error('reference_collection_requires_explicit_mode_and_plan')
     if args.m3_agreement != ('m3Agreement' in p) or (args.m3_agreement and (
             args.live_observation or args.yolo_observer or args.replay_approach or args.replay_commands)):
         parser.error('m3_agreement_requires_explicit_mode_and_disk_plan')
@@ -487,7 +505,7 @@ def main(argv=None):
             type(p['maxActions']) is not int or not 1 <= p['maxActions'] <= 32):
         raise ValueError('invalid_session_budget')
     ctx = multiprocessing.get_context('spawn')
-    mailbox = ctx.Array('c', 8192)
+    mailbox = ctx.Array('c', 16384 if 'motionReferences' in p else 8192)
 
     def latest():
         lock = mailbox.get_lock()
@@ -527,6 +545,13 @@ def main(argv=None):
                         if cmd['motor'] != 5})
         if catalog.left_edge_review:
             blocked['base/right'] = 'left_review_requires_base_left'
+    standard_approach = getattr(catalog, 'standard_approach', False) is True
+    validation = None
+    if standard_approach and not collection:
+        from learning.approach_outcome import preflight
+        validation, unsupported = preflight(catalog)
+        for label, reason in unsupported.items():
+            blocked.setdefault(label, reason)
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
                           overlapPoseWithCapture=overlap_pose, v2ReadStream=stream,
@@ -534,7 +559,7 @@ def main(argv=None):
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
                           demonstrated=sorted(set(policy.labels)),
-                          autonomousOutput=output,
+                          autonomousOutput=output, motionValidation=validation, referenceCollection=collection,
                           commissioned=([] if output and not output['compatible'] else
                                         sorted(catalog.profiles.keys() - blocked.keys())),
                           executionBlocked=blocked)), flush=True)
@@ -543,6 +568,8 @@ def main(argv=None):
         return 1
     if not (args.observe or args.execute):
         return 0
+    if args.execute and standard_approach and not catalog.profiles.keys() - blocked.keys():
+        return 1
     if args.execute and blocked.get('elbow/up') == 'preemptive_reference_missing':
         return 1
     if args.execute and (args.confirm_plan_sha256 != digest or not catalog.profiles
@@ -571,9 +598,9 @@ def main(argv=None):
         candidate_context = ctx.Array('c', 8192) if pose_aware else None
         side_ready = (_CaptureStop(ctx) if controller_profile == SEQUENCE_V2 and pose_aware
                       and ack_aligned_capture and (screened or 'gripperSerial' not in p) else None)
-        def on_off_pose(labels, verified_off_at, *, alignment_history=None):
+        def on_off_pose(labels, verified_off_at, *, alignment_history=None, angle=None):
             publish_candidates(candidate_context, session, p['controllerBootId'], labels, verified_off_at,
-                               alignment_history=alignment_history)
+                               alignment_history=alignment_history, angle=angle)
         if pose_aware and args.observe:
             read_port = BoundedActionHTTP(p['controllerUrl'], timeout=.6, total_deadline=True)
             read_pose = IdlePose(read_port, p['controllerBootId'], state='IDLE',
@@ -641,8 +668,7 @@ def main(argv=None):
             if args.execute and controller_profile == SEQUENCE_V2:
                 from learning.m3_sequence_maintenance import check_entry
                 check_entry(executor.journal, p['controllerBootId'], pose.cursor)
-                from learning.joint_timing import SIDE_PROFILE
-                if p.get('jointTiming') == SIDE_PROFILE and type(catalog) is LiveApproachCatalog:
+                if standard_approach:
                     verify_history(p, executor.journal.records())
                 if grip:
                     catalog.check_parent(executor.journal, p['controllerBootId'], pose.cursor)
@@ -698,6 +724,8 @@ def main(argv=None):
                         wait_for_side()
                     def record(result):
                         nonlocal measurement_status
+                        if standard_approach:
+                            result = dict(result, approachPlanSha256=digest)
                         if stream:
                             result = dict(result, streamProfile=p['jointTiming'])
                         elif http_receipts:

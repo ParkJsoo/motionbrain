@@ -7,6 +7,7 @@
 from collections import Counter
 from itertools import pairwise
 
+from learning.action_journal import digest
 from learning.dual_view_policy import (DispatchObservationExpired, VisualControl, intentional_stop,
                                        timely_motion_feedback, usable)
 from learning.relative_response_policy import OPEN_START_ACTIONS
@@ -100,17 +101,33 @@ def _compare(plan, policy, first, last, excluded, last_motion):
     starts = []
     for row in (first, last):
         features = row['features']
-        original = policy.decide(features, eligible=menu)
+        kwargs = {}
+        if 'motionReferences' in plan:
+            kwargs['motion_pose'] = dict(session=row['frameId'].rpartition(':')[0], angle=row['candidateShoulderDeg'])
+        original = policy.decide(features, eligible=menu, **kwargs)
+        if 'motionReferences' in plan and any(digest(original.get(k)) != digest(row.get(k))
+                for k in ('reason', 'motionEstimate', 'predictedGainsPx', 'predictionHolds')):
+            raise ValueError('recorded_prediction_changed')
         if original['action'] != row['modelAction'] or row['modelAction'] != row['action']:
             raise ValueError('recorded_approach_changed')
         start = original if excluded is None else policy.decide(
-            features, eligible=[a for a in menu if a != excluded])
-        starts.append(dict(row, action=start['action']))
+            features, eligible=[a for a in menu if a != excluded], **kwargs)
+        if kwargs:
+            updated = dict(row)
+            updated.pop('motionEstimate', None)
+            updated.update(start, modelAction=start['action'])
+            starts.append(updated)
+        else:
+            starts.append(dict(row, action=start['action']))
     before, current = starts
     if current['action'] != before['action']:
         return dict(skipped='start_changed')
     if current['action'] not in OPEN_START_ACTIONS:
         return dict(skipped='not_approach', action=current['action'])
+    if 'motionReferences' in plan:
+        from learning.dual_view_policy import stable_sequence_pair
+        if not stable_sequence_pair(policy, before, current):
+            return dict(skipped='unstable_prediction')
     # Use the recorded decision time, never the wall clock of the replay.
     if not control.admission(dict(current, previousPair=before), boundary):
         return dict(skipped='ineligible_pair')
@@ -154,6 +171,7 @@ def replay_approach(plan, policy, rows, *, session, excluded=None):
         prior = last.get('previousPair')
         if (not prior or any(prior[k] != first[k] for k in required)
                 or any(prior.get(k) != first.get(k) for k in context)
+                or 'motionReferences' in plan and digest(prior.get('motionEstimate')) != digest(first.get('motionEstimate'))
                 or (prior.get('features') or {}).get('sideTracking')
                 != (first.get('features') or {}).get('sideTracking')):
             raise ValueError('broken_observation_history')

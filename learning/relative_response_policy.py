@@ -220,12 +220,15 @@ class RelativeResponsePolicy:
     def _observe_vote(self, side, near, close_receipt, active_action):
         return self.observe(side, near)
 
-    def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None, alignment_history=None):
+    def predict(self, side, near, *, close_receipt=None, active_action=None, eligible=None, alignment_history=None,
+                motion_pose=None):
         try:
             features = self._observe_vote(side, near, close_receipt, active_action)
         except (ValueError, cv2.error) as exc:
             return self.result('hold', 'two_view_landmarks_unavailable', None, detail=str(exc))
         extra = {} if alignment_history is None else dict(alignment_history=alignment_history)
+        if motion_pose is not None:
+            extra['motion_pose'] = motion_pose
         return self.decide(features, close_receipt=close_receipt, active_action=active_action, eligible=eligible, **extra)
 
     @staticmethod

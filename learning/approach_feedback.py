@@ -49,7 +49,8 @@ def _settled_windows(folder, plan, policy, rows, actions, *, expected=None):
     require(digest.is_file() and not digest.is_symlink() and digest.read_text() == checksum
             and (expected is None or expected['settled-pairs.jsonl'] == checksum), 'settled_receipt_changed')
     receipts = [_decode_json(line) for line in raw.splitlines()]
-    expected = [(i, a) for i, a in enumerate(actions) if a['actionLabel'] in PULSES]
+    all_axes = 'motionReferences' in plan or plan.get('referenceCollection') is True
+    expected = [(i, a) for i, a in enumerate(actions) if a['actionLabel'] in PULSES or all_axes]
     require([r['commandId'] for r in receipts] == [a['commandId'] for _, a in expected],
             'settled_command_mismatch')
     windows = {}
@@ -76,7 +77,7 @@ def _settled_windows(folder, plan, policy, rows, actions, *, expected=None):
     return windows
 
 
-def replay_feedback(folder, plan, policy, rows, actions, bindings):
+def replay_feedback(folder, plan, policy, rows, actions, bindings, *, admission_vote=None):
     """호출자가 원장·제출·종료·출력을 검증한 동일 촬영에서 실제 제어기가 읽은 M2/M3 쌍만 추출한다."""
     lookup = {key(r): r for r in rows}
     windows = _settled_windows(folder, plan, policy, rows, actions)
@@ -90,7 +91,12 @@ def replay_feedback(folder, plan, policy, rows, actions, bindings):
         for ids in result['admissionPairs']:
             row = lookup[tuple(ids)]
             pair = _read(folder, plan, bindings, row, seen)
-            vote = policy.predict(*pair, eligible=row['eligibleActions'])
+            extra = {}
+            if getattr(policy, 'predictive_approach', False) is True:
+                extra['motion_pose'] = dict(session=folder.name, angle=row['candidateShoulderDeg'])
+            vote = policy.predict(*pair, eligible=row['eligibleActions'], **extra)
+            if admission_vote is not None:
+                vote = admission_vote(policy, vote, row)
             require(vote['action'] == row['modelAction'] == row['action'] == label
                     and vote['reason'] == row['reason'] and vote['features'] == row['features'],
                     'admission_vote_changed')

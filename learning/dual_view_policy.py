@@ -691,6 +691,12 @@ def _preemptive(catalog):
     return getattr(catalog, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance') is True
 
 
+def _clearance_pose(catalog, angles):
+    from learning.postclose_cycle import M4_MIN_DELTA
+    limit = .4 if getattr(catalog, 'standard_approach', False) is True else M4_MIN_DELTA
+    return all(finite(a) and 0 < a < 360 for a in angles) and max(angles)-min(angles) <= limit
+
+
 def _clearance_cursor(off_pose):
     cursor = getattr(off_pose, 'cursor', None)
     if type(cursor) is not int or not 0 <= cursor < 2**32:
@@ -715,7 +721,14 @@ def stable_sequence_pair(catalog, first, second):
         return (first.get('reason') == second.get('reason')
                 and stable(first.get('features'), second.get('features'), second.get('reason')))
     timings = getattr(catalog, 'timings', {})
-    if _preemptive(catalog):
+    from learning.joint_timing import ApproachGuards
+    guards = ApproachGuards.read(timings)
+    if (getattr(catalog, 'predictive_approach', False) is True
+            and any(p.get('action') != 'hold' for p in (first, second))):
+        from learning.approach_outcome import same_prediction
+        if not same_prediction(first, second):
+            return False
+    if guards.round_trip:
         from learning.close_gate import stationary
         from learning.preemptive_clearance import UP, same_estimate, stable_support
         if not all(stationary(p) for p in (first, second)):
@@ -729,11 +742,10 @@ def stable_sequence_pair(catalog, first, second):
         from learning.edge_clearance import stable
         return (first.get('reason') == second.get('reason')
                 and stable(first.get('features'), second.get('features')))
-    side = (timings.get('shoulder/down', {}).get('depthStep', False)
-            or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
+    side = guards.side
     if side and first.get('reason') != second.get('reason'):
         return False
-    if timings.get('shoulder/down', {}).get('visualServo'):
+    if guards.servo:
         from learning.sequence_approach import LATERAL, alignment_stable
         if first['action'] not in (*LATERAL, 'elbow/down'):
             return alignment_stable(first.get('features'), second.get('features'))
@@ -803,7 +815,9 @@ class _VisualStep:
         self.boundary = boundary
         if self.on_off_pose is not None:
             self.menu = self._menu_at(angle)
-            if getattr(self.catalog, 'regrip', False) is True and self.catalog.path is not None:
+            if getattr(self.catalog, 'standard_approach', False) is True:
+                self.on_off_pose(self.menu, boundary, angle=angle)
+            elif getattr(self.catalog, 'regrip', False) is True and self.catalog.path is not None:
                 from learning.regrip_path import motion_samples
                 history = (self.previous or {}).get('alignmentHistory', self.catalog.history)
                 self.on_off_pose(self.menu, boundary, alignment_history=motion_samples(history))
@@ -906,7 +920,7 @@ class _VisualStep:
         control = self.control
         deadline = control.clock() + SCENE_WAIT_SECONDS
         if (self.sequence_v2 and previous and control.capture_deadline is not None
-                and ACTIONS[previous['label']][0] in (2, 3)):
+                and _record_settlement(self.catalog, previous['label'])):
             deadline = min(deadline, control.capture_deadline.value)
         while control.clock() < deadline:
             sample = control.latest()
@@ -939,7 +953,7 @@ class _VisualStep:
                             return 'unstable_grasp'
                         self.sleep(.02)
                         continue
-                    if previous and ACTIONS[previous['label']][0] in (2, 3) and not grip:
+                    if previous and _record_settlement(self.catalog, previous['label']) and not grip:
                         # 진전이 없어도 보존한다. 다음 제출에서 교체된 쌍과 구분한다.
                         at = control.clock()
                         if at >= deadline:
@@ -957,10 +971,9 @@ class _VisualStep:
                         return error
                     if previous and 'preemptiveStarts' in previous:
                         from learning.preemptive_clearance import END_REASONS, improved
-                        from learning.postclose_cycle import M4_MIN_DELTA
                         estimate = previous['clearanceEstimate']
                         angles = previous['clearanceAngles'] + [self.starting_angle]
-                        if not all(map(finite, angles)) or max(angles)-min(angles) > M4_MIN_DELTA:
+                        if not _clearance_pose(self.catalog, angles):
                             return 'preemptive_pose_changed'
                         if (previous['last'] != _clearance_cursor(self.off_pose)
                                 or not previous['preemptivePlanned']
@@ -1026,10 +1039,9 @@ class _VisualStep:
         if _preemptive(self.catalog) and _clearance_cursor(self.off_pose) != self.start_cursor:
             raise ValueError('preemptive_cursor_changed')
         if _preemptive(self.catalog):
-            from learning.postclose_cycle import M4_MIN_DELTA
             angles = [self.starting_angle, angle, *self.selected_scene['clearanceEstimate']['angles'],
                       *(p['shoulderDeg'] for p in self.pose_checks)]
-            if not all(map(finite, angles)) or max(angles)-min(angles) > M4_MIN_DELTA:
+            if not _clearance_pose(self.catalog, angles):
                 raise ValueError('preemptive_pose_changed')
         if not self._shoulder_after(angle):
             raise ValueError('shoulder_progress_unverified')
@@ -1109,7 +1121,7 @@ class _VisualStep:
             raise ValueError('terminal_pick_context_changed')
         if self.sequence_v2:
             self._check_sequence_scene(checked)
-            if self.control.capture_deadline is not None and request['motor'] in (2, 3):
+            if self.control.capture_deadline is not None and _record_settlement(self.catalog, self.label):
                 self.timing['settledCaptureUntil'] = self.control.reserve_settled_capture(request)
         if self.control.dispatch_reserve:
             self.timing['dispatchVisualRemainingMs'] = 1000 * self.control.require_dispatch_reserve(
@@ -1119,6 +1131,18 @@ class _VisualStep:
     def _check_sequence_scene(self, checked):
         if not self._stable_pair(*checked) or not all(self._stable_pair(self.selected_scene, p) for p in checked):
             raise ValueError('scene_unstable_before_dispatch')
+        if getattr(self.catalog, 'standard_approach', False) is True:
+            angles = [self.starting_angle, *(p['shoulderDeg'] for p in self.pose_checks)]
+            if (not _clearance_pose(self.catalog, angles)
+                    or any(p.get('candidateShoulderDeg') != self.starting_angle for p in checked)):
+                raise ValueError('approach_pose_changed')
+            self.timing['candidateShoulderDeg'] = self.starting_angle
+        if getattr(self.catalog, 'predictive_approach', False) is True:
+            from learning.action_journal import digest
+            estimate = checked[-1]['motionEstimate']
+            if (digest(dict(estimate['command'], bootId=self.boot, commandId=self.cid)) != digest(self.request)
+                    or estimate['pose']['angle'] != self.starting_angle):
+                raise ValueError('prediction_command_changed')
         error = self._v2_progress_error(checked)
         if error:
             raise ValueError(error)
@@ -1471,6 +1495,11 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
     return None
 
 
+def _record_settlement(catalog, label):
+    # 기존 M2·M3 영수증과 같은 기한과 검사를 예측 접근의 M4·M5에도 적용한다.
+    return ACTIONS[label][0] in (2, 3) or getattr(catalog, 'standard_approach', False) is True
+
+
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
                 lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
@@ -1516,8 +1545,9 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             step.start_cursor = _clearance_cursor(off_pose)
         reason = step.select(previous, cancelled, lift)
         if (sequence_v2 and record_settled is not None and previous
-                and ACTIONS[previous['label']][0] in (2, 3)):
+                and _record_settlement(catalog, previous['label'])):
             record_settled(dict(commandId=previous['commandId'], outputSequence=previous['last'],
+                                settledShoulderDeg=step.starting_angle if step.settled_pairs else None,
                                 offLatest=previous['off'], pairs=_pair_ids(step.settled_pairs),
                                 verifiedOffAt=step.boundary if step.settled_pairs else None, selectedAt=step.settled_at,
                                 selectionReason=reason, controlEligible=False, trainingEligible=False))
