@@ -45,20 +45,25 @@ def check_owners(owners, boot):
 
 
 class ReadStream:
-    def __init__(self, origin, boot):
+    def __init__(self, origin, boot, *, unconnected=None):
         if not isinstance(boot, str) or not re.fullmatch('[0-9a-f]{32}', boot):
             raise ValueError('invalid_stream_boot')
         self.address = endpoint(origin)
         self.boot = boot
         self.nonce = secrets.token_hex(16)
         self.seq = 0
-        self.sock = None
+        self.sock = unconnected
         self.ordinal = None
         self.closed = False
 
     def close(self):
         self.closed = True
         if self.sock is not None:
+            # 작업자가 종료될 때 감시용 복제 핸들이 TCP 연결을 유지하지 않도록 한다.
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             self.sock.close()
 
     def _exchange(self, cid, validate, until):
@@ -67,8 +72,9 @@ class ReadStream:
             if self.closed or remaining <= 0 or self.seq >= 2**32-1:
                 raise DeviceReadError('stream_unavailable')
             with deadline(remaining):
-                if self.sock is None:
-                    self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if not self.seq:
+                    if self.sock is None:
+                        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     self.sock.settimeout(remaining)
                     self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     self.sock.connect(self.address)

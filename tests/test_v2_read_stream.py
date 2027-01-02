@@ -54,7 +54,7 @@ def _worker():
 
 
 @contextmanager
-def _peer(reply):
+def _peer(reply, *, after_send=None):
     """한 연결만 허용한다. 끝난 뒤 도착한 조회와 재연결 시도도 검사한다."""
     lines, errors = [], []
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -72,6 +72,8 @@ def _peer(reply):
                         if answer is None:
                             return
                         conn.sendall(answer)
+                        if after_send is not None:
+                            after_send(conn, answer)
                         if not answer.endswith(b'\n'):
                             return
             except (ConnectionResetError, BrokenPipeError):
@@ -189,6 +191,18 @@ class ReadStreamTests(unittest.TestCase):
                 self.fail('wrong boot')
             self.assertTrue(worker.stream_failed)
             self.assertEqual(len(lines), 2)
+
+    def test_final_check_only_polls_shared_socket_without_ipc_or_network(self):
+        with _peer(lambda line, i: _wire(line, CAP)) as lines, _worker() as worker:
+            with worker.reserve(REQUEST, ORIGIN) as lease:
+                watch = worker._watch
+                self.assertEqual(watch.getpeername(), ('127.0.0.1', stream.PORT))
+                with patch.object(lookup, '_send', side_effect=AssertionError), \
+                        patch.object(lookup.select, 'select', wraps=lookup.select.select) as poll:
+                    lease.check_ready(ORIGIN)
+                    poll.assert_called_once_with([watch, worker.channel], [], [watch, worker.channel], 0)
+                self.assertEqual(len(lines), 1)
+        self.assertEqual(watch.fileno(), -1)
 
     def test_consumed_pending_cannot_steal_next_poll_and_send_failure_ends_lease(self):
         with _peer(lambda line, i: _wire(line, CAP if i == 1 else RUNNING)), _worker() as worker:
@@ -387,6 +401,49 @@ class ExecutorStreamTests(v2.SequenceFixture):
         self.assertEqual(result['executionState'], 'not_sent')
         self.assertEqual(len(lines), 1)
         self.assertEqual((self.port.posts, self.port.cancels, self.port.stops), ([], [], 0))
+
+    def idle_fault(self, *, duplicate, after_submit=False):
+        guard, injected = threading.Event(), threading.Event()
+        def inject(conn, answer):
+            if not guard.wait(1.):
+                raise AssertionError('guard not reached')
+            if duplicate:
+                conn.sendall(answer)
+            else:
+                conn.shutdown(socket.SHUT_WR)
+            injected.set()
+
+        def trigger(_):
+            guard.set()
+            if not injected.wait(1.) or not lookup.select.select([worker._watch], [], [], 1.)[0]:
+                raise AssertionError('idle fault not injected')
+
+        with _peer(lambda line, i: _wire(line, CAP), after_send=inject) as lines, _worker() as worker:
+            if after_submit:
+                submit = self.port.submit
+                def interrupt(req):
+                    reply = submit(req)
+                    trigger(req)
+                    return reply
+                self.port.submit = interrupt
+                self.check_failure(self.monitor(worker))
+            else:
+                result = v2.SequenceTest.step(self, 1, lookup_worker=worker, dispatch_guard=trigger)
+                self.assertEqual((self.port.posts, self.port.cancels, self.port.stops), ([], [], 0))
+                self.assertEqual((result['executionState'], result['dispatchAttempted']), ('not_sent', False))
+                self.assertEqual(self.core.journal.get(result['commandId'])['phase'], 'not_sent')
+            self.assertTrue(injected.is_set())
+            self.assertTrue(worker.stream_failed)
+            self.assertEqual(len(lines), 1)
+
+    def test_disconnect_during_final_guard_refuses_submit(self):
+        self.idle_fault(duplicate=False)
+
+    def test_duplicate_status_during_final_guard_refuses_submit(self):
+        self.idle_fault(duplicate=True)
+
+    def test_disconnect_after_submit_records_one_cancel_without_another_query(self):
+        self.idle_fault(duplicate=False, after_submit=True)
 
     def test_stream_and_journal_count_must_agree_before_submit(self):
         with _peer(lambda line, _: _wire(line, dict(CAP, recordCount=1))) as lines, _worker() as worker:

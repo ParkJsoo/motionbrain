@@ -81,7 +81,7 @@ def _failure(exc, receipts, start):
     return [kind, stage, (time.monotonic_ns() - start) // 1000]
 
 
-def _serve_stream(channel, origin):
+def _serve_stream(channel, origin, connection):
     stream = None
     _send(channel, ['ready', _origin_key(origin)])
     try:
@@ -89,7 +89,7 @@ def _serve_stream(channel, origin):
             operation, started, data = _receive(channel)
             if operation == 'prepare':
                 if stream is None:
-                    stream = ReadStream(origin, data)
+                    stream = ReadStream(origin, data, unconnected=connection)
                 if data != stream.boot:
                     raise DeviceReadError('stream_boot_changed')
                 stream.status()
@@ -107,10 +107,10 @@ def _serve_stream(channel, origin):
             stream.close()
 
 
-def _serve(channel, origin, timeout, stream=False):
+def _serve(channel, origin, timeout, stream=False, connection=None):
     with channel:
         if stream:
-            return _serve_stream(channel, origin)
+            return _serve_stream(channel, origin, connection)
         receipts = []
         transport = ReadOnlyHTTP(controller_url=origin, camera_url=origin,
                                  perception_url=origin, timeout=timeout,
@@ -198,6 +198,17 @@ class _Lease:
         if (w.owner != self.binding or w.pending or w.stream_failed or not w.process.is_alive()
                 or w.bound_origin != _origin_key(owner_origin)):
             raise ValueError('lookup_worker_not_ready')
+        if w.stream:
+            # 제출 직전과 새 조회 직전에는 미결 응답이 없어야 한다. FIN·RST·잔여
+            # 데이터가 보이면 연결을 폐기한다. IPC 왕복이나 제어기 재조회는 없다.
+            try:
+                sockets = [w._watch, w.channel]
+                readable, _, errors = select.select(sockets, [], sockets, 0)
+                if readable or errors:
+                    raise DeviceReadError('stream_not_ready')
+            except BaseException:
+                w.stream_failed = True
+                raise
 
     def begin(self):
         with self.worker.lock:
@@ -229,7 +240,7 @@ class ActionLookupWorker:
             endpoint(origin)
         self.bound_origin = None
         _origin_key(origin)
-        self.process = self.channel = self.pending = self.owner = None
+        self.process = self.channel = self.pending = self.owner = self._watch = None
         self.lock = Lock()
 
     def __enter__(self):
@@ -241,8 +252,12 @@ class ActionLookupWorker:
             # can appear readable while its payload is still being sent.
             self.channel, child = socket.socketpair(type=socket.SOCK_DGRAM)
             self.channel.setblocking(False)
-            self.process = context.Process(target=_serve, args=(child,self.origin,self.timeout,self.stream), daemon=True)
             try:
+                # TCP 연결과 송수신은 자식만 한다. 부모는 같은 소켓의 준비 상태만 본다.
+                if self.stream:
+                    self._watch = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.process = context.Process(target=_serve, daemon=True,
+                    args=(child, self.origin, self.timeout, self.stream, self._watch))
                 self.process.start()
                 child.close()
                 if (not select.select([self.channel],[],[],5)[0] or
@@ -311,6 +326,9 @@ class ActionLookupWorker:
                 if process.is_alive():
                     raise RuntimeError('lookup_worker_shutdown_unconfirmed')
         finally:
+            if self._watch is not None:
+                self._watch.close()
+                self._watch = None
             if self.channel:
                 self.channel.close()
             if process and not process.is_alive():
