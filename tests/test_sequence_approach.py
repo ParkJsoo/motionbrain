@@ -614,7 +614,7 @@ class VisualSequenceTest(unittest.TestCase):
                 dict(self.deep(47,34,41.77), nx=-4.81, distalDepth=[63]*3),
                 dict(self.deep(39,22,37.8), nx=-6.06),
                 dict(self.deep(10,-41,17), nx=-9),
-                self.deep(10,-41,17), self.deep(19,-6,28), self.deep(31,45,42)]
+                self.deep(10,-41,17), self.deep(10,-6,28), self.deep(31,45,42)]
         self.cursor = 5
         self.boundaries = []
         self.boot = 'a'*32
@@ -689,13 +689,15 @@ class VisualSequenceTest(unittest.TestCase):
                dict(scene(sx=6, sy=32, nx=0, ny=18), distalDepth=[55,55,55])]
         state = pos[len(self.rows)]
         if self.scenario.startswith('side_'):
-            state = [self.deep(47,34,41), self.deep(23,1,30), self.deep(31,45,42)][len(self.rows)]
+            state = [self.deep(47,34,41), self.deep(10,1,30), self.deep(31,45,42)][len(self.rows)]
             if self.scenario == 'side_stall' and self.rows:
                 state = self.deep(46,23,38)
             if self.scenario == 'side_jitter' and self.rows:
                 state = dict(self.deep(44,23,38), sideBox=[763,640,60,180])
         if self.scenario.startswith('wrist_'):
-            state = [self.deep(39,22,38), self.deep(21,-4,27), self.deep(31,45,42)][len(self.rows)]
+            # M2 재진입에는 관측된 17px 이동 뒤에도 2px보다 큰 여유가 있어야 한다.
+            x = 21 if self.scenario.startswith('wrist_shoulder') or self.scenario == 'wrist_short_room' else 10
+            state = [self.deep(39,22,38), self.deep(x,-4,27), self.deep(31,45,42)][len(self.rows)]
             if self.scenario.startswith('wrist_review') and not self.rows:
                 state['nx'] = {'wrist_review_center': -3, 'wrist_review_outside': -5.77}.get(self.scenario, -5.57)
             if self.rows and self.scenario == 'wrist_no_gain':
@@ -1013,7 +1015,8 @@ class VisualSequenceTest(unittest.TestCase):
     def test_wrist_reentry_requires_real_gain_and_never_cycles(self):
         self.assertEqual(self.run_sequence('wrist_gain'), 'close_projection_unverified')
         self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up', 'wrist/down'])
-        for scenario, reason, count in [('wrist_no_gain','wrist_clearance_unverified',1),
+        for scenario, reason, count in [('wrist_short_room','hold_or_uncommissioned',1),
+                                         ('wrist_no_gain','wrist_clearance_unverified',1),
                                          ('wrist_near_still','wrist_clearance_unverified',1),
                                          ('wrist_stall','visual_progress_unverified',1),
                                          ('wrist_depth_still','wrist_descent_unverified',2),

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from learning.close_goal import candidate_exclusion
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
 from learning.joint_timing import (BRAKE_PROFILE, CENTER_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
@@ -247,8 +248,12 @@ class TimingTest(unittest.TestCase):
         active = dict(label='elbow/down', startFeatures=f)
         self.assertEqual(policy.decide(f)['action'], 'hold')
         policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
-        self.assertEqual(policy.decide(f)['action'], 'elbow/down')
-        self.assertEqual(policy.decide(f)['residualPx'][1], 34)
+        rejected = policy.decide(f)
+        self.assertEqual((rejected['action'], rejected['rejectedLabel'], rejected['reason']),
+                         ('hold', 'elbow/down', 'descent_side_room_unverified'))
+        safe = dict(f, sx=5)
+        self.assertEqual(policy.decide(safe)['action'], 'elbow/down')
+        self.assertEqual(policy.decide(safe)['residualPx'][1], 34)
         for depth in (None, [], [36], [42,36,36], [48]*3, [36,float('nan'),36]):
             invalid = dict(f, distalDepth=depth)
             self.assertEqual(policy.decide(invalid)['action'], 'hold')
@@ -263,16 +268,50 @@ class TimingTest(unittest.TestCase):
             self.assertEqual(policy.decide(altered, eligible=['elbow/down','wrist/down'])['action'], 'hold')
             self.assertEqual(policy.decide(altered, active_action=active)['motionDecision'], 'planned_stop')
         almost = dict(f, sx=32, sy=36, ny=40, distalDepth=[62]*3)
-        self.assertEqual(policy.decide(almost)['action'], 'elbow/down')
+        self.assertEqual(policy.decide(almost)['reason'], 'descent_side_room_unverified')
         goal = dict(almost, sy=50, distalDepth=[76]*3)
         self.assertEqual(policy.decide(goal)['reason'], 'preclose_ready')
         self.assertEqual(policy.decide(goal, active_action=active)['reason'], 'visual_preclose')
-        edge = dict(f, sy=0, distalDepth=[26]*3)
+        edge = dict(safe, sy=0, distalDepth=[26]*3)
         for label in ('wrist/down', 'elbow/down'):
             ctx = dict(label=label, startFeatures=edge)
             for depth, reason in ((None, 'approach_depth_unverified'), ([25]*3, 'visual_continue')):
                 self.assertEqual(policy.decide(dict(edge, sy=-1, distalDepth=depth),
                                                active_action=ctx)['reason'], reason)
+
+    def test_rightward_descent_preserves_room_at_selection_and_in_motion(self):
+        policy = load_policy(dict(self.plan, jointTiming=NEAR_PROFILE))
+        policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        start = dict(scene(sx=5, sy=10, nx=-2.6, ny=34.5, gap=133), objectHeight=69,
+                     distalDepth=[36]*3, leftMargin=33, rightMargin=39)
+        for label, limit in [('elbow/down', 7), ('wrist/down', 11)]:
+            with self.subTest(label=label):
+                policy.responses[label].update(delta=[8,31,2.84,8.11,-.17], progressChannels=[1,3])
+                clear = dict(start, sx=limit-.5)
+                tight = dict(start, sx=limit)
+                self.assertEqual(policy.decide(clear, eligible=[label])['action'], label)
+                self.assertEqual(policy.decide(tight, eligible=[label])['descentSideRoomPx'], 0)
+                self.assertIsNone(candidate_exclusion(policy, [start, clear], [label], label))
+                self.assertEqual(candidate_exclusion(policy, [tight, clear], [label], label),
+                                 'descent_side_room_unverified')
+                ctx = dict(label=label, startFeatures=clear)
+                self.assertEqual(policy.decide(clear, active_action=ctx)['motionDecision'], 'continue')
+                brake = policy.decide(tight, active_action=ctx)
+                self.assertEqual((brake['reason'], brake['motionDecision']), ('visual_brake', 'planned_stop'))
+                self.assertGreater(policy.descent_side_room(dict(start, sx=-37.5), label), 0)
+                policy.responses[label].update(delta=[31,31,2.84,8.11,-.17])
+                self.assertEqual(policy.descent_side_room(start, label), 25-34-2)
+
+    def test_near_start_keeps_braking_across_depth_boundary_jitter(self):
+        policy = load_policy(dict(self.plan, jointTiming=NEAR_PROFILE))
+        for label, sx in [('elbow/down', 6), ('wrist/down', 10)]:
+            start = dict(scene(sx=sx, sy=-35, nx=0, ny=12, gap=133), objectHeight=60, distalDepth=[-10]*3)
+            self.assertEqual(policy.decide(start, eligible=[label])['action'], label)
+            for sy in (-35, -35.5, -37):
+                tight = dict(start, sx=sx+1, sy=sy)
+                self.assertEqual(policy.decide(tight, eligible=[label])['reason'], 'descent_side_room_unverified')
+                vote = policy.decide(tight, active_action=dict(label=label, startFeatures=start))
+                self.assertEqual((vote['reason'], vote['motionDecision']), ('visual_brake', 'planned_stop'))
 
     def test_near_tip_above_top_cannot_hide_bad_depth(self):
         plan = dict(self.plan, jointTiming=NEAR_PROFILE)
@@ -336,7 +375,9 @@ class TimingTest(unittest.TestCase):
                 ctx = dict(label='wrist/down', startFeatures=above)
                 self.assertNotIn('motionDecision', policy.decide(lost, active_action=ctx))
             for y in (-4, 1):
-                ready = dict(start, sx=21, sy=y, ny=30, distalDepth=[y+27]*3)
+                narrow = dict(start, sx=21, sy=y, ny=30, distalDepth=[y+27]*3)
+                self.assertEqual(policy.decide(narrow)['reason'], 'descent_side_room_unverified')
+                ready = dict(narrow, sx=10)
                 self.assertEqual(policy.decide(ready)['action'], 'wrist/down')
                 for change in (dict(ny=44), dict(leftMargin=11), dict(distalDepth=None)):
                     self.assertEqual(policy.decide(dict(ready, **change))['action'], 'hold')

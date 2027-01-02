@@ -100,9 +100,11 @@ def candidate_exclusion(policy, current, menu, label):
         return 'direction_unverified'
     if isinstance(policy, VisualServo) and any(policy.select_stopped(f, menu)['action'] != label for f in current):
         return 'servo_context_unverified'
-    if label.endswith('/down') and not all(abs(f['nx']) <= policy.center_band and _descent_room(f, policy.goals)
-                                          for f in current):
+    if label.endswith('/down') and not all(_depth_verified(f) and abs(f['nx']) <= policy.center_band
+                                          and _descent_room(f, policy.goals) for f in current):
         return 'descent_room_unverified'
+    if any((room := policy.descent_side_room(f, label)) is not None and room <= 0 for f in current):
+        return 'descent_side_room_unverified'
     return None
 
 

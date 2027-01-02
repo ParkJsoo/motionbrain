@@ -3,14 +3,14 @@ import re
 
 from learning.action_execution import checked_record
 from learning.dual_view_policy import transition_output
-from learning.sequence_approach import (JITTER, _depth_verified, _jaw, _same_scene,
+from learning.sequence_approach import (JITTER, RIGHT_DRIFT_PX, _depth_verified, _jaw, _same_scene,
                                         observed_progress, side_progress)
 from learning.table_grip import stable
 
 UP, DOWN = 'wrist/up', 'elbow/down'
 # 근접 M3 하강에서 깊이가 33px 증가하는 동안 측면으로 21px 이동했다.
 # 이 값을 다음 이동의 예측값이나 물리적인 최대 변위로 간주하지 않는다.
-SIDE_EXCURSION = 21.
+SIDE_EXCURSION = RIGHT_DRIFT_PX[DOWN]
 
 
 def adjustment_progress(a, b, label):

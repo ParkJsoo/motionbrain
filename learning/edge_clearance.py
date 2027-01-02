@@ -72,7 +72,10 @@ class EdgeClearancePolicy(SequenceApproachPolicy):
             return self.result('hold', 'edge_geometry_unverified', f)
         vote = super().decide(f, close_receipt=close_receipt, active_action=active_action,
                               eligible=eligible, compare_goal_set=compare_goal_set)
-        if active_action is not None or vote['action'] == 'hold':
+        # 일반 접근의 하강 여유 부족은 이격 실패가 아니다. 이 경로는 아래에서
+        # 독립적으로 검증한 M3 상승만 반환하며 하강이나 다른 보류는 허용하지 않는다.
+        if active_action is not None or (vote['action'] == 'hold'
+                                         and vote['reason'] != 'descent_side_room_unverified'):
             return vote
         if not start_window(f):
             return self.result('hold', 'edge_reobserve', f)

@@ -32,6 +32,14 @@ def withdrawn(f):
 
 
 class EdgeTest(unittest.TestCase):
+    def test_tight_descent_does_not_mask_independently_selected_withdrawal(self):
+        p, f = edge_policy(), edge_scene()
+        p.timings['elbow/down'] = dict(nearReviewMs=400)
+        self.assertLess(p.descent_side_room(f, 'elbow/down'), 0)
+        self.assertEqual(p.decide(f, eligible=p.labels)['action'], UP)
+        self.assertEqual(p.decide(f, eligible=['elbow/down'])['action'], 'hold')
+        self.assertEqual(p.decide(f, eligible=p.labels, compare_goal_set=True)['action'], 'hold')
+
     def test_track_contour_and_reject_unrelated_clipped_or_ambiguous_components(self):
         rgb = np.full((240, 320, 3), 255, dtype=np.uint8)
         rgb[90:111, 200:239] = 20

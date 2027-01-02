@@ -12,6 +12,9 @@ DIRECTIONS = (*APPROACH, *LATERAL)
 PLANNED = ('visual_waypoint', 'visual_alignment', 'visual_preclose', 'visual_brake')
 # 두 쌍에서 허용하는 영상 흔들림과 움직임 판정의 사각대. 단위는 픽셀이다.
 JITTER = 2.
+# 근접 하강 뒤 정지 영상까지 관측한 우측 이동량. M2 17px, M3 21px.
+# 다음 명령의 예상 이동량이나 최대치가 아니라 재관측 전 소진할 수 있는 여유다.
+RIGHT_DRIFT_PX = {'wrist/down': 17., 'elbow/down': 21.}
 # 일반 접근 후보의 방향 내적은 이 값을 초과해야 한다.
 MIN_DIRECTION_GAIN_PX = 1.
 
@@ -62,7 +65,7 @@ def stable_pair(first, second, *, check_depth=False, check_side=False):
 def _near_depth_required(f):
     # 턱끝보다 최대 35px 아래의 말단은 이미 기둥과 겹칠 수 있다.
     depth = f.get('distalDepth')
-    return f['sy'] >= -35 or (depth is not None and any(x >= 0 for x in depth))
+    return f['sy'] >= -MAX_TIP_OFFSET_PX or (depth is not None and any(x >= 0 for x in depth))
 
 
 def _stable_features(a, b, *, check_depth, check_side):
@@ -254,6 +257,28 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return None
         return delta / np.linalg.norm(delta)
 
+    def descent_side_room(self, f, label, *, start=None):
+        """등록된 근접 하강에만 적용한다. 왼쪽 밖에서 안으로 들어올 여유는 보존한다."""
+        if label not in RIGHT_DRIFT_PX or not self.timings.get(label, {}).get('nearReviewMs'):
+            return None
+        # 정지 두 쌍 중 한 쪽만 근접 경계에 걸쳐도 양쪽의 실측 여유를 확인한다.
+        if f['sy'] < -MAX_TIP_OFFSET_PX-JITTER and not (start is not None and _near_depth_required(start)):
+            return None
+        direction = self._direction(label)
+        if direction is None or not _depth_verified(f):
+            return None  # decide에서 방향·깊이를 별도로 검사한다.
+        # 한 번의 관측 변위와 남은 깊이에 대한 시연 기울기를 더하지 않는다.
+        remaining = max(0., 70-min(f['distalDepth'])) if f['objectHeight'] > 50 else 0.
+        drift = max(RIGHT_DRIFT_PX[label], remaining * float(direction[0]/direction[1]))
+        return f['width']/2-f['sx']-drift-JITTER
+
+    def _approach_vote(self, label, reason, f, **details):
+        room = self.descent_side_room(f, label)
+        if room is not None and room <= 0:
+            return self.result('hold', 'descent_side_room_unverified', f, rejectedLabel=label,
+                               descentSideRoomPx=room)
+        return self.result(label, reason, f, **details)
+
     def _residual(self, f):
         # 기존 두 광학 창에서 가장 가까운 좌표를 구한다. 창 진입만으로 정렬을 선언하지 않는다.
         half = f['width']/2-2
@@ -307,8 +332,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         if ((eligible is not None and label not in eligible)
                 or not withdraw and not _descent_room(f, self.goals, reentry_slope=wrist)):
             return self.result('hold', 'side_path_unavailable', f)
-        return self.result(label, 'clear_before_descent' if withdraw else 'wrist_reentry', f,
-                           sideRoomPx=room, directionSlopes=slopes)
+        return self._approach_vote(label, 'clear_before_descent' if withdraw else 'wrist_reentry', f,
+                                   sideRoomPx=room, directionSlopes=slopes)
 
     def _depth_step(self, f, eligible):
         """V9은 가까운 쪽 턱의 정렬 여유가 부족하면 하강 전에 M2로 이격한다."""
@@ -372,7 +397,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 or not withdraw and (f['distalDepth'][1] >= 70
                                      or not _descent_room(f, self.goals, reentry_slope=slope))):
             return self.result('hold', 'side_path_unavailable', f)
-        return self.result(label, reason, f, sideRoomPx=room, directionSlopes=slopes)
+        return self._approach_vote(label, reason, f, sideRoomPx=room, directionSlopes=slopes)
 
     def decide(self, f, *, close_receipt=None, active_action=None, eligible=None, compare_goal_set=False):
         if self.view_id != LEGACY_SIDE_VIEW or self.calibrated_view != self.view_id:
@@ -450,8 +475,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         reason = 'clear_before_centering' if retreat else 'visual_direction_gain'
         if returning:
             reason = 'visual_lateral_return'
-        return self.result(max(scores, key=scores.get), reason, f,
-                           residualPx=residual.tolist(), directionScores=scores)
+        return self._approach_vote(max(scores, key=scores.get), reason, f,
+                                   residualPx=residual.tolist(), directionScores=scores)
 
     def _clearance_start(self, start, retreat, wrist_mode):
         return side_window(start) and (not retreat or wrist_mode)
@@ -516,6 +541,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 return self.result('hold', 'visual_preclose' if matched else 'visual_brake', f,
                                    motionDecision='planned_stop', **evidence)
             return self.result(label, 'visual_continue', f, motionDecision='continue', **evidence)
+        room = self.descent_side_room(f, label, start=start)
         if matched:
             reason = 'visual_preclose'
         elif timing and timing.get('clearanceReviewMs') and self._clearance_start(start, retreat, wrist_mode):
@@ -534,6 +560,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                     reason = 'visual_brake'
         elif (timing and timing.get('nearReviewMs') and
               (not _descent_room(f, self.goals, reentry_slope=slope) or
+               (room is not None and room <= 0) or
                (start['sy'] >= -start['height']/2 and progressed and movement[3] >= 1))):
             # 정지 후 처음부터 재관측한다. 턱끝·기둥 상대 높이와 집게 영상 변화가 함께 보여야 한다.
             reason = 'visual_brake'
