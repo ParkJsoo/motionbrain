@@ -107,7 +107,7 @@ def _serve_stream(channel, origin, connection):
             stream.close()
 
 
-def _serve(channel, origin, timeout, stream=False, connection=None):
+def _serve(channel, origin, timeout, stream=False, connection=None, http_receipts=False):
     with channel:
         if stream:
             return _serve_stream(channel, origin, connection)
@@ -118,24 +118,36 @@ def _serve(channel, origin, timeout, stream=False, connection=None):
         reader = DeviceReadAdapter(transport)
         _send(channel, ['ready',_origin_key(transport.bases['controller'])])
         while True:
-            request = canonical_request(_receive(channel))
+            packet = _receive(channel)
+            sent, raw = packet if http_receipts else (None, packet)
+            request = canonical_request(raw)
+            binding = [request['bootId'], request['commandId']]
+            if http_receipts:
+                binding.append(sent)
             receipts.clear()
             start = time.monotonic_ns()
             try:
-                record = _lookup(reader, request, timeout)
+                # 부모가 IPC 전에 시작한 160 ms 안에서만 GET을 한 번 허용한다.
+                remaining = sent + timeout - time.monotonic() if http_receipts else timeout
+                if not 0 < remaining <= timeout:
+                    raise TimeoutError('request_deadline')
+                record = _lookup(reader, request, remaining)
             except (TransientDeviceReadError, OSError) as exc:
                 record = _failure(exc, receipts, start)
             except Exception:
                 record = None
-            _send(channel, [request['bootId'], request['commandId'], record])
+            _send(channel, [*binding, record])
 
 
-def _stream_error(worker, started):
+def _timed_error(worker, started, exc=None):
     failed = time.monotonic()
     worker.stream_failed = True
-    error = TransientDeviceReadError('stream_lookup_failed')
-    error.lookup_failure = dict(stage='mbr1', cause='deadline' if failed >= started+BUDGET else 'unverified',
+    stage = 'http-v2' if worker.http_receipts else 'mbr1'
+    error = TransientDeviceReadError('timed_lookup_failed')
+    error.lookup_failure = dict(stage=stage, cause='deadline' if failed >= started+BUDGET else 'unverified',
                                 startedAt=started, failedAt=failed, elapsedUs=int((failed-started)*1e6))
+    if worker.http_receipts and hasattr(exc, 'lookup_failure'):
+        error.lookup_failure['http'] = exc.lookup_failure
     return error
 
 
@@ -160,16 +172,17 @@ class _Pending:
                 raise DeviceReadError('stream_result_expired')
             return record
         except Exception as exc:
-            raise _stream_error(self.worker, self.started) from exc
+            raise _timed_error(self.worker, self.started, exc) from exc
 
     def _read(self, timeout):
         if timeout != 0 or not self.worker.process.is_alive():
             raise DeviceReadError('lookup_worker_response_missing')
         if self.until is not None and time.monotonic() >= self.until:
             raise DeviceReadError('stream_result_expired')
-        boot, cid, record = _receive(self.worker.channel)
-        if (boot, cid) != self.binding:
+        packet = _receive(self.worker.channel)
+        if not isinstance(packet, list) or tuple(packet[:-1]) != self.binding:
             raise DeviceReadError('lookup_worker_response_unverified')
+        record = packet[-1]
         self.worker.pending = None
         if (isinstance(record, list) and len(record) == 3 and record[0] in _CAUSES
                 and record[1] in _STAGES and type(record[2]) is int and record[2] >= 0):
@@ -187,22 +200,23 @@ class _Lease:
     def __init__(self, worker, request, ordinal):
         self.worker, self.request = worker, request
         self.stream_ordinal = ordinal
-        self.stream_started = None
+        self.http_receipts = worker.http_receipts
+        self.lookup_started = None
         self.binding = (request['bootId'],request['commandId'])
 
-    def stream_error(self):
-        return _stream_error(self.worker, self.stream_started)
+    def timed_error(self):
+        return _timed_error(self.worker, self.lookup_started)
 
     def check_ready(self, owner_origin):
         w = self.worker
         if (w.owner != self.binding or w.pending or w.stream_failed or not w.process.is_alive()
                 or w.bound_origin != _origin_key(owner_origin)):
             raise ValueError('lookup_worker_not_ready')
-        if w.stream:
+        if w.stream or w.http_receipts:
             # 제출 직전과 새 조회 직전에는 미결 응답이 없어야 한다. FIN·RST·잔여
             # 데이터가 보이면 연결을 폐기한다. IPC 왕복이나 제어기 재조회는 없다.
             try:
-                sockets = [w._watch, w.channel]
+                sockets = [w._watch, w.channel] if w.stream else [w.channel]
                 readable, _, errors = select.select(sockets, [], sockets, 0)
                 if readable or errors:
                     raise DeviceReadError('stream_not_ready')
@@ -212,29 +226,38 @@ class _Lease:
 
     def begin(self):
         with self.worker.lock:
-            if self.worker.stream:
+            if self.worker.stream or self.http_receipts:
                 # IPC 전송 전에 작업자가 종료된 경우도 같은 조회 예산에 묶는다.
-                self.stream_started = time.monotonic()
+                self.lookup_started = time.monotonic()
             self.check_ready(self.worker.origin)
-            packet = ['read', self.stream_started, self.request] if self.worker.stream else self.request
+            binding = self.binding
+            if self.worker.stream:
+                packet = ['read', self.lookup_started, self.request]
+            elif self.http_receipts:
+                packet = [self.lookup_started, self.request]
+                binding = (*binding, self.lookup_started)
+            else:
+                packet = self.request
             try:
                 _send(self.worker.channel, packet)
             except BaseException:
-                self.worker.stream_failed = self.worker.stream
+                self.worker.stream_failed = self.worker.stream or self.http_receipts
                 raise
-            self.worker.pending = _Pending(self.worker, self.binding, self.stream_started)
+            self.worker.pending = _Pending(self.worker, binding, self.lookup_started)
             return self.worker.pending
 
 
 class ActionLookupWorker:
     """Reserve for one command before dispatch. Close after DISARM, outside the active loop."""
-    def __init__(self, origin, timeout=.16, *, stream=False):
+    def __init__(self, origin, timeout=.16, *, stream=False, http_receipts=False):
         if type(timeout) not in (int, float) or not 0 < timeout <= .2:
             raise ValueError('invalid_lookup_timeout')
         self.origin, self.timeout = origin, timeout
-        if type(stream) is not bool or stream and timeout != BUDGET:
+        if (type(stream) is not bool or type(http_receipts) is not bool or stream and http_receipts
+                or (stream or http_receipts) and timeout != BUDGET):
             raise ValueError('invalid_stream_settings')
         self.stream = stream
+        self.http_receipts = http_receipts
         self.stream_failed = False
         if stream:
             endpoint(origin)
@@ -257,7 +280,7 @@ class ActionLookupWorker:
                 if self.stream:
                     self._watch = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 self.process = context.Process(target=_serve, daemon=True,
-                    args=(child, self.origin, self.timeout, self.stream, self._watch))
+                    args=(child, self.origin, self.timeout, self.stream, self._watch, self.http_receipts))
                 self.process.start()
                 child.close()
                 if (not select.select([self.channel],[],[],5)[0] or
@@ -286,7 +309,7 @@ class ActionLookupWorker:
                 try:
                     self.pending.result(timeout=0)
                 except TransientDeviceReadError:
-                    if self.stream:
+                    if self.stream or self.http_receipts:
                         raise
                     pass  # A bound transport failure has been consumed.
             ordinal = None

@@ -1288,7 +1288,8 @@ class _VisualStep:
     def execute(self, executor, lookup_worker, recover_cancel_reads):
         def guard(req):
             self.guard(executor, req)
-            if getattr(lookup_worker, 'stream', False) is True:
+            if (getattr(lookup_worker, 'stream', False) is True
+                    or getattr(lookup_worker, 'http_receipts', False) is True):
                 angles = [p['shoulderDeg'] for p in self.pose_checks]
                 if len(angles) < 2 or not all(map(finite, angles)) or max(angles)-min(angles) > .4:
                     raise ValueError('stream_pose_changed')

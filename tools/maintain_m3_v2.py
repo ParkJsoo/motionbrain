@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """기본은 이력 대조만 한다. --append는 새 V2 부팅의 정지 근거만 별도 추가한다.
-미결 M5 잠금, 확정 취소, 무출력 M4 잠금 후 최초 정비는 재부팅 전 GET 원본을 각각
-locked_before, cancelled_before, m4_before로 전달하는 로컬 append_maintenance 호출에서만 가능하다.
-MBR1은 --stream-capture, --stream-evidence, --stream-bindings-sha256으로 원본까지 확인한다."""
+MBR1 취소와 HTTP v2 조회 실패 취소는 --stream-capture, --stream-evidence,
+--stream-bindings-sha256으로 원본까지 확인한다.
+HTTP 시각 취소(known_terminal)와 구형 HTTP 취소는 기존 append_maintenance의 cancelled_before로
+재부팅 전 GET 증거를 대조한다. 미결 M5 잠금과 무출력 M4 잠금은 각각 locked_before, m4_before를 쓴다."""
 import argparse
 import json
 from pathlib import Path
@@ -34,7 +35,7 @@ def main(argv=None):
     stream = args.stream_capture, args.stream_evidence, args.stream_bindings_sha256
     if any(v is not None for v in stream):
         if not all(stream) or not args.append or not args.motor_disconnected:
-            parser.error('MBR1 원본·정비 폴더와 바인딩 해시를 모두 지정한 분리 정비만 가능합니다.')
+            parser.error('MBR1 취소와 HTTP v2 조회 실패 취소는 원본·정비 폴더와 바인딩 해시를 모두 지정한 분리 정비만 가능합니다.')
     else:
         stream = None
     powered = args.powered_idle_boot is not None

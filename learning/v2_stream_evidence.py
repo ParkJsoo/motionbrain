@@ -1,5 +1,6 @@
 """DISARM 후의 GET 증거와 취소 정비용 원본을 보존한다. 동작과 정비 등록은 하지 않는다.
 
+대상은 MBR1 취소와 HTTP v2 조회 실패 취소다. HTTP known_terminal은 기존 cancelled_before를 사용한다.
 새 출력 디렉터리와 종료된 실행기의 세션 디렉터리만 사용한다. 반환한 SHA-256은
 별도로 보존하고 재부팅 전과 등록 전에 recheck_cancelled로 다시 대조한다.
 """
@@ -18,7 +19,8 @@ from learning.artifacts import ArtifactStore, _decode_json, _parent_fd
 from learning.m3_maintenance import AFTER_SCHEMA, _idle, _require, _uptime
 from learning.m3_sequence_maintenance import _idle_capability, verify_cancelled_before
 from learning.v2_read_stream import check_owners
-from learning.v2_stream_maintenance import check_stream_plan
+from learning.v2_lookup_maintenance import timed_lookup
+from learning.v2_stream_maintenance import check_stream_plan, http_receipts_enabled
 
 _PRIVATE = Path(__file__).resolve().parents[1] / '.local'
 
@@ -109,13 +111,18 @@ def _originals(folder, row):
         return [_decode_json(line) for line in raw.splitlines()]
 
     plan = _decode_json(read('plan.json'))
+    if row['phase'] == 'known_terminal' and plan.get('v2ReadStream', False) is False:
+        raise ValueError('http_visual_cancel_requires_cancelled_before')
     check_stream_plan(plan, plan['profiles'])
     actions = lines('actions.jsonl')
     host = actions[-1]
     cid = row['commandId']
-    _require(plan.get('v2ReadStream') is True and plan['controllerProfile'] == SEQUENCE_V2
-             and plan['controllerBootId'] == row['request']['action']['bootId']
-             and host.get('streamProfile') == plan['jointTiming'], 'stream_plan_changed')
+    http = row['result'].get('lookupFailure', {}).get('stage') == 'http-v2'
+    route = (http_receipts_enabled(plan, plan['profiles']) and host.get('lookupProfile') == plan['jointTiming']
+             if http else plan.get('v2ReadStream') is True and host.get('streamProfile') == plan['jointTiming'])
+    _require(route and not ('streamProfile' in host and 'lookupProfile' in host)
+             and plan['controllerProfile'] == SEQUENCE_V2
+             and plan['controllerBootId'] == row['request']['action']['bootId'], 'stream_plan_changed')
     _require(host['commandId'] == cid and sum(a['commandId'] == cid for a in actions) == 1
              and digest({k: host[k] for k in row['result']}) == digest(row['result']),
              'last_host_action_changed')
@@ -211,7 +218,7 @@ def _check(db, rows, res, before, post):
 
 
 def preserve_cancelled(reader, journal_path, capture_dir, output_dir, after_sha256):
-    """재부팅 전에만 호출한다. 성공 시 새 bindings.json의 SHA-256을 반환한다."""
+    """재부팅 전 MBR1 취소·HTTP v2 조회 실패 취소 원본을 확인하고 bindings.json 해시를 반환한다."""
     out = _private(output_dir)
     post = _pinned(out, 'after-disarm.json', after_sha256)
     with _journal(journal_path) as (db, rows, res):
@@ -237,7 +244,7 @@ def recheck_cancelled(journal_path, capture_dir, output_dir, bindings_sha256):
 def verify_sources(db, rows, res, capture_dir, output_dir, bindings_sha256):
     """등록 트랜잭션의 원장 잠금을 그대로 사용한다."""
     _require(rows and rows[-1]['result'].get('cancelConfirmed') is True and (
-             rows[-1]['phase'] == 'known_terminal' or rows[-1]['result'].get('lookupFailure', {}).get('stage') == 'mbr1'),
+             rows[-1]['phase'] == 'known_terminal' or timed_lookup(rows[-1])),
              'stream_cancel_required')
     out = _private(output_dir)
     bindings = _pinned(out/'pre-reboot', 'bindings.json', bindings_sha256)

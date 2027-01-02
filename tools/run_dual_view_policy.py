@@ -103,6 +103,8 @@ def live_catalog(plan, profiles, *, policy=None):
         catalog.sequence_v2 = profile == SEQUENCE_V2
         if catalog.sequence_v2:
             from learning.sequence_approach import DIRECTIONS
+            from learning.v2_stream_maintenance import http_receipts_enabled
+            catalog.http_receipts = http_receipts_enabled(plan, profiles)
             if (not profiles or ('tableGrip' not in plan and set(profiles) - set(DIRECTIONS))
                     or any(plan.get(key) is not True for key in ('useDevicePoseLimits', 'ackAlignedGripperCapture'))
                     or plan.get('recoverCancelledReads', False) is not False
@@ -686,7 +688,9 @@ def main(argv=None):
                     until = time.monotonic()+20
                     while child.is_alive() and latest() is None and time.monotonic() < until:
                         time.sleep(.05)
-                lookup_context = ActionLookupWorker(p['controllerUrl'], stream=stream) if async_lookup else nullcontext()
+                http_receipts = getattr(catalog, 'http_receipts', False) is True
+                lookup_context = (ActionLookupWorker(p['controllerUrl'], stream=stream, http_receipts=http_receipts)
+                                  if async_lookup else nullcontext())
                 with lookup_context as lookup_worker, (root/'actions.jsonl').open('x') as log:
                     if side_ready is not None:
                         # 외부 카메라와 조회 작업자를 함께 준비한다. 첫 OFF 확인은
@@ -696,6 +700,8 @@ def main(argv=None):
                         nonlocal measurement_status
                         if stream:
                             result = dict(result, streamProfile=p['jointTiming'])
+                        elif http_receipts:
+                            result = dict(result, lookupProfile=p['jointTiming'])
                         log.write(json.dumps(result)+'\n')
                         log.flush()
                         if 'transitionOutputError' in result:

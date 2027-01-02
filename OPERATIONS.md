@@ -262,7 +262,9 @@ V2에서 녹색 표식 가장자리의 가는 돌기 때문에 손목 후보를 
 
 확인된 취소로 잠긴 경우에는 재부팅 전에 마지막 명령의 취소 응답과 제어기 기록, 출력 순서와 5축 OFF를 대조한다. 모터 전원을 분리한 상태로 제어기만 재부팅하고, 새 부팅을 확인한 뒤 `append_maintenance`에 `cancelled_before`를 전달한다. 취소 기록은 보존하며 정비로 실행 권한이 생기거나 명령을 다시 보내지 않는다.
 
-**MBR1 조회 실패로 잠긴 경우**에는 다음 순서로 [취소 근거](learning/v2_stream_evidence.py)를 보존한다. 취소 적용 응답과 수락 당시의 부팅·명령·순번·시작 시각이 일치해야 한다. 근거가 빠지거나 바뀌면 정비를 중단한다.
+V4·V10의 위 6개 펄스에 동일한 자세·저장·촬영 조건과 690ms/690ms/400ms를 정확히 적용하는 HTTP 실행도 조회 시각과 수락·취소 왕복 시각을 보존한다. 원장의 `lookupFailure.stage`가 `http-v2`이면 MBR1과 같은 순서로 아래 정비를 진행한다. HTTP에서 영상 판단으로 확정 취소한 `known_terminal`은 기존 `cancelled_before` 절차를 따른다. 시각 증거가 없는 과거 HTTP 원장은 [구형 검증기](learning/v2_http_cancel_v1.py)에서만 대조한다. 새 원장의 누락된 시각을 보충하거나 과거 예외로 처리할 수 없다.
+
+**MBR1 취소 또는 HTTP v2 조회 실패로 잠긴 경우**에는 다음 순서로 [취소 근거](learning/v2_stream_evidence.py)를 보존한다. 취소 적용 응답과 수락 당시의 부팅·명령·순번·시작 시각이 일치해야 한다. 근거가 빠지거나 바뀌면 정비를 중단한다.
 
 1. DISARM·5축 OFF·조작권 해제와 실제 정지를 확인한다. 실행 로그를 닫고 같은 Mac에서 즉시 `save_after_disarm(reader, request, output_dir)`를 한 번 호출한다. `reader`는 읽기 전용 `ResolutionReader`, `request`는 마지막 원장 행의 `request.action`, 출력 경로는 `.local` 아래의 새 비공개 폴더다. 반환한 SHA-256을 따로 보존한다.
 2. 재부팅 직전에 `preserve_cancelled(reader, journal_path, capture_dir, output_dir, after_sha256)`로 제어기를 다시 읽고 원장·실행 로그·양안 원본과 대조한다. 반환한 바인딩 SHA-256을 별도 보존하고 `recheck_cancelled(journal_path, capture_dir, output_dir, bindings_sha256)`로 오프라인 검증한다. 조회 실패 뒤 늦게 판독된 기한 초과 보류 쌍은 지속 판단에 포함하지 않는다.

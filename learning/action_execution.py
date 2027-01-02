@@ -767,13 +767,23 @@ class BoundedActionExecutor:
                 if lookup_worker is not None:
                     origin = self.port.transport.bases['controller']
                     lookup = leases.enter_context(lookup_worker.reserve(r,origin))
+                http_receipts = getattr(self.limits, 'http_receipts', False) is True
+                if (http_receipts != (getattr(lookup_worker, 'http_receipts', False) is True)
+                        or http_receipts != (getattr(lookup, 'http_receipts', False) is True)):
+                    raise ValueError('lookup_receipt_mode_changed')
                 baseline = self.port.preflight(r)
                 stream_ordinal = getattr(lookup, 'stream_ordinal', None)
                 if stream_ordinal is not None and (
                         not v2 or stream_ordinal != row.get('sequenceOrdinal')
                         or stream_ordinal != self.port.sequence_count + 1):
                     raise ValueError('stream_ordinal_changed')
-                if stream_ordinal is not None:
+                if http_receipts and (
+                        not v2 or stream_ordinal is not None or self.clock is not time
+                        or self.poll_interval != .05 or self.async_feedback_interval != .02
+                        or not re.fullmatch('[a-f0-9]{32}', self.port.host_clock_id)
+                        or self.port.sequence_count + 1 != row.get('sequenceOrdinal')):
+                    raise ValueError('http_lookup_receipt_unavailable')
+                if stream_ordinal is not None or http_receipts:
                     _stream_capacity(r, baseline)
                 if 'sequenceCursor' in row and (
                         baseline['verifiedOffSequence'] != row['sequenceCursor']
@@ -894,19 +904,20 @@ class BoundedActionExecutor:
                 if (record["ordinal"], record["startedAtMs"]) != attempt.identity:
                     raise ValueError("action_identity_changed")
             except Exception as exc:
-                if getattr(lookup, 'stream_started', None) is None:
+                if getattr(lookup, 'lookup_started', None) is None:
                     raise
                 # 준비 단계와 시각 중단은 제외하고, 실제 조회의 IPC·수신·ACK 대조 실패만 기록한다.
                 attempt.read_stage = 'action_lookup'
-                attempt.evidence.update(startHostBounds=attempt.start_bounds,
-                                        streamAck=dict(ordinal=attempt.identity[0], startedAtMs=attempt.identity[1]))
+                ack_key = 'lookupAck' if lookup.http_receipts else 'streamAck'
+                attempt.evidence['startHostBounds'] = attempt.start_bounds
+                attempt.evidence[ack_key] = dict(ordinal=attempt.identity[0], startedAtMs=attempt.identity[1])
                 if isinstance(exc, TransientDeviceReadError) and hasattr(exc, 'lookup_failure'):
                     raise
-                error = lookup.stream_error()
+                error = lookup.timed_error()
                 error.lookup_failure['poll'] = polls.count
                 raise error from exc
-            if getattr(lookup, 'stream_started', None) is not None:
-                lookup.stream_started = None
+            if getattr(lookup, 'lookup_started', None) is not None:
+                lookup.lookup_started = None
             previous, received = received, self._now()
             if received < previous:
                 raise ValueError("clock_regressed")
@@ -1104,7 +1115,7 @@ class BoundedActionExecutor:
             return self._send_cancel(cid, row["request"]["action"], result)
 
     def _send_cancel(self, cid, request, result):
-        ack = result.get('streamAck')
+        ack = result.get('streamAck', result.get('lookupAck'))
         started = None
         if ack is not None:
             try:

@@ -47,12 +47,14 @@ def _pair(store, vote, index):
                                                      metadataSha256=receipt_sha, imageSha256=image_sha))
 
 
-class StreamEvidenceTests(unittest.TestCase):
+class EvidenceFixture(unittest.TestCase):
+    http = False
+
     def setUp(self):
         fixture = maintenance.StreamMaintenanceTest()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        before = fixture.trial(second=True)
+        before = fixture.trial(second=True, http=self.http)
         self.path = Path(fixture.db.connection.execute('PRAGMA database_list').fetchone()[2]).resolve()
         self.prior = fixture.helper.prior
         self.request = fixture.db.records()[-1]['request']['action']
@@ -76,7 +78,7 @@ class StreamEvidenceTests(unittest.TestCase):
                     for k in ONSET_MS}
         self.plan = dict(v2.PLAN, controllerBootId=self.request['bootId'], gripperBootId='b'*32,
                          captureStorage='local', jointTiming=SIDE_PROFILE, overlapPoseWithCapture=True,
-                         profiles=profiles, v2ReadStream=True)
+                         profiles=profiles, v2ReadStream=not self.http)
         self.store.write_json('plan.json', self.plan)
         self.store.write_json('actions.jsonl', self.host)
         self.write_votes(self.votes)
@@ -103,6 +105,59 @@ class StreamEvidenceTests(unittest.TestCase):
     def recheck(self, sha):
         return proof.recheck_cancelled(self.path, self.capture, self.out, sha)
 
+    def register(self, db, binding, boot='7'*32, armed=False):
+        reader = m3.MaintenanceSequenceTests().powered_reader(boot)
+        reader.idle_owners.return_value['leases'].update(opsArmed=armed, opsManual=1)
+        with patch('learning.m3_maintenance.time.monotonic',
+                   side_effect=[10., 10.01, 10.21, 10.5, 10.7, 10.8]):
+            return append_maintenance(db, self.prior, reader, motor_disconnected=True, devices_connected=True,
+                                      stream_evidence=(self.capture,self.out,binding))
+
+
+class HttpEvidenceTests(EvidenceFixture):
+    http = True
+
+    def test_http_visual_cancel_with_outstanding_get_keeps_existing_procedure(self):
+        legacy = m3.MaintenanceSequenceTests()
+        self.addCleanup(legacy.doCleanups)
+        legacy.setUp()
+        before = legacy.cancelled_pulse()
+        rows = legacy.db.records()
+        self.assertTrue(rows[-1]['result']['lookupOutstandingAtCancel'])
+        with self.assertRaisesRegex(ValueError, 'http_visual_cancel_requires_cancelled_before'):
+            proof._originals(self.capture, rows[-1])
+        self.assertFalse(legacy.maintain(m3.evidence('8'*32), cancelled_before=before)['executionAuthorized'])
+        check_entry(legacy.db, '8'*32, 5)
+        self.assertEqual(legacy.db.records(), rows)
+
+    def test_http_proof_pins_transport_originals_and_replays_registered_history(self):
+        sha = self.save()
+        plan = self.capture/'plan.json'
+        raw = plan.read_bytes()
+        for change in (dict(v2ReadStream=True), dict(phase1M3Pilot=True), dict(asyncActionLookup=False)):
+            plan.write_text(json.dumps(dict(self.plan, **change)))
+            with self.assertRaises(ValueError):
+                self.preserve(sha)
+        plan.write_bytes(raw)
+        binding = self.preserve(sha)
+        self.assertEqual(self.recheck(binding)['hostAction'], self.host)
+        db = BoundedActionJournal(self.path, 1000)
+        self.addCleanup(db.close)
+        rows = db.records()
+        with self.assertRaises(ValueError):
+            self.register(db, binding, armed=True)
+        self.assertFalse(self.register(db, binding)['executionAuthorized'])
+        check_entry(db, '7'*32, 5)
+        self.assertEqual(db.records(), rows)
+        self.assertEqual(db.reserve(rows[-1]['commandId'])[1], 'proposal_already_consumed')
+        db.connection.execute('INSERT INTO action_history(command_id,before_json,after_json) '
+                              'SELECT command_id,before_json,after_json FROM action_history '
+                              'WHERE command_id=? ORDER BY id DESC LIMIT 1', (rows[-1]['commandId'],))
+        with self.assertRaisesRegex(ValueError, 'v2_lookup_dispatch_changed'):
+            check_entry(db, '7'*32, 5)
+
+
+class StreamEvidenceTests(EvidenceFixture):
     def test_full_chain_with_real_journal_and_no_post_ack_frames(self):
         with journal_snapshot(self.path) as original:
             binding = self.preserve(self.save())
@@ -121,14 +176,6 @@ class StreamEvidenceTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             self.save()
         self.assertEqual(self.reader.lookup.call_count, 2)
-
-    def register(self, db, binding, boot='7'*32, armed=False):
-        reader = m3.MaintenanceSequenceTests().powered_reader(boot)
-        reader.idle_owners.return_value['leases'].update(opsArmed=armed, opsManual=1)
-        with patch('learning.m3_maintenance.time.monotonic',
-                   side_effect=[10., 10.01, 10.21, 10.5, 10.7, 10.8]):
-            return append_maintenance(db, self.prior, reader, motor_disconnected=True, devices_connected=True,
-                                      stream_evidence=(self.capture,self.out,binding))
 
     def test_cli_rejects_partial_or_powered_registration_before_io(self):
         from tools import maintain_m3_v2 as cli

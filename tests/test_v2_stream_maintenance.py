@@ -1,16 +1,65 @@
 """모의 제어기와 실제 조회 작업자·V2 원장으로 취소부터 새 부팅까지 검증한다."""
+from contextlib import contextmanager
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from threading import Thread
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from learning.dual_view_policy import VisualControl
+from learning.action_lookup_worker import ActionLookupWorker
+
+from learning.dual_view_policy import VisualControl, _VisualStep
 from learning.dual_view_capture import _previous_vote
-from learning.joint_timing import ONSET_MS, SIDE_PROFILE, pulse_timing
+from learning.joint_timing import ONSET_MS, PREEMPTIVE_PROFILE, SIDE_PROFILE, pulse_timing
 from learning.m3_sequence_maintenance import check_entry, verify_cancelled_before
-from learning.v2_stream_maintenance import check_stream_plan
+from learning.v2_stream_maintenance import check_stream_plan, http_receipts_enabled
 from tests import test_v2_execution as v2
 from tests import test_m3_sequence_maintenance as maintenance
 from tests.test_m3_sequence_maintenance import BOOT, evidence, _status
 from tests.test_v2_read_stream import _worker, _peer, _wire, ORIGIN, CAP
+
+
+def _http_plan(**kwargs):
+    profiles = {label: v2.profile(label, 204 if label == 'base/right' else 178, pulse_timing(label)['durationMs'])
+                for label in ONSET_MS}
+    plan = dict(v2.PLAN, profiles=profiles, captureStorage='local', jointTiming=SIDE_PROFILE,
+                overlapPoseWithCapture=True, maxActions=1)
+    return dict(plan, **kwargs)
+
+
+@contextmanager
+def _http_peer(port, *, timeout, second):
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            paths.append(self.path)
+            if not second or len(paths) > 1:
+                if timeout:
+                    time.sleep(.25)
+                return  # 응답 없이 연결 종료
+            body = json.dumps(port.last_record).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        try:
+            origin = port.transport.bases['controller'] = 'http://127.0.0.1:' + str(server.server_port)
+            with ActionLookupWorker(origin, http_receipts=True) as worker:
+                yield paths, worker
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class StreamMaintenanceTest(v2.SequenceFixture):
@@ -35,7 +84,13 @@ class StreamMaintenanceTest(v2.SequenceFixture):
                     activeCommandId=cid, activeAcknowledgedAt=ack, decidedAt=ack+delay+.002,
                     previousPair=previous, motionDecision='continue', reason='visual_continue')
 
-    def trial(self, *, timeout=False, second=False, refresh=False, consumed=False):
+    def http_catalog(self, **options):
+        plan = _http_plan(**options)
+        self.menu = self.core.limits = v2.live_catalog(plan, plan['profiles'], policy=SimpleNamespace(center_band=10.))
+
+    def trial(self, *, timeout=False, second=False, refresh=False, consumed=False, http=False):
+        if http:
+            self.http_catalog()
         label = 'elbow/up'
         trace, decisions = [], []
         host = {}
@@ -61,6 +116,8 @@ class StreamMaintenanceTest(v2.SequenceFixture):
                         admissionPairs=admission, alignedPoseAdmissions=[admission],
                         startPoseChecks=[dict(shoulderDeg=210., queryStartedAt=t, offConfirmedAt=t+.04)
                                          for t in (now-.8, now-.05)])
+            if http:
+                host['lookupProfile'] = host.pop('streamProfile')
             if refresh:
                 host['startPoseChecks'].insert(1, dict(shoulderDeg=210., queryStartedAt=now-.55, offConfirmedAt=boundary))
                 host['dispatchRefresh'] = dict(offConfirmedAt=boundary, expiredPairs=[['old1','old2'],['old3','old4']],
@@ -93,11 +150,20 @@ class StreamMaintenanceTest(v2.SequenceFixture):
             if timeout:
                 time.sleep(.24)
             return wire[:-2]
-        with _peer(reply) as lines, _worker() as worker:
-            result = v2.SequenceTest.step(self, 1, lookup_worker=worker, motion_feedback=feedback,
+        def run(worker):
+            return v2.SequenceTest.step(self, 1, lookup_worker=worker, motion_feedback=feedback,
                 dispatch_guard=guard, feedback_deadline=lambda: host['gripperPauseConfirmedAt']+.47)
+        if http:
+            with _http_peer(self.port, timeout=timeout, second=second) as (paths, worker):
+                result = run(worker)
+            self.assertEqual(len(paths), 2 if second else 1)
+            self.assertTrue(all(result['commandId'] in path and BOOT in path for path in paths))
+        else:
+            with _peer(reply) as lines, _worker() as worker:
+                result = run(worker)
+            self.assertEqual(len(lines), 3 if second else 2)
         self.assertTrue(result.get('cancelConfirmed'), result)
-        self.assertEqual((len(self.port.posts),len(self.port.cancels),len(lines)),(1,1,3 if second else 2))
+        self.assertEqual((len(self.port.posts), len(self.port.cancels)), (1, 1))
         failure = result['lookupFailure']
         self.assertEqual(failure['cause'], 'deadline' if timeout else 'unverified')
         self.assertEqual(failure['poll'], 2 if second else 1)
@@ -115,6 +181,111 @@ class StreamMaintenanceTest(v2.SequenceFixture):
                         at=time.monotonic(), boot=BOOT, cap=data['capability'], ring=ring, cursor=last,
                         state=_status(BOOT,last,101100), terminalRecord=raw, owners=owners)))
         return data
+
+    def test_dispatch_rejects_missing_or_drifting_pose_on_both_timed_routes(self):
+        step = Mock(gripper_gate=None, published=False)
+        executor = Mock()
+        executor.confirm.side_effect = lambda cid, **kw: kw['dispatch_guard'](kw['confirmed_request'])
+        for stream in (False, True):
+            worker = SimpleNamespace(stream=stream, http_receipts=not stream)
+            for angles in ([210.], [210., 210.41], [210., 210.2, 209.79], [210., float('nan')]):
+                step.pose_checks = [dict(shoulderDeg=angle) for angle in angles]
+                with self.subTest(stream=stream, angles=angles), self.assertRaisesRegex(ValueError, 'stream_pose_changed'):
+                    _VisualStep.execute(step, executor, worker, False)
+            step.pose_checks = [dict(shoulderDeg=210.), dict(shoulderDeg=210.39)]
+            _VisualStep.execute(step, executor, worker, False)
+
+    def test_http_first_deadline_replays_without_case_exemption(self):
+        before = self.trial(http=True, timeout=True, consumed=True)
+        host = before['hostAction']
+        failure = host['lookupFailure']
+        self.assertEqual(failure['stage'], 'http-v2')
+        self.assertGreaterEqual(failure['failedAt'], failure['startedAt']+.16)
+        self.assertEqual(host['observedRunningPairs'], 1)
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        with self.assertRaisesRegex(ValueError, 'stream_originals_required'):
+            self.helper.maintain(evidence('7'*32), db=self.db, cancelled_before=before)
+        self.assertEqual(self.db.records(), rows)
+
+    def test_http_later_disconnect_rejects_mixed_transport_and_changed_identity(self):
+        before = self.trial(http=True, second=True)
+        verify_cancelled_before(self.db.connection, self.db.records(), {}, before)
+        for change in (
+            lambda r: r['lookupAck'].update(ordinal=2),
+            lambda r: r['lookupAck'].update(startedAtMs=0),
+            lambda r: r.update(streamAck=r['lookupAck']),
+            lambda r: r['lookupFailure'].update(stage='mbr1'),
+            lambda r: r['lookupFailure'].update(stage='headers'),
+            lambda r: r['lookupFailure'].update(http=dict(cause='other', stage='headers', elapsedUs=34)),
+            lambda r: r['lookupFailure'].update(http=dict(cause='reset', stage='body', elapsedUs=200000)),
+            lambda r: r['lookupFailure'].update(armed=True),
+            lambda r: r['cancelHostBounds'].update(clockId='b'*32)):
+            rows = self.db.records()
+            bad = deepcopy(before)
+            change(rows[-1]['result'])
+            bad['hostAction'].update(deepcopy(rows[-1]['result']))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, bad)
+
+    def test_http_receipts_only_for_async_six_pulse_v4_and_v10(self):
+        for timing in (SIDE_PROFILE, PREEMPTIVE_PROFILE):
+            plan = _http_plan(jointTiming=timing, motionReferences=['existing'])
+            if timing == SIDE_PROFILE:
+                plan['approachSelection'] = dict(excluded=[], stopAtSideWindow=True)
+            self.assertTrue(http_receipts_enabled(plan, plan['profiles']))
+            for patch in (dict(v2ReadStream=True), dict(asyncActionLookup=False), dict(controllerProfile='other'),
+                          dict(gripperSerial={}), dict(jointTiming='other'), dict(m3Agreement={}),
+                          dict(m3ApproachMeasurement=True), dict(phase1M3Pilot=True), dict(maxSkew=.8),
+                          dict(useDevicePoseLimits=False), dict(overlapPoseWithCapture=False)):
+                self.assertFalse(http_receipts_enabled(dict(plan, **patch), plan['profiles']))
+            self.assertFalse(http_receipts_enabled(plan, dict(plan['profiles'], shoulder=v2.profile('shoulder/up'))))
+        self.assertFalse(http_receipts_enabled(dict(plan, maxActions=2), plan['profiles']))
+        for patch in (dict(stream=True), dict(timeout=.2), dict(http_receipts=1)):
+            with self.assertRaises(ValueError):
+                ActionLookupWorker(ORIGIN, **dict({'http_receipts': True}, **patch))
+
+    def test_timed_catalog_may_not_fall_back_to_old_http_worker_or_lease(self):
+        self.http_catalog()
+        with ActionLookupWorker(ORIGIN) as old:
+            # worker와 실제 예약 객체가 서로 다른 전송 방식을 보고하는 경우도 포함한다.
+            mixed = SimpleNamespace(http_receipts=True, reserve=old.reserve)
+            for i, worker in enumerate((old, mixed), 1):
+                result = v2.SequenceTest.step(self, i, lookup_worker=worker)
+                self.assertEqual((result['executionState'], result['dispatchAttempted']), ('not_sent', False))
+        self.assertEqual((self.port.posts, self.port.cancels), ([], []))
+
+    def test_http_receipts_block_missing_contract_or_capacity_before_submit(self):
+        with _http_peer(self.port, timeout=False, second=False) as (paths, worker):
+            for i in range(3):
+                if i == 1:
+                    self.http_catalog()
+                    self.core.poll_interval = .04
+                if i == 2:
+                    self.core.poll_interval = .05
+                    self.port.logbook['dropped'] = 1
+                result = v2.SequenceTest.step(self, i+1, lookup_worker=worker)
+                self.assertEqual(result['executionState'], 'not_sent')
+            self.assertEqual((paths, self.port.posts, self.port.cancels), ([], [], []))
+
+    def test_new_prediction_fields_do_not_replace_pose_or_visual_evidence(self):
+        before = self.trial(http=True)
+        before['hostAction']['candidateShoulderDeg'] = 210.
+        for vote in before['captureDecisions']:
+            vote.update(motionEstimate={'samples': 2}, candidateShoulderDeg=210.)
+        first, second = before['captureDecisions']
+        second['previousPair'] = _previous_vote(first, measure_m3=False, session=None, response=True,
+                                                 sequence_v2=True, candidates=True, agreement=False)
+        rows = self.db.records()
+        verify_cancelled_before(self.db.connection, rows, {}, before)
+        for change in (
+            lambda b: b['hostAction']['startPoseChecks'][-1].update(shoulderDeg=210.41),
+            lambda b: b['hostAction'].update(dispatchVisualRemainingMs=399.9),
+            lambda b: b['captureDecisions'][0].update(action='hold')):
+            bad = deepcopy(before)
+            change(bad)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_cancelled_before(self.db.connection, rows, {}, bad)
 
     def test_deadline_requires_originals_even_with_matching_receipts(self):
         before = self.trial(timeout=True)

@@ -1,11 +1,12 @@
-"""MBR1 조회 실패 뒤 확인된 HTTP 취소를 재검증한다. 장치 호출과 원장 쓰기는 없다."""
+"""왕복 시각을 보존한 HTTP·MBR1 조회 실패 뒤 확인된 HTTP 취소를 재검증한다. 장치 호출과 원장 쓰기는 없다."""
 from types import SimpleNamespace
 
-from learning.action_execution import BoundedActionExecutor, finite
+from learning.action_execution import SEQUENCE_V2, _stream_capacity, finite
 from learning.action_journal import digest
 from learning.dual_view_policy import ACTIONS, VisualControl, stable_sequence_pair, usable
-from learning.joint_timing import ONSET_MS, PREEMPTIVE_PROFILE, SIDE_PROFILE, pulse_timing
-from learning.m3_maintenance import _expect, _hex, _idle, _initial_outputs, _require
+from learning.joint_timing import ONSET_MS, PREEMPTIVE_PROFILE, SIDE_PROFILE, check_joint_timing, pulse_timing
+from learning.m3_maintenance import _expect, _hex, _require
+from learning.v2_lookup_maintenance import verify_host_result
 from learning.v2_read_stream import BUDGET, check_owners
 from learning.whole_arm_release import fresh_pair_after
 
@@ -34,7 +35,20 @@ def check_stream_plan(plan, profiles):
         _profile(label, item['command'])
 
 
-def _bounds(row, record, disarmed, host, cursor):
+def http_receipts_enabled(plan, profiles):
+    """기존 6방향 양안 V4·V10 실행만 새 HTTP 영수증을 남긴다."""
+    if (plan.get('controllerProfile') != SEQUENCE_V2 or plan.get('v2ReadStream', False) is not False
+            or plan.get('useDevicePoseLimits') is not True or 'm3ApproachMeasurement' in plan):
+        return False
+    try:
+        check_stream_plan(plan, profiles)
+        check_joint_timing(plan, profiles)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _bounds(row, record, disarmed, host, cursor, *, http):
     result = row['result']
     start, stop = result['startHostBounds'], result['cancelHostBounds']
     clock = start['clockId']
@@ -55,18 +69,22 @@ def _bounds(row, record, disarmed, host, cursor):
     elapsed = record['elapsedMs']
     _require(begin >= ack + .05 and (stop['earliest']-ack)*1000 <= elapsed+1 and
              (stop['latest']-start['earliest'])*1000 >= elapsed-1, 'stream_impossible_duration')
-    expected = BoundedActionExecutor._result(
-        row['commandId'], 'outcome_unknown', 'TransientDeviceReadError', True,
-        outputBaseline=dict(verifiedOffSequence=cursor, dropped=0),
-        startHostBounds=start, cancelHostBounds=stop,
-        streamAck=dict(ordinal=record['ordinal'], startedAtMs=record['startedAtMs']),
-        lookupFailure=dict(stage='mbr1', cause='deadline' if end >= begin+BUDGET else 'unverified',
-                           poll=poll, startedAt=begin, failedAt=end, elapsedUs=int((end-begin)*1e6)),
-        cancelAttempted=True, cancelConfirmed=True, cancelApplied=True, cancelRecord=record)
-    _require(digest(expected) == digest(result) == digest({key: host.get(key) for key in expected})
-             and not any(k in host for k in ('action', 'cancelError', 'plannedStopAttempted', 'plannedStopConfirmed',
-                                             'plannedStopApplied', 'stopHostBounds', 'lookupOutstandingAtStop',
-                                             'lookupOutstandingAtCancel')), 'stream_receipt_changed')
+    expected = dict(stage='http-v2' if http else 'mbr1',
+                    cause='deadline' if end >= begin+BUDGET else 'unverified',
+                    poll=poll, startedAt=begin, failedAt=end, elapsedUs=int((end-begin)*1e6))
+    if http and 'http' in failure:
+        # worker가 기한 안에 보낸 진단만 선택적으로 보관한다. 원문·주소·예외 문자열은 거부한다.
+        from learning.action_lookup_worker import _CAUSES, _STAGES
+        receipt = failure['http']
+        _require(isinstance(receipt, dict) and set(receipt) == {'stage', 'cause', 'elapsedUs'}
+                 and receipt['cause'] in _CAUSES and receipt['stage'] in _STAGES
+                 and type(receipt['elapsedUs']) is int and 0 <= receipt['elapsedUs'] <= expected['elapsedUs']+1,
+                 'stream_http_receipt_changed')
+        expected['http'] = receipt
+    identity = dict(ordinal=record['ordinal'], startedAtMs=record['startedAtMs'])
+    verify_host_result(row, host, record, cursor, expected,
+                       startHostBounds=start, cancelHostBounds=stop,
+                       **{'lookupAck' if http else 'streamAck': identity})
     return ack, begin, end, poll
 
 
@@ -79,7 +97,7 @@ def _review_time(label, last):
     return None
 
 
-def _observations(host, decisions, ack, begin, end, poll, disarmed_at, created):
+def _observations(host, decisions, ack, begin, end, poll, disarmed_at, created, timing):
     label = host['actionLabel']
     boundary, paused, pause = host['offConfirmedAt'], host['gripperPausedAt'], host['gripperPauseConfirmedAt']
     checks = host['startPoseChecks']
@@ -104,7 +122,6 @@ def _observations(host, decisions, ack, begin, end, poll, disarmed_at, created):
              and host['admissionPairs'] == host['alignedPoseAdmissions'][-1] == list(map(list, ids[:2])),
              'stream_frames_changed')
     first, last = decisions[:2]
-    timing = host['streamProfile']
     _require(timing in (SIDE_PROFILE, PREEMPTIVE_PROFILE), 'stream_profile_changed')
     catalog = SimpleNamespace(timings={
         'elbow/up': dict(clearanceReviewMs=440, preemptiveClearance=timing == PREEMPTIVE_PROFILE),
@@ -174,20 +191,20 @@ def _observations(host, decisions, ack, begin, end, poll, disarmed_at, created):
     _expect(host, 'stream_pair_count_changed', observedRunningPairs=len(observed))
 
 
-def verify_stream_cancel(row, before, record, cursor, last, initial):
-    """호스트 ACK·조회 기한·HTTP 취소와 두 번의 정지 증거를 한 명령에 고정한다."""
+def verify_timed_cancel(row, before, record, cursor):
+    """시각을 기록한 두 조회 경로 모두 ACK·기한·취소·실제 영상 소비를 대조한다."""
     host, disarmed = before['hostAction'], before['afterDisarm']
     boot, label = record['bootId'], host['actionLabel']
     _require(label in ONSET_MS, 'stream_identity_changed')
     _profile(label, row['request']['action'])
-    _expect(disarmed, 'stream_disarm_changed', boot=boot, cursor=last)
-    for k, other in (('cap', 'capability'), ('ring', 'outputs'), ('terminalRecord', 'terminalRecord')):
-        _require(digest(disarmed[k]) == digest(before[other]), 'stream_disarm_changed')
+    http = row['result']['lookupFailure']['stage'] == 'http-v2'
+    profile, other = ('lookupProfile', 'streamProfile') if http else ('streamProfile', 'lookupProfile')
+    _require(profile in host and other not in host, 'stream_profile_changed')
+    if http:
+        _stream_capacity(row['request']['action'], row['result']['outputBaseline'])
+    _require(digest(disarmed['terminalRecord']) == digest(before['terminalRecord']), 'stream_disarm_changed')
     for item in (disarmed, before):
         check_owners(item['owners'], boot)
-    uptime = _idle(disarmed['state'], boot, last)
-    _require(_initial_outputs(before['outputs'], boot, last) <= record['startedAtMs']
-             < record['endedAtMs'] <= uptime < initial, 'stream_stop_changed')
-    ack, begin, end, poll = _bounds(row, record, disarmed, host, cursor)
+    ack, begin, end, poll = _bounds(row, record, disarmed, host, cursor, http=http)
     _observations(host, before['captureDecisions'], ack, begin, end, poll, disarmed['at'],
-                  row['request']['createdMonotonic'])
+                  row['request']['createdMonotonic'], host[profile])
