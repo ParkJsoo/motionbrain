@@ -468,6 +468,13 @@ def timer_preceded_cancel(result):
             and start['latest'] + rec['durationMs']/1000 < cancel['earliest'])
 
 
+def _stream_capacity(request, baseline):
+    # AppliedOutputLog에 최대 램프와 타이머 개별 차단, 5축 OFF까지 보존한다.
+    if (request['kind'] != 'pulse' or request['motor'] not in (2, 3, 5) or baseline['dropped']
+            or baseline['verifiedOffSequence'] + (abs(request['pwm'])+9)//10 + 6 > 128):
+        raise ValueError('stream_output_history_unavailable')
+
+
 def _check_sequence_pulse(record, entries):
     """A planned stop may end the ramp before the nominal PWM is reached."""
     motor, pwm = record['motor'], record['requestedPwm']
@@ -766,6 +773,8 @@ class BoundedActionExecutor:
                         not v2 or stream_ordinal != row.get('sequenceOrdinal')
                         or stream_ordinal != self.port.sequence_count + 1):
                     raise ValueError('stream_ordinal_changed')
+                if stream_ordinal is not None:
+                    _stream_capacity(r, baseline)
                 if 'sequenceCursor' in row and (
                         baseline['verifiedOffSequence'] != row['sequenceCursor']
                         or self.port.sequence_count + 1 != row['sequenceOrdinal']):
@@ -855,7 +864,9 @@ class BoundedActionExecutor:
             if self.stop_requested.is_set():
                 raise InterruptedError("operator_stop_requested")
             if record["state"] in KNOWN_TERMINAL:
-                return self._finish(attempt, record, received)
+                return self._finish(attempt, record, received,
+                                    stream_terminal=getattr(lookup, 'stream_ordinal', None) is not None
+                                    and not (attempt.planned_stop or attempt.visual_cancel))
             checked_at = self._now()
             if record["state"] != "running" or checked_at >= deadline or polls.exhausted(self.max_polls):
                 raise TimeoutError("terminal_not_confirmed")
@@ -873,14 +884,29 @@ class BoundedActionExecutor:
             feedback_by = feedback_deadline() if feedback_deadline is not None else None
             if feedback_deadline is not None and (not finite(feedback_by) or feedback_by <= checked_at):
                 raise ValueError('invalid_feedback_deadline')
-            if not polls.ready(self, checked_at, deadline, feedback_by):
-                continue
-            attempt.read_stage = 'action_lookup'
-            observed = polls.read(self.port, attempt.request)
-            attempt.read_stage = None
-            record = checked_record(observed, attempt.request)
-            if (record["ordinal"], record["startedAtMs"]) != attempt.identity:
-                raise ValueError("action_identity_changed")
+            try:
+                if not polls.ready(self, checked_at, deadline, feedback_by):
+                    continue
+                attempt.read_stage = 'action_lookup'
+                observed = polls.read(self.port, attempt.request)
+                attempt.read_stage = None
+                record = checked_record(observed, attempt.request)
+                if (record["ordinal"], record["startedAtMs"]) != attempt.identity:
+                    raise ValueError("action_identity_changed")
+            except Exception as exc:
+                if getattr(lookup, 'stream_started', None) is None:
+                    raise
+                # 준비 단계와 시각 중단은 제외하고, 실제 조회의 IPC·수신·ACK 대조 실패만 기록한다.
+                attempt.read_stage = 'action_lookup'
+                attempt.evidence.update(startHostBounds=attempt.start_bounds,
+                                        streamAck=dict(ordinal=attempt.identity[0], startedAtMs=attempt.identity[1]))
+                if isinstance(exc, TransientDeviceReadError) and hasattr(exc, 'lookup_failure'):
+                    raise
+                error = lookup.stream_error()
+                error.lookup_failure['poll'] = polls.count
+                raise error from exc
+            if getattr(lookup, 'stream_started', None) is not None:
+                lookup.stream_started = None
             previous, received = received, self._now()
             if received < previous:
                 raise ValueError("clock_regressed")
@@ -950,7 +976,7 @@ class BoundedActionExecutor:
             attempt.applied_cancel = record
         return record, received
 
-    def _finish(self, attempt, record, received):
+    def _finish(self, attempt, record, received, *, stream_terminal=False):
         timer_first = attempt.planned_stop and attempt.cancel_timing.get('plannedStopApplied') is False
         if (record['reason'] == 'planned_stop') != (attempt.planned_stop and not timer_first):
             raise ValueError('unowned_planned_stop')
@@ -961,6 +987,8 @@ class BoundedActionExecutor:
         if getattr(self.port, 'required_profile', None) == SEQUENCE_V2:
             check_v2_shoulder(record, output['entries'])
         end = self._bounds(attempt.started, received, "terminal_round_trip")
+        if stream_terminal:
+            end['evidenceRef'] = 'host-journal:http-submit-mbr1-terminal'
         action = _action_evidence(attempt.request, record, output, attempt.start_bounds, end)
         cid = attempt.request['commandId']
         result = self._result(cid, "known_terminal", "controller_output_off", True, action=action,
@@ -1076,12 +1104,29 @@ class BoundedActionExecutor:
             return self._send_cancel(cid, row["request"]["action"], result)
 
     def _send_cancel(self, cid, request, result):
+        ack = result.get('streamAck')
+        started = None
+        if ack is not None:
+            try:
+                started = self._now()
+            except Exception:
+                pass  # 시계 검증 실패로 유일한 취소 전송을 건너뛰지 않는다.
         try:
             reply = self.port.cancel(request)
+            if ack is not None:
+                received = self._now()
+                if started is None or received < started:
+                    raise ValueError('clock_regressed')
+                result['cancelHostBounds'] = self._bounds(started, received, 'cancel_round_trip')
             record = checked_record(reply, request)
             if reply.get('cancelApplied') is True:
                 result['cancelApplied'] = True
-            result.update(cancelConfirmed=record["state"] in KNOWN_TERMINAL and record["outputOff"], cancelRecord=record)
+            confirmed = record["state"] in KNOWN_TERMINAL and record["outputOff"]
+            if ack is not None:
+                confirmed = (confirmed and result.get('cancelApplied') is True
+                             and record['state'] == record['reason'] == 'cancelled'
+                             and all(record[key] == value for key, value in ack.items()))
+            result.update(cancelConfirmed=confirmed, cancelRecord=record)
         except Exception as exc:
             result["cancelError"] = type(exc).__name__
         return self._save(cid, "outcome_unknown", result)

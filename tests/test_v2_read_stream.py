@@ -308,6 +308,79 @@ class ExecutorStreamTests(v2.SequenceFixture):
         self.port.clock.now += delay
         time.sleep(.005)
 
+    def monitor(self, worker):
+        # 조회 시작·실패와 모의 제출·취소 응답의 단조시계 원점을 맞춘다.
+        self.port.clock.monotonic = time.monotonic
+        return v2.SequenceTest.step(self, 1, 'continue', lookup_worker=worker,
+                                    feedback_deadline=lambda: time.monotonic()+1)
+
+    def check_failure(self, result, *, poll=1, confirmed=True, reply=True):
+        cid = result['commandId']
+        self.assertEqual((result['executionState'], result['reason']), ('outcome_unknown', 'TransientDeviceReadError'))
+        self.assertEqual(result['streamAck'], dict(ordinal=1, startedAtMs=100000))
+        failure = result['lookupFailure']
+        start = result['startHostBounds']
+        self.assertEqual(start['method'], 'submit_round_trip')
+        self.assertLessEqual(start['earliest'], start['latest'])
+        self.assertLessEqual(start['latest'], failure['startedAt'])
+        elapsed = failure['failedAt'] - failure['startedAt']
+        self.assertGreaterEqual(elapsed, 0)
+        expired = failure['failedAt'] >= failure['startedAt'] + stream.BUDGET
+        self.assertEqual(failure, dict(stage='mbr1', cause='deadline' if expired else 'unverified',
+                                       poll=poll, elapsedUs=int(elapsed*1e6), startedAt=failure['startedAt'],
+                                       failedAt=failure['failedAt']))
+        self.assertIs(result['cancelConfirmed'], confirmed)
+        self.assertEqual('cancelHostBounds' in result, reply)
+        if reply:
+            cancel = result['cancelHostBounds']
+            self.assertEqual(cancel['clockId'], start['clockId'])
+            self.assertEqual(cancel['method'], 'cancel_round_trip')
+            self.assertLessEqual(failure['failedAt'], cancel['earliest'])
+            self.assertLessEqual(cancel['earliest'], cancel['latest'])
+        history = self.core.journal.connection.execute(
+            'SELECT before_json,after_json FROM action_history WHERE command_id=? ORDER BY id', (cid,)).fetchall()
+        self.assertEqual(len(history), 3)
+        pending = json.loads(history[-1][0])['result']
+        self.assertEqual(pending, json.loads(history[-2][1])['result'])
+        self.assertEqual(pending, dict({k:v for k,v in result.items() if k not in
+                                        ('cancelRecord', 'cancelHostBounds', 'cancelApplied', 'cancelError')},
+                                       cancelConfirmed=False))
+        self.assertEqual(json.loads(history[-1][1])['result'], result)
+        self.core.cancel(cid)
+        self.assertEqual((len(self.port.posts), len(self.port.cancels), self.port.reads), (1, 1, 0))
+
+    def test_stream_output_budget_includes_individual_timer_cutoff(self):
+        from learning.action_execution import _stream_capacity
+        for pwm, limit in ((178, 104), (-204, 101)):
+            request = dict(REQUEST, pwm=pwm)
+            _stream_capacity(request, dict(verifiedOffSequence=limit, dropped=0))
+            for cursor, dropped in ((limit+1, 0), (limit, 1)):
+                with self.assertRaisesRegex(ValueError, 'stream_output_history'):
+                    _stream_capacity(request, dict(verifiedOffSequence=cursor, dropped=dropped))
+
+    def test_timer_record_marks_stream_terminal_but_http_submit(self):
+        def reply(line, i):
+            if i == 1:
+                return _wire(line, CAP)
+            self.port.last_record.update(state='completed', reason='duration_elapsed',
+                outputOff=True, elapsedMs=1100, endedAtMs=101100)
+            return _wire(line, self.port.last_record)
+        outputs = self.port.outputs
+        def timer_outputs():
+            snapshot = outputs()
+            tail = snapshot['entries']
+            tail.insert(-5, dict(tail[-5], motor=3))
+            for n, entry in enumerate(tail, 1):
+                entry['sequence'] = n
+            return snapshot
+        self.port.outputs = timer_outputs
+        with _peer(reply), _worker() as worker:
+            result = self.monitor(worker)
+        self.assertEqual(result['executionState'], 'known_terminal', result)
+        self.assertEqual(result['action']['startHostBounds']['evidenceRef'], 'host-journal:causal-http')
+        self.assertEqual(result['action']['outputOffHostBounds']['evidenceRef'],
+                         'host-journal:http-submit-mbr1-terminal')
+
     def test_failed_prepare_refuses_submit(self):
         with _peer(lambda line, _: _wire(line, dict(CAP, sequenceLocked=True))) as lines, _worker() as worker:
             result = v2.SequenceTest.step(self, 1, lookup_worker=worker)
@@ -332,7 +405,8 @@ class ExecutorStreamTests(v2.SequenceFixture):
 
         with _peer(reply) as lines, _worker() as worker:
             self.port.clock.sleep = lambda delay: time.sleep(.015)
-            result = v2.SequenceTest.step(self, 1, 'continue', lookup_worker=worker)
+            result = self.monitor(worker)
+            self.check_failure(result)
             self.assertTrue(worker.stream_failed, result)
             self.assertEqual(result['executionState'], 'outcome_unknown')
             self.assertEqual(result['lookupFailure']['poll'], 1)
@@ -345,7 +419,8 @@ class ExecutorStreamTests(v2.SequenceFixture):
             return _wire(line, CAP) if i == 1 else _wire(line, self.port.last_record)[:-2]
 
         with _peer(reply) as lines, _worker() as worker:
-            result = v2.SequenceTest.step(self, 1, 'continue', lookup_worker=worker)
+            result = self.monitor(worker)
+            self.check_failure(result)
             self.assertTrue(worker.stream_failed, result)
             self.assertEqual(result['lookupFailure']['stage'], 'mbr1')
             self.assertEqual(result['lookupFailure']['poll'], 1)
@@ -354,6 +429,93 @@ class ExecutorStreamTests(v2.SequenceFixture):
             self.core.cancel(result['commandId'])
             self.assertFalse(v2.SequenceTest.step(self, 2, lookup_worker=worker)['dispatchAttempted'])
         self.assertEqual((len(self.port.posts), len(self.port.cancels), self.port.reads, len(lines)), (1, 1, 0, 2))
+
+    def test_second_poll_disconnect_records_second_start_and_single_cancel(self):
+        def reply(line, i):
+            if i == 3:
+                return None
+            return _wire(line, CAP if i == 1 else self.port.last_record)
+
+        with _peer(reply) as lines, _worker() as worker:
+            result = self.monitor(worker)
+            self.check_failure(result, poll=2)
+            self.assertTrue(worker.stream_failed)
+            self.assertEqual(len(lines), 3)
+
+    def test_ipc_send_failure_is_reserved_before_cancel(self):
+        send = lookup._send
+        def fail_read(channel, packet):
+            if packet[0] == 'read':
+                self.started = packet[1]
+                raise OSError('sensitive')
+            return send(channel, packet)
+
+        with _peer(lambda line, _: _wire(line, CAP)) as lines, _worker() as worker, \
+                patch.object(lookup, '_send', side_effect=fail_read):
+            result = self.monitor(worker)
+            self.check_failure(result)
+            self.assertEqual(result['lookupFailure']['startedAt'], self.started)
+            self.assertNotIn('sensitive', str(result))
+            self.assertTrue(worker.stream_failed)
+            self.assertEqual(len(lines), 1)
+
+    def test_lookup_start_must_match_ack_even_for_same_ordinal(self):
+        def reply(line, i):
+            return _wire(line, CAP if i == 1 else dict(self.port.last_record, startedAtMs=99999))
+        with _peer(reply), _worker() as worker:
+            self.check_failure(self.monitor(worker))
+            self.assertTrue(worker.stream_failed)
+
+    def test_failed_cancel_reservation_still_sends_once_and_keeps_dispatch_unresolved(self):
+        save = self.core.journal.save
+        def fail_pending(cid, phase, result):
+            if phase == 'outcome_unknown':
+                self.assertTrue(result['cancelAttempted'])
+                self.assertFalse(result['cancelConfirmed'])
+                self.assertNotIn('cancelHostBounds', result)
+                self.assertFalse(self.port.cancels)
+                raise OSError('journal unavailable')
+            return save(cid, phase, result)
+
+        with _peer(lambda line, i: _wire(line, CAP) if i == 1 else None), _worker() as worker, \
+                patch.object(self.core.journal, 'save', side_effect=fail_pending):
+            with self.assertRaises(OSError):
+                self.monitor(worker)
+            cid = self.port.posts[0]['commandId']
+            self.assertEqual(self.core.journal.get(cid)['phase'], 'dispatching')
+            self.core.cancel(cid)
+            self.assertEqual((len(self.port.posts), len(self.port.cancels), self.port.reads), (1, 1, 0))
+
+    def cancel_failure(self, **changes):
+        cancel = self.port.cancel
+        def changed(request):
+            reply = cancel(request)
+            if not changes:
+                raise TimeoutError()
+            return dict(reply, **changes)
+        self.port.cancel = changed
+        with _peer(lambda line, i: _wire(line, CAP) if i == 1 else None), _worker() as worker:
+            result = self.monitor(worker)
+            self.check_failure(result, confirmed=False, reply=bool(changes))
+            return result
+
+    def test_lost_cancel_never_invents_receipt_or_retries(self):
+        result = self.cancel_failure()
+        self.assertEqual(result['cancelError'], 'TimeoutError')
+        self.assertNotIn('cancelRecord', result)
+
+    def test_cancel_start_mismatch_cannot_confirm(self):
+        self.cancel_failure(startedAtMs=99999, endedAtMs=100099)
+
+    def test_cancel_ordinal_mismatch_cannot_confirm(self):
+        self.cancel_failure(ordinal=2)
+
+    def test_unapplied_cancel_cannot_confirm(self):
+        self.cancel_failure(cancelApplied=False)
+
+    def test_completed_reply_cannot_confirm_cancel(self):
+        result = self.cancel_failure(state='completed', reason='duration_elapsed', endedAtMs=101100, elapsedMs=1100)
+        self.assertEqual(result['cancelRecord']['state'], 'completed')
 
     def race(self, decision):
         entered, release = threading.Event(), threading.Event()
@@ -382,6 +544,7 @@ class ExecutorStreamTests(v2.SequenceFixture):
             _await(worker.pending)
             self.assertEqual(worker.pending.result(0)['state'], 'running')
             self.assertEqual(self.core.journal.get(result['commandId'])['result'], result)
+            self.assertFalse({'streamAck', 'lookupFailure', 'startHostBounds'} & result.keys())
         self.assertEqual((len(self.port.posts), self.port.reads), (1, 0))
         return result
 

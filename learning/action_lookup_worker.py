@@ -130,10 +130,20 @@ def _serve(channel, origin, timeout, stream=False):
             _send(channel, [request['bootId'], request['commandId'], record])
 
 
+def _stream_error(worker, started):
+    failed = time.monotonic()
+    worker.stream_failed = True
+    error = TransientDeviceReadError('stream_lookup_failed')
+    error.lookup_failure = dict(stage='mbr1', cause='deadline' if failed >= started+BUDGET else 'unverified',
+                                startedAt=started, failedAt=failed, elapsedUs=int((failed-started)*1e6))
+    return error
+
+
 class _Pending:
-    def __init__(self, worker, binding, until=None):
+    def __init__(self, worker, binding, started=None):
         self.worker, self.binding = worker, binding
-        self.until = until
+        self.started = started
+        self.until = started+BUDGET if started is not None else None
 
     def done(self):
         return ((self.until is not None and time.monotonic() >= self.until)
@@ -150,12 +160,7 @@ class _Pending:
                 raise DeviceReadError('stream_result_expired')
             return record
         except Exception as exc:
-            self.worker.stream_failed = True
-            now = time.monotonic()
-            error = TransientDeviceReadError('stream_lookup_failed')
-            error.lookup_failure = dict(cause='deadline' if now >= self.until else 'unverified',
-                                        stage='mbr1', elapsedUs=int((now-(self.until-BUDGET))*1e6))
-            raise error from exc
+            raise _stream_error(self.worker, self.started) from exc
 
     def _read(self, timeout):
         if timeout != 0 or not self.worker.process.is_alive():
@@ -182,7 +187,11 @@ class _Lease:
     def __init__(self, worker, request, ordinal):
         self.worker, self.request = worker, request
         self.stream_ordinal = ordinal
+        self.stream_started = None
         self.binding = (request['bootId'],request['commandId'])
+
+    def stream_error(self):
+        return _stream_error(self.worker, self.stream_started)
 
     def check_ready(self, owner_origin):
         w = self.worker
@@ -192,15 +201,17 @@ class _Lease:
 
     def begin(self):
         with self.worker.lock:
+            if self.worker.stream:
+                # IPC 전송 전에 작업자가 종료된 경우도 같은 조회 예산에 묶는다.
+                self.stream_started = time.monotonic()
             self.check_ready(self.worker.origin)
-            started = time.monotonic()
-            packet = ['read', started, self.request] if self.worker.stream else self.request
+            packet = ['read', self.stream_started, self.request] if self.worker.stream else self.request
             try:
                 _send(self.worker.channel, packet)
             except BaseException:
                 self.worker.stream_failed = self.worker.stream
                 raise
-            self.worker.pending = _Pending(self.worker, self.binding, started+BUDGET if self.worker.stream else None)
+            self.worker.pending = _Pending(self.worker, self.binding, self.stream_started)
             return self.worker.pending
 
 
