@@ -1,4 +1,7 @@
 import unittest
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -48,6 +51,29 @@ class Stm32MpuRecoveryContractTest(unittest.TestCase):
         self.assertIn("g_mpu_addr = 0;", probe)
         self.assertEqual(probe.count("g_mpu_addr = addr;"), 1)
         self.assertIn("g_mpu_ready = 1;", probe)
+
+    def test_teleop_consumes_only_runtime_reads_before_reporting_imu_ok(self):
+        sender = self.source.split("static void SendTeleopPacket(void)\n{", 1)[1].split(
+            "static void PrintTeleopToSwv", 1)[0]
+        self.assertLess(sender.index("if (!ImuPacketTake("), sender.index("g_imu_ok = 0U;"))
+        self.assertLess(sender.index("g_imu_ok = 0U;"), sender.index("if (g_deadman_active && g_imu_ok)"))
+        self.assertIn('g_imu_ok ? "true" : "false"', sender)
+        self.assertIn("ImuPacketSample(&g_imu_packet, read_started_ms, ret == HAL_OK)", self.source)
+        calibration = self.source.split("static HAL_StatusTypeDef CalibrateMpu6050(", 1)[1].split(
+            "static uint8_t InitializeMpu6050WithRetries", 1)[0]
+        self.assertIn("g_imu_packet.pending = 0U;", calibration)
+
+    def test_heartbeat_requires_new_successful_measurement_within_period(self):
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("C compiler unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "imu-packet"
+            subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(MAIN.parents[1] / "Inc"),
+                            str(ROOT / "tests/native/test_imu_packet_window.c"), "-o", str(binary)],
+                           check=True, timeout=30)
+            subprocess.run([str(binary)], check=True, timeout=10)
 
 
 if __name__ == "__main__":

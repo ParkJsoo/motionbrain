@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "mpu6050.h"
+#include "imu_packet_window.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -47,6 +48,7 @@
 #define MPU_SAMPLE_RATE_HZ 200U
 #define SENSOR_TX_RATE_HZ 10U
 #define TELEOP_TX_RATE_HZ 25U
+#define TELEOP_TX_PERIOD_MS (1000U / TELEOP_TX_RATE_HZ)
 #define MPU_CALIBRATION_SAMPLES 400U
 #define MPU_FILTER_TAU_SEC 0.5f
 #define MPU_BOOT_PROBE_ATTEMPTS 4U
@@ -152,6 +154,7 @@
 static uint16_t g_mpu_addr = 0;
 static uint8_t g_mpu_ready = 0;
 static uint8_t g_imu_ok = 0;
+static ImuPacketWindow g_imu_packet;
 static uint32_t g_mpu_status = MPU_STATUS_NOT_PROBED;
 static uint32_t g_mpu_error = 0;
 static uint32_t g_last_mpu_retry_ms = 0;
@@ -674,6 +677,10 @@ static void SendTeleopPacket(void)
     uint8_t grip_close = ReadButton(TELEOP_GRIP_CLOSE_GPIO_Port, TELEOP_GRIP_CLOSE_Pin);
 
     UpdateTeleopState();
+    const uint32_t packet_ms = HAL_GetTick();
+    if (!ImuPacketTake(&g_imu_packet, packet_ms, TELEOP_TX_PERIOD_MS)) {
+        g_imu_ok = 0U;
+    }
 
 #if TELEOP_DIAGNOSTIC_BUTTON_SCAN
     frame_session = ReadDiagnosticGroup1Mask();
@@ -723,7 +730,7 @@ static void SendTeleopPacket(void)
                       "\"gyro_x\":%s,\"gyro_y\":%s,\"gyro_z\":%s,\"vibe\":%s,\"dist_cm\":%s,"
                       "\"imu_status\":%lu,\"imu_addr\":%lu,\"imu_error\":%lu,"
                       "\"i2c_scl\":%s,\"i2c_sda\":%s}\r\n",
-                      (unsigned long)HAL_GetTick(),
+                      (unsigned long)packet_ms,
                       (unsigned long)frame_sequence,
                       (unsigned long)frame_session,
                       g_deadman_active ? "true" : "false",
@@ -883,7 +890,9 @@ static HAL_StatusTypeDef CalibrateMpu6050(I2C_HandleTypeDef *hi2c)
     g_roll_deg = sum_roll_acc / (float)MPU_CALIBRATION_SAMPLES;
     g_pitch_deg = sum_pitch_acc / (float)MPU_CALIBRATION_SAMPLES;
     g_attitude_ready = 1;
-    g_imu_ok = 1;
+    /* Calibration is not a runtime sample. Wait for the first timer-driven read. */
+    g_imu_ok = 0U;
+    g_imu_packet.pending = 0U;
 
     PrintFixed3("gyro_bias_x_dps", g_gyro_bias_x_dps);
     printf(" ");
@@ -948,8 +957,10 @@ static HAL_StatusTypeDef ProcessMpu6050Sample(I2C_HandleTypeDef *hi2c)
     const float dt_sec = 1.0f / (float)MPU_SAMPLE_RATE_HZ;
     const float alpha = MPU_FILTER_TAU_SEC / (MPU_FILTER_TAU_SEC + dt_sec);
     MPU6050_Sample sample = {0};
+    const uint32_t read_started_ms = HAL_GetTick();
     HAL_StatusTypeDef ret = MPU6050_ReadSampleAt(hi2c, g_mpu_addr, &sample);
 
+    ImuPacketSample(&g_imu_packet, read_started_ms, ret == HAL_OK);
     if (ret != HAL_OK) {
         g_imu_ok = 0;
         g_mpu_status = MPU_STATUS_READ_FAIL;
@@ -1101,7 +1112,7 @@ int main(void)
     }
 
 #if APP_MODE == APP_MODE_TELEOP_REMOTE
-    if ((HAL_GetTick() - g_last_teleop_tx_ms) >= (1000U / TELEOP_TX_RATE_HZ)) {
+    if ((HAL_GetTick() - g_last_teleop_tx_ms) >= TELEOP_TX_PERIOD_MS) {
       g_last_teleop_tx_ms = HAL_GetTick();
       SendTeleopPacket();
       PrintTeleopToSwv();
