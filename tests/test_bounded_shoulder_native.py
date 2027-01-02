@@ -166,12 +166,31 @@ class BoundedShoulderNativeTest(unittest.TestCase):
         ])
         self.assertEqual(self.v2_case('manual-grip-stop'), [])
 
+    def test_v2_keeps_last_slot_until_the_full_release(self):
+        for mode in ('reserve-release', 'reserve-partial'):
+            rows = self.v2_case(mode)
+            self.assertEqual([(s['recordCount'], s['releasePending']) for s, _, _ in rows],
+                             [(1, False), (30, True), (31, True), (32, False)])
+            _, release, _ = rows[-1]
+            self.assertEqual((release['motor'], release['requestedPwm'], release['durationMs']),
+                             (1, 153, 1500))
+            self.assertEqual(release['reason'], 'duration_elapsed')
+            self.assertTrue(release['outputOff'])
+
+    def test_v2_interrupted_last_release_stays_recorded_and_locked(self):
+        status, release, _ = self.v2_case('reserve-interrupted')[-1]
+        self.assertEqual(status['recordCount'], 32)
+        self.assertTrue(status['releasePending'] and status['sequenceLocked'])
+        self.assertEqual(release['state'], 'cancelled')
+        self.assertTrue(release['outputOff'])
+
     def test_v2_grasp_reserved_close_and_verified_release(self):
         rows = self.v2_case('grasp-cycle')
         self.assertEqual(len(rows), 7)
         for i, (status, record, log) in enumerate(rows):
             self.assertEqual(status['graspClose'], 'c105e001')
             self.assertEqual(status['recordCount'], i+1)
+            self.assertIs(status['releasePending'], i != 5)
             self.assertFalse(status['sequenceLocked'])
             self.assertEqual(record['state'], 'completed')
             self.assertTrue(record['outputOff'])

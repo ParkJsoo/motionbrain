@@ -636,6 +636,8 @@ void appendStatusJson(String& json) {
   json += ",\"depthDescentGrid\":\"d3e970a1\",\"depthDescentMinEighths\":1684";
   json += ",\"graspClose\":\"c105e001\"";
   json += ",\"graspRamp\":\"c105e002\"";
+  json += ",\"releasePending\":";
+  json += !core || core->releasePending() ? "true" : "false";
   json += ",\"fullScalePwm\":255,\"graspPwm\":\"c105e0ff\"";
   json += ",\"sequenceLocked\":";
   json += !core || core->sequenceLocked() || motorControl.driverBlocked() ? "true" : "false";

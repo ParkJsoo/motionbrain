@@ -27,23 +27,27 @@ bool hasGraspRampId(const Request& r) {
   return !strncmp(r.commandId, GRASP_RAMP_PREFIX, sizeof(GRASP_RAMP_PREFIX)-1);
 }
 
+bool fullReleaseRequest(const Request& r) {
+  return r.kind == Kind::Pulse && r.motor == 1 && r.pwm == GRASP_PWM && r.durationMs == GRASP_DURATION_MS;
+}
+#endif
+}
+
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
 // 한 부팅의 레지스트리는 지워지지 않는다. 다른 관절의 이동이나 재무장은
 // 해제 근거가 아니다. 부분 열림도 제외하고 물리적 개방은 호스트 영상으로 확인한다.
-bool closeBlocked(const ActionRegistry& registry) {
-  // 같은 부팅에서 해제 명령을 등록할 공간까지 확인한다.
-  if (registry.count() + 2 > ActionRegistry::CAPACITY) return true;
-  for (size_t i = registry.count(); i > 0; --i) {
-    const Record& record = *registry.at(i - 1);
+bool Executor::releasePending() const {
+  for (size_t i = registry_.count(); i > 0; --i) {
+    const Record& record = *registry_.at(i - 1);
     if (record.request.motor != 1) continue;
     if (record.request.pwm < 0) return true;
-    if (record.request.pwm == GRASP_PWM && record.request.durationMs == GRASP_DURATION_MS &&
+    if (fullReleaseRequest(record.request) &&
         record.state == State::Completed && record.reason == Reason::DurationElapsed &&
         record.requestedPulsePwmReached && record.outputOff && !record.overrunMs) return false;
   }
   return false;
 }
 #endif
-}
 
 Executor::Executor(Port& port, const char* bootId)
     : port_(port), bootId_{}, active_(nullptr), initialized_(validId(bootId, sizeof(bootId_))) {
@@ -143,7 +147,11 @@ SubmitResult Executor::submit(const Request& request, uint32_t now) {
   if (active_ || !port_.idle()) return {SubmitCode::Busy, nullptr};
   if (!port_.allowed()) return {SubmitCode::SafetyBlocked, nullptr};
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  if (request.motor == 1 && request.pwm < 0 && closeBlocked(registry_))
+  const size_t remaining = ActionRegistry::CAPACITY - registry_.count();
+  if (request.motor == 1 && request.pwm < 0 && (remaining < 2 || releasePending()))
+    return {SubmitCode::SafetyBlocked, nullptr};
+  // 닫기 이후의 이동이나 짧은 열기가 마지막 해제 자리를 선점할 수 없다.
+  if (remaining == 1 && !fullReleaseRequest(request) && releasePending())
     return {SubmitCode::SafetyBlocked, nullptr};
 #endif
   if (!strncmp(request.commandId, "auto-m4-", 8)) {

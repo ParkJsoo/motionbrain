@@ -143,6 +143,16 @@ class BoundedActionHTTP:
         if (r['commandId'].startswith(V2_CLOSE_IDS)
                 and capability['recordCapacity'] - capability['recordCount'] < 2):
             raise DeviceReadError('no_gripper_release_slot')
+        if (r['commandId'].startswith(V2_CLOSE_IDS)
+                and capability.get('releasePending', False) is not False):
+            raise DeviceReadError('previous_gripper_release_pending')
+        # Older V2 images do not report the latch. Keep the last slot for release
+        # unless a current controller explicitly confirms it is free.
+        if (self.required_profile == SEQUENCE_V2
+                and capability['recordCapacity'] - capability['recordCount'] == 1
+                and capability.get('releasePending') is not False
+                and (r['motor'], r['pwm'], r['durationMs']) != (1, 153, 1500)):
+            raise DeviceReadError('gripper_release_slot_reserved')
         compact_m4 = self.allow_rolled_history and r['kind'] == 'shoulder'
         if compact_m4:
             self.m4_preflight_evidence = dict(schemaVersion='motionbrain.m4_preflight.v1',

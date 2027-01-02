@@ -111,6 +111,7 @@ public:
   void cancel(uint32_t now, Reason reason = Reason::Cancelled);
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
   void plannedStop(uint32_t now);
+  bool releasePending() const;
   bool graspRampActive(uint32_t ordinal) const;
   bool pulseOutputAllowed(uint32_t ordinal, uint32_t start, uint32_t cutoff,
                           uint8_t motor, int16_t pwm) const;

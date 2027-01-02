@@ -26,6 +26,35 @@ def status():
 
 
 class ClosePreflightTest(unittest.TestCase):
+    def test_last_slot_is_reserved_unless_firmware_rules_out_a_pending_release(self):
+        from learning.action_execution import SEQUENCE_V2
+        from tests.test_m3_sequence_maintenance import evidence, proposal
+
+        port = BoundedActionHTTP('http://unused.invalid', token_provider=lambda: TOKEN, writes_enabled=True,
+                                 required_profile=SEQUENCE_V2, allow_rolled_history=True)
+        data = evidence()
+        port.reader = Mock()
+        port.reader.status.return_value = status()
+        port.reader.outputs.return_value = data['outputs']
+        port.transport.get = Mock(return_value=(dict(status=200, json=dict(data['initialStatus'], state='ARMED')), None))
+        port.opener.open = Mock(side_effect=AssertionError('no HTTP submission'))
+        move = proposal()['action']
+        release = dict(move, motor=1, pwm=153, durationMs=1500)
+        cap = dict(data['capability'], recordCount=31)
+        for change in ({}, dict(releasePending=True), dict(releasePending=0), dict(releasePending=None)):
+            port.reader.capability.return_value = dict(cap, **change)
+            for action in (move, dict(release, durationMs=1000), dict(release, pwm=178)):
+                with self.assertRaisesRegex(DeviceReadError, 'gripper_release_slot_reserved'):
+                    port.preflight(action)
+                with self.assertRaises(DeviceReadError):
+                    port.submit(action)
+        port.reader.status.assert_not_called()
+        port.reader.capability.return_value = dict(cap, releasePending=True)
+        self.assertEqual(port.preflight(release)['verifiedOffSequence'], 5)
+        port.reader.capability.return_value = dict(cap, releasePending=False)
+        self.assertEqual(port.preflight(move)['verifiedOffSequence'], 5)
+        port.opener.open.assert_not_called()
+
     def test_only_v2_close_requires_the_advertised_marker(self):
         from learning.action_execution import SEQUENCE_V2, V2_CLOSE_PREFIX
         from tests.test_m3_sequence_maintenance import BOOT, evidence
@@ -50,6 +79,11 @@ class ClosePreflightTest(unittest.TestCase):
         port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001', recordCount=31)
         with self.assertRaisesRegex(DeviceReadError, 'no_gripper_release_slot'):
             port.preflight(action)
+        for pending in (True, 0, None):
+            port.reader.capability.return_value.update(recordCount=30, releasePending=pending)
+            with self.assertRaisesRegex(DeviceReadError, 'previous_gripper_release_pending'):
+                port.preflight(action)
+        port.reader.status.assert_not_called()
         port.reader.capability.return_value = dict(data['capability'], graspClose='c105e001')
         self.assertEqual(port.preflight(action)['verifiedOffSequence'], 5)
         full = dict(action, commandId='seq-v2-c105e0ff'+'c'*24, pwm=-255)

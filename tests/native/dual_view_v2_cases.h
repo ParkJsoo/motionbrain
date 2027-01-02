@@ -705,7 +705,8 @@ static int sequenceV2(const char* mode) {
   const bool ramp = !std::strncmp(mode, "grasp-ramp", 10);
   const Record* first = nullptr;
   const bool partialOpen = is("grasp-partial-open");
-  const unsigned rounds = is("chain") ? 32 : is("m4-return") ? 2 :
+  const bool reserve = is("reserve-release") || is("reserve-partial") || is("reserve-interrupted");
+  const unsigned rounds = (is("chain") || reserve) ? 32 : is("m4-return") ? 2 :
                           (is("grasp-cycle") || is("grasp-ramp-cycle")) ? 7 : partialOpen ? 6 : 1;
   for (unsigned i = 0; i < rounds; ++i) {
     if (m4) {
@@ -765,6 +766,34 @@ static int sequenceV2(const char* mode) {
         r.pwm = i == 3 ? 178 : 153;
         r.durationMs = i == 4 ? 1000 : 1500;
       }
+    }
+    if (reserve && i == 29) {
+      std::snprintf(r.commandId, sizeof(r.commandId), "seq-v2-c105e0ff%024x", i);
+      r.motor = 1; r.pwm = -153; r.durationMs = 1500;
+    }
+    if (is("reserve-partial") && i == 30) {
+      r.motor = 1; r.pwm = 153; r.durationMs = 1000;
+    }
+    if (reserve && i == 31) {
+      const size_t written = writes.size();
+      // 마지막 한 칸은 온전한 열기만 사용할 수 있다. 거부는 원장에 새 항목을 만들지 않는다.
+      r.motor = 1; r.pwm = 153; r.durationMs = 1500;
+      for (unsigned axis : {1, 2, 3, 4, 5}) {
+        auto blocked = r;
+        blocked.motor = axis;
+        if (axis == 1) blocked.pwm = 178;
+        if (axis == 4) {
+          std::snprintf(blocked.commandId, sizeof(blocked.commandId), "auto-m4-255-%032x", i);
+          blocked.kind = Kind::Shoulder; blocked.percent = 60;
+          blocked.targetDegrees = 216.f; blocked.pwm = 0;
+        }
+        assert(BoundedActions::submit(blocked).code == SubmitCode::SafetyBlocked);
+      }
+      auto shortOpen = r;
+      shortOpen.durationMs = 1000;
+      assert(BoundedActions::submit(shortOpen).code == SubmitCode::SafetyBlocked);
+      assert(BoundedActions::submit(first->request).code == SubmitCode::Duplicate);
+      assert(executor->registry().count() == 31 && writes.size() == written);
     }
     if (is("chain") && i == 31) {
       auto close = r;
@@ -843,7 +872,8 @@ static int sequenceV2(const char* mode) {
       if ((is("m4-full") || is("m4-general-angle")) && ms == 1390)
         assert(BoundedActions::stopTarget(*a.record));
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
-        if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel"))
+        if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel") ||
+            (is("reserve-interrupted") && i == 31))
           assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
         if (is("pending")) {
@@ -890,8 +920,15 @@ static int sequenceV2(const char* mode) {
       assert(!BoundedActions::beforeLegacyCommand(CommandType::ARM));
       assert(BoundedActions::beforeLegacyCommand(CommandType::STOP));
     }
-    if (rounds == 32 && i == 31) assert(BoundedActions::submit(other).code == SubmitCode::RegistryFull);
-    if (grasp || !i || i == rounds-1) {
+    if (rounds == 32 && i == 31) {
+      if (is("reserve-interrupted")) {
+        assert(executor->sequenceLocked() && executor->releasePending());
+        assert(BoundedActions::submit(r).code == SubmitCode::Duplicate);
+      } else {
+        assert(BoundedActions::submit(other).code == SubmitCode::RegistryFull);
+      }
+    }
+    if (grasp || !i || i == rounds-1 || (reserve && i >= 29)) {
       String status, result, log;
       BoundedActions::appendStatusJson(status);
       BoundedActions::appendRecordJson(result, *a.record, &applied);
