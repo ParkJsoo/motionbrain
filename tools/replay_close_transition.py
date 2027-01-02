@@ -17,9 +17,16 @@ def main(argv=None):
     parser.add_argument('--journal', type=Path, help='실행 시 사용한 호스트 원장')
     parser.add_argument('--before', type=Path, help='해당 촬영 전 IDLE 조회')
     parser.add_argument('--after', type=Path, help='해당 촬영 후 DISARM 및 IDLE 조회')
+    parser.add_argument('--compare-approach', action='store_true', help='닫기 전 형상 개선 후보와 정지를 비교')
+    parser.add_argument('--setup', help='평가할 물리 배치의 식별자')
+    parser.add_argument('--reference-journal', type=Path, help='비교 자료의 읽기 전용 원장')
+    parser.add_argument('--reference', nargs=4, action='append', default=[],
+                        metavar=('SETUP', 'CAPTURE', 'BEFORE', 'AFTER'), help='다른 배치의 펄스 회차와 전후 IDLE 조회')
     args = parser.parse_args(argv)
     try:
-        result = replay_close_transition(args.capture, journal=args.journal, before=args.before, after=args.after)
+        result = replay_close_transition(args.capture, journal=args.journal, before=args.before, after=args.after,
+                                         compare_approach=args.compare_approach, setup=args.setup,
+                                         references=args.reference, reference_journal=args.reference_journal)
     except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
             StorageError, sqlite3.Error):
         parser.error('동일 회차의 계획·원본·시각·명령·출력 근거를 확인할 수 없습니다.')

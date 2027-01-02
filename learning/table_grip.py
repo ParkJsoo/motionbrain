@@ -17,6 +17,7 @@ from learning.stationary_pick_policy import (_marked_jaw_projection, _near_evide
 CLOSE, OPEN = 'gripper/close', 'gripper/open'
 REGRIP = 'release_align_close'
 MAX_CENTER_OFFSET_PX = 4.25
+MAX_CONTOUR_IMBALANCE_PX = 10
 
 
 def grip_profile(label):
@@ -438,7 +439,7 @@ class TableGripPolicy(SequenceApproachPolicy):
 
 def balanced_contours(f):
     left, right = f['contourDistances']
-    return abs(left-right) <= 10
+    return abs(left-right) <= MAX_CONTOUR_IMBALANCE_PX
 
 
 def centered(f):

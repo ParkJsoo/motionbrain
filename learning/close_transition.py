@@ -8,6 +8,13 @@ from learning.table_grip import CLOSE, stable
 
 def assess_close_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew,
                         dispatch_reserve, settled_after=None):
+    report, _ = evaluate_window(policy, rows, image_pairs, decision_at=decision_at, max_age=max_age,
+                                max_skew=max_skew, dispatch_reserve=dispatch_reserve, settled_after=settled_after)
+    return report
+
+
+def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew,
+                    dispatch_reserve, settled_after=None):
     """같은 정책으로 판독한 연속 두 쌍만 비교한다. 출력 원장과 원본 연결은 호출자가 검증한다.
 
     미등록 접근 영상은 모든 형상 조건을 충족해도 닫기 후보가 될 수 없다.
@@ -76,5 +83,6 @@ def assess_close_window(policy, rows, image_pairs, *, decision_at, max_age, max_
     if all(f and f.get('edgeOverlapDepth') for f in features) and not stable(*features):
         blockers.append('unstable_close_geometry')
     state = 'hold' if blockers else ('close_candidate' if bound else 'geometry_only')
-    return dict(state=state, blockers=list(dict.fromkeys(blockers)), measurements=measurements,
-                referenceBound=bound, controlEligible=False, trainingEligible=False)
+    report = dict(state=state, blockers=list(dict.fromkeys(blockers)), measurements=measurements,
+                  referenceBound=bound, controlEligible=False, trainingEligible=False)
+    return report, features
