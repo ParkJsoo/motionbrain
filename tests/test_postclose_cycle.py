@@ -68,15 +68,15 @@ def sample(t, gap, rise, label, parent):
     return row
 
 
-def episode(*, simulation=False):
+def episode(*, simulation=False, offset=0):
     catalog = cycle.Catalog(PROFILES)
-    rows = [sample(t, 100, 0, cycle.LABELS[0], None) for t in (1., 1.2)]
+    rows = [sample(t+offset, 100, 0, cycle.LABELS[0], None) for t in (1., 1.2)]
     for r in rows:
         if simulation:
             set_jaws(r, 116, top=85, depth=74)
-        r.update(stage="close", bankSha256="e"*64, candidateVerifiedOffAt=.8,
+        r.update(stage="close", bankSha256="e"*64, candidateVerifiedOffAt=.8+offset,
                  eligibleActions=catalog.eligible_at(200), lastDissent={})
-    start = dict(bankSha256="e"*64, bootId=BOOT, cursor=5, clockId='host', pairs=rows, off=off(.8, 5, 200))
+    start = dict(bankSha256="e"*64, bootId=BOOT, cursor=5, clockId='host', pairs=rows, off=off(.8+offset, 5, 200))
     steps = []
     for i, label in enumerate(cycle.LABELS):
         cid = f'cmd-{i}'

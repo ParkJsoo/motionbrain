@@ -111,11 +111,11 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
              and near_jpeg.endswith(b'\xff\xd9'), 'near_source_missing')
     row.update(schema=SCHEMA, viewId=view_id, referenceHeight=reference_height, external=external,
                nearSha256=hashlib.sha256(near_jpeg).hexdigest())
-    if retreat:
+    if retreat or row.get('stage') == 'approach':
         # 이격하면서 집게 카메라에서 기둥이 사라질 수 있다. 측면에서 별도로 확인한다.
         tip, mode = observe_side_tip(rgb, view_id=view_id)
         row.update(tipX=tip[0], tipY=tip[1], trackingMode=mode)
-    else:
+    if not retreat:
         row['near'] = NearGripperTipObserver(policy_version=6).observe(near_jpeg)
         row['jawEvidence'] = stationary_pick_evidence(
             rgb, near_jpeg, external['object']['bbox'].copy(), row['near'], view_id=view_id,
@@ -126,9 +126,11 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
 
 def _jaw_binding(row):
     """같은 판독의 원본 해시·기하·윤곽을 묶는다. 원본 검증은 재생 호출자의 책임이다."""
-    return digest({key: row[key] for key in ('frameId', 'nearFrameId', *CLOCKS, 'decidedAt',
-                                             'viewId', 'referenceHeight', 'external', 'nearSha256',
-                                             'near', 'jawEvidence')})
+    keys = ('frameId', 'nearFrameId', *CLOCKS, 'decidedAt', 'viewId', 'referenceHeight',
+            'external', 'nearSha256', 'near', 'jawEvidence')
+    if row.get('stage') == 'approach' and row['jawEvidence'].get('sideOverlapDepthPx') is None:
+        keys += ('tipX', 'tipY', 'trackingMode')
+    return digest({key: row[key] for key in keys})
 
 
 def _check_external(row, base, boundary):

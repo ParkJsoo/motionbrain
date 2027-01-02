@@ -20,12 +20,12 @@ from tests.test_postclose_cycle import PROFILES, episode, off, set_jaws, slipped
 
 
 class CycleFixture(CycleSimulationPort):
-    def __init__(self):
+    def __init__(self, *, offset=0):
         coefficients = standard_motor_coefficients()
         coefficients[4] = math.radians(20.01) / (.5 * 191)
         super().__init__(SteppedWorld(), radians_per_pwm_second=coefficients, shoulder_zero_degrees=200,
                          virtual_table=True)
-        self.start, self.steps = episode(simulation=True)
+        self.start, self.steps = episode(simulation=True, offset=offset)
         self.start.update(clockId=self.host_clock_id, bootId=self.boot, cursor=0)
         for i, window in enumerate([self.start, *self.steps]):
             for key in ('off', 'endOff'):

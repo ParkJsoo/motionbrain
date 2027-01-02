@@ -4,6 +4,7 @@
 출력 종료 뒤 두 정지 조회와 그 사이의 모든 판독(settle)을 제공한다.
 """
 from copy import deepcopy
+import re
 
 from learning.action_execution import finite
 from learning.device_adapter import DeviceReadError
@@ -12,10 +13,11 @@ from learning.gazebo_transport import GazeboWorld
 from learning.dual_view_policy import Catalog, VisualControl, shoulder_drive_limit, transition_output
 from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, M4_SETTLE_SECONDS,
                                       MAX_STOP_DRIFT_DEG, STAGES,
-                                      _between, _check_motion, _check_table_pose, _open_scene,
+                                      _between, _check_motion, _check_pair, _check_table_pose, _jaw_transition, _open_scene,
                                       _off, _require, _sequence, _stationary_context, _votes,
                                       replay_postclose, route_blockers)
 from learning.sequence_approach import JITTER
+from learning.table_support import assess_table_support
 
 
 class CycleSimulationPort(GazeboActionPort):
@@ -74,6 +76,20 @@ def _check_route(catalog, start, executor, angle):
             angle = request['targetDegrees']
 
 
+def _approach_route(profiles, start, executor, state, capability, label):
+    """접근 후의 예상 자세로 왕복 경로를 검사한다. 실제 정착 후에도 다시 검사한다."""
+    _require(executor.port.virtual_table is True, 'virtual_table_unavailable')
+    _require(not executor.port.records and not executor.port.entries and executor.port.active is None
+             and type(capability.get('recordCount')) is int and capability['recordCount'] == 0,
+             'new_simulation_required')
+    projected = deepcopy(state)
+    if label == 'shoulder/down':
+        projected['shoulderAngle']['angleDeg'] = profiles[label]['command']['targetDegrees']
+    _require(not cycle_blockers(profiles, projected, dict(capability, recordCount=1)),
+             'return_path_unavailable')
+    _check_route(Catalog(profiles), start, executor, projected['shoulderAngle']['angleDeg'])
+
+
 def _command(executor, observer, profiles, catalog, start, window, stage, label, cursor):
     rows = window['pairs']
     boundary = window['off']['at']
@@ -106,7 +122,9 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         actual = executor.port.shoulder_angle()
         _require(abs(actual - measured) <= .5, 'simulation_pose_mismatch')
         _require(abs(angle - measured) <= .5, 'pose_changed_since_observation')
-        if stage != 'lower':
+        if stage == 'approach':
+            _approach_route(profiles, start, executor, snapshot['state'], observer.capability(), label)
+        elif stage != 'lower':
             _check_table_pose(profiles, start, measured, actual)
         if stage in ('close', 'lift', 'release'):
             _require(executor.port.virtual_table is True, 'virtual_table_unavailable')
@@ -151,14 +169,47 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
                 admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]], **timing)
 
 
+def _separated_scene(rows, boundary):
+    """시작 시 측면 턱끝이 물체 위에 있고 집게 위 영상에서 양턱이 벌어져 있어야 한다."""
+    _require(len(rows) == 2 and VisualControl._independent(*rows), 'two_approach_pairs_required')
+    _sequence(*rows)
+    samples = []
+    for row in rows:
+        obj = _check_pair(row, rows[0], boundary)
+        _check_pair(row, rows[0], boundary, retreat=True)
+        _jaw_transition(row, released=True)
+        evidence = row['jawEvidence']
+        depths = evidence['sideDistalDepthPx']
+        _require(evidence['sideOverlapDepthPx'] is None
+                 and (depths is None or (isinstance(depths, list) and len(depths) == 3
+                      and all(finite(d) and d < 0 for d in depths)))
+                 and min(evidence['nearContourDistancesPx']) >= 12
+                 and row['near']['nearClosingVisibilityGate']['passed'] is True, 'start_not_separated')
+        x, y, w, h = obj['bbox']
+        nx, ny, gap = row['near']['state']
+        samples.append(dict(obj=(x+w/2, y, y+h), nx=nx, ny=ny, gap=gap,
+                            depth=[row['tipY']-y], top=y, tipX=row['tipX']))
+    a, b = samples
+    _require(all(abs(a[k]-b[k]) <= JITTER for k in ('nx', 'ny', 'gap', 'tipX'))
+             and all(abs(x-y) <= JITTER for x, y in zip(a['obj'], b['obj']))
+             and abs(rows[0]['tipY']-rows[1]['tipY']) <= JITTER, 'approach_scene_unstable')
+    return samples
+
+
 def _approach_progress(approach, start):
-    # 현재 합성 회차에서 검증한 접근은 한 번의 M3 하강뿐이다.
-    _require(approach['actionLabel'] == 'elbow/down', 'unsupported_simulated_approach')
+    separated = approach.get('separatedStart') is True
+    _require(approach['actionLabel'] == 'elbow/down' or
+             (separated and approach['actionLabel'] == 'shoulder/down'), 'unsupported_simulated_approach')
     before, after = approach['startPairs'], start['pairs']
     boundary = approach['offConfirmedAt']
     table = after[-1]
     _stationary_context(before, 'approach', boundary, None, start['bankSha256'])
-    initial = _open_scene(before, table, boundary, closing=False)
+    if separated:
+        initial = _separated_scene(before, boundary)
+        for row in before:
+            _check_pair(row, table, boundary)
+    else:
+        initial = _open_scene(before, table, boundary, closing=False)
     final = _open_scene(after, table, start['off']['at'], closing=True)
     _sequence(before[-1], after[0])
     _require(approach['admissionPairs'] == [[r['frameId'], r['nearFrameId']] for r in before]
@@ -170,8 +221,9 @@ def _approach_progress(approach, start):
     _require(all(finite(r.get('lastUnsafeHold')) and 0 <= r['lastUnsafeHold'] <= oldest for r in before)
              and dispatch-min(before[-1][k]['sourceEarliest'] for k in CLOCKS) <= AGE-DISPATCH_RESERVE,
              'approach_admission_unverified')
+    delay = M4_SETTLE_SECONDS if approach['actionLabel'] == 'shoulder/down' else .6
     _require(min(after[0][k]['sourceEarliest'] for k in CLOCKS)
-             > approach['action']['outputOffHostBounds']['latest'] + .6, 'approach_not_settled')
+             > approach['action']['outputOffHostBounds']['latest'] + delay, 'approach_not_settled')
     for old in initial:
         for new in final:
             # 물체가 이동해서 겹쳐 보이는 경우를 거른다. 두 구도에서 진전이 모두 필요하다.
@@ -233,6 +285,14 @@ def _approach_boundary(executor, start, approach):
              and previous['clock'] == port.host_clock_id and previous['off'] <= start['off']['at'],
              'stale_approach_boundary')
     _approach_progress(approach, start)
+    if approach.get('separatedStart') is True:
+        first = _off(start['off'], port.boot, cursor, previous['off'])
+        last = _off(start['endOff'], port.boot, cursor, start['pairs'][-1]['decidedAt'])
+        _require(start['endOff']['at'] <= executor.clock.monotonic(), 'future_stop_observation')
+        _require(round(abs(first-last), 10) <= MAX_STOP_DRIFT_DEG, 'post_stop_drift')
+        target = req['targetDegrees'] if req['motor'] == 4 else approach['startPoseChecks'][-1]['shoulderDeg']
+        _require(max(abs(value-target) for value in (first, last, port.shoulder_angle())) <= .5,
+                 'approach_pose_mismatch')
     return req['commandId']
 
 
@@ -272,10 +332,15 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             verdict = replay_postclose(profiles, start, history, approach_id=approach_id)
             report.update(stage=verdict['stage'], verdict=verdict,
                           visualReturnObserved=verdict['visualReturnObserved'])
+            if verdict['loadReturn'] is not None and 'supportReview' not in report:
+                report['supportReview'] = assess_table_support(verdict['loadReturn'])
             label = verdict['action']
             if (verdict['stage'] == 'release' and verdict.get('visualProposal') == 'gripper/open'
                     and verdict['reason'] == 'load_transfer_unverified'):
                 # 가상 탁상의 지지 가정은 이 모의 포트의 다음 제출에만 사용한다.
+                support = report['supportReview']
+                _require(support['state'] == 'table_height_only' and support.get('windowComplete') is True,
+                         'return_window_incomplete')
                 _require(_virtual_support(history[-1], start['bootId'], cursor), 'virtual_support_unconfirmed')
                 report['virtualSupportAssumed'] = True
                 label = verdict['visualProposal']
@@ -306,5 +371,56 @@ def simulate_postclose(profiles, start, executor, observer, *, approach=None):
             history.append(dict(result=result, off=settled['off'], endOff=settled['endOff'], pairs=settled['pairs']))
             if stage == 'lower':
                 history[-1]['virtualSupport'] = settled.get('virtualSupport')
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError, DeviceReadError) as exc:
+        return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+
+
+def simulate_full_cycle(profiles, initial, executor, observer):
+    """빈 집게의 접근부터 이격까지 한 모의 부팅에서 실행한다. 실물 포트는 받지 않는다.
+
+    initial은 시작 OFF와 독립 관측 두 쌍이다. 첫 투표 후보는 M4 하강 또는 M3
+    하강 하나로 고정한다. observer.settle('approach', result)는 다른 단계와 같이
+    정지 전후 조회(off, endOff)와 그 사이의 닫기 전 관측 두 쌍을 반환한다.
+    """
+    port = executor.port
+    if not isinstance(port, CycleSimulationPort):
+        raise ValueError('simulation_port_required')
+    report = dict(simulation=True, controlEligible=False, complete=False, sameEpisodeSimulationComplete=False,
+                  stage='approach', actions=[], approachBound=False, loadTransferVerified=False,
+                  virtualSupportAssumed=False, visualReturnObserved=False)
+    try:
+        initial, profiles = deepcopy((initial, profiles))
+        boot, bank = initial['bootId'], initial['bankSha256']
+        _require(boot == port.boot and initial['clockId'] == port.host_clock_id
+                 and type(initial['cursor']) is int and initial['cursor'] == 0
+                 and re.fullmatch('[0-9a-f]{64}', bank), 'invalid_start_epoch')
+        pairs, boundary = initial['pairs'], initial['off']['at']
+        _off(initial['off'], boot, 0, 0)
+        _stationary_context(pairs, 'approach', boundary, None, bank)
+        _separated_scene(pairs, boundary)
+        label = pairs[-1]['action']
+        _require(label in ('shoulder/down', 'elbow/down') and set(profiles) == set(LABELS) | {label},
+                 'unsupported_simulated_approach')
+        catalog = Catalog({label: profiles[label]})
+        remaining = {k: v for k, v in profiles.items() if k in LABELS}
+        _approach_route(remaining, initial, executor, initial['off']['state'], observer.capability(), label)
+        result = _command(executor, observer, remaining, catalog, initial, initial, 'approach', label, 0)
+        report['actions'].append(result)
+        _require(result['executionState'] == 'known_terminal' and not result.get('cancelAttempted')
+                 and not result.get('replayed') and result['action']['record']['state'] == 'completed',
+                 'approach_not_completed')
+        result.update(separatedStart=True, startPairs=pairs,
+                      observedRunningPairs=len({tuple(r['frames']) for r in result['motionFeedback']
+                                                if r['postAckPair']}))
+        action = result['action']
+        cursor = action['outputSequenceBounds']['last']
+        settled = deepcopy(observer.settle('approach', deepcopy(result)))
+        rows = settled['pairs']
+        start = dict(bootId=boot, bankSha256=bank, clockId=initial['clockId'], cursor=cursor,
+                     off=settled['off'], endOff=settled['endOff'], pairs=rows)
+        rest = simulate_postclose(remaining, start, executor, observer, approach=result)
+        rest['actions'].insert(0, result)
+        rest['preclose'] = start
+        return rest
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError, DeviceReadError) as exc:
         return dict(report, reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
