@@ -192,6 +192,9 @@ class LiveApproachCatalog(Catalog):
             if command['commandId'].startswith(V2_SERVO_IDS):
                 raise PoseRejected('reserved_visual_descent_id')
         # 정지 판단에는 여섯 방향 모두 남긴다. 제안·제출 시에만 축을 제한한다.
+        if (getattr(self, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance')
+                and (command['motor'], command['pwm'], command['durationMs']) != (3, -178, 1000)):
+            raise PoseRejected('preemptive_clearance_requires_elbow_up')
         if self.lateral_only_trial and command['motor'] != 5:
             raise PoseRejected('lateral_trial_requires_base')
         if self.left_edge_review and (command['motor'], command['pwm'], command['durationMs']) != (5, 178, 1500):

@@ -12,9 +12,10 @@ SHOULDER_PROFILE = 'approach_shoulder_reentry_v6'
 SHOULDER_ONSET_PROFILE = 'approach_shoulder_onset_v7'
 DEPTH_PROFILE = 'approach_shoulder_depth_v8'
 CENTER_PROFILE = 'approach_centered_depth_v9'
+PREEMPTIVE_PROFILE = 'approach_preemptive_clearance_v10'
 VISUAL_SERVO = 'dual_view_visual_servo'
 BRAKING_PROFILES = (BRAKE_PROFILE, NEAR_PROFILE, SIDE_PROFILE, WRIST_PROFILE, SHOULDER_PROFILE,
-                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE, VISUAL_SERVO)
+                    SHOULDER_ONSET_PROFILE, DEPTH_PROFILE, CENTER_PROFILE, PREEMPTIVE_PROFILE, VISUAL_SERVO)
 
 # M2·M3는 첫 비영 쓰기부터 외부 턱끝이 2px 넘게 변한 첫 표본까지의
 # 시각 상한을 10ms 단위로 올렸다. M5는 수동 왼쪽에서 두 영상에 움직임이
@@ -88,16 +89,23 @@ def check_joint_timing(plan, profiles):
             if label not in profiles or profiles[label]['command']['pwm'] != pwm:
                 raise ValueError('joint_timing_m5_profile_mismatch')
             timings[label]['visualBrake'] = True
-    if plan['jointTiming'] in (NEAR_PROFILE, SIDE_PROFILE):
+    early = plan['jointTiming'] == PREEMPTIVE_PROFILE
+    if early and (set(profiles) != set(ONSET_MS) or type(plan.get('maxActions')) is not int
+                  or plan['maxActions'] != 1 or profiles['wrist/up']['command']['pwm'] != 178
+                  or any(k in plan for k in ('phase1M3Pilot', 'm3Agreement', 'tableGrip', 'lateralOnlyTrial'))):
+        raise ValueError('invalid_preemptive_clearance_profile')
+    if plan['jointTiming'] in (NEAR_PROFILE, SIDE_PROFILE, PREEMPTIVE_PROFILE):
         for label, pwm in (('elbow/down', 178), ('wrist/down', -178)):
             if label not in profiles or profiles[label]['command']['pwm'] != pwm:
                 raise ValueError('joint_timing_descent_profile_mismatch')
             # 근접 하강에서만 기동 여유를 정지 재검토 시점으로 쓴다. 최소 구동 시간이 아니다.
             timings[label]['nearReviewMs'] = ONSET_MS[label]
-    if plan['jointTiming'] == SIDE_PROFILE:
+    if plan['jointTiming'] in (SIDE_PROFILE, PREEMPTIVE_PROFILE):
         if 'elbow/up' not in profiles or profiles['elbow/up']['command']['pwm'] != -178:
             raise ValueError('joint_timing_clearance_profile_mismatch')
         timings['elbow/up']['clearanceReviewMs'] = ONSET_MS['elbow/up']
+        if early:
+            timings['elbow/up']['preemptiveClearance'] = True
     if plan['jointTiming'] == WRIST_PROFILE or (shoulder and not depth):
         descent = 'shoulder/down' if shoulder else 'wrist/down'
         if (set(profiles) != {'base/left', 'base/right', 'wrist/up', descent}

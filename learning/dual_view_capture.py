@@ -422,7 +422,7 @@ def _previous_vote(vote, *, measure_m3, session, response, sequence_v2, candidat
                                   'unsafeMotionCommandId', 'supervisedMotor', 'lastUnsafeHold') if k in vote})
             if vote['closeCommandId']:
                 previous.update(decidedAt=vote['decidedAt'], preLiftDissent=vote.get('preLiftDissent'))
-            if 'closeEvidence' in vote:
+            if 'closeEvidence' in vote or 'preemptiveBracket' in (vote.get('features') or {}):
                 from learning.close_gate import STATIONARY_FIELDS
                 previous.update({k: vote[k] for k in (*STATIONARY_FIELDS, 'closeEvidence', 'modelAction',
                                                        'eligibleActions', 'decidedAt') if k in vote})

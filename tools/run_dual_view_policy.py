@@ -491,6 +491,9 @@ def main(argv=None):
         for label, reasons in violations.items():
             blocked.setdefault(label, reasons[0])
         output = dict(limits=ordinary_output_limits(), directions=checks, compatible=not violations)
+    if getattr(catalog, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance'):
+        blocked.update({label: 'preemptive_clearance_requires_elbow_up'
+                        for label in catalog.profiles if label != 'elbow/up'})
     if args.phase1_m3_pilot:
         blocked.update({label: 'phase1_m3_target_required' for label in catalog.profiles if label != catalog.target})
     if args.m3_agreement:
@@ -759,6 +762,8 @@ def main(argv=None):
         if args.execute and args.measure_powered_elbow:
             return int(viewer_failed or outcome != 'powered_elbow_verified')
         if args.execute and controller_profile == SEQUENCE_V2:
+            if catalog.timings.get('elbow/up', {}).get('preemptiveClearance'):
+                return int(viewer_failed or outcome != 'preemptive_clearance_observed')
             if args.phase1_m3_pilot:
                 return int(viewer_failed or outcome != 'phase1_m3_observed')
             if grip:

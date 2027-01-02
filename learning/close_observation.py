@@ -19,8 +19,12 @@ class _ApproachObservation(SequenceApproachPolicy):
     def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
         TableGripPolicy.grip_geometry(self, rgb, encoded, near, f, tip, near_image)
         self.detection = near
+        if self.preemptive:
+            profile = open_projection(f, near, near_image)['near']
+            f['preemptiveBracket'] = (profile['bracketFromObjectTopPx'] if profile['bracketed'] else None)
 
     def __init__(self, policy):
+        self.preemptive = getattr(policy, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance')
         self.view_id = policy.view_id
         self.near = policy.near
         self.open_start_approach = policy.open_start_approach

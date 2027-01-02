@@ -25,12 +25,20 @@ def _idle(at, entries, count, locked=False):
     return dict(boot=BOOT, at=at, ring=ring, cap=cap, state=status, cursor=cursor)
 
 
-def episode(*, closing=True, cancel=False, prior=5):
+def episode(*, closing=True, cancel=False, prior=5, preemptive=False):
     label, motor = (CLOSE, 1) if closing else ('elbow/down', 3)
     command = dict(kind='pulse', motor=motor, pwm=-153 if closing else 153,
                    durationMs=1500, percent=0, targetDegrees=0)
     plan = dict(controllerBootId=BOOT, controllerProfile=SEQUENCE_V2, maxActions=1 if closing else 2,
                 profiles={label: dict(command=command)}, maxAge=.69, maxSkew=.69, minDispatchVisualReserve=.4)
+    if preemptive:
+        from learning.joint_timing import ONSET_MS, PREEMPTIVE_PROFILE, pulse_timing
+        from tests.test_autonomous_output import profile
+        plan.update(maxActions=1, responsePolicy={}, jointTiming=PREEMPTIVE_PROFILE,
+                    profiles={k: profile(k, 204 if k == 'base/right' else 178, pulse_timing(k)['durationMs'])
+                              for k in ONSET_MS})
+        label = preemptive
+        command = plan['profiles'][label]['command']
     if closing:
         plan.update(responsePolicy={}, tableGrip=dict(action=label, tableSupported=True,
                     shoulderDeg=214., release=grip_profile(OPEN)))
@@ -43,7 +51,7 @@ def episode(*, closing=True, cancel=False, prior=5):
         req = dict(command, bootId=BOOT, commandId=cid)
         start = 2*i
         cursor = len(writes)
-        for n, pwm in enumerate([-10 if closing else 10, 0, 0, 0, 0, 0]):
+        for n, pwm in enumerate([-10 if command['pwm'] < 0 else 10, 0, 0, 0, 0, 0]):
             writes.append(dict(sequence=len(writes)+1, motor=n or motor, atMs=start*1000+(100 if n else 10),
                                pwm=pwm, reason='forced_off' if n else 'driver_write', actionOrdinal=i))
         for j in range(3):
@@ -87,6 +95,11 @@ def episode(*, closing=True, cancel=False, prior=5):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_preemptive_replay_rejects_otherwise_valid_downward_output(self):
+        self.assertIsNone(verify_outputs(*episode(closing=False, preemptive='elbow/up')))
+        with self.assertRaisesRegex(ValueError, 'invalid_preemptive_output'):
+            verify_outputs(*episode(closing=False, preemptive='elbow/down'))
+
     def test_second_admission_requires_a_new_off_check_after_settling(self):
         plan, rows, actions, journal, before, after = episode(closing=False)
         ready = actions[0]['action']['outputOffHostBounds']['latest'] + .6

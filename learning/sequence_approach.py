@@ -219,6 +219,9 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         self.timings = {}
 
     def observe(self, side, near):
+        if getattr(self, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance'):
+            from learning.close_observation import _ApproachObservation
+            return _ApproachObservation(self).observe(side, near)
         rgb = np.asarray(side.convert('RGB'))
         observed = observe_open_side(rgb, view_id=self.view_id, check_repeated_tip=True)
         features = self._features_from_side(rgb, near, observed)
@@ -436,11 +439,19 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 and not _depth_verified(f)):
             return self.result('hold', 'approach_depth_unverified', f)
         matched = None if returning else self._matched(f, q)
+        early = self.timings.get('elbow/up', {}).get('preemptiveClearance')
         if active_action is not None:
+            if early:
+                from learning.preemptive_clearance import UP, motion_verified
+                if active_action['label'] != UP or not motion_verified(active_action['startFeatures'], f):
+                    return self.result('hold', 'preemptive_motion_unverified', f)
             return self._during(f, active_action, matched)
         if matched:
             return self.result('hold', 'preclose_ready', f, profile=matched['profile'],
                                source=matched['source'], forceVerified=False)
+        if early:
+            from learning.preemptive_clearance import select
+            return select(self, f, eligible)
         if servo:
             return self.select_stopped(f, eligible)
         if depth_step:

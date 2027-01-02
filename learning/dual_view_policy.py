@@ -667,6 +667,17 @@ def _pair_ids(pairs):
     return [[x['frameId'], x['nearFrameId']] for x in (pairs or ())]
 
 
+def _preemptive(catalog):
+    return getattr(catalog, 'timings', {}).get('elbow/up', {}).get('preemptiveClearance') is True
+
+
+def _clearance_cursor(off_pose):
+    cursor = getattr(off_pose, 'cursor', None)
+    if type(cursor) is not int or not 0 <= cursor < 2**32:
+        raise ValueError('invalid_preemptive_cursor')
+    return cursor
+
+
 def _visual_servo(catalog):
     return getattr(catalog, 'timings', {}).get('shoulder/down', {}).get('visualServo') is True
 
@@ -803,6 +814,15 @@ class _VisualStep:
             return (first.get('reason') == second.get('reason')
                     and stable(first.get('features'), second.get('features'), second.get('reason')))
         timings = getattr(self.catalog, 'timings', {})
+        if _preemptive(self.catalog):
+            from learning.close_gate import stationary
+            from learning.preemptive_clearance import UP, stable_support
+            if not all(stationary(p) for p in (first, second)):
+                return False
+            if any(p.get('action') != 'hold' for p in (first, second)):
+                return (all(p.get('action') == UP and p.get('reason') == 'clear_before_descent'
+                            for p in (first, second))
+                        and stable_support(first.get('features'), second.get('features')))
         if getattr(self.catalog, 'edge_clearance', False) is True:
             from learning.edge_clearance import stable
             return (first.get('reason') == second.get('reason')
@@ -897,6 +917,15 @@ class _VisualStep:
                     error = self._v2_progress_error(pairs)
                     if error:
                         return error
+                    if previous and 'preemptiveStarts' in previous:
+                        from learning.preemptive_clearance import END_REASONS, improved
+                        if (previous['last'] != _clearance_cursor(self.off_pose)
+                                or not previous['preemptivePlanned']
+                                or not all(p.get('reason') in END_REASONS for p in pairs)
+                                or not improved(previous['preemptiveStarts'], [p['features'] for p in pairs],
+                                                previous['wristSlope'])):
+                            return 'preemptive_gain_unverified'
+                        return 'preemptive_clearance_observed'
                     self.selected_scene = sample
                     if (previous and getattr(self.catalog, 'edge_clearance', False) is True
                             and label == 'hold' and sample.get('reason') == 'edge_reobserve'):
@@ -950,6 +979,8 @@ class _VisualStep:
         if self.overlap_pose_with_capture:
             started = self.control.clock()
         angle, proved_at = self.off_pose()
+        if _preemptive(self.catalog) and _clearance_cursor(self.off_pose) != self.start_cursor:
+            raise ValueError('preemptive_cursor_changed')
         if not self._shoulder_after(angle):
             raise ValueError('shoulder_progress_unverified')
         self.pose_checks.append(dict(shoulderDeg=angle, offConfirmedAt=proved_at))
@@ -1150,7 +1181,7 @@ class _VisualStep:
                     if any(abs(band - abs(p['features']['nx'])) <= JITTER for p in self.admission):
                         options['near_review_ms'] = min(options['near_review_ms'], timing['alignmentEdgeReviewMs'])
                 self.timing['clearanceReviewMs'] = options['near_review_ms']
-                if getattr(self.catalog, 'edge_clearance', False) is True:
+                if getattr(self.catalog, 'edge_clearance', False) is True or timing.get('preemptiveClearance'):
                     options['edge_review'] = True
             # 고정 검토 시각도 조회 대기를 끊는다. M4 연장 시각은 매 투표의 shoulderReviewBy로 갱신한다.
             if 'near_review_ms' in options and 'shoulder_timing' not in options:
@@ -1255,6 +1286,8 @@ def _verify_transition(step, result, previous, closing, intentional):
         if cursor is not None:
             step.timing['transitionOffSequence'] = cursor
         try:
+            if _preemptive(step.catalog) and _clearance_cursor(step.off_pose) != step.start_cursor:
+                raise ValueError('preemptive_cursor_changed')
             first = next((v for v in step.trace if v.get('postAckPair')), None)
             if step.on_active is not None and not timely_motion_feedback(result['action'], first):
                 step.timing['visualTerminationUnverified'] = True
@@ -1285,7 +1318,10 @@ def _verify_transition(step, result, previous, closing, intentional):
                                               else (prior or {}).get('lastTarget'))
                 elif step.admission[1].get('reason') == 'clear_before_descent':
                     previous['sideClearance'] = True
-                    if step.label == 'wrist/up':
+                    if getattr(step.catalog, 'timings', {}).get(step.label, {}).get('preemptiveClearance'):
+                        previous['preemptiveStarts'] = [p['features'] for p in step.admission]
+                        previous['preemptivePlanned'] = result.get('plannedStopConfirmed') is True
+                    if step.label == 'wrist/up' or 'preemptiveStarts' in previous:
                         previous['wristSlope'] = step.admission[1]['directionSlopes']['wrist/down']
                 if 'clearanceReviewMs' in getattr(step.catalog, 'timings', {}).get('wrist/up', {}):
                     previous['wristDescending'] = step.label == 'wrist/down' or bool(prior and prior['wristDescending'])
@@ -1383,6 +1419,10 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
     previous = None
     sequence_v2 = getattr(catalog, 'sequence_v2', False) is True
     pilot = getattr(catalog, 'phase1_m3_pilot', False) is True
+    if _preemptive(catalog) and (
+            not sequence_v2 or type(max_actions) is not int or max_actions not in (0, 1)
+            or executor.limits is not catalog):
+        raise ValueError('invalid_preemptive_clearance_context')
     if getattr(catalog, 'm3_agreement', False) is True and (
             not sequence_v2 or max_actions != 1 or executor.limits is not catalog
             or gripper_gate is None or not overlap_pose_with_capture or lookup_worker is None):
@@ -1408,6 +1448,8 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
             gripper_gate=gripper_gate, side_stop=side_stop, sync_dispatch=sync_dispatch,
             overlap_pose_with_capture=overlap_pose_with_capture, refresh_expired_dispatch=refresh_expired_dispatch,
             terminal_pick=terminal_pick, close_id=close_id)
+        if _preemptive(catalog):
+            step.start_cursor = _clearance_cursor(off_pose)
         reason = step.select(previous, cancelled, lift)
         # 첫 접근 판단만으로는 단발 수집이 끝나지 않는다. 정상 전이와 OFF 이후
         # 새 관측을 확인한 경우만 구분하며, 사후 라벨 적합성은 별도 검증한다.

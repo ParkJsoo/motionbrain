@@ -11,7 +11,8 @@ from unittest.mock import patch
 from learning.close_goal import candidate_exclusion
 from learning.dual_view_capture import effective_vote, load_policy, response_vote
 from learning.dual_view_policy import VisualControl, _VisualStep
-from learning.joint_timing import (BRAKE_PROFILE, CENTER_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PROFILE, SHOULDER_ONSET_PROFILE,
+from learning.joint_timing import (BRAKE_PROFILE, CENTER_PROFILE, DEPTH_PROFILE, NEAR_PROFILE, PREEMPTIVE_PROFILE,
+                                   PROFILE, SHOULDER_ONSET_PROFILE,
                                    SHOULDER_PROFILE, SIDE_PROFILE, pulse_timing)
 from learning.open_side_approach import LEGACY_SIDE_VIEW
 from tests.test_autonomous_output import profile
@@ -240,6 +241,79 @@ class TimingTest(unittest.TestCase):
             self.assertEqual(policy.decide(dict(first, sy=-74), active_action=ctx)['reason'],
                              'visual_motion_reversed')
             self.assertEqual(load_policy(self.plan).decide(first, active_action=ctx)['action'], label)
+
+    def test_preemptive_profile_requires_full_menu_and_single_action(self):
+        from learning.dual_view_policy import PoseRejected
+        plan = dict(self.plan, jointTiming=PREEMPTIVE_PROFILE, maxActions=1)
+        timing = load_policy(plan).timings['elbow/up']
+        self.assertTrue(timing['preemptiveClearance'])
+        self.assertEqual(timing['clearanceReviewMs'], 440)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        self.assertEqual(set(catalog.eligible_at(215.)), set(self.times))
+        for label in self.times:
+            if label == 'elbow/up':
+                catalog.request(label, 215., 'b'*32, catalog.command_id(label, 'c'*32))
+            else:
+                with self.assertRaisesRegex(PoseRejected, 'preemptive_clearance_requires_elbow_up'):
+                    catalog.request(label, 215., 'b'*32, catalog.command_id(label, 'c'*32))
+        for changes in (dict(maxActions=2), dict(maxActions=True), dict(phase1M3Pilot='early_review_v1'),
+                        dict(profiles={k: v for k, v in plan['profiles'].items() if k != 'wrist/up'})):
+            with self.assertRaisesRegex(ValueError, 'invalid_preemptive_clearance_profile'):
+                load_policy(dict(plan, **changes))
+
+    def test_preemptive_selection_uses_both_images_and_competing_directions(self):
+        from tests.test_close_observation import images
+        from learning.preemptive_clearance import stable_support
+        policy = load_policy(dict(self.plan, jointTiming=PREEMPTIVE_PROFILE, maxActions=1))
+        policy.goals.append(dict(profile='observed_deep', point=[.53,.28,-.02,.30], source='demo'))
+        for label, delta in [('elbow/up', [-4,-17,-1.84,-3.7,.15]), ('wrist/down', [6,30,0,12.48,0]),
+                             ('wrist/up', [-5,-26,.36,-11,.27])]:
+            policy.responses[label].update(delta=delta, progressChannels=[1,3])
+
+        def pair_at(offset):
+            side, near = images(offset=offset, rise=28)
+            side.paste((180, 180, 180), (900, 622, 954, 650))
+            side.paste((240, 20, 100), (900, 802, 954, 830))
+            return side, near
+
+        def frame(offset):
+            return policy.predict(*pair_at(offset))
+
+        weak = frame(-49)
+        self.assertEqual((weak['action'], weak['reason']), ('hold', 'preemptive_gain_unverified'))
+        self.assertAlmostEqual(weak['netGainUpperPx'], 22*(4/17-6/30))
+        policy.responses['elbow/up']['delta'][0] = -7
+        vote = frame(-49)
+        self.assertEqual((vote['action'], vote['reason']), ('elbow/up', 'clear_before_descent'))
+        self.assertEqual(vote['descentSideRoomPx'], -14)
+        f = vote['features']
+        self.assertEqual(f['sideProjectionProfile']['widthPx'], [5]*3)
+        self.assertTrue(stable_support(f, f))
+        self.assertFalse(stable_support(f, frame(-45)['features']))
+        for offset in (-53, -52, -34):
+            self.assertEqual(frame(offset)['action'], 'hold')
+        for label in ('elbow/up', 'wrist/up', 'wrist/down'):
+            self.assertEqual(policy.decide(f, eligible=set(policy.labels)-{label})['action'], 'hold')
+        ctx = dict(label='elbow/up', startFeatures=f)
+        side, near = pair_at(-49)
+        side.paste((30,)*3, (950,708,970,713))
+        self.assertEqual(policy.predict(side, near, active_action=ctx)['reason'], 'preemptive_motion_unverified')
+        side, near = pair_at(-49)
+        near.paste((180,)*3, (140,106,180,116))
+        self.assertEqual(policy.predict(side, near)['action'], 'hold')
+        self.assertNotIn('motionDecision', policy.predict(side, near, active_action=ctx))
+        self.assertFalse(stable_support(f, dict(f, preemptiveBracket=[4, 15])))
+        spread = dict(f, distalDepth=[56,58,59])
+        self.assertEqual(policy.decide(spread)['action'], 'hold')
+        self.assertFalse(stable_support(f, spread))
+        for changes in (dict(sideTracking='single_marker_wrist_contour'), dict(sideOverlapDepth=None),
+                        dict(bothVisible=False), dict(contourDistances=[4, 5]), dict(distalDepth=None)):
+            lost = dict(f, **changes)
+            self.assertEqual(policy.decide(lost)['action'], 'hold')
+            self.assertNotIn('motionDecision', policy.decide(lost, active_action=ctx))
+        for delta in ([-7,-17,0,-4,0], [-12,-26,0,-4,0], [5,-26,0,-4,0]):
+            policy.responses['wrist/up']['delta'] = delta
+            self.assertEqual(policy.decide(f)['action'], 'hold')
 
     def test_near_descent_needs_room_and_full_optical_goal(self):
         policy = load_policy(dict(self.plan, jointTiming=NEAR_PROFILE))

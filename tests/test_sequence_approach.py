@@ -578,6 +578,12 @@ class VisualSequenceTest(unittest.TestCase):
             from tests.test_autonomous_output import profile
             labels = ('base/right', 'base/left', 'wrist/down', 'elbow/up', 'elbow/down')
             timing = SIDE_PROFILE
+            if scenario.startswith('side_early'):
+                from learning.joint_timing import PREEMPTIVE_PROFILE
+                timing = PREEMPTIVE_PROFILE
+                labels += ('wrist/up',)
+                self.policy.center_band = 5.71
+                self.policy.responses['wrist/up'].update(delta=[-5,-26,.36,-11,.27], progressChannels=[1,3])
             if scenario.startswith('wrist_'):
                 timing = WRIST_PROFILE
                 labels = ('base/right', 'base/left', 'wrist/down', 'wrist/up')
@@ -619,10 +625,20 @@ class VisualSequenceTest(unittest.TestCase):
         self.boundaries = []
         self.boot = 'a'*32
         budget = 5 if scenario.startswith('side_drift') else 3
+        pose = self.pose
+        if scenario.startswith('side_early'):
+            self.limits = self.menu
+            budget = 2 if scenario == 'side_early_repeat' else 1
+            self.policy.responses['elbow/up']['delta'][0] = -7
+
+            def pose():
+                pose.cursor = self.cursor + int(bool(self.rows) and scenario == 'side_early_cursor')
+                return self.pose()
+            pose.cursor = None if scenario == 'side_early_missing' else self.cursor
         if scenario.startswith('wrist_shoulder_depth'):
             budget = 1
         return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
-                           self.menu, self, self.boot, self.pose, budget,
+                           self.menu, self, self.boot, pose, budget,
                            self.record, sleep=self.clock.sleep,
                            on_off_pose=self.after, on_active=lambda *args:None)
 
@@ -660,6 +676,15 @@ class VisualSequenceTest(unittest.TestCase):
     def deep(x, y, ny):
         return dict(scene(sx=x, sy=y, nx=-3, ny=ny, gap=133), objectHeight=72, distalDepth=[y+27]*3)
 
+    @classmethod
+    def supported_scene(cls, x, y, ny):
+        depth = [y+27]*3
+        return dict(cls.deep(x, y, ny), nearTop=ny-36, bothVisible=True, contourDistances=[28, 32],
+                    preemptiveBracket=[0, 14],
+                    sideTracking='paired_markers', edgeOverlapDepth=depth, sideOverlapDepth=depth,
+                    sideProjectionProfile=dict(threeColumnDepthPx=depth, twoColumnDepthPx=depth,
+                                               supportedDepthPx=depth, widthPx=[30-x]*3))
+
     def after(self, labels, boundary):
         self.boundaries.append(boundary)
         if self.scenario.startswith(('centered', 'servo')):
@@ -690,6 +715,11 @@ class VisualSequenceTest(unittest.TestCase):
         state = pos[len(self.rows)]
         if self.scenario.startswith('side_'):
             state = [self.deep(47,34,41), self.deep(10,1,30), self.deep(31,45,42)][len(self.rows)]
+            if self.scenario.startswith('side_early'):
+                end_x = 19 if self.scenario == 'side_early_cost' else 16
+                state = self.supported_scene(end_x, 20, 24) if self.rows else self.supported_scene(23, 32, 30)
+                if self.rows and self.scenario == 'side_early_lost':
+                    state['sideOverlapDepth'] = None
             if self.scenario == 'side_stall' and self.rows:
                 state = self.deep(46,23,38)
             if self.scenario == 'side_jitter' and self.rows:
@@ -779,6 +809,8 @@ class VisualSequenceTest(unittest.TestCase):
             target = dict(scene(sy=-70, nx=12.4), leftMargin=24)
         if self.scenario.startswith('side_') and not self.scenario.startswith('side_drift'):
             target = self.deep(43,28,39) if not self.rows else self.deep(25,8,33)
+            if self.scenario.startswith('side_early'):
+                target = self.supported_scene(19, 26, 27)
         if self.scenario.startswith('wrist_'):
             target = self.deep(35,15,34) if not self.rows else self.deep(23,4,30)
         if self.scenario.startswith('wrist_shoulder_depth'):
@@ -1033,6 +1065,44 @@ class VisualSequenceTest(unittest.TestCase):
         self.assertEqual(len(self.boundaries), 6)
         self.assertEqual(self.run_sequence('side_drift_unsafe'), 'unsafe_motion_before_off')
         self.assertEqual(len(self.rows), 1)
+
+    def test_preemptive_single_motion_and_post_off_net_gain(self):
+        with self.assertRaisesRegex(ValueError, 'invalid_preemptive_clearance_context'):
+            self.run_sequence('side_early_repeat')
+        with self.assertRaisesRegex(ValueError, 'invalid_preemptive_cursor'):
+            self.run_sequence('side_early_missing')
+        for scenario, expected in [('side_early', 'preemptive_clearance_observed'),
+                                   ('side_early_cursor', 'preemptive_gain_unverified'),
+                                   ('side_early_cost', 'preemptive_gain_unverified'),
+                                   ('side_early_lost', 'preemptive_gain_unverified')]:
+            self.assertEqual(self.run_sequence(scenario), expected)
+            self.assertEqual([r['actionLabel'] for r in self.rows], ['elbow/up'])
+            self.assertEqual(self.rows[0]['clearanceReviewMs'], 440)
+
+    def test_preemptive_bad_stationary_vote_and_false_margin_gain(self):
+        from learning.dual_view_capture import _previous_vote
+        from learning.dual_view_policy import _VisualStep
+        from learning.preemptive_clearance import improved
+        self.run_sequence('side_early')
+        a, b = self.supported_scene(23, 32, 30), self.supported_scene(20, 22, 24)
+        # 3px 이동에서 깊이 복구에 2px 지출. 상자만 2px 넓어져도 이득은 1px이다.
+        b.update(width=62, sideBox=[760,640,62,180], sx=19)
+        self.assertFalse(improved([a,a], [b,b], .2))
+        b = self.supported_scene(16,20,24)
+        self.assertFalse(improved([a,a], [dict(b, nearTop=a['nearTop'])]*2, .2))
+        self.assertFalse(improved([a,a], [dict(b, nearTop=a['nearTop']+3)]*2, .2))
+        b.update(edgeOverlapDepth=[62]*3, sideOverlapDepth=[62]*3)
+        b['sideProjectionProfile'].update(threeColumnDepthPx=[62]*3, twoColumnDepthPx=[62]*3,
+                                          supportedDepthPx=[62]*3)
+        self.assertFalse(improved([a,a], [b,b], .2))
+        step = object.__new__(_VisualStep)
+        step.catalog = self.menu
+        for frame in (self.frames[0], self.frames[-1]):
+            for change in (dict(fault=True), dict(motionDecision='cancel')):
+                unsafe = _previous_vote(dict(frame, closeCommandId=None, **change), measure_m3=False,
+                                        session='test', response=True, sequence_v2=True,
+                                        candidates=True, agreement=False)
+                self.assertFalse(step._stable_pair(unsafe, frame))
 
     def test_side_clearance_requires_post_off_gain_before_wrist_reentry(self):
         self.assertEqual(self.run_sequence('side_reentry'), 'close_projection_unverified')

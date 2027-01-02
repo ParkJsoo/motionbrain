@@ -5,7 +5,7 @@ from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
 from learning.autonomous_output import LiveApproachCatalog
 from learning.device_adapter import DeviceReadError
-from learning.joint_timing import CENTER_PROFILE, check_joint_timing
+from learning.joint_timing import CENTER_PROFILE, PREEMPTIVE_PROFILE, check_joint_timing
 from learning.dual_view_capture import verified_close_receipt
 from learning.dual_view_policy import VisualControl, settled_after_off, transition_output, usable
 from learning.m3_sequence_maintenance import _request
@@ -147,6 +147,13 @@ def verify_outputs(plan, rows, actions, journal, before, after):
         previous, writes = None, []
         centered = plan.get('jointTiming') == CENTER_PROFILE
         commands = _centered_commands(plan, actions) if centered else None
+        if plan.get('jointTiming') == PREEMPTIVE_PROFILE:
+            require(len(actions) == 1 and actions[0]['actionLabel'] == 'elbow/up'
+                    and actions[0].get('plannedStopConfirmed') is True, 'invalid_preemptive_output')
+            catalog = LiveApproachCatalog(plan['profiles'])
+            catalog.sequence_v2 = True
+            catalog.timings = check_joint_timing(plan, plan['profiles'])
+            catalog.validate(actions[0]['action']['request'])
         for i, result in enumerate(actions):
             label, cid = result['actionLabel'], result['commandId']
             row, action = journal[cid], result['action']
