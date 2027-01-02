@@ -3,6 +3,7 @@ from pathlib import Path
 
 from learning.action_execution import SEQUENCE_V2
 from learning.action_journal import journal_snapshot
+from learning.approach_feedback import replay_feedback
 from learning.artifacts import _decode_json
 from learning.close_goal import CORRECTABLE, compare_goal
 from learning.close_transition import evaluate_window
@@ -130,7 +131,7 @@ def _references(plan, folder, setup, references, journal, seen, first_row, query
     return samples
 
 
-def replay_close_transition(folder, *, journal=None, before=None, after=None, compare_approach=False,
+def replay_close_transition(folder, *, journal=None, before=None, after=None, compare_approach=False, feedback=False,
                             setup=None, references=(), reference_journal=None):
     """구동 기록은 동일 부팅의 전후 정지 조회와 읽기 전용 원장을 함께 요구한다."""
     folder = Path(folder)
@@ -138,6 +139,21 @@ def replay_close_transition(folder, *, journal=None, before=None, after=None, co
     window = _window(rows, actions, closing)
     selected, seen = window[0], set()
     report, features = _evaluate(folder, plan, policy, bindings, window, seen)
+    if feedback:
+        require(actions and not closing, 'executed_approach_required')
+        data = replay_feedback(folder, plan, policy, rows, actions, bindings)
+        for sample in data['samples']:
+            # 중간 펄스는 다음 명령의 제출 두 쌍에서 끝낸다. 촬영 끝까지 건너뛰지 않는다.
+            index = sample['commandIndex']
+            endpoint = report
+            if index < len(actions):
+                following = actions[index]
+                pair = [r for r in rows if list(key(r)) in following['admissionPairs']]
+                start = following['action']['startHostBounds']['earliest']
+                settled = actions[index-1]['action']['outputOffHostBounds']['latest'] + .6
+                endpoint, _ = _evaluate(folder, plan, policy, bindings, (pair, start, settled), set())
+            sample['terminal'].update(blockers=endpoint['blockers'], measurements=endpoint['measurements'])
+        report['feedback'] = data
     if references or setup is not None or reference_journal is not None:
         require(compare_approach and references and not closing, 'unexpected_references')
     if compare_approach:
