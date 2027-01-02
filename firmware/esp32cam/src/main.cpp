@@ -94,6 +94,10 @@ WebServer server(80);
 const CameraProfileOption* currentFrameProfile = &CAMERA_PROFILE_OPTIONS[0];
 int currentJpegQuality = DEFAULT_CAMERA_JPEG_QUALITY;
 
+camera_fresh::JpegProfile currentJpegProfile() {
+  return {currentFrameProfile->width, currentFrameProfile->height, PIXFORMAT_JPEG};
+}
+
 struct CameraStats {
   uint32_t rootRequests = 0;
   uint32_t statusRequests = 0;
@@ -789,7 +793,7 @@ void handleCapture() {
   camera_fb_t* fb = nullptr;
   if (fresh) {
     ++cameraStats.freshCaptureRequests;
-    fb = camera_fresh::acquire<camera_fb_t>(cameraBootId, requestedUs, selection,
+    fb = camera_fresh::acquire<camera_fb_t>(cameraBootId, requestedUs, selection, currentJpegProfile(),
         []() { return esp_camera_fb_get(); },
         [](camera_fb_t* frame) { esp_camera_fb_return(frame); },
         []() { return esp_timer_get_time(); },
@@ -1096,7 +1100,7 @@ void loop() {
   loopHeartbeatMs = millis();
   server.handleClient();
 #if MOTIONBRAIN_WIRED_CAPTURE
-  wiredCapture.poll(cameraBootId);
+  wiredCapture.poll(cameraBootId, currentJpegProfile());
 #endif
   loopHeartbeatMs = millis();
   delay(1);

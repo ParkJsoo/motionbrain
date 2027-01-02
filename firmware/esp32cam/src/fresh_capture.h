@@ -1,6 +1,7 @@
 #ifndef MOTIONBRAIN_FRESH_CAPTURE_H
 #define MOTIONBRAIN_FRESH_CAPTURE_H
 #include "source_frame_metadata.h"
+#include "fresh_jpeg.h"
 
 namespace camera_fresh {
 constexpr int64_t BUDGET_US = 200000;
@@ -19,7 +20,7 @@ struct Result {
 // get() may block beyond it; check again after every get and return that buffer.
 // Caller owns the successful frame. Every rejected frame is returned exactly once.
 template <typename Frame, typename Get, typename Release, typename Clock, typename Alive, typename Yield>
-Frame* acquire(const char* boot, int64_t requestedUs, Result& result,
+Frame* acquire(const char* boot, int64_t requestedUs, Result& result, JpegProfile profile,
                Get get, Release release, Clock clock, Alive alive, Yield yield) {
   result = Result{};
   if (requestedUs <= 0) { result.error = "fresh_invalid_clock"; return nullptr; }
@@ -48,7 +49,18 @@ Frame* acquire(const char* boot, int64_t requestedUs, Result& result,
       result.error = "fresh_invalid_timestamp";
       return nullptr;
     }
-    if (source.capturedUs > static_cast<uint64_t>(requestedUs)) return frame;
+    if (source.capturedUs > static_cast<uint64_t>(requestedUs)) {
+      const bool valid = profile.matches(*frame);
+      const bool stillConnected = alive();
+      const int64_t checked = clock();
+      if (checked < after) result.error = "fresh_invalid_clock";
+      else if (checked - requestedUs >= BUDGET_US) result.error = "fresh_budget_exceeded";
+      else if (!stillConnected) result.error = "fresh_client_disconnected";
+      else if (!valid) result.error = "fresh_invalid_jpeg";
+      else return frame;
+      release(frame); ++result.discarded;
+      return nullptr;
+    }
     release(frame); ++result.discarded;
     previousNow = after;
     if (attempt + 1 < MAX_FRAMES) yield();

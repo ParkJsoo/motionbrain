@@ -22,7 +22,7 @@ class CapturePort {
     uart_flush_input(UART_NUM_0);
   }
 
-  void poll(const char* boot) {
+  void poll(const char* boot, camera_fresh::JpegProfile profile) {
     for (size_t count = 0; count <= MAX_REQUEST_BYTES && Serial.available(); ++count) {
       const int byte = Serial.read();
       Request request;
@@ -35,7 +35,7 @@ class CapturePort {
         if (capture) ++failed;
         sendError(request.nonce, rejection);
       } else if (capture) {
-        if (sendCapture(request.nonce, boot)) ++completed;
+        if (sendCapture(request.nonce, boot, profile)) ++completed;
         else ++failed;
       } else {
         sendIdentity(request.nonce, boot, history_.epoch);
@@ -79,10 +79,10 @@ class CapturePort {
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) send(line, n, millis());
   }
 
-  static bool sendCapture(const char* nonce, const char* boot) {
+  static bool sendCapture(const char* nonce, const char* boot, camera_fresh::JpegProfile profile) {
     const int64_t requested = esp_timer_get_time();
     camera_fresh::Result selection;
-    camera_fb_t* frame = camera_fresh::acquire<camera_fb_t>(boot, requested, selection,
+    camera_fb_t* frame = camera_fresh::acquire<camera_fb_t>(boot, requested, selection, profile,
         []() { return esp_camera_fb_get(); }, [](camera_fb_t* fb) { esp_camera_fb_return(fb); },
         []() { return esp_timer_get_time(); }, []() { return true; }, []() { delay(1); });
     if (!frame) {

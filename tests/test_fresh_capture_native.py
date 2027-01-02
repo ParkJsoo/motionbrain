@@ -1,5 +1,6 @@
 """Run the production ESP32-CAM fresh-frame selector without a camera or network."""
 from pathlib import Path
+import io
 import shutil
 import subprocess
 import sys
@@ -31,9 +32,31 @@ class FreshCaptureNativeTest(unittest.TestCase):
 
     def test_selection_ownership_and_virtual_time(self):
         for case in ("request_mode", "old_then_new", "equal_repeated_limit", "null", "invalid_timestamp",
-                     "deadline", "clock", "disconnect", "boot_and_headers"):
+                     "deadline", "clock", "disconnect", "boot_and_headers", "invalid_jpeg",
+                     "post_validation_clock", "jpeg_restart"):
             with self.subTest(case=case):
                 subprocess.run([str(self.binary), case], check=True, capture_output=True, timeout=10)
+
+    def test_encoded_dimensions_must_match_the_selected_camera_profile(self):
+        from PIL import Image
+        profiles = [(320, 240), (640, 480), (800, 600)]
+        for actual, size in enumerate(profiles):
+            buf = io.BytesIO()
+            Image.new("RGB", size, (210, 140, 30)).save(buf, format="JPEG")
+            for selected in range(len(profiles)):
+                with self.subTest(size=size, profile=profiles[selected]):
+                    result = subprocess.run([str(self.binary), "jpeg"],
+                        input=bytes([selected]) + buf.getvalue(), capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if selected == actual else 1)
+            # A decoder can fill the missing area even if just one byte of
+            # scan data remains and the EOI marker was preserved.
+            image = buf.getvalue()
+            sos = image.index(b"\xff\xda")
+            start = sos + 2 + int.from_bytes(image[sos+2:sos+4], "big")
+            truncated = image[:start+1] + image[-2:]
+            result = subprocess.run([str(self.binary), "jpeg"],
+                input=bytes([actual]) + truncated, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
 
     def test_wire_contract_roundtrip(self):
         from learning.fresh_capture import validate_fresh_capture
