@@ -12,6 +12,8 @@ DIRECTIONS = (*APPROACH, *LATERAL)
 PLANNED = ('visual_waypoint', 'visual_alignment', 'visual_preclose', 'visual_brake')
 # 두 쌍에서 허용하는 영상 흔들림과 움직임 판정의 사각대. 단위는 픽셀이다.
 JITTER = 2.
+# 일반 접근 후보의 방향 내적은 이 값을 초과해야 한다.
+MIN_DIRECTION_GAIN_PX = 1.
 
 
 def _object(f):
@@ -438,7 +440,7 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             direction = self._direction(label)
             if direction is not None:
                 scores[label] = float(-f['nx']*direction[2] if label in LATERAL else residual @ direction)
-        if not scores or max(scores.values()) <= 1.:
+        if not scores or max(scores.values()) <= MIN_DIRECTION_GAIN_PX:
             return self.result('hold', 'no_visual_direction_gain', f, directionScores=scores)
         reason = 'clear_before_centering' if retreat else 'visual_direction_gain'
         if returning:

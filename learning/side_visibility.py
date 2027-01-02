@@ -6,8 +6,9 @@ import numpy as np
 
 from learning.close_goal import (GROUPS, _project, _vector, approach_menu, candidate_exclusion,
                                  feedback_accepts_stop, projection_blocker)
-from learning.sequence_approach import (JITTER, SequenceApproachPolicy, _depth_verified,
-                                        observed_progress, side_progress)
+from learning.relative_response_policy import APPROACH
+from learning.sequence_approach import (JITTER, MIN_DIRECTION_GAIN_PX, SequenceApproachPolicy,
+                                        _depth_verified, observed_progress, side_progress)
 from learning.table_grip import MAX_CENTER_OFFSET_PX, centered, close_geometry_blockers
 
 # 시작에 없는 겹침 깊이는 거리와 변위 양쪽에서 제외한다. 회복은 실제 종단 영상에서만 센다.
@@ -33,7 +34,7 @@ def _paired(features):
     return all(f and f.get('sideTracking') == 'paired_markers' for f in features)
 
 
-def _reference_admission(policy, current):
+def _reference_admission(policy, current, profiles):
     """현재 두 쌍 모두에 가까운 제출 장면에서 일반 접근의 펄스 선택이 불가능한 경우만 판별한다."""
     unknown = dict(state='undetermined')
     if type(policy) is not SequenceApproachPolicy:
@@ -54,17 +55,30 @@ def _reference_admission(policy, current):
     if (any(a > b for a, b in bounds.values()) or max(map(abs, bounds['nx'])) > policy.center_band
             or bounds['sy'][0] < 0 or bounds['objectHeight'][0] <= 50):
         return unknown
-    # 깊은 접근에서 _residual은 축별 구간까지의 차이다. 세로축은 말단 깊이의 양 끝도 대조한다.
-    # 두 끝의 잔차가 모두 0이면 내부에서도 모든 방향의 내적이 0이다.
+    # 깊은 접근의 축별 잔차는 해당 좌표에 대해 단조 감소한다.
+    # 세로축은 max(세로 잔차, 70-말단 깊이)이므로 두 좌표가 함께 커질 때 최소다.
     depths = [f['distalDepth'][1] for f in current]
     depth_bounds = [max(depths)-NEARBY_PX, min(depths)+NEARBY_PX]
-    for index, depth in product((0, 1), depth_bounds):
+    residuals = []
+    for index, depth in enumerate(depth_bounds):
         point = {k: limits[index] for k, limits in bounds.items()}
         point.update(width=current[0]['width'], distalDepth=[depth]*3)
-        if np.any(policy._residual(point)):
-            return unknown
-    return dict(state='no_nearby_pulse', reason='zero_approach_residual',
-                boundsPx=bounds, middleDepthBoundsPx=depth_bounds)
+        residuals.append(policy._residual(point))
+    upper, lower = residuals
+    # 참고 장면의 자세별 메뉴는 달라질 수 있다. 같은 계획의 모든 접근 방향을 포함하고
+    # 목표 일치·하강 여유 등의 추가 거부 조건은 상한을 낮추는 데 쓰지 않는다.
+    scores = {}
+    for label in APPROACH:
+        if label not in profiles:
+            continue
+        direction = policy._direction(label)
+        if direction is not None:
+            scores[label] = float(np.where(direction < 0, lower, upper) @ direction)
+    if not scores or not all(np.isfinite(s) and s <= MIN_DIRECTION_GAIN_PX for s in scores.values()):
+        return unknown
+    reason = 'insufficient_direction_gain' if np.any(residuals) else 'zero_approach_residual'
+    return dict(state='no_nearby_pulse', reason=reason, scoreUpperBoundsPx=scores,
+                requiredAbovePx=MIN_DIRECTION_GAIN_PX, boundsPx=bounds, middleDepthBoundsPx=depth_bounds)
 
 
 def _progress(a, b, label):
@@ -161,7 +175,7 @@ def compare_visibility(policy, profiles, rows, report, current, references):
     if not visibility_start(report, current) or any(r.get('motionDecision', 'continue') != 'continue' for r in rows):
         return dict(result, reason='visibility_start_unverified')
     menu = approach_menu(profiles, rows[-1])
-    result['referenceAdmission'] = _reference_admission(policy, current)
+    result['referenceAdmission'] = _reference_admission(policy, current, profiles)
     result['sideTracking'] = [f.get('sideTracking') for f in current]
     if not _paired(current):
         return dict(result, reason='visibility_tracking_unverified')

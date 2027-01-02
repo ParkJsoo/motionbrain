@@ -67,6 +67,7 @@ class VisibilityTest(unittest.TestCase):
         result = self.compare({})
         self.assertEqual((result['selected'], result['reason']), ('hold', 'no_nearby_pulse'))
         info = result['referenceAdmission']
+        self.assertEqual(info['reason'], 'zero_approach_residual')
         self.assertEqual(info['boundsPx']['nx'][0], -4.25)
         self.assertAlmostEqual(info['boundsPx']['nx'][1], 1.3)
         self.assertEqual(info['boundsPx']['sx'], [27., 34.5])
@@ -79,8 +80,36 @@ class VisibilityTest(unittest.TestCase):
             policy.timings[label] = {setting: 1}
             self.assertEqual(self.compare({})['referenceAdmission']['state'], 'undetermined')
             del policy.timings[label]
+
+    def test_direction_gain_must_exceed_the_real_cutoff_even_outside_the_goal(self):
+        policy = self.case.policy
+        policy.timings = {'elbow/down': dict(nearReviewMs=590)}
+        policy.center_band = 5.7
+        # 자세에 따라 질의 메뉴에 없던 하강도 제출 장면에는 포함될 수 있다.
+        down = 'wrist/down'
+        self.case.profiles[down] = goal.pulse(2, -178)
+        policy.responses[down].update(delta=[0, 1, 0, 0, 0], progressChannels=[1])
+        for f in self.current:
+            f.update(sx=31.5, width=65, nx=-2.7, sy=38, distalDepth=[73]*3)
+        result = self.compare({})
+        self.assertEqual((result['selected'], result['reason']), ('hold', 'no_nearby_pulse'))
+        info = result['referenceAdmission']
+        self.assertEqual(info['reason'], 'insufficient_direction_gain')
+        self.assertEqual(info['requiredAbovePx'], 1.)
+        self.assertEqual(info['scoreUpperBoundsPx'][down], 1.)
+        self.assertAlmostEqual(info['scoreUpperBoundsPx'][WRIST], -.5*policy._direction(WRIST)[0])
+        edge = dict(self.current[0], distalDepth=[69]*3)
+        self.assertEqual(policy.decide(edge, eligible=[down])['reason'], 'no_visual_direction_gain')
+        for f in self.current:
+            f['distalDepth'] = [72]*3
+        self.assertEqual(policy.decide(dict(edge, distalDepth=[68]*3), eligible=[down])['action'], down)
+        self.assertEqual(self.compare({})['referenceAdmission']['state'], 'undetermined')
+        # 최대 가로와 최소 깊이가 동시에 존재한다. 두 대각 꼭짓점만 비교하면 놓친다.
         for f in self.current:
             f['distalDepth'] = [73]*3
+        policy.responses[down]['delta'] = [-1, 1, 0, 0, 0]
+        mixed = dict(edge, sx=35.5, width=69)
+        self.assertEqual(policy.decide(mixed, eligible=[down])['action'], down)
         self.assertEqual(self.compare({})['referenceAdmission']['state'], 'undetermined')
 
     def test_tracking_change_cannot_support_recovery_and_preserves_denominator(self):
