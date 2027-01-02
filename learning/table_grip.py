@@ -316,6 +316,7 @@ class TableGripPolicy(SequenceApproachPolicy):
             f['closedObserver'] = near['observationContractSha256']
             evidence = stationary_pick_evidence(rgb, encoded, f['sideBox'], near, view_id=self.view_id,
                                                 extended_tips=needs_extended_tip_window(near))
+            f['profileDistances'] = evidence.get('nearProfileDistancesPx')
             if evidence['sideJawComponentVerified'] is not True:
                 raise ValueError('postclose_side_overlap_unverified')
         else:
@@ -340,6 +341,12 @@ class TableGripPolicy(SequenceApproachPolicy):
                 and super().decide(f, eligible=[])['reason'] == 'preclose_ready')
 
     def _held(self, f):
+        # 닫기 후 전용 관측에서는 분홍 성분과 각 턱의 거리도 보수적으로 대조한다.
+        if 'closedObserver' in f:
+            distances = f.get('profileDistances')
+            if (not isinstance(distances, list) or len(distances) != 2
+                    or not all(finite(d) and 0 <= d <= UNRESOLVED_PX for d in distances)):
+                return False
         # 양쪽 실제 윤곽과 시연 중 보유 형상이 함께 일치해야 한다.
         return (f.get('bothVisible') is True and _two_contours(f, 0)
                 and overlap(f.get('sideOverlapDepth'), f['height'])

@@ -51,7 +51,7 @@ def set_jaws(row, gap, half_widths=(8, 8), *, top=80, depth=64, dx=0):
     raw = cv2.imencode('.png', image)[1].tobytes()
     n = cycle.NearGripperTipObserver(policy_version=3).observe(raw)
     evidence = _near_evidence(dict(sideJawComponentVerified=True, sideOverlapDepthPx=[depth-1, depth, depth],
-                                   sideDistalDepthPx=[depth+1, depth+2, depth+2]), raw, n)
+                                   sideDistalDepthPx=[depth+1, depth+2, depth+2]), raw, n, check_profile=True)
     row.update(near=n, nearSha256=n['imageSha256'], jawEvidence=evidence)
     row['jawBinding'] = cycle._jaw_binding(row)
 
@@ -120,6 +120,10 @@ def episode(*, simulation=False, offset=0):
             r.update(stage=(cycle.STAGES+('done',))[i+1], bankSha256='e'*64,
                      candidateVerifiedOffAt=t+.6, eligibleActions=catalog.eligible_at(angle), lastDissent={},
                      closeCommandId=cid if i == 0 else None)
+            if i == 4:
+                del r['near'], r['jawEvidence']
+                r['retreatDepthPx'] = [-22]*3
+                r['jawBinding'] = cycle._jaw_binding(r)
         steps.append(dict(result=result, pairs=rows, off=off(t+.6, cursor+6, angle),
                           endOff=off(rows[-1]['decidedAt']+.01, cursor+6, angle)))
     return start, steps

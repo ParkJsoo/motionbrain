@@ -332,13 +332,47 @@ class NearGripperTipObserver:
         return observation
 
 
-def validate_observation(observation):
-    """모델 입력의 정책·점·간격·물체·가시성 표기가 서로 같은 관측인지 검사한다."""
+def component_pixels(mask, component):
+    """검출 상자와 면적이 일치하는 단일 연결 성분만 복원한다."""
+    x, y, w, h = component['bbox']
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(mask[y:y+h, x:x+w]))
+    hits = np.flatnonzero((stats[1:] == [0, 0, w, h, component['area']]).all(axis=1))
+    _require(len(hits) == 1, 'unbound_component')
+    ys, xs = np.nonzero(labels == hits[0]+1)
+    return np.column_stack((xs+x, ys+y))
+
+
+def _observation_policy(observation):
     versions = {SCHEMA: 1, PROFILE_SCHEMA: 2, FRAGMENT_SCHEMA: 3, BOUNDARY_SCHEMA: 4,
                 POSTCLOSE_SCHEMA: 5, MOUNT_SCHEMA: 6}
     _require(isinstance(observation, dict) and observation.get('schemaVersion') in versions, 'near_observation_contract')
     version = versions[observation['schemaVersion']]
-    policy = observer_policy(version=version); binding = digest(policy)
+    return version, observer_policy(version=version)
+
+
+def profile_distances(image, observation):
+    """동일 BGR 원본의 검출된 분홍 성분과 각 턱 성분 사이 최단 픽셀 거리. 가린 영역은 메우지 않는다."""
+    version, policy = _observation_policy(observation)
+    _require(version >= 3 and digest(policy) == observation['policySha256'], 'near_observation_contract')
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    pink = cv2.inRange(hsv, tuple(policy['objectHsvLow']), tuple(policy['objectHsvHigh']))
+    outside = np.ones(pink.shape, np.uint8)
+    for part in observation['objectFragments']['components']:
+        x, y = component_pixels(pink, part).T
+        outside[y, x] = 0
+    distance = cv2.distanceTransform(outside, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    dark = hsv[:, :, 2] < policy['blackMaximumValue']
+    result = []
+    for name in ('left', 'right'):
+        x, y = component_pixels(dark, observation['components'][name]).T
+        result.append(float(distance[y, x].min()))
+    return result
+
+
+def validate_observation(observation):
+    """모델 입력의 정책·점·간격·물체·가시성 표기가 서로 같은 관측인지 검사한다."""
+    version, policy = _observation_policy(observation)
+    binding = digest(policy)
     _require(observation.get('schemaVersion') == policy['schemaVersion']
              and observation.get('policySha256') == binding
              and observation.get('observationContractSha256') == binding

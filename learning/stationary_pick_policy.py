@@ -3,6 +3,7 @@
 import cv2
 import numpy as np
 
+from learning.near_gripper_tip_observer import profile_distances
 from learning.open_side_approach import (
     LEGACY_SIDE_VIEW, WIDE_SIDE_VIEW, _distal_mark_pixels, observe_cross_checked_side,
     observe_side_tip,
@@ -280,7 +281,7 @@ def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *,
     """
     evidence = dict(sideDistalDepthPx=None, sideOverlapDepthPx=None, sideJawComponentVerified=False,
                     nearGapPx=None, nearContourDistancesPx=None)
-    _near_evidence(evidence, near_jpeg, near_observation)
+    _near_evidence(evidence, near_jpeg, near_observation, check_profile=True)
     distances = evidence['nearContourDistancesPx']
     closed = (extended_tips and distances is not None and max(distances) <= UNRESOLVED_PX
               and near_observation['nearClosingVisibilityGate']['passed'] is True)
@@ -290,7 +291,7 @@ def stationary_pick_evidence(side_rgb, near_jpeg, side_box, near_observation, *,
     return evidence
 
 
-def _near_evidence(evidence, near_jpeg, near_observation):
+def _near_evidence(evidence, near_jpeg, near_observation, *, check_profile=False):
     if not isinstance(near_jpeg, bytes) or not near_jpeg or not isinstance(near_observation, dict):
         return evidence
     image = cv2.imdecode(np.frombuffer(near_jpeg, np.uint8), cv2.IMREAD_COLOR)
@@ -310,7 +311,9 @@ def _near_evidence(evidence, near_jpeg, near_observation):
         jaws = [_contour(dark, box) for box in boxes[1:]]
         distances = [float(np.sqrt(((pink[:, None] - jaw)**2).sum(axis=2).min())) for jaw in jaws]
         evidence.update(nearGapPx=gap, nearContourDistancesPx=distances)
-    except (TypeError, ValueError, KeyError, IndexError):
+        if check_profile:
+            evidence['nearProfileDistancesPx'] = profile_distances(image, near_observation)
+    except (TypeError, ValueError, KeyError, IndexError, cv2.error):
         pass
     return evidence
 

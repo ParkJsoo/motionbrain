@@ -256,6 +256,14 @@ class TableGripTest(unittest.TestCase):
         self.assertFalse(vote('grasp_candidate', 2.1))
         self.assertFalse(vote('grasp_candidate', cid='b'))
 
+    def test_distant_component_or_missing_profile_vetoes_a_close_contour(self):
+        p = policy(plan())
+        f = dict(held(), closedObserver='test')
+        self.assertTrue(p._held(dict(f, profileDistances=[3., 4.])))
+        self.assertFalse(p._held(f))
+        for distances in (None, [], [2], [3., 7.], [7., 3.], [float('nan'), 1.], [-2, 0]):
+            self.assertFalse(p._held(dict(f, profileDistances=distances)))
+
     def test_extended_tips_only_after_verified_close_never_start_motion(self):
         self.cycle(CLOSE, held())
         receipt = verified_close_receipt(v2.BOOT, self.rows[0])
@@ -279,6 +287,7 @@ class TableGripTest(unittest.TestCase):
             self.assertEqual(features['contourDistances'], [2., 2.])
             self.assertEqual(features['gap'], 58.)
             self.assertIn('closedObserver', features)
+            self.assertEqual(features['profileDistances'], [2., 2.])
             shifted = dict(features, sideBox=[905, 650, 54, 180])
             self.assertEqual(policy._post_close(shifted, receipt, V2_CLOSE_PREFIX)['reason'],
                              'table_or_alignment_lost')

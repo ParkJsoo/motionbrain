@@ -2,21 +2,10 @@
 import cv2
 import numpy as np
 
-from learning.near_gripper_tip_observer import digest, observer_policy
+from learning.near_gripper_tip_observer import component_pixels as _pixels, digest, observer_policy
 from learning.sequence_approach import JITTER, _depth_verified, alignment_stable
 from learning.stationary_pick_policy import UNRESOLVED_PX
 from learning.table_grip import centered, overlap
-
-
-def _pixels(mask, component):
-    """검출 상자와 면적이 일치하는 단일 연결 성분만 복원한다."""
-    x, y, w, h = component['bbox']
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(mask[y:y+h, x:x+w]))
-    hits = np.flatnonzero((stats[1:] == [0, 0, w, h, component['area']]).all(axis=1))
-    if len(hits) != 1:
-        raise ValueError('unbound_component')
-    ys, xs = np.nonzero(labels == hits[0]+1)
-    return np.column_stack((xs+x, ys+y))
 
 
 def _bracket(pink, left, right):

@@ -10,6 +10,7 @@ import io
 import math
 import re
 
+import cv2
 import numpy as np
 
 from learning.action_execution import (V2_M4_IDS, canonical_request, check_v2_shoulder, checked_record, finite,
@@ -28,7 +29,7 @@ from learning.pre_lift import MAX_STOP_DRIFT_DEG, stability
 from learning.sequence_approach import JITTER
 from learning.stationary_pick_policy import UNRESOLVED_PX, stationary_pick_evidence
 from learning.supervised_transport import SequencePort
-from learning.table_grip import centered, overlap
+from learning.table_grip import centered, overlap, stationary_object
 from learning.whole_arm_release import SCHEMA, released_for_cycle, validate_geometry
 
 STAGES = ('close', 'lift', 'lower', 'release', 'retreat')
@@ -94,6 +95,32 @@ def prism_external(rgb, reference_height, view_id):
     return dict(imageSha256=hashlib.sha256(rgb.tobytes()).hexdigest(), object=obj)
 
 
+def _retreat_depths(rgb, tip, box):
+    """턱끝의 5열과 기둥 폭에 걸친 같은 턱 성분의 최하단을 기둥 윗변에 대해 측정한다."""
+    x, y, w, _ = box
+    u, v = map(round, tip)
+    left, right = min(x, u), max(x+w, u+5)
+    if v < 8 or v+9 > rgb.shape[0] or left < 0 or right > rgb.shape[1]:
+        return None
+    # 기둥 오른쪽을 지나 안쪽으로 돌아온 턱 아래 면도 같은 성분이다.
+    # 먼저 전체 영상에서 끝점과 연결된 부분을 찾고 마지막에 투영 폭을 제한한다.
+    brightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)[:, :, 2]
+    depths = []
+    for threshold in (65, 80, 95):
+        mask = np.uint8(brightness < threshold)
+        edge = mask[v-8:v+9, u:u+5]
+        ys, xs = np.nonzero(edge)
+        if len(ys) < 4:
+            return None
+        seed = (u+int(xs[0]), v-8+int(ys[0]))
+        area, _, _, (bx, by, _, height) = cv2.floodFill(mask, None, seed, 2, flags=8)
+        if np.any(edge == 1) or abs(bx-u) > JITTER or area < 200 or by+height >= len(mask):
+            return None
+        rows = np.flatnonzero((mask[:, left:right] == 2).any(axis=1))
+        depths.append(int(rows[-1])-y)
+    return depths
+
+
 def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=False):
     """side_image로 복원한 RGB와 검증한 집게 원본을 같은 시각의 판독에 결합한다."""
     external = prism_external(rgb, reference_height, view_id)
@@ -115,21 +142,27 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
         # 이격하면서 집게 카메라에서 기둥이 사라질 수 있다. 측면에서 별도로 확인한다.
         tip, mode = observe_side_tip(rgb, view_id=view_id)
         row.update(tipX=tip[0], tipY=tip[1], trackingMode=mode)
-    if not retreat:
+    if retreat:
+        row['retreatDepthPx'] = _retreat_depths(rgb, tip, external['object']['bbox'])
+    else:
         row['near'] = NearGripperTipObserver(policy_version=6).observe(near_jpeg)
         row['jawEvidence'] = stationary_pick_evidence(
             rgb, near_jpeg, external['object']['bbox'].copy(), row['near'], view_id=view_id,
             extended_tips=needs_extended_tip_window(row['near']))
-        row['jawBinding'] = _jaw_binding(row)
+    row['jawBinding'] = _jaw_binding(row)
     return row
 
 
 def _jaw_binding(row):
     """같은 판독의 원본 해시·기하·윤곽을 묶는다. 원본 검증은 재생 호출자의 책임이다."""
     keys = ('frameId', 'nearFrameId', *CLOCKS, 'decidedAt', 'viewId', 'referenceHeight',
-            'external', 'nearSha256', 'near', 'jawEvidence')
-    if row.get('stage') == 'approach' and row['jawEvidence'].get('sideOverlapDepthPx') is None:
-        keys += ('tipX', 'tipY', 'trackingMode')
+            'external', 'nearSha256')
+    if 'retreatDepthPx' in row:
+        keys += ('tipX', 'tipY', 'trackingMode', 'retreatDepthPx')
+    else:
+        keys += ('near', 'jawEvidence')
+        if row.get('stage') == 'approach' and row['jawEvidence'].get('sideOverlapDepthPx') is None:
+            keys += ('tipX', 'tipY', 'trackingMode')
     return digest({key: row[key] for key in keys})
 
 
@@ -281,7 +314,18 @@ def _window(stage, baseline, pairs, after, before_open, grasp_x=None):
     if stage == 'retreat':
         ranges = [max(row[k] for row in pairs)-min(row[k] for row in pairs) for k in ('tipX', 'tipY')]
         _require(max(ranges) <= MAX_TIP_RANGE_PX, 'retreat_tip_unstable')
+        for row in pairs:
+            depths = row.get('retreatDepthPx')
+            if ('near' in row or 'jawEvidence' in row or not isinstance(depths, list)
+                    or len(depths) != 3 or not all(map(finite, depths))
+                    or row.get('jawBinding') != _jaw_binding(row)
+                    or max(depths)-min(depths) > 4 or max(depths) >= -JITTER):
+                raise _HoldRejected('retreat_lower_edge_unverified', row)
+        if max(max(r['retreatDepthPx'][i] for r in pairs)-min(r['retreatDepthPx'][i] for r in pairs)
+               for i in range(3)) > MAX_TIP_RANGE_PX:
+            raise ValueError('retreat_lower_edge_unstable')
         metrics['tipRangePx'] = ranges
+        metrics['minLowerEdgeClearancePx'] = -max(max(r['retreatDepthPx']) for r in pairs)
     return metrics
 
 
@@ -304,7 +348,7 @@ def assess_window(stage, baseline, pairs, *, after, before_open=None, hold_refer
 
 def _jaw_distances(row):
     evidence = row.get('jawEvidence')
-    if not isinstance(evidence, dict) or row.get('jawBinding') != _jaw_binding(row):
+    if 'retreatDepthPx' in row or not isinstance(evidence, dict) or row.get('jawBinding') != _jaw_binding(row):
         raise _HoldRejected('jaw_evidence_unbound', row)
     distances = evidence.get('nearContourDistancesPx')
     if (evidence.get('nearGapPx') != row['near']['state'][2]
@@ -329,15 +373,48 @@ def _side_overlap_status(row):
 
 def _jaw_transition(row, *, released):
     distances = _jaw_distances(row)
+    profile = row['jawEvidence'].get('nearProfileDistancesPx')
+    if (not isinstance(profile, list) or len(profile) != 2
+            or not all(finite(v) and v >= 0 for v in profile)):
+        raise _HoldRejected('jaw_profile_unverified', row)
     if released:
-        if min(distances) <= UNRESOLVED_PX:
+        if min(*distances, *profile) <= UNRESOLVED_PX:
             raise _HoldRejected('released_contours_not_clear', row, distancesPx=distances)
         return
     if max(distances) > UNRESOLVED_PX:
         reason = 'one_sided_close' if min(distances) <= UNRESOLVED_PX else 'both_jaws_distant'
         raise _HoldRejected(reason, row, distancesPx=distances)
+    if max(profile) > UNRESOLVED_PX:
+        raise _HoldRejected('jaw_profile_not_close', row, distancesPx=profile)
     if _side_overlap_status(row) != 'in_range':
         raise _HoldRejected('postclose_side_overlap_unverified', row)
+
+
+def _joint_rise(closed, raised):
+    """같은 측면 구도에서 턱 하단과 물체 밑면이 함께 올라왔는지 검사한다."""
+    def lower_edge(row):
+        depths = row['jawEvidence'].get('sideDistalDepthPx')
+        box = row['external']['object']['bbox']
+        if not overlap(depths, box[3]):
+            raise _HoldRejected('jaw_depth_unverified', row)
+        return [box[1]+d for d in depths]
+
+    rise = closed['external']['object']['bottom'] - raised['external']['object']['bottom']
+    jaw = [a-b for a, b in zip(lower_edge(closed), lower_edge(raised))]
+    if (min(jaw) < POLICY['minimumObjectRisePx']
+            or max(abs(d-rise) for d in jaw) > POLICY['maximumStableCenterDistancePx']):
+        raise _HoldRejected('jaw_object_rise_disagreement', raised, objectRisePx=rise, jawRisePx=jaw)
+    return jaw
+
+
+def _release_scene(before, pairs):
+    """열기 전후 두 시야의 물체 경계가 유지되어야 한다. 뒤이은 이격은 별도로 본다."""
+    def boxes(row):
+        return dict(sideBox=row['external']['object']['bbox'], nearBox=row['near']['object']['bbox'])
+
+    for a, b in combinations([before, *pairs], 2):
+        if not b['near']['nearClosingVisibilityGate']['passed'] or not stationary_object(boxes(a), boxes(b)):
+            raise _HoldRejected('release_scene_changed', b)
 
 
 def _open_scene(rows, table, boundary, *, closing):
@@ -399,10 +476,15 @@ def assess_transition(stage, baseline, pairs, *, after, before_open=None, hold_r
             _require(closed['external']['object']['bottom'] - raised['external']['object']['bottom']
                      >= POLICY['minimumObjectRisePx'], 'insufficient_lift')
             _retained(closed, raised)
+            _joint_rise(closed, raised)
         if stage == 'release':
             _jaw_transition(before_open, released=False)
         for row in pairs:
             _jaw_transition(row, released=stage == 'release')
+        if stage == 'lift':
+            verdict['metrics']['jawRisePx'] = [_joint_rise(baseline, row) for row in pairs]
+        if stage == 'release':
+            _release_scene(before_open, pairs)
     except _HoldRejected as exc:
         return dict(verdict, accepted=False, reason=str(exc), failedPair=exc.pair)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
