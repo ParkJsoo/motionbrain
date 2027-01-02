@@ -194,6 +194,8 @@ class RecoveryTest(unittest.TestCase):
         late['endOff']['state']['uptimeMs'] = 2001
         self.assertFalse(self.check(before=late, release=release)['recoveryVerified'])
         for change in [lambda v: v['active'].pop(),
+                       lambda v: v['active'][0].update(supervisedMotor=1),
+                       lambda v: v['active'][1].update(motionDecision='cancel'),
                        lambda v: v['receipt'].update(transitionOutputError='error'),
                        lambda v: v['receipt'].update(observationExpiredAt=31.6),
                        lambda v: v['receipt']['motionFeedback'][0].update(sideStop={}),

@@ -61,7 +61,8 @@ class _ReviewMismatch(ValueError):
 def _review_options(plan, result, first, last):
     """RegripCatalog의 깊이 경로와 실행기의 제출 직전 두 관측으로 검토 시점을 복원한다."""
     label = result['actionLabel']
-    depth = plan['tableGrip'].get('depthRoute')
+    # 격리 해제 감사에는 접근 설정이 없다. 하강 동작만 깊이 경로를 참조한다.
+    depth = plan['tableGrip'].get('depthRoute') if label in ('elbow/down', 'shoulder/down') else None
     options = {}
     if label == 'wrist/up':
         edge = any(p.get('alignmentEdge') is not False for p in (first, last))
