@@ -5,7 +5,7 @@ from learning.action_journal import digest
 from learning.action_port import BoundedActionHTTP
 from learning.device_adapter import DeviceReadError
 from learning.dual_view_capture import verified_close_receipt
-from learning.dual_view_policy import VisualControl, transition_output, usable
+from learning.dual_view_policy import VisualControl, settled_after_off, transition_output, usable
 from learning.m3_sequence_maintenance import _request
 from learning.perception_replay import bind_action, key, require
 from learning.postclose_cycle import CLOCKS, DISPATCH_RESERVE
@@ -109,6 +109,7 @@ def verify_outputs(plan, rows, actions, journal, before, after):
         control = VisualControl(None, plan['maxAge'], plan['maxSkew'], dispatch_reserve=plan['minDispatchVisualReserve'])
         require(len(indices) == len(rows) and control.dispatch_reserve >= DISPATCH_RESERVE, 'invalid_capture')
         ordinal, cursor = before['cap']['recordCount'], before['cursor']
+        earliest_off_check = before['at']
         previous, writes = None, []
         for result in actions:
             label, cid = result['actionLabel'], result['commandId']
@@ -139,7 +140,7 @@ def verify_outputs(plan, rows, actions, journal, before, after):
             start = evidence['startEarliest']
             require(all(finite(action[k][t]) for k in ('startHostBounds', 'outputOffHostBounds')
                         for t in ('earliest', 'latest'))
-                    and (previous['off'] if previous else before['at']) <= result['offConfirmedAt'] <= start
+                    and earliest_off_check <= result['offConfirmedAt'] <= start
                     and start <= action['outputOffHostBounds']['earliest']
                     and row['request']['createdMonotonic'] <= start <= evidence['offLatest'] <= after['at']
                     and evidence['offLatest']-start+.001 >= record['elapsedMs']/1000,
@@ -149,6 +150,7 @@ def verify_outputs(plan, rows, actions, journal, before, after):
             require(selected_outputs(log, record, baseline)['entries'] == log['entries'], 'foreign_output')
             check_v2_shoulder(record, log['entries'])
             previous = transition_output(result, label, req, cursor, previous)
+            earliest_off_check = settled_after_off(previous['off'], req['motor'])
             ordinal, cursor = previous['ordinal'], previous['last']
             writes.extend(log['entries'])
 

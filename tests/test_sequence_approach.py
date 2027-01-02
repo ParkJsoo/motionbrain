@@ -35,6 +35,37 @@ def policy():
 
 
 class DirectionTest(unittest.TestCase):
+    def test_tracking_change_is_not_a_stable_scene_or_motion(self):
+        p = policy()
+        start = dict(scene(), sideTracking='paired_markers')
+        other = dict(start, sideTracking='single_marker_wrist_contour')
+        active = dict(label='wrist/down', startFeatures=start)
+        self.assertEqual(p.decide(start, active_action=active)['motionDecision'], 'continue')
+        self.assertFalse(stable_pair(dict(features=start), dict(features=other)))
+        self.assertFalse(observed_progress(start, dict(other, sy=-110), 'wrist/down'))
+        for first in (scene(), other):
+            a = dict(pair('wrist/down', 1.1, 1), features=first)
+            b = dict(pair('wrist/down', 1.2, 2), features=start)
+            self.assertFalse(VisualControl._independent(a, b))
+            self.assertFalse(VisualControl._independent(dict(a, features=start), dict(b, features=first)))
+        vote = p.decide(other, active_action=active)
+        self.assertEqual((vote['action'], vote['reason']), ('hold', 'visual_motion_context_changed'))
+
+    def test_off_pair_requires_nonoverlapping_source_intervals_in_each_view(self):
+        label = 'wrist/down'
+        a = pair(label, 1.01, 1)
+        b = dict(pair(label, 1.10, 2), previousPair=a)
+        control = VisualControl(lambda: b, .69, .69, clock=lambda: 1.25)
+        for view in ('extClock', 'nearClock'):
+            for end in (1.10, 1.12):
+                first = dict(a, **{view: dict(a[view], sourceLatest=end, availableAt=end)})
+                b['previousPair'] = first
+                self.assertIsNone(control.admission(b, 1.))
+                with self.assertRaisesRegex(ValueError, 'visual_start_changed'):
+                    control.dispatch_admission(label, 1., lambda: None)
+            first[view].update(sourceLatest=1.09)
+            self.assertTrue(control.admission(b, 1.))
+
     def test_first_vote_expires_during_final_off_check(self):
         for case in ('fresh', 'changed', 'dissent', 'unstable', 'timeout', 'pose'):
             with self.subTest(case=case):
@@ -434,7 +465,7 @@ class DirectionTest(unittest.TestCase):
             menu = Catalog(profiles())
             menu.sequence_v2 = True
             def pose():
-                self.assertGreaterEqual(clock.now, 100.6)
+                self.assertGreaterEqual(clock.now, 101.2)
                 return angle, clock.now
             def publish(labels, at):
                 nonlocal latest
@@ -916,6 +947,16 @@ class VisualSequenceTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertEqual(self.run_sequence('wrist_shoulder'+suffix), reason)
                 self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up','shoulder/down'])
+
+    def test_every_new_pose_and_endpoint_follows_the_settling_window(self):
+        for scenario in ('wrist_review', 'side_drift', 'centered_direct'):
+            outcome = (self.centered_run(scenario) if scenario == 'centered_direct'
+                       else self.run_sequence(scenario))
+            self.assertIn(outcome, ('preclose_ready', 'shoulder_reentry_observed'))
+            for result, boundary in zip(self.rows, self.boundaries[1:], strict=True):
+                action = result['action']
+                wait = 1.2 if action['request']['motor'] == 4 else .6
+                self.assertGreaterEqual(boundary, action['outputOffHostBounds']['latest'] + wait)
 
     def test_wrist_review_brakes_earlier_at_edge_and_keeps_late_dissent(self):
         for scenario, ms in [('wrist_review', 500), ('wrist_review_center', 680),

@@ -37,11 +37,20 @@ def table():
         sideBox=[900, 650, 54, 180], width=54, sx=17, sy=67.5, nx=0, ny=17.5, gap=132,
         objectWidth=40, objectHeight=62, nearTop=-14, nearBox=[140, 98, 40, 62],
         leftMargin=38, rightMargin=38, contourDistances=[39, 39], distalDepth=[85]*3,
-        edgeOverlapDepth=[86]*3, sideOverlapDepth=[86]*3)
+        edgeOverlapDepth=[86]*3, sideOverlapDepth=[86]*3, sideTracking='paired_markers')
     return policy(config)
 
 
 class CloseObservationTest(unittest.TestCase):
+    def test_legacy_reference_does_not_override_observed_tracking(self):
+        p = table()
+        p.anchor.pop('sideTracking')
+        observed = observe_close(p, *images(), eligible=[CLOSE])
+        self.assertEqual(observed['vote']['action'], CLOSE)
+        self.assertEqual(observed['features']['sideTracking'], 'paired_markers')
+        p.anchor['sideTracking'] = 'single_marker_wrist_contour'
+        self.assertIn('reference_scene_mismatch', observe_close(p, *images(), eligible=[CLOSE])['blockers'])
+
     def test_same_images_keep_approach_vote_without_making_a_reference(self):
         pair = images()
         baseline = observe_close(table(), *pair, eligible=[CLOSE])

@@ -10,10 +10,9 @@ from learning.close_goal import CORRECTABLE, approach_menu, projection_blocker, 
 from learning.close_transition import evaluate_window
 from learning.close_transition_evidence import verify_outputs
 from learning.dual_view_capture import load_policy, verified
-from learning.dual_view_policy import Catalog
+from learning.dual_view_policy import Catalog, settled_after_off
 from learning.perception_replay import images, key, read, require
 from learning.pick_approach_audit import policy_digest
-from learning.postclose_cycle import M4_SETTLE_SECONDS
 from learning.table_cycle_audit import _frames
 from learning.table_grip import CLOSE, TableGripPolicy
 from learning.sequence_approach import SequenceApproachPolicy
@@ -38,8 +37,7 @@ def _window(rows, actions, closing):
                 and not a.get('cancelAttempted') for a in actions), 'approach_not_completed')
     off = last['action']['outputOffHostBounds']['latest']
     require(all(r['candidateVerifiedOffAt'] > off for r in rows[-2:]), 'missing_final_off_pair')
-    delay = M4_SETTLE_SECONDS if last['action']['request']['motor'] == 4 else .6
-    return rows[-2:], rows[-1]['decidedAt'], off + delay
+    return rows[-2:], rows[-1]['decidedAt'], settled_after_off(off, last['action']['request']['motor'])
 
 
 def _capture(folder, journal, before, after, *, expected=None):
@@ -167,8 +165,7 @@ def _references(plan, folder, setup, references, journal, seen, first_row, query
         settled = None
         if len(actions) > 1:
             previous = actions[-2]['action']
-            delay = M4_SETTLE_SECONDS if previous['request']['motor'] == 4 else .6
-            settled = previous['outputOffHostBounds']['latest'] + delay
+            settled = settled_after_off(previous['outputOffHostBounds']['latest'], previous['request']['motor'])
         windows = ((admission, start, settled), _window(rows, actions, False))
         if visibility:
             angle = last['startPoseChecks'][-1]['shoulderDeg']
@@ -218,7 +215,8 @@ def replay_close_transition(folder, *, journal=None, before=None, after=None, co
                 following = actions[index]
                 pair = [r for r in rows if list(key(r)) in following['admissionPairs']]
                 start = following['action']['startHostBounds']['earliest']
-                settled = actions[index-1]['action']['outputOffHostBounds']['latest'] + .6
+                action = actions[index-1]['action']
+                settled = settled_after_off(action['outputOffHostBounds']['latest'], action['request']['motor'])
                 endpoint, _ = _evaluate(folder, plan, policy, bindings, (pair, start, settled), set())
             sample['terminal'].update(blockers=endpoint['blockers'], measurements=endpoint['measurements'])
         report['feedback'] = data

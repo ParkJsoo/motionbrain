@@ -597,8 +597,30 @@ class TimingTest(unittest.TestCase):
             if early:
                 self.assertEqual(step.trace[-1]['reason'], 'near_descent_observation_missing')
 
+    def test_fixed_review_wakes_before_the_next_poll_without_extending_the_image(self):
+        plan = dict(self.plan, jointTiming=SIDE_PROFILE)
+        catalog = live_catalog(plan, execution_profiles(plan))
+        for label, ms in (('elbow/up', 440), ('wrist/down', 510)):
+            before = dict(pair(label, 99.95, 1), features=scene(sy=0), reason='clear_before_descent'
+                          if label == 'elbow/up' else 'wrist_reentry')
+            now = 100.
+            control = VisualControl(lambda: before, .69, .69, clock=lambda: now)
+            step = _VisualStep(control, catalog, None, None, None, None, None, None,
+                               False, False, False, False, None)
+            step.label, step.boundary = label, 99.
+            req = dict(kind='pulse', commandId='id')
+            with patch.object(step, '_check_admission', return_value=(before, before)):
+                step.guard(None, req)
+            self.assertEqual(step.during(req, 100.), 'continue')
+            self.assertAlmostEqual(step.feedback_deadline(), 100.64)
+            now = 100. + ms/1000
+            self.assertAlmostEqual(step.feedback_wakeup(), now)
+            self.assertEqual(step.during(req, 100.), 'cancel')
+
     def test_shoulder_review_reserves_stop_time_and_keeps_visual_deadline(self):
-        _, _, old = self.shoulder_review(SHOULDER_PROFILE)
+        _, step, old = self.shoulder_review(SHOULDER_PROFILE)
+        self.assertEqual(old(350), 'continue')
+        self.assertAlmostEqual(step.feedback_wakeup(), 100.4)
         self.assertEqual(old(409), 'planned_stop')
         for delay, stop in ((20, 500), (65, 485), (120, 430)):
             with self.subTest(delay=delay):
@@ -632,6 +654,7 @@ class TimingTest(unittest.TestCase):
                        lambda s: s['previousPair'].update(nearFrameId=s['nearFrameId']),
                        lambda s: s['previousPair'].update(reason='visual_brake'),
                        lambda s: s['previousPair']['extClock'].update(sourceEarliest=99.99),
+                       lambda s: s['previousPair']['extClock'].update(sourceLatest=100.14, availableAt=100.15),
                        lambda s: s['previousPair']['features'].update(sx=15),
                        lambda s: s['features'].update(distalDepth=[22]*3),
                        lambda s: s['features'].update(objectWidth=49)):

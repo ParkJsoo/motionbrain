@@ -19,7 +19,9 @@ def _object(f):
 
 
 def _same_scene(start, now):
+    # 과거 탁상 기준에는 추적 방식이 없을 수 있다. 관측에 기록된 방식은 이후에도 유지한다.
     return (all(now.get(k) == start.get(k) for k in ('nearObservationMode', 'sideObservationMode'))
+            and ('sideTracking' not in start or start['sideTracking'] == now.get('sideTracking'))
             and np.max(np.abs(_object(now)-_object(start))) <= 4)
 
 

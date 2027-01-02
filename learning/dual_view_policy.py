@@ -171,6 +171,18 @@ def usable(sample, boundary, now, max_age, max_skew):
     return now-earliest <= max_age and skew <= max_skew
 
 
+def settled_after_off(off, motor):
+    """이 시각 뒤의 새 관측으로 정착 여부를 확인한다. 대기만으로 정지를 판정하지 않는다."""
+    if motor == 4:
+        from learning.postclose_cycle import M4_SETTLE_SECONDS
+        return off + M4_SETTLE_SECONDS
+    return off + .6
+
+
+def _separate_exposures(first, second):
+    return all(first[k]['sourceLatest'] < second[k]['sourceEarliest'] for k in ('extClock', 'nearClock'))
+
+
 class DispatchObservationExpired(ValueError):
     pass
 
@@ -215,9 +227,9 @@ class VisualControl:
                 and sample.get('closeCommandId') == first.get('closeCommandId')
                 and sample.get('candidateVerifiedOffAt') == first.get('candidateVerifiedOffAt')
                 and all(first.get(k) == sample.get(k) for k in ('nearObservationMode', 'sideObservationMode'))
+                and (first.get('features') or {}).get('sideTracking') == (sample.get('features') or {}).get('sideTracking')
                 and all(first[k] != sample[k] for k in ('frameId','nearFrameId'))
-                and all(first[k]['sourceEarliest'] < sample[k]['sourceEarliest']
-                        for k in ('extClock','nearClock')))
+                and _separate_exposures(first, sample))
 
     def _check_dispatch_vote(self, sample, label, boundary, now, *, oldest=None):
         if (not isinstance(sample, dict) or sample.get('fault')
@@ -368,8 +380,7 @@ class VisualControl:
                        for p in (first, sample))
                 or any(not first.get(k) or not sample.get(k) or first[k] == sample[k]
                        for k in ('frameId', 'nearFrameId'))
-                or any(first[k]['sourceEarliest'] >= sample[k]['sourceEarliest']
-                       for k in ('extClock', 'nearClock'))):
+                or not _separate_exposures(first, sample)):
             return False
         pairs = ((start, first), (start, sample), (first, sample))
         if table:
@@ -733,12 +744,8 @@ class _VisualStep:
         self.previous = previous
         after = previous['off'] if previous else None
         grip = getattr(self.catalog, 'table_grip', False) is True
-        if grip and previous:
-            # 차단 직후 영상 두 장이 모두 관성 구간에 속하지 않도록 한다.
-            after += .6
-            self.sleep(max(0., after-self.control.clock()))
-        if self.sequence_v2 and previous and previous['label'] == 'shoulder/down':
-            after += .6
+        if self.sequence_v2 and previous:
+            after = settled_after_off(after, ACTIONS[previous['label']][0])
             self.sleep(max(0., after-self.control.clock()))
         self.starting_angle, boundary = self.off_pose()
         if not self._shoulder_after(self.starting_angle):
@@ -1019,15 +1026,12 @@ class _VisualStep:
             elif getattr(self.catalog, 'early_m3_review', False) is True:
                 if self.label != 'elbow/down' or timing.get('nearReviewMs') != 590:
                     raise ValueError('phase1_m3_review_timing_required')
-                self.timing['earlyReviewMs'] = options['near_review_ms'] = timing['nearReviewMs']
+                options['near_review_ms'] = timing['nearReviewMs']
             elif timing.get('nearReviewMs') and (self.admission[1]['features']['sy'] >= -35
                                                or self.admission[1].get('reason') in ('wrist_reentry', 'shoulder_reentry')):
                 options['near_review_ms'] = timing['nearReviewMs']
-                # M3는 조회 응답을 기다리는 중에도 ACK 기준 검토 시각에 깨운다.
-                if self.label == 'elbow/down':
-                    self.timing['earlyReviewMs'] = timing['nearReviewMs']
-                    if getattr(self.catalog, 'm3_agreement', False) is True:
-                        options['m3_agreement'] = True
+                if self.label == 'elbow/down' and getattr(self.catalog, 'm3_agreement', False) is True:
+                    options['m3_agreement'] = True
                 if timing.get('quietReviewMs') and self.admission[1].get('reason') == 'shoulder_reentry':
                     options['shoulder_timing'] = timing
             if timing.get('clearanceReviewMs') and self.admission[1].get('reason') == 'clear_before_descent':
@@ -1042,7 +1046,9 @@ class _VisualStep:
                 self.timing['clearanceReviewMs'] = options['near_review_ms']
                 if getattr(self.catalog, 'edge_clearance', False) is True:
                     options['edge_review'] = True
-                    self.timing['earlyReviewMs'] = options['near_review_ms']
+            # 고정 검토 시각도 조회 대기를 끊는다. M4 연장 시각은 매 투표의 shoulderReviewBy로 갱신한다.
+            if 'near_review_ms' in options and 'shoulder_timing' not in options:
+                self.timing['earlyReviewMs'] = options['near_review_ms']
         if _visual_servo(self.catalog):
             from learning.visual_servo import updated_limits
             self.timing['descentLimits'] = updated_limits(self.previous, self.admission, self.catalog.descent_limits)

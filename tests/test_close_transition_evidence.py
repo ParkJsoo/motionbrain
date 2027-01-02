@@ -87,6 +87,20 @@ def episode(*, closing=True, cancel=False, prior=5):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_second_admission_requires_a_new_off_check_after_settling(self):
+        plan, rows, actions, journal, before, after = episode(closing=False)
+        ready = actions[0]['action']['outputOffHostBounds']['latest'] + .6
+        for boundary in (ready-.001, ready):
+            actions[1]['offConfirmedAt'] = boundary
+            for row in rows[-3:]:
+                row['candidateVerifiedOffAt'] = boundary
+            args = plan, rows, actions, journal, before, after
+            if boundary < ready:
+                with self.assertRaisesRegex(ValueError, 'invalid_output_clock'):
+                    verify_outputs(*args)
+            else:
+                self.assertIsNone(verify_outputs(*args))
+
     def test_pose_and_vote_must_still_match_at_submission(self):
         for case in ('dissent', 'late_pose', 'angle'):
             with self.subTest(case=case), self.assertRaises(ValueError):
