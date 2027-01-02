@@ -26,6 +26,7 @@ const axis = z.int().min(1).max(5)
 const percent = z.int().min(1).max(100)
 export const manualInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('preview') }),
+  z.strictObject({ type: z.literal('display'), ticket: z.uuid(), displayed }),
   z.strictObject({ type: z.literal('light'), ticket: z.uuid(), on: z.boolean() }),
   z.strictObject({ type: z.literal('arm'), ticket: z.uuid() }),
   z.strictObject({

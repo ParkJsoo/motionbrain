@@ -6,6 +6,7 @@ import {
   recheckAccessMs,
   requiresLiveVideo,
   isFreshTicket,
+  ticketLimitMs,
   canInterrupt,
 } from '../domain/control.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -281,11 +282,33 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
     )
       return publish(true)
     if (!entry || entry.generation !== generation || !isFreshTicket(entry.time, now())) {
+      // The screen may clear just after ARM or press, before the browser sees
+      // the new challenge. The older ticket may revoke a view, never refresh it.
+      if (
+        message.type === 'display' &&
+        entry &&
+        entry.generation !== generation &&
+        isFreshTicket(entry.time, now()) &&
+        displayed
+      ) {
+        if (message.displayed.external === null) displayed.external = null
+        if (message.displayed.gripper === null) displayed.gripper = null
+        if (requiresVideo()) checkVideo()
+      }
       if (message.type === 'light') return publish(true)
-      if (message.type !== 'pulse') disconnect()
+      if (message.type !== 'pulse' && message.type !== 'display') disconnect()
       return
     }
     if (requiresVideo() && !ops.healthy) return void finish('disarm', true)
+    // A late frame must not hide a gap in the display between two ticks.
+    if ((message.type === 'pulse' || message.type === 'display') && requiresVideo() && !checkVideo()) return
+    // A draw may complete between challenges. It never counts as a pulse,
+    // consumes a ticket, confirms a held input or authorizes a command.
+    if (message.type === 'display') {
+      displayed = message.displayed
+      if (requiresVideo()) checkVideo()
+      return
+    }
     if (message.type === 'pulse') {
       if (entry.used) return
       entry.used = true
@@ -354,10 +377,15 @@ export function manualSession({ client, login, ops, preview, ownership }: Sessio
       void perform(
         (valid) =>
           device.arm(() => {
-            if (!valid() || !ops.healthy || !isFreshTicket(entry.time, now()) || cameras.missing(displayed))
-              return null
+            if (!valid()) return { reason: '조작 연결 또는 권한 만료' }
+            if (!ops.healthy) return { reason: '기록 저장소 확인 필요' }
+            const at = now()
+            if (!isFreshTicket(entry.time, at))
+              return { reason: 'ARM 표식 ' + Math.round(at - entry.time) + 'ms / ' + ticketLimitMs + 'ms' }
+            const reason = cameras.missing(displayed)
+            if (reason) return { reason }
             session = randomBytes(16).toString('hex')
-            return session
+            return { session }
           }, valid),
         (state) => transition('armed', state),
       )

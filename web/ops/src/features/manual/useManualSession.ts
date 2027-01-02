@@ -26,6 +26,18 @@ export function useManualSession({ active, credential, onLock, storage }: Option
   const acknowledge = useCallback((camera: Camera, frameKey: string | null) => {
     frames.current[camera] = frameKey
     setReady(!!frames.current.external && !!frames.current.gripper)
+    const ws = socket.current
+    if (
+      ws?.readyState === WebSocket.OPEN &&
+      ticket.current &&
+      control.current &&
+      focused.current &&
+      document.hasFocus() &&
+      !document.hidden
+    ) {
+      const update: ManualInput = { type: 'display', ticket: ticket.current, displayed: frames.current }
+      ws.send(JSON.stringify(update))
+    }
   }, [])
   const [view, setView] = useState<ManualView | null>(null)
   const [message, setMessage] = useState('')

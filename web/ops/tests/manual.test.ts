@@ -393,6 +393,28 @@ test('영상 실패 전 시작한 축 권한 조회가 늦게 끝나도 새 출�
   assert.ok(peer.entries.some((row) => row.detail.includes('외부 카메라')))
 })
 
+test('축 권한 조회 중 화면 무효화는 다음 pulse 전에 구동을 차단하고 DISARM 한다', async (t) => {
+  const data = await setup(t)
+  const peer = await armed(t, data)
+  const gate = Promise.withResolvers<void>()
+  data.waitLease = gate.promise
+  const before = data.reads.length
+  peer.press()
+  await until(() => peer.view.phase === 'pressing' && data.reads.slice(before).includes('/manual_leases'))
+  peer.pulse = false
+  peer.send({ type: 'display', ticket: peer.view.ticket, displayed: { ...peer.displayed, gripper: null } })
+  await until(() => data.calls.at(-1)?.cmd === 'disarm')
+  gate.resolve()
+  await peer.closed
+  assert.deepEqual(
+    data.calls.map((p) => p.cmd),
+    ['arm', 'disarm'],
+  )
+  assert.ok(
+    peer.entries.some((row) => row.detail.includes('집게 위 카메라') && row.detail.includes('표시 없음')),
+  )
+})
+
 test('기록 잠금 중 구동하지 않고 STOP을 즉시 전달한다', { timeout: 6000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'manual-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -603,6 +625,10 @@ test('ARM 직전 조회 둘이 각각 기한 안이어도 누름이 만료되면
   peer.arm()
   await peer.wait('checking')
   assert.match(peer.entries[0].detail, /전송 조건 만료/)
+  assert.match(
+    peer.entries[0].detail,
+    /ARM 표식 \d+ms \/ 350ms · \/status \d+ms · \/manual_leases \d+ms · 기록 \d+ms/,
+  )
   data.readDelay = null
   await peer.wait('idle')
   assert.deepEqual([...data.calls], [])

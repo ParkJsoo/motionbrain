@@ -91,10 +91,13 @@ export function cameraSession(start: Preview, fault: (reason: string) => void) {
     },
     missing(displayed: Displayed | null) {
       for (const view of ['external', 'gripper'] as const) {
-        const sample = feeds.get(view)?.times.get(displayed?.[view] ?? '')
+        const current = feeds.get(view)
+        const sample = current?.times.get(displayed?.[view] ?? '')
         const age = sample ? Date.now() - sample.sourceMs : Infinity
         if (!sample || performance.now() >= sample.deadline || age < 0 || age >= cameraLimitMs) {
-          return cameraNames[view] + ' · 최신 영상 표시 미확인'
+          const latest = current ? Date.now() - current.sourceMs + 'ms' : '없음'
+          const shown = sample ? age + 'ms' : displayed?.[view] ? '확인 불가' : '없음'
+          return cameraNames[view] + ' · 최신 영상 표시 미확인 · 원본 ' + latest + ' · 표시 ' + shown
         }
       }
       return ''

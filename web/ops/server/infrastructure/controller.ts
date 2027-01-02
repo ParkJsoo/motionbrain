@@ -124,13 +124,11 @@ export function controller(
     }
     return request
   }
-  function permit(valid: unknown, action: string, request: string) {
-    if (!valid) {
-      const error = new NotSent('전송 조건 만료 · 미전송')
-      record('fault', action, error.message, { request })
-      recorded.add(error)
-      throw error
-    }
+  function notSent(action: string, request: string, detail = ''): never {
+    const error = new NotSent('전송 조건 만료 · 미전송' + (detail ? ' · ' + detail : ''))
+    record('fault', action, error.message, { request })
+    recorded.add(error)
+    throw error
   }
   async function command<T extends { commandId: number }>(
     action: string,
@@ -206,7 +204,8 @@ export function controller(
     const state = await read(armed, 0, limits)
     // A newer stop or owner supersedes this observation. Do not start its next GET.
     if (valid) check(valid(), '이전 상태 조회 종료')
-    return { state, current: await inactive(armed, limits) }
+    const statusAt = performance.now()
+    return { state, statusAt, current: await inactive(armed, limits) }
   }
 
   async function ready(valid: Check, limits?: Limits) {
@@ -241,7 +240,7 @@ export function controller(
     async light(on, armed, valid, canSend) {
       const label = on ? '라이트 켜기' : '라이트 끄기'
       const requestId = await prepare(label)
-      permit(canSend(), label, requestId)
+      if (!canSend()) notSent(label, requestId)
       await command(
         label,
         '/light',
@@ -256,16 +255,30 @@ export function controller(
       return state
     },
     async arm(begin, valid) {
-      const { current } = await idle(false, valid)
+      const start = performance.now()
+      const { current, statusAt } = await idle(false, valid)
+      const leasesAt = performance.now()
       const requestId = await prepare('ARM')
-      const opsSession = begin()
-      permit(opsSession, 'ARM', requestId)
+      const readyAt = performance.now()
+      const admission = begin()
+      if ('reason' in admission) {
+        const ms = (delta: number) => Math.round(delta) + 'ms'
+        const timing =
+          '/status ' +
+          ms(statusAt - start) +
+          ' · /manual_leases ' +
+          ms(leasesAt - statusAt) +
+          ' · 기록 ' +
+          ms(readyAt - leasesAt)
+        notSent('ARM', requestId, admission.reason + ' · ' + timing)
+      }
+      if (!admission.session) notSent('ARM', requestId)
       await command(
         'ARM',
         '/command',
         {
           cmd: 'arm',
-          opsSession,
+          opsSession: admission.session,
           opsAtMs: current.opsAtMs,
           expectedBootId: bootId,
           expectedGeneration: current.motors[0].generation,
@@ -294,7 +307,7 @@ export function controller(
       check(valid(), '출력 전송 조건 만료')
       const label = gesture.label + ' ' + gesture.percent + '%' + (lease ? ' 유지' : '')
       const requestId = await prepare(label)
-      permit(valid(), label, requestId)
+      if (!valid()) notSent(label, requestId)
       gesture.receipt = command(
         label,
         '/joint',

@@ -135,6 +135,15 @@ test(
     t.after(() => browser.close())
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
     // Inspect scheduled waits, not wall time under CI load.
+    let acknowledged = false
+    page.on('websocket', (socket) => {
+      if (!socket.url().endsWith('/manual')) return
+      socket.on('framesent', ({ payload }) => {
+        const packet = JSON.parse(payload.toString())
+        if (packet.type === 'display' && packet.displayed.external && packet.displayed.gripper)
+          acknowledged = true
+      })
+    })
     await page.addInitScript(() => {
       const fastPolls = new Set<unknown>()
       window.setTimeout = new Proxy(window.setTimeout, {
@@ -155,6 +164,7 @@ test(
     await page.getByText('영상 수신 중').waitFor()
     assert.equal(await page.locator('canvas:visible').count(), 2)
     await page.waitForFunction(() => document.body.dataset.fastPolling === 'yes')
+    assert.ok(acknowledged)
     await button('ARM').click()
     await button('팔꿈치 내림').hover()
     await page.mouse.down()
@@ -183,18 +193,29 @@ test('집게 JPEG 해독 실패만 발생하면 해당 카메라를 장애 원�
   const browser = await chromium.launch({ channel: 'chrome', headless: true })
   t.after(() => browser.close())
   const page = await browser.newPage()
+  let invalidated = false
+  page.on('websocket', (socket) => {
+    if (!socket.url().endsWith('/manual')) return
+    socket.on('framesent', ({ payload }) => {
+      const packet = JSON.parse(payload.toString())
+      if (packet.type === 'display' && packet.displayed.external && packet.displayed.gripper === null)
+        invalidated = true
+    })
+  })
   page.setDefaultTimeout(5000)
   await page.goto(data.origin)
   await enter(page)
   await page.getByRole('button', { name: '제어기·카메라 연결' }).click()
   await page.getByRole('button', { name: 'ARM', exact: true }).click()
   await page.getByText('방향 입력 대기').waitFor()
+  invalidated = false
   data.frames = { gripper: Buffer.from('invalid jpeg').toString('base64') }
   await page
     .locator('.manualIncident')
     .getByText(/집게 위 카메라/)
     .waitFor()
   await page.getByText('요청 실패 · IDLE 및 5축 OFF 확인').waitFor()
+  assert.ok(invalidated)
   assert.deepEqual(
     data.calls.map((row) => row.cmd),
     ['arm', 'disarm'],

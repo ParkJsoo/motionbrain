@@ -33,7 +33,7 @@ export interface Controller {
   connect(valid: Check): Promise<Reading | null>
   checkArmed: Read
   light(on: boolean, armed: boolean, valid: Check, canSend: Check): Promise<Reading>
-  arm(begin: () => string | null, valid: Check): Promise<Reading>
+  arm(begin: () => { session: string } | { reason: string }, valid: Check): Promise<Reading>
   move(session: string, gesture: Gesture, valid: Check, current: Check): Promise<Reading>
   release(
     joint: string,
