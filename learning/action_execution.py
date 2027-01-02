@@ -761,6 +761,11 @@ class BoundedActionExecutor:
                     origin = self.port.transport.bases['controller']
                     lookup = leases.enter_context(lookup_worker.reserve(r,origin))
                 baseline = self.port.preflight(r)
+                stream_ordinal = getattr(lookup, 'stream_ordinal', None)
+                if stream_ordinal is not None and (
+                        not v2 or stream_ordinal != row.get('sequenceOrdinal')
+                        or stream_ordinal != self.port.sequence_count + 1):
+                    raise ValueError('stream_ordinal_changed')
                 if 'sequenceCursor' in row and (
                         baseline['verifiedOffSequence'] != row['sequenceCursor']
                         or self.port.sequence_count + 1 != row['sequenceOrdinal']):

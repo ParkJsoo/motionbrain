@@ -148,6 +148,12 @@ For M4, include the integer `motorDefaultSpeed` alongside `command` in the plan 
 
 The [ordinary timer test](tests/test_bounded_service_native.py) ran the control loop every 1 ms on a simulated clock. All eight directions on M1, M2, M3 and M5 reached PWM magnitude 178 at 851 ms with a 1,200 ms budget. A separate M3 request for +255 over 1,000 ms peaked at +200. These tests cover the driver ramp and cutoff. Physical displacement and grasp performance remain unverified.
 
+### V2 transport comparison and hardware limits
+
+Confirm supervision and permission to read, release control and verify IDLE, DISARM and all five outputs OFF on the registered boot. With the `esp32dev_ops_v2_read_stream` build, the [stationary comparison](tools/compare_v2_reads.py) alternates HTTP and MBR1 status reads on TCP 8082, including initial connection time. Run `python3 tools/compare_v2_reads.py --help` from the repository root for arguments. The controller's 115200 baud USB diagnostics cover M4 only. Opening the port may reset the controller and the interface lacks V2 command lookup.
+
+Like the status GET, MBR1 allows unauthenticated reads. Use it only on a trusted local network. Commands, STOP and cancellation retain their HTTP routes and authentication rules. HTTP remains the host default. The experimental `v2ReadStream` option requires asynchronous V2 lookup. A missed 160 ms deadline or mismatched reply retires the connection without retry. A lookup failure during motion triggers cancellation and a journal lock. Current cancellation maintenance rejects MBR1 failure evidence. **Keep this option disabled in physical motion plans. Hardware verification covers stationary comparisons only.**
+
 ### Dual-view alignment up to the point before closure
 
 Build the dedicated application with `pio run -e esp32dev_dual_view_sequence_v2`. In the [runner](tools/run_dual_view_policy.py), set `controllerProfile` to `dual_view_sequence_v2`, `responsePolicy.approachEvaluation` to `close_coordinates`, and `poseAwareCandidates`, `useDevicePoseLimits`, `asyncActionLookup` and `ackAlignedGripperCapture` to `true`. Maximum age and skew are each 0.69 s. Require at least 0.4 s of remaining validity before dispatch. Use `--observe` for IDLE observation only.

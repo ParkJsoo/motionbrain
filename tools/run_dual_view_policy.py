@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from learning.action_execution import (BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2,
                                        V2_M4_DESCENT_PERCENT, finite, v2_m4_scale_matches)
 from learning.action_lookup_worker import ActionLookupWorker
+from learning.v2_read_stream import endpoint as stream_endpoint
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
 from learning.attended_collection_profile import ordinary_output_limits
@@ -34,6 +35,17 @@ from learning.supervised_transport import SequencePort
 
 
 LEFT_REVIEW_POLICY = 'f6522f7dac34794fb01eaa5d7b017ebc8dbb55e4426beb08b60970c67df778bf'
+
+
+def stream_enabled(plan):
+    enabled = plan.get('v2ReadStream', False)
+    if type(enabled) is not bool or enabled and (
+            plan.get('controllerProfile') != SEQUENCE_V2 or plan.get('asyncActionLookup') is not True
+            or plan.get('recoverCancelledReads', False) is not False):
+        raise ValueError('invalid_v2_read_stream')
+    if enabled:
+        stream_endpoint(plan['controllerUrl'])
+    return enabled
 
 
 def live_catalog(plan, profiles, *, policy=None):
@@ -424,6 +436,7 @@ def main(argv=None):
     if type(overlap_pose) is not bool or (overlap_pose and not ack_aligned_capture):
         raise ValueError('overlapping_pose_requires_ack_alignment')
     async_lookup = p.get('asyncActionLookup', False)
+    stream = stream_enabled(p)
     if type(async_lookup) is not bool:
         raise ValueError('invalid_async_action_lookup')
     if 'gripperSerial' in p:
@@ -507,7 +520,7 @@ def main(argv=None):
             blocked['base/right'] = 'left_review_requires_base_left'
     print(json.dumps(dict(planSha256=digest, sideSampleFps=fps, syncDispatchToFrame=sync_dispatch,
                           ackAlignedGripperCapture=ack_aligned_capture, asyncActionLookup=async_lookup,
-                          overlapPoseWithCapture=overlap_pose,
+                          overlapPoseWithCapture=overlap_pose, v2ReadStream=stream,
                           asyncFeedbackIntervalMs=20 if fast_feedback else None,
                           refreshExpiredDispatch=refresh_expired_dispatch,
                           minDispatchVisualReserve=control.dispatch_reserve,
@@ -663,7 +676,7 @@ def main(argv=None):
                     until = time.monotonic()+20
                     while child.is_alive() and latest() is None and time.monotonic() < until:
                         time.sleep(.05)
-                lookup_context = ActionLookupWorker(p['controllerUrl']) if async_lookup else nullcontext()
+                lookup_context = ActionLookupWorker(p['controllerUrl'], stream=stream) if async_lookup else nullcontext()
                 with lookup_context as lookup_worker, (root/'actions.jsonl').open('x') as log:
                     if side_ready is not None:
                         # 외부 카메라와 조회 작업자를 함께 준비한다. 첫 OFF 확인은

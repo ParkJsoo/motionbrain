@@ -148,6 +148,12 @@ M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한�
 
 [일반 타이머 가상 시계 시험](tests/test_bounded_service_native.py)에서 제어 루프를 1ms마다 실행했다. M1·M2·M3·M5 양방향 8건은 1,200ms 명령에서 851ms에 PWM 절댓값 178에 도달했다. M3에 +255를 1,000ms 요청한 별도 1건은 최고 +200이었다. 드라이버의 출력 증가와 차단을 비교한 시험으로, 실물 이동량과 파지 성능은 확인하지 않았다.
 
+### V2 통신 비교와 실물 적용 범위
+
+현장 감독과 조회 허용을 확인하고 등록한 부팅에서 조작권을 반납한 뒤 IDLE·DISARM·5축 OFF를 확인한다. `esp32dev_ops_v2_read_stream` 빌드에서 [정지 조회 비교](tools/compare_v2_reads.py)는 첫 연결을 포함해 HTTP와 TCP 8082의 MBR1 상태 조회를 교대로 측정한다. 저장소 루트에서 `python3 tools/compare_v2_reads.py --help`로 인수를 확인한다. 제어기 USB의 115200 baud M4 진단은 V2 명령 조회를 지원하지 않으며 포트 개방 시 리셋될 수 있다.
+
+MBR1은 기존 상태 GET처럼 인증 없이 읽을 수 있어 신뢰하는 로컬망에서만 쓴다. 명령·STOP·취소는 기존 HTTP 경로와 인증 규칙을 유지한다. 호스트는 기본적으로 HTTP를 쓴다. 실험용 `v2ReadStream`은 비동기 V2 전용이다. 160ms 기한 초과나 응답 불일치 시 연결을 폐기하고 재전송하지 않는다. 구동 중 조회 실패는 취소와 원장 잠금으로 이어진다. 현재 취소 정비는 MBR1 실패 근거를 인정하지 않는다. **정지 비교만 검증했으므로 실물 구동 계획에서는 비활성 상태를 유지한다.**
+
 ### 두 영상으로 정렬하고 닫기 전에 멈추기
 
 `pio run -e esp32dev_dual_view_sequence_v2`로 전용 앱을 빌드한다. [실행기](tools/run_dual_view_policy.py)에서 `controllerProfile`을 `dual_view_sequence_v2`로 지정한다. `responsePolicy.approachEvaluation`은 `close_coordinates`, `poseAwareCandidates`·`useDevicePoseLimits`·`asyncActionLookup`·`ackAlignedGripperCapture`는 모두 `true`로 설정한다. 영상 나이와 시차는 각각 최대 0.69초, 전송 전 영상 유효 여유는 최소 0.4초다. `--observe`는 IDLE에서 관찰만 한다.

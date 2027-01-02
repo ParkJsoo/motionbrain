@@ -1,4 +1,4 @@
-"""Optional process that receives GET identities over IPC and sends no authentication."""
+"""Read-only lookup process. No tokens, writes, retries or transport fallback."""
 from contextlib import contextmanager
 from multiprocessing import get_context
 from threading import Lock
@@ -13,6 +13,7 @@ from learning.action_execution import canonical_request, checked_record
 
 from learning.controller_latency import deadline
 from learning.device_adapter import DeviceReadAdapter, DeviceReadError, ReadOnlyHTTP, TransientDeviceReadError
+from learning.v2_read_stream import BUDGET, ReadStream, endpoint
 
 
 MAX_PACKET_BYTES = 2048
@@ -80,8 +81,36 @@ def _failure(exc, receipts, start):
     return [kind, stage, (time.monotonic_ns() - start) // 1000]
 
 
-def _serve(channel, origin, timeout):
+def _serve_stream(channel, origin):
+    stream = None
+    _send(channel, ['ready', _origin_key(origin)])
+    try:
+        while True:
+            operation, started, data = _receive(channel)
+            if operation == 'prepare':
+                if stream is None:
+                    stream = ReadStream(origin, data)
+                if data != stream.boot:
+                    raise DeviceReadError('stream_boot_changed')
+                stream.status()
+                _send(channel, ['prepared', started, data, stream.ordinal])
+            elif operation == 'read' and stream is not None:
+                record = stream.lookup(data, started)
+                _send(channel, [data['bootId'], data['commandId'], record])
+            else:
+                raise DeviceReadError('unexpected_stream_operation')
+    except Exception:
+        # A lost worker also terminates the lease. Never expose socket details.
+        _send(channel, [None, None, None])
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+def _serve(channel, origin, timeout, stream=False):
     with channel:
+        if stream:
+            return _serve_stream(channel, origin)
         receipts = []
         transport = ReadOnlyHTTP(controller_url=origin, camera_url=origin,
                                  perception_url=origin, timeout=timeout,
@@ -102,15 +131,37 @@ def _serve(channel, origin, timeout):
 
 
 class _Pending:
-    def __init__(self, worker, binding):
+    def __init__(self, worker, binding, until=None):
         self.worker, self.binding = worker, binding
+        self.until = until
 
     def done(self):
-        return bool(select.select([self.worker.channel],[],[],0)[0]) or not self.worker.process.is_alive()
+        return ((self.until is not None and time.monotonic() >= self.until)
+                or bool(select.select([self.worker.channel],[],[],0)[0]) or not self.worker.process.is_alive())
 
     def result(self, timeout):
+        if self.until is None:
+            return self._read(timeout)
+        if self.worker.pending is not self or self.worker.stream_failed:
+            raise DeviceReadError('stream_response_already_consumed')
+        try:
+            record = self._read(timeout)
+            if time.monotonic() >= self.until:
+                raise DeviceReadError('stream_result_expired')
+            return record
+        except Exception as exc:
+            self.worker.stream_failed = True
+            now = time.monotonic()
+            error = TransientDeviceReadError('stream_lookup_failed')
+            error.lookup_failure = dict(cause='deadline' if now >= self.until else 'unverified',
+                                        stage='mbr1', elapsedUs=int((now-(self.until-BUDGET))*1e6))
+            raise error from exc
+
+    def _read(self, timeout):
         if timeout != 0 or not self.worker.process.is_alive():
             raise DeviceReadError('lookup_worker_response_missing')
+        if self.until is not None and time.monotonic() >= self.until:
+            raise DeviceReadError('stream_result_expired')
         boot, cid, record = _receive(self.worker.channel)
         if (boot, cid) != self.binding:
             raise DeviceReadError('lookup_worker_response_unverified')
@@ -128,30 +179,43 @@ class _Pending:
 
 
 class _Lease:
-    def __init__(self, worker, request):
+    def __init__(self, worker, request, ordinal):
         self.worker, self.request = worker, request
+        self.stream_ordinal = ordinal
         self.binding = (request['bootId'],request['commandId'])
 
     def check_ready(self, owner_origin):
         w = self.worker
-        if (w.owner != self.binding or w.pending or not w.process.is_alive()
+        if (w.owner != self.binding or w.pending or w.stream_failed or not w.process.is_alive()
                 or w.bound_origin != _origin_key(owner_origin)):
             raise ValueError('lookup_worker_not_ready')
 
     def begin(self):
         with self.worker.lock:
             self.check_ready(self.worker.origin)
-            _send(self.worker.channel,self.request)
-            self.worker.pending = _Pending(self.worker,self.binding)
+            started = time.monotonic()
+            packet = ['read', started, self.request] if self.worker.stream else self.request
+            try:
+                _send(self.worker.channel, packet)
+            except BaseException:
+                self.worker.stream_failed = self.worker.stream
+                raise
+            self.worker.pending = _Pending(self.worker, self.binding, started+BUDGET if self.worker.stream else None)
             return self.worker.pending
 
 
 class ActionLookupWorker:
     """Reserve for one command before dispatch. Close after DISARM, outside the active loop."""
-    def __init__(self, origin, timeout=.16):
+    def __init__(self, origin, timeout=.16, *, stream=False):
         if type(timeout) not in (int, float) or not 0 < timeout <= .2:
             raise ValueError('invalid_lookup_timeout')
         self.origin, self.timeout = origin, timeout
+        if type(stream) is not bool or stream and timeout != BUDGET:
+            raise ValueError('invalid_stream_settings')
+        self.stream = stream
+        self.stream_failed = False
+        if stream:
+            endpoint(origin)
         self.bound_origin = None
         _origin_key(origin)
         self.process = self.channel = self.pending = self.owner = None
@@ -166,7 +230,7 @@ class ActionLookupWorker:
             # can appear readable while its payload is still being sent.
             self.channel, child = socket.socketpair(type=socket.SOCK_DGRAM)
             self.channel.setblocking(False)
-            self.process = context.Process(target=_serve, args=(child,self.origin,self.timeout), daemon=True)
+            self.process = context.Process(target=_serve, args=(child,self.origin,self.timeout,self.stream), daemon=True)
             try:
                 self.process.start()
                 child.close()
@@ -186,7 +250,7 @@ class ActionLookupWorker:
         with self.lock:
             if _origin_key(owner_origin) != self.bound_origin and self.process is not None:
                 raise ValueError('lookup_controller_origin_mismatch')
-            if self.owner or self.process is None or not self.process.is_alive():
+            if self.owner or self.process is None or not self.process.is_alive() or self.stream_failed:
                 raise ValueError('lookup_worker_not_ready')
             if self.pending:
                 if not self.pending.done():
@@ -196,11 +260,29 @@ class ActionLookupWorker:
                 try:
                     self.pending.result(timeout=0)
                 except TransientDeviceReadError:
+                    if self.stream:
+                        raise
                     pass  # A bound transport failure has been consumed.
+            ordinal = None
+            if self.stream:
+                # Before the HTTP preflight and final visual guard, never in the
+                # active feedback loop. One connection remains bound to one boot.
+                self.stream_failed = True
+                start = time.monotonic()
+                _send(self.channel, ['prepare', start, binding[0]])
+                if not select.select([self.channel], [], [], BUDGET)[0]:
+                    raise DeviceReadError('stream_not_ready')
+                reply = _receive(self.channel)
+                if (not isinstance(reply, list) or len(reply) != 4 or reply[:3] != ['prepared', start, binding[0]]
+                        or type(reply[3]) is not int or not 1 <= reply[3] <= 32
+                        or time.monotonic() - start >= BUDGET):
+                    raise DeviceReadError('stream_not_ready')
+                ordinal = reply[3]
+                self.stream_failed = False
             self.owner = binding
 
         try:
-            yield _Lease(self,request.copy())
+            yield _Lease(self,request.copy(),ordinal)
         finally:
             with self.lock:
                 self.owner = None
