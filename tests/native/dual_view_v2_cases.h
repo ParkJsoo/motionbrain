@@ -1,3 +1,5 @@
+#include "v2_read_stream_cases.h"
+
 // 실제 수동 갱신 토큰과 PWM 경로를 연결하고 HTTP 디스패치만 모의한다.
 static int manualV2(const bounded::Request& action, const char* mode) {
   using namespace BoundedActions;
@@ -455,6 +457,8 @@ static void rejectGraspVariants(const bounded::Request& request) {
 // 실제 실행기·모터·M4 제어기. 센서 각도와 시각만 가상 입력이다.
 static int sequenceV2(const char* mode) {
   using namespace bounded;
+  const bool stream = named(mode, "stream-stop") || named(mode, "stream-cancel");
+  if (stream) mode = named(mode, "stream-stop") ? "base-stop" : "cancel";
   const auto is = [mode](const char* name) { return named(mode, name); };
   if (is("base-gap")) baseWriteDelayMs = 24;
   if (is("grasp-ramp-delay")) gripWriteDelayMs = 24;
@@ -872,7 +876,8 @@ static int sequenceV2(const char* mode) {
       if ((is("m4-full") || is("m4-general-angle")) && ms == 1390)
         assert(BoundedActions::stopTarget(*a.record));
       if (ms == (stepCase ? 502u : is("m4-reentry") ? 400u : 250u)) {
-        if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel") ||
+        if (stream) applied = stream_test::run(*a.record, planned);
+        else if (is("cancel") || is("grasp-cancel") || is("grasp-ramp-cancel") ||
             (is("reserve-interrupted") && i == 31))
           assert(BoundedActions::cancelTarget(*a.record));
         if (is("m4-fault")) shoulderAngleSensor.ready = false;
@@ -880,7 +885,7 @@ static int sequenceV2(const char* mode) {
           Command stop;
           assert(commandBus.enqueue(stop));
         }
-        if (planned || is("pending") || is("m4-fault")) applied = BoundedActions::stopTarget(*a.record);
+        if (!stream && (planned || is("pending") || is("m4-fault"))) applied = BoundedActions::stopTarget(*a.record);
       }
       if (is("race") && ms == sequenceCutoff(r)) applied = BoundedActions::stopTarget(*a.record);
       BoundedActions::tick();

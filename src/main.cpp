@@ -16,6 +16,9 @@
 #include "network/wifi_ap.h"           // WiFiAP 사용
 #include "network/wifi_provisioning.h" // Wi-Fi NVS provisioning
 #include "network/web_server.h"        // MotionBrainWebServer 사용
+#if MOTIONBRAIN_V2_READ_STREAM
+#include "network/v2_read_stream.h"
+#endif
 #include "peripheral/search_light.h"   // SearchLight 사용
 #include "peripheral/shoulder_angle_sensor.h"
 #include "bridge/stm32_bridge.h"
@@ -195,6 +198,9 @@ void setup() {
     // 웹 서버 실패는 치명적 오류는 아니므로 계속 진행
   } else {
     DebugLog::info("Web Server: Ready");
+#if MOTIONBRAIN_V2_READ_STREAM
+    v2_read::begin();
+#endif
     DebugLog::info("Access dashboard at: http://%s", wifiAP.getIP().toString().c_str());
   }
   
@@ -329,6 +335,9 @@ void loop() {
   WRIST_STAGE(Http);
   if (!finite_profile::runtime::motionPending() && !M4GoalService::pending()) webServer.update();
   BoundedActions::tick();
+#if MOTIONBRAIN_V2_READ_STREAM
+  v2_read::poll();
+#endif
   
   // 최소 딜레이 (CPU 부하 완화 + 웹 서버 응답성 개선)
   WRIST_STAGE(Delay);

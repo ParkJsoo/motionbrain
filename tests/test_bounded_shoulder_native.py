@@ -275,6 +275,11 @@ class BoundedShoulderNativeTest(unittest.TestCase):
                 self.assertEqual(record['reason'], 'duration_elapsed')
                 selected_output_window(log, record, 5, 0)
 
+    def test_read_stream_preserves_stop_and_cancel_records_and_outputs(self):
+        for mode, baseline in [('stream-stop', 'base-stop'), ('stream-cancel', 'cancel')]:
+            with self.subTest(mode=mode):
+                self.assertEqual(self.v2_case(mode, self.ops), self.v2_case(baseline, self.ops))
+
     def test_v2_base_ramp_only_changes_cadence(self):
         for mode in ('base-now', 'base-left', 'base-gap', 'base-stop', 'race'):
             with self.subTest(mode=mode):
