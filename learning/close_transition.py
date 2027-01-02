@@ -2,6 +2,7 @@
 from learning.action_execution import finite
 from learning.close_observation import observe_close
 from learning.dual_view_policy import DispatchObservationExpired, VisualControl, usable
+from learning.open_grasp import projection_window
 from learning.postclose_cycle import CLOCKS, DISPATCH_RESERVE
 from learning.table_grip import CLOSE, stable
 
@@ -85,4 +86,6 @@ def evaluate_window(policy, rows, image_pairs, *, decision_at, max_age, max_skew
     state = 'hold' if blockers else ('close_candidate' if bound else 'geometry_only')
     report = dict(state=state, blockers=list(dict.fromkeys(blockers)), measurements=measurements,
                   referenceBound=bound, controlEligible=False, trainingEligible=False)
+    if not bound:
+        report['openProjection'] = projection_window(observations, blockers)
     return report, features

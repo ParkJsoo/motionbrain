@@ -101,6 +101,7 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
     previous = images(folder, plan, bindings, rows[0])
     seen = set(previous[2].values())
     blockers = Counter()
+    projections = Counter()
     passed = 0
     for index, row in enumerate(rows[1:], 1):
         current = images(folder, plan, bindings, row)
@@ -110,6 +111,7 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
         window = rows[index-1:index+1], row['decidedAt'], None
         report, features = _assess(plan, policy, window, (previous, current))
         blockers.update(report['blockers'])
+        projections[report['openProjection']['state']] += 1
         passed += report['state'] == 'geometry_only'
         previous = current
     report['approachComparison'] = compare_goal(policy, plan['profiles'], rows[-1], report, features, {})
@@ -118,7 +120,8 @@ def audit_observed_approach(folder, *, plan_sha256, decisions_sha256):
                   decisionRows=[len(rows)-1, len(rows)], observationPairs=len(rows),
                   recordedPrecloseHolds=sum(r.get('action') == 'hold' and r.get('reason') == 'preclose_ready'
                                             for r in rows),
-                  adjacentWindows=len(rows)-1, geometryOnlyWindows=passed, blockerWindows=dict(blockers))
+                  adjacentWindows=len(rows)-1, geometryOnlyWindows=passed, blockerWindows=dict(blockers),
+                  projectionWindows=dict(projections))
     return report
 
 

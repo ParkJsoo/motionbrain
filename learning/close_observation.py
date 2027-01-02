@@ -6,6 +6,7 @@
 import cv2
 
 from learning.open_side_approach import LEGACY_SIDE_VIEW
+from learning.open_grasp import open_projection
 from learning.sequence_approach import SequenceApproachPolicy
 from learning.table_grip import (CLOSE, MAX_CENTER_OFFSET_PX, TableGripPolicy, balanced_contours,
                                  close_geometry_blockers, stable, table_scene)
@@ -15,7 +16,9 @@ from learning.visual_servo import VisualServo
 class _ApproachObservation(SequenceApproachPolicy):
     """접근의 observe_open_side와 근접 판독기에 직접 기하 측정만 덧붙인다."""
 
-    grip_geometry = TableGripPolicy.grip_geometry
+    def grip_geometry(self, rgb, encoded, near, f, tip, near_image):
+        TableGripPolicy.grip_geometry(self, rgb, encoded, near, f, tip, near_image)
+        self.detection = near
 
     def __init__(self, policy):
         self.view_id = policy.view_id
@@ -55,7 +58,8 @@ def observe_close(policy, side, near, *, eligible):
                 blockers.append('close_not_selected')
         else:
             try:
-                f = _ApproachObservation(policy).observe(side, near)
+                observer = _ApproachObservation(policy)
+                f = observer.observe(side, near)
             except (ValueError, cv2.error):
                 blockers.append('direct_geometry_unavailable')
                 return result
@@ -68,6 +72,12 @@ def observe_close(policy, side, near, *, eligible):
         if not balanced_contours(f):
             blockers.append('contour_imbalance')
         result['features'] = f
+        if not bound:
+            # 단면 진단이 실패해도 원래 정책·형상 판정은 변경하지 않는다.
+            try:
+                result['projection'] = open_projection(f, observer.detection, near)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError, cv2.error):
+                result['projection'] = None
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, cv2.error):
         blockers.append('observation_unavailable')
     return result

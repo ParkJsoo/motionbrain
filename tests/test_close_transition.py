@@ -183,6 +183,8 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(self.raw.call_count, 3)
         self.assertEqual(result['recordedPrecloseHolds'], 3)
         self.assertEqual(result['adjacentWindows'], 2)
+        self.assertEqual(result['projectionWindows'], dict(two_view_projection=1, inconsistent_projection=1))
+        self.assertEqual(result['openProjection']['state'], 'inconsistent_projection')
         self.assertEqual(result['geometryOnlyWindows'], 1)
         self.assertEqual(result['decisionRows'], [2, 3])
         self.assertEqual(result['state'], 'hold')
