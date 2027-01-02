@@ -18,6 +18,64 @@ def vote(policy, pair, menu):
 
 
 class GateTest(unittest.TestCase):
+    def test_isolated_horizontal_rows_cannot_supply_the_jaw_face(self):
+        for count in (1, 2, 3):
+            frames = [images(), images(shift=1)]
+            for side, _ in frames:
+                # 턱의 끝점과 측면 2열 깊이는 같다. 마지막 count행에서만 세 열이 이어진다.
+                for x in range(945, 954, 3):
+                    side.paste((240, 20, 100), (x, 700, x+1, 736-count))
+            for policy, menu in [(approach(), []), (table(), [CLOSE])]:
+                rows = [vote(policy, pair, menu) for pair in frames]
+                evidence = [r['closeEvidence'] for r in rows]
+                self.assertEqual(verified_window(evidence), count == 3)
+                for r, o in zip(rows, evidence):
+                    self.assertNotIn('sideProjectionProfile', r['features'])
+                    self.assertEqual(o['features']['sideOverlapDepth'], [86]*3)
+                    self.assertEqual(o['projection']['side']['profile']['widthPx'], [10 if count == 3 else 2]*3)
+                    if count < 3:
+                        self.assertEqual(o['projection']['state'], 'side_support_unverified')
+                        self.assertEqual(r['action'], 'hold')
+                        self.assertEqual(r['reason'], 'close_projection_unverified' if menu else 'preclose_ready')
+                report = assess(policy, samples(policy, frames, closing=bool(menu)), frames)
+                self.assertEqual(report['state'] == 'hold', count < 3)
+
+    def test_support_must_reach_the_reported_depth_and_survive_serialization(self):
+        for extra in (2, 3):
+            frames = [images(), images(shift=1)]
+            for side, _ in frames:
+                for x in range(945, 954, 3):
+                    side.paste((240, 20, 100), (x, 736-extra, x+1, 735))
+            policy = approach()
+            rows = [vote(policy, pair, [])['closeEvidence'] for pair in frames]
+            self.assertEqual(rows[0]['features']['sideProjectionProfile']['supportedDepthPx'], [86-extra]*3)
+            self.assertEqual(verified_window(rows), extra == 2)
+            copy = json.loads(json.dumps(rows))
+            del copy[0]['features']['sideProjectionProfile']
+            self.assertFalse(verified_window(copy))
+            copy = json.loads(json.dumps(rows))
+            copy[0]['projection']['side']['profile']['supportedDepthPx'][1] = 10
+            self.assertFalse(verified_window(copy))
+
+    def test_steady_edge_cannot_hide_unstable_face_depth_or_width(self):
+        for key in ('supportedDepthPx', 'widthPx'):
+            frames = [images(), images(shift=1)]
+            side = frames[1][0]
+            if key == 'supportedDepthPx':
+                for x in range(945, 954, 3):
+                    for top, bottom in ((732, 733), (734, 736)):
+                        side.paste((240, 20, 100), (x, top, x+1, bottom))
+            else:
+                side.paste((240, 20, 100), (949, 700, 950, 735))
+            for policy, menu in [(approach(), []), (table(), [CLOSE])]:
+                evidence = [vote(policy, pair, menu)['closeEvidence'] for pair in frames]
+                sides = [o['projection']['side'] for o in evidence]
+                self.assertTrue(all(s['faceSupported'] and s['twoColumnPx'] == [86]*3 for s in sides))
+                self.assertGreater(sides[0]['profile'][key][0]-sides[1]['profile'][key][0], 2)
+                self.assertFalse(verified_window(evidence))
+                report = assess(policy, samples(policy, frames, closing=bool(menu)), frames)
+                self.assertEqual(report['state'], 'hold')
+
     def test_fragment_disallows_standalone_close_even_with_matching_goal(self):
         frames = [images(), images()]
         frames[1][1].paste((180, 180, 180), (140, 108, 180, 109))

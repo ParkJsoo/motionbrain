@@ -59,9 +59,27 @@ class ProjectionTest(unittest.TestCase):
             self.assertEqual(pair['side']['edgeMarginPx'], 1.)
             self.assertTrue(pair['side']['edgeWithinJitter'] and pair['near']['bracketed'])
             self.assertEqual(pair['side']['threeColumn'], 'unobserved')
+            profile = pair['side']['profile']
+            self.assertEqual(profile['widthPx'], [1]*3)
+            self.assertEqual(profile['oneColumnDepthPx'], [86]*3)
+            self.assertEqual(profile['twoColumnDepthPx'], [None]*3)
+            self.assertEqual(profile['supportedDepthPx'], [None]*3)
             self.assertFalse(pair['controlEligible'] or pair['trainingEligible'] or pair['evaluationEligible'])
         self.assertNotIn('action', evidence)
         self.assertFalse(evidence['controlEligible'])
+
+    def test_threshold_specific_width_does_not_fill_in_missing_depth(self):
+        side, near = images(offset=-51)
+        # 가장 안쪽 열이 밝기 65 미만일 때만 판독되지 않는다.
+        side.paste((70, 70, 70), (951, 700, 952, 736))
+        result = observe_close(approach(), side, near, eligible=[])
+        f, p = result['features'], result['projection']
+        self.assertEqual(f['sideProjectionProfile']['widthPx'], [2, 3, 3])
+        self.assertEqual(f['edgeOverlapDepth'], [86]*3)
+        self.assertIsNone(f['sideOverlapDepth'])
+        self.assertEqual(p['side']['profile']['threeColumnDepthPx'], [None, 86, 86])
+        self.assertEqual(p['side']['profile']['supportedDepthPx'], [None, 86, 86])
+        self.assertFalse(p['side']['faceSupported'])
 
     def test_centering_is_independent_of_bracketing(self):
         p = approach()

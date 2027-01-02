@@ -54,8 +54,11 @@ def measure_vote(policy, side, near, *, eligible, vote=None):
         if approach['action'] != 'hold' or approach['reason'] != 'preclose_ready':
             blockers.append('approach_not_ready')
         if bound:
+            evidence = vote.get('closeEvidence', {})
             f = original
-            result['projection'] = vote.get('closeEvidence', {}).get('projection')
+            if 'sideProjectionProfile' in evidence.get('features', {}):
+                f = dict(original, sideProjectionProfile=evidence['features']['sideProjectionProfile'])
+            result['projection'] = evidence.get('projection')
             if not table_scene(policy.anchor, f):
                 blockers.append('reference_scene_mismatch')
             if not stable(policy.anchor, f):

@@ -4,21 +4,25 @@ import io
 import cv2
 
 from learning.close_goal import projection_blocker
-from learning.open_grasp import open_projection, projection_window
+from learning.open_grasp import open_projection, projection_window, supported_face
 from learning.table_grip import centered, close_geometry_blockers, stable
 
 
 def projected(pair):
     return (pair is not None and pair['state'] == 'two_view_projection'
             and pair['near']['centered'] and pair['near']['bracketed']
+            and pair['side'].get('faceSupported') is True
             and pair['side']['twoColumn'] == pair['side']['threeColumn'] == 'in_range')
 
 
 def table_vote(policy, vote, image):
     """닫기를 제안한 정지 영상만 다시 판독한다. 재정렬 배율 보정 전의 턱도 확인한다."""
+    f = vote['features']
+    if f and 'sideProjectionProfile' in f:
+        # 기존 원본 투표와 비교하는 특징은 보존하고 새 판독은 닫기 증거로만 전달한다.
+        vote = dict(vote, features={k: v for k, v in f.items() if k != 'sideProjectionProfile'})
     if vote['reason'] != 'table_close_trial':
         return vote
-    f = vote['features']
     raw = dict(f, **f.get('rawNear', {}))
     projection = None
     try:
@@ -31,7 +35,7 @@ def table_vote(policy, vote, image):
         pass
     evidence = dict(features=f, projection=projection)
     if not projected(projection):
-        return policy.result('hold', 'close_projection_unverified', f, closeEvidence=evidence)
+        return policy.result('hold', 'close_projection_unverified', vote['features'], closeEvidence=evidence)
     return dict(vote, closeEvidence=evidence)
 
 
@@ -43,6 +47,8 @@ def verified_window(observations):
         for o in observations:
             f = o['features']
             if (not f or o.get('blockers') or not projected(o.get('projection'))
+                    or not supported_face(f)
+                    or o['projection']['side'].get('profile') != f['sideProjectionProfile']
                     or close_geometry_blockers(f) or not centered(f)):
                 return False
         return (stable(*(o['features'] for o in observations))

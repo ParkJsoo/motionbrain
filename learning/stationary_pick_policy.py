@@ -248,6 +248,35 @@ def _marked_jaw_masks(side, box, view_id, *, cross_check_forearm=False, sequence
     return depths, masks
 
 
+def _column_depths(masks, columns):
+    """각 밝기에서 연속한 열이 보인 마지막 행. 관측하지 못한 열의 깊이는 비워 둔다."""
+    depths = []
+    for inside in masks:
+        covered = inside
+        for shift in range(1, columns):
+            covered = covered[:, :-1] & inside[:, shift:]
+        rows = np.flatnonzero(covered.any(axis=1))
+        depths.append(int(rows[-1])+1 if len(rows) else None)
+    return depths
+
+
+def _open_jaw_profile(masks, height, edge, face):
+    """65·80·95 밝기별 측면 투영. 3행에 걸쳐 같은 위치에서 보이는 폭만 센다."""
+    # 물체 높이의 1/5까지 닿은 구간에서 센다. 한두 행의 돌출부를 턱의 폭으로 쓰지 않는다.
+    start = (height+4)//5 - 1
+    supported = [mask[:-2] & mask[1:-1] & mask[2:] for mask in masks]
+    widths = []
+    for mask in supported:
+        rows = mask[max(0, start-2):]
+        edges = np.diff(np.pad(rows.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+        runs = np.nonzero(edges == -1)[1] - np.nonzero(edges == 1)[1]
+        widths.append(int(runs.max(initial=0)))
+    # 세 행의 AND에서는 첫 행 인덱스가 남는다. 끝 행 기준인 기존 깊이로 환산한다.
+    depths = [None if d is None else d+2 for d in _column_depths(supported, 3)]
+    return dict(widthPx=widths, oneColumnDepthPx=_column_depths(masks, 1),
+                twoColumnDepthPx=edge, threeColumnDepthPx=face, supportedDepthPx=depths)
+
+
 def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None, postclose=False, closing=False):
     measured = _marked_jaw_masks(side, box, view_id, sequence_tip=sequence_tip,
                                  postclose=postclose, closing=closing)
@@ -255,21 +284,14 @@ def _marked_jaw_projection(side, box, view_id, *, sequence_tip=None, postclose=F
         return None
     depths, masks = measured
 
-    def projection(columns):
-        overlaps = []
-        for inside in masks:
-            adjacent = inside[:, :-1] & inside[:, 1:]
-            if columns == 3:
-                adjacent = adjacent[:, :-1] & inside[:, 2:]
-            covered = np.flatnonzero(adjacent.any(axis=1))
-            if not len(covered):
-                return None
-            overlaps.append(int(covered[-1])+1)
-        return overlaps
-
-    result = dict(sideDistalDepthPx=depths, sideOverlapDepthPx=projection(3), sideJawComponentVerified=True)
+    face = _column_depths(masks, 3)
+    result = dict(sideDistalDepthPx=depths, sideOverlapDepthPx=None if None in face else face,
+                  sideJawComponentVerified=True)
     if sequence_tip is not None:
-        result['edgeOverlapDepthPx'] = projection(2)
+        edge = _column_depths(masks, 2)
+        result['edgeOverlapDepthPx'] = None if None in edge else edge
+        if not closing and not postclose:
+            result['sideProjectionProfile'] = _open_jaw_profile(masks, box[3], edge, face)
     return result
 
 

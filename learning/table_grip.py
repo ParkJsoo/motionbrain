@@ -330,6 +330,8 @@ class TableGripPolicy(SequenceApproachPolicy):
                  bothVisible=near['nearClosingVisibilityGate']['passed'],
                  edgeOverlapDepth=evidence.get('edgeOverlapDepthPx'),
                  sideOverlapDepth=evidence['sideOverlapDepthPx'])
+        if 'sideProjectionProfile' in evidence:
+            f['sideProjectionProfile'] = evidence['sideProjectionProfile']
         if ('pinkBottom' in getattr(self, 'recovery_reference', {}) and f['bothVisible']
                 and near.get('objectFragments', {}).get('mode') == 'single_visible_component'):
             bottom = pink_bottom(near_image, f['nearBox'])

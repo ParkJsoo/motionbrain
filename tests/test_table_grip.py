@@ -27,10 +27,15 @@ def simulated_bracket(vote):
     """원본을 사용하지 않는 실행기 단위 테스트에만 합성 단면을 주입한다."""
     if vote['reason'] == 'table_close_trial':
         f = vote['features']
+        f['sideOverlapDepth'] = f['edgeOverlapDepth']
+        profile = dict(widthPx=[10]*3, oneColumnDepthPx=f['edgeOverlapDepth'],
+                       twoColumnDepthPx=f['edgeOverlapDepth'], threeColumnDepthPx=f['sideOverlapDepth'],
+                       supportedDepthPx=f['sideOverlapDepth'])
         side = dict(twoColumn='in_range', threeColumn='in_range', tipConsistent=True,
-                    threeColumnPx=f['edgeOverlapDepth'])
+                    threeColumnPx=f['sideOverlapDepth'], faceSupported=True, profile=profile)
         near = dict(bracketRows=14, bracketFromObjectTopPx=[0, 13], centered=True, bracketed=True)
-        vote['closeEvidence'] = dict(features=f, projection=dict(state='two_view_projection', side=side, near=near))
+        vote['closeEvidence'] = dict(features=dict(f, sideProjectionProfile=profile),
+                                     projection=dict(state='two_view_projection', side=side, near=near))
 
 
 def held():
