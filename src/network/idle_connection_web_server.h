@@ -23,6 +23,13 @@ public:
     // The base implementation clears the disconnected client's context.
     // The next loop accepts the next client without closing the listener.
     ::WebServer::handleClient();
+    // An aborted multipart parse can leave _postArgs ahead of the next
+    // request in WebServer::arg(name). A complete parse already freed it.
+    if (_currentStatus == HC_NONE && _postArgs) {
+      delete[] _postArgs;
+      _postArgs = nullptr;
+      _postArgsLen = 0;
+    }
   }
 
   uint32_t idleConnectionReleases() const { return idleConnectionReleases_; }

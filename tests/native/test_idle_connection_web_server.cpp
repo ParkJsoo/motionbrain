@@ -5,11 +5,23 @@ uint32_t now = 0;
 uint32_t millis() { return now; }
 struct Server : IdleConnectionWebServer {
   Server() : IdleConnectionWebServer(80) {}
+  bool cleared() const { return !_postArgs && !_postArgsLen; }
   void seed(const std::shared_ptr<ClientState>& c, uint32_t at, HTTPClientStatus state=HC_WAIT_READ) {
     _currentClient.value=c; _currentStatus=state; _statusChange=at;
   }
 };
 int main() {
+  {
+    Server forms;
+    auto partial = std::make_shared<ClientState>(), next = std::make_shared<ClientState>();
+    partial->bytes = next->bytes = 32;
+    partial->partialForm = true;
+    forms.pending = {partial, next};
+    forms.handleClient();
+    assert(forms.handled == 0 && forms.cleared());
+    forms.handleClient();
+    assert(forms.handled == 1 && forms.staleFieldsSeen == 0 && forms.cleared());
+  }
   // A request recovered by a 239-281 ms TCP retransmission remains admissible.
   {
     Server recovery; auto client=std::make_shared<ClientState>();

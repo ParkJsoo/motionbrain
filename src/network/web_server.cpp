@@ -2518,28 +2518,56 @@ void MotionBrainWebServer::handleLight() {
 
 // New experimental path: original /motor, /joint and /shoulder remain available.
 // No blocking host sleep or second HTTP stop request is used for its deadline.
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+// Only indexed fields belong to the current request. WebServer's by-name
+// lookups can also see a previous, interrupted multipart request.
+struct SequenceFields {
+  String bootId, commandId, kind, motor, durationMs, pwm, targetDegrees, percent;
+
+  bool read(::WebServer& server, bool submission) {
+    struct Field { const char* key; String* value; };
+    const Field fields[] = {
+      {"bootId", &bootId}, {"commandId", &commandId}, {"kind", &kind}, {"motor", &motor},
+      {"durationMs", &durationMs}, {"pwm", &pwm}, {"targetDegrees", &targetDegrees}, {"percent", &percent}
+    };
+    const int count = submission ? sizeof(fields) / sizeof(fields[0]) : 2;
+    if (server.args() != count) return false;
+    for (int i = 0; i < count; ++i) {
+      const String name = server.argName(i);
+      if (!name.length() || strlen(name.c_str()) != name.length()) return false;
+      int slot = 0;
+      while (slot < count && name != fields[slot].key) ++slot;
+      if (slot == count || fields[slot].value->length()) return false;
+      String& value = *fields[slot].value;
+      value = server.arg(i);
+      if (!value.length() || strlen(value.c_str()) != value.length()) return false;
+    }
+    return bootId.length() == 32 && commandId.length() < sizeof(bounded::Request::commandId);
+  }
+};
+#endif
+
 void MotionBrainWebServer::handleAction() {
   if (!requireCommandAuth()) return;
   if (!BoundedActions::enabled()) {
     sendErrorJson(403, "bounded_actions_disabled"); return;
   }
   bounded::Request request;
-  const String boot = server_.arg("bootId");
-  const String id = server_.arg("commandId");
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  const String target = server_.arg("targetDegrees");
-  if (server_.args() != 8 || boot.length() != 32 ||
-      (server_.arg("kind") == "pulse" && (server_.arg("percent") != "0" ||
-        (target != "0" && target != "0.0"))) ||
-      (server_.arg("kind") == "shoulder" && server_.arg("pwm") != "0")) {
+  SequenceFields fields;
+  if (!fields.read(server_, true) ||
+      (fields.kind == "pulse" && (fields.percent != "0" ||
+        (fields.targetDegrees != "0" && fields.targetDegrees != "0.0"))) ||
+      (fields.kind == "shoulder" && fields.pwm != "0")) {
     sendErrorJson(400, "invalid_sequence_fields"); return;
   }
-  for (int i = 0; i < server_.args(); ++i) {
-    const String value = server_.arg(i);
-    if (strlen(value.c_str()) != value.length()) {
-      sendErrorJson(400, "invalid_sequence_value"); return;
-    }
-  }
+  const String &boot = fields.bootId, &id = fields.commandId, &kind = fields.kind;
+  const String &motorText = fields.motor, &durationText = fields.durationMs, &pwmText = fields.pwm;
+  const String &targetText = fields.targetDegrees, &percentText = fields.percent;
+#else
+  const String boot = server_.arg("bootId"), id = server_.arg("commandId"), kind = server_.arg("kind");
+  const String motorText = server_.arg("motor"), durationText = server_.arg("durationMs"), pwmText = server_.arg("pwm");
+  const String targetText = server_.arg("targetDegrees"), percentText = server_.arg("percent");
 #endif
 #if MOTIONBRAIN_M3_OUTPUT_MEASUREMENT
   // Pulse parsing normally ignores shoulder fields. In this profile bind all
@@ -2564,24 +2592,23 @@ void MotionBrainWebServer::handleAction() {
   strlcpy(request.bootId, boot.c_str(), sizeof(request.bootId));
   strlcpy(request.commandId, id.c_str(), sizeof(request.commandId));
   long motor, duration, pwm, percent;
-  if (!NumericValidation::integer(server_.arg("motor").c_str(), 1, 5, motor) ||
-      !NumericValidation::integer(server_.arg("durationMs").c_str(), 1, 10000, duration)) {
+  if (!NumericValidation::integer(motorText.c_str(), 1, 5, motor) ||
+      !NumericValidation::integer(durationText.c_str(), 1, 10000, duration)) {
     sendErrorJson(400, "invalid_motor_or_duration"); return;
   }
   request.motor = static_cast<uint8_t>(motor);
   request.durationMs = static_cast<uint32_t>(duration);
-  const String kind = server_.arg("kind");
   if (kind == "pulse") {
-    if (!NumericValidation::integer(server_.arg("pwm").c_str(), -255, 255, pwm) || pwm == 0 || motor == 4) {
+    if (!NumericValidation::integer(pwmText.c_str(), -255, 255, pwm) || pwm == 0 || motor == 4) {
       sendErrorJson(400, "invalid_pulse"); return;
     }
     request.pwm = static_cast<int16_t>(pwm);
   } else if (kind == "shoulder") {
     request.kind = bounded::Kind::Shoulder;
-    if (motor != 4 || !NumericValidation::real(server_.arg("targetDegrees").c_str(),
+    if (motor != 4 || !NumericValidation::real(targetText.c_str(),
         ShoulderAngleController::SOFT_MIN_DEGREES, ShoulderAngleController::SOFT_MAX_DEGREES,
         request.targetDegrees) ||
-        !NumericValidation::integer(server_.arg("percent").c_str(),
+        !NumericValidation::integer(percentText.c_str(),
           ShoulderAngleController::MIN_DRIVE_PERCENT, 100, percent)) {
       sendErrorJson(400, "invalid_shoulder_target"); return;
     }
@@ -2600,14 +2627,25 @@ void MotionBrainWebServer::handleAction() {
 }
 
 void MotionBrainWebServer::handleActionStatus() {
+#if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
+  SequenceFields fields;
+  const bool statusOnly = !server_.args();
+  if (!statusOnly && !fields.read(server_, false)) {
+    sendErrorJson(400, "invalid_action_identity"); return;
+  }
+  const String &boot = fields.bootId, &id = fields.commandId;
+#else
+  const bool statusOnly = !server_.hasArg("commandId");
+  const String boot = server_.arg("bootId"), id = server_.arg("commandId");
+#endif
   String json;
   const auto* executor = BoundedActions::executor();
-  if (!server_.hasArg("commandId")) {
+  if (statusOnly) {
     BoundedActions::appendStatusJson(json);
     server_.send(200, "application/json", json); return;
   }
   if (!executor) { sendErrorJson(503, "action_service_unavailable"); return; }
-  const auto result = executor->find(server_.arg("bootId").c_str(), server_.arg("commandId").c_str());
+  const auto result = executor->find(boot.c_str(), id.c_str());
   if (result.code != bounded::LookupCode::Found) {
     // Missing in this boot never means the request was physically unexecuted.
     json = "{\"state\":\"outcome_unknown\",\"code\":\"";
@@ -2621,19 +2659,18 @@ void MotionBrainWebServer::handleActionStatus() {
 void MotionBrainWebServer::handleActionCancel(bool planned) {
   if (!requireCommandAuth()) return;
 #if MOTIONBRAIN_DUAL_VIEW_SEQUENCE_V2
-  if (planned) {
-    const String boot = server_.arg("bootId"), id = server_.arg("commandId");
-    if (server_.args() != 2 || boot.length() != 32 ||
-        strlen(boot.c_str()) != boot.length() || strlen(id.c_str()) != id.length()) {
-      sendErrorJson(400, "invalid_stop_identity"); return;
-    }
+  SequenceFields fields;
+  if (!fields.read(server_, false)) {
+    sendErrorJson(400, "invalid_stop_identity"); return;
   }
+  const String &boot = fields.bootId, &id = fields.commandId;
 #else
   (void)planned;
+  const String boot = server_.arg("bootId"), id = server_.arg("commandId");
 #endif
   const auto* executor = BoundedActions::executor();
   if (!executor) { sendErrorJson(503, "action_service_unavailable"); return; }
-  const auto result = executor->find(server_.arg("bootId").c_str(), server_.arg("commandId").c_str());
+  const auto result = executor->find(boot.c_str(), id.c_str());
   if (result.code != bounded::LookupCode::Found) { sendErrorJson(409, "action_not_in_this_boot"); return; }
   String json;
 #if MOTIONBRAIN_DUAL_VIEW_TIMER
