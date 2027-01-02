@@ -211,6 +211,9 @@ def corrective_pair(prior, pairs, band):
 class SequenceApproachPolicy(RelativeResponsePolicy):
     """시연 속도와 별개의 새 명령에 시연 한 번의 전체 변위를 예측값으로 쓰지 않는다."""
 
+    excluded = frozenset()
+    stop_at_side_window = False
+
     def __init__(self, artifact, **kwargs):
         super().__init__(artifact, **kwargs)
         if self.approach_evaluation != 'close_coordinates' or self.open_start_approach:
@@ -328,9 +331,10 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             return self.result('hold', 'side_direction_unverified', f)
         room = _side_room(f, wrist)
         withdraw = room < JITTER
-        if withdraw and f['sy'] < -35:
+        if withdraw and f['sy'] < -MAX_TIP_OFFSET_PX:
             # 이미 기둥 위로 이격한 상태에서 추가 상승을 새로 허용하지 않는다.
-            return self.result('hold', 'side_path_unavailable', f)
+            return self.result('hold', 'side_path_unavailable', f, sideRoomPx=room,
+                               blockedBy='already_above_withdrawal_window')
         label = 'elbow/up' if withdraw else 'wrist/down'
         if ((eligible is not None and label not in eligible)
                 or not withdraw and not _descent_room(f, self.goals, reentry_slope=wrist)):
@@ -441,6 +445,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         matched = None if returning else self._matched(f, q)
         early = self.timings.get('elbow/up', {}).get('preemptiveClearance')
         if active_action is not None:
+            if active_action['label'] in self.excluded:
+                return self.result('hold', 'interrupted_approach_direction', f)
             if early:
                 from learning.preemptive_clearance import UP, motion_verified
                 if active_action['label'] != UP or not motion_verified(active_action['startFeatures'], f):
@@ -449,6 +455,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
         if matched:
             return self.result('hold', 'preclose_ready', f, profile=matched['profile'],
                                source=matched['source'], forceVerified=False)
+        if self.excluded:
+            eligible = [k for k in self.labels if k not in self.excluded and (eligible is None or k in eligible)]
         if early:
             from learning.preemptive_clearance import select
             return select(self, f, eligible)
@@ -463,6 +471,10 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
             path = self._side_clearance(f, eligible)
             if path is not None:
                 return path
+        return self._rank_directions(f, eligible, lateral=lateral, returning=returning)
+
+    def _rank_directions(self, f, eligible, *, lateral, returning):
+        """전용 경로에서 보류한 장면은 여기까지 오지 않는다. 정지 상태에서만 후보를 비교한다."""
         retreat = lateral and not self._sweep_clear(f)
         residual = self._residual(f)
         if retreat:
@@ -570,7 +582,8 @@ class SequenceApproachPolicy(RelativeResponsePolicy):
                 elif not alignment_stable(start, f):
                     reason = 'visual_brake'
         elif (timing and timing.get('nearReviewMs') and
-              (not _descent_room(f, self.goals, reentry_slope=slope) or
+              ((self.stop_at_side_window and not side_window(start) and side_window(f)) or
+               not _descent_room(f, self.goals, reentry_slope=slope) or
                (room is not None and room <= 0) or
                (start['sy'] >= -start['height']/2 and progressed and movement[3] >= 1))):
             # 정지 후 처음부터 재관측한다. 턱끝·기둥 상대 높이와 집게 영상 변화가 함께 보여야 한다.

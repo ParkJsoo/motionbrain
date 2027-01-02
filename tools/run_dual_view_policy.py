@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 from learning.action_execution import (BoundedActionExecutor, SEQUENCE_PROFILE, SEQUENCE_V2,
                                        V2_M4_DESCENT_PERCENT, finite, v2_m4_scale_matches)
 from learning.action_lookup_worker import ActionLookupWorker
+from learning.approach_selection import exclusions, verify_history
 from learning.v2_read_stream import endpoint as stream_endpoint
 from learning.action_port import BoundedActionHTTP
 from learning.artifacts import _decode_json
@@ -49,6 +50,7 @@ def stream_enabled(plan):
 
 
 def live_catalog(plan, profiles, *, policy=None):
+    restricted = exclusions(plan)
     if 'm3Agreement' in plan:
         from learning.m3_agreement import AgreementCatalog
         catalog = AgreementCatalog(plan, profiles, policy or load_policy(plan))
@@ -83,7 +85,7 @@ def live_catalog(plan, profiles, *, policy=None):
         else:
             catalog = TableGripCatalog(plan)
     else:
-        catalog = LiveApproachCatalog(profiles)
+        catalog = LiveApproachCatalog(profiles, excluded=restricted)
     if not getattr(catalog, 'depth', None):
         catalog.timings = check_joint_timing(plan, profiles)
     profile = plan.get('controllerProfile', 'dual_view_timer_v1')
@@ -374,7 +376,8 @@ def main(argv=None):
         report = replay_approach(p, policy, rows, session=root.name, excluded=args.replay_exclude)
         if args.replay_commands:
             actions = (root/'actions.jsonl').read_bytes()
-            commands = replay_commands(p, policy, Catalog(execution_profiles(p)), rows, report,
+            replay_catalog = Catalog(execution_profiles(p), excluded=exclusions(p))
+            commands = replay_commands(p, policy, replay_catalog, rows, report,
                                        [_decode_json(line) for line in actions.splitlines()])
             report.update(scope='offline_recorded_approach', commands=commands,
                           observedChanges=observed_changes(p, rows, commands),
@@ -500,6 +503,7 @@ def main(argv=None):
     blocked = {'gripper/close': 'return_path_unavailable'} if 'gripper/close' in catalog.profiles and not grip else {}
     output = None
     if isinstance(catalog, LiveApproachCatalog):
+        blocked.update({label: 'interrupted_approach_direction' for label in catalog.excluded})
         checks = catalog.review()
         for label, timing in catalog.timings.items():
             checks[label]['jointTiming'] = timing
@@ -635,6 +639,9 @@ def main(argv=None):
             if args.execute and controller_profile == SEQUENCE_V2:
                 from learning.m3_sequence_maintenance import check_entry
                 check_entry(executor.journal, p['controllerBootId'], pose.cursor)
+                from learning.joint_timing import SIDE_PROFILE
+                if p.get('jointTiming') == SIDE_PROFILE and type(catalog) is LiveApproachCatalog:
+                    verify_history(p, executor.journal.records())
                 if grip:
                     catalog.check_parent(executor.journal, p['controllerBootId'], pose.cursor)
             if args.execute and args.measure_powered_elbow:

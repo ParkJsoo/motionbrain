@@ -58,7 +58,10 @@ class OutsideDemonstratedStartPose(PoseRejected):
 
 class Catalog:
     """Bind semantic predictions to exact finite commands with optional calibration envelopes."""
-    def __init__(self, profiles):
+    def __init__(self, profiles, *, excluded=()):
+        self.excluded = frozenset(excluded)
+        if not self.excluded.issubset(profiles):
+            raise ValueError('unknown_excluded_direction')
         self.profiles = {}
         for label, profile in profiles.items():
             motor, sign = ACTIONS[label]
@@ -82,6 +85,8 @@ class Catalog:
 
     def validate(self, request):
         r = canonical_request(request)
+        if any(all(r[k] == v for k, v in self.profiles[label][0].items()) for label in self.excluded):
+            raise PoseRejected('interrupted_approach_direction')
         if not any(all(r[k] == v for k,v in cmd.items()) for cmd, _, _ in self.profiles.values()):
             raise ValueError('action_outside_catalog')
         return r
@@ -96,6 +101,8 @@ class Catalog:
         return self.validate(dict(command, bootId=boot, commandId=cid))
 
     def _command_at(self, label, angle):
+        if label in self.excluded:
+            raise PoseRejected('interrupted_approach_direction')
         command, lo, hi = self.profiles[label]
         if not finite(angle) or not 0 <= angle < 360:
             raise PoseRejected('invalid_measured_start_pose')

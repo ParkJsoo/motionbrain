@@ -99,7 +99,8 @@ def policy_and_catalog(p, execution_profiles):
              and type(p['maxActions']) is int and 1 <= p['maxActions'] <= 32
              and not p.get('terminalPickVerification') and 'developmentPick' not in p
              and not any(k.endswith('Measurement') for k in p), 'ordinary_approach_required')
-    return load_policy(p), Catalog(execution_profiles(p))
+    from learning.approach_selection import exclusions
+    return load_policy(p), Catalog(execution_profiles(p), excluded=exclusions(p))
 
 
 def _stop_candidate(plan, policy, rows, after, *, cancelled=None):

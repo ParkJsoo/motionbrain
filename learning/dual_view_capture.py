@@ -120,6 +120,8 @@ def manual_pair_sources(episode_file, episode, side, near, at, plan):
 
 
 def load_policy(plan):
+    from learning.approach_selection import exclusions
+    restricted = exclusions(plan)
     from learning.joint_timing import check_joint_timing
     if 'tableGrip' in plan:
         from learning.table_grip import grip_contract
@@ -178,6 +180,8 @@ def load_policy(plan):
             Catalog(plan['profiles'])
             Catalog({label: policy.responses[label] for label in plan['profiles']})
             policy.labels = sorted(plan['profiles'])
+            policy.excluded = restricted
+            policy.stop_at_side_window = plan.get('approachSelection', {}).get('stopAtSideWindow', False)
             policy.timings = timings
             if preemptive:
                 from learning.clearance_reference import load_trials

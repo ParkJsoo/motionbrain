@@ -48,8 +48,8 @@ class LiveApproachCatalog(Catalog):
     lateral_only_trial = False
     left_edge_review = False
 
-    def __init__(self, profiles):
-        super().__init__(profiles)
+    def __init__(self, profiles, *, excluded=()):
+        super().__init__(profiles, excluded=excluded)
         self.sequence_mode = False
         self.sequence_v2 = False
         speeds = [profiles[label].get('motorDefaultSpeed')

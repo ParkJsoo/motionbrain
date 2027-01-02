@@ -154,8 +154,11 @@ def verify_outputs(plan, rows, actions, journal, before, after):
             catalog.sequence_v2 = True
             catalog.timings = check_joint_timing(plan, plan['profiles'])
             catalog.validate(actions[0]['action']['request'])
+        from learning.approach_selection import exclusions
+        excluded = exclusions(plan)
         for i, result in enumerate(actions):
             label, cid = result['actionLabel'], result['commandId']
+            require(label not in excluded, 'interrupted_approach_direction')
             row, action = journal[cid], result['action']
             req = _request(row, boot)
             record = checked_record(action['record'], req)
