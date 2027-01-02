@@ -17,7 +17,7 @@ from learning.postclose_cycle import (AGE, CLOCKS, DISPATCH_RESERVE, LABELS, M4_
                                       _off, _require, _sequence, _stationary_context, _votes,
                                       replay_postclose, route_blockers)
 from learning.sequence_approach import JITTER
-from learning.simulated_close_goal import SimulatedCloseGoal, correction_progress
+from learning.simulated_close_goal import CorrectionFeedback, SimulatedCloseGoal, correction_progress
 from learning.table_support import assess_table_support
 
 
@@ -99,7 +99,8 @@ def _approach_route(profiles, start, executor, state, capability, label, reserve
     _check_route(Catalog(profiles), start, executor, projected['shoulderAngle']['angleDeg'])
 
 
-def _command(executor, observer, profiles, catalog, start, window, stage, label, cursor, *, reserve=0, choices=None):
+def _command(executor, observer, profiles, catalog, start, window, stage, label, cursor, *,
+             reserve=0, choices=None, monitor=None):
     rows = window['pairs']
     if stage == 'correction':
         # 보정 관측은 미리 정한 투표를 받지 않는다. 독립 판정과 공동 판정이 일치해야 한다.
@@ -115,6 +116,8 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
     request = catalog.request(label, angle, boot, cid)
     clock = executor.clock.monotonic
     trace, poses, timing = [], [], {}
+    acknowledged = None
+    review = monitor.review_ms(label) if monitor is not None else None
 
     def latest():
         row = observer.latest()
@@ -126,9 +129,18 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
                     or row.get('unsafeMotionCommandId') is not None or row.get('closeCommandId') is not None):
                 return None
             if row == window['pairs'][-1]:
+                if monitor.vote is not None:
+                    return None
                 row = rows[-1]
+            elif acknowledged is not None:
+                try:
+                    row = monitor.read(row, label, cid, acknowledged, clock())
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError, OSError, OverflowError):
+                    return None
+            else:
+                return None
         if (not row or row.get('stage') != stage or row.get('bankSha256') != start['bankSha256']
-                or row.get('proposal', label) != label or row.get('modelAction') != label
+                or row.get('proposal', label) != label or (stage != 'correction' and row.get('modelAction') != label)
                 or not finite(row.get('lastUnsafeHold')) or row['lastUnsafeHold'] < 0
                 or not finite(row.get('decidedAt')) or row['decidedAt'] > clock()
                 or any(row[k]['availableAt'] > row['decidedAt'] for k in CLOCKS)):
@@ -179,11 +191,27 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         _require(snapshot['at'] <= now and rows[-1]['decidedAt'] < now, 'invalid_dispatch_time')
         _votes(rows, label, boundary, now, catalog.eligible_at(measured))
         timing['dispatchVisualRemainingMs'] = 1000 * control.require_dispatch_reserve(rows[-1], now)
-        feedback = control.feedback(label, boundary, trace, admitted_pair=rows[-1])
+        feedback = control.feedback(label, boundary, trace, admitted_pair=rows[-1],
+                                    sequence_v2=monitor is not None, near_review_ms=review)
+
+    def wakeup():
+        deadline = trace[-1]['visualDeadline']
+        return deadline if review is None else min(deadline, acknowledged + review/1000)
 
     def during(req, ack):
+        nonlocal acknowledged
+        acknowledged = ack
         decision = feedback(req, ack)
         sample = trace[-1]
+        if monitor is not None:
+            if sample['postAckPair']:
+                vote = monitor.vote
+                sample.update(modelDecision=vote.get('motionDecision'), sideSha256=vote['sideSha256'],
+                              nearSha256=vote['nearSha256'])
+            # 가상 포트에는 V2 계획 정지 영수증이 없다. 취소를 성공으로 승격하지 않는다.
+            if decision != 'continue':
+                sample.update(decision='cancel', requestedDecision=decision)
+                return 'cancel'
         if (sample.get('unsafeHoldSinceAdmission') is not False or
                 sample['postAckPair'] and (sample['activeCommandId'] != cid or
                 sample['activeAcknowledgedAt'] != ack or sample['modelAction'] != label)):
@@ -192,7 +220,8 @@ def _command(executor, observer, profiles, catalog, start, window, stage, label,
         return decision
 
     executor.propose(request)
-    result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard, motion_feedback=during)
+    result = executor.confirm(cid, confirmed_request=request, dispatch_guard=guard, motion_feedback=during,
+                              feedback_deadline=wakeup if monitor is not None else None)
     return dict(result, simulation=True, actionLabel=label, motionFeedback=trace,
                 transitionOffSequence=cursor, offConfirmedAt=boundary, startPoseChecks=poses,
                 admissionPairs=[[r['frameId'], r['nearFrameId']] for r in rows[-2:]], **timing)
@@ -362,12 +391,18 @@ def _correct(profiles, start, executor, observer, approach, goal, images, report
     label = check['comparison']['selected']
     _require(label != 'hold', 'correction_held')
     _stationary_context(rows, 'correction', start['off']['at'], approach['commandId'], start['bankSha256'])
+    monitor = CorrectionFeedback(goal, rows[-1], before[-1], seen)
     result = _command(executor, observer, profiles, goal.catalog, start, start, 'correction', label, start['cursor'],
-                      choices=check['pairChoices'])
+                      choices=check['pairChoices'], monitor=monitor)
     report['actions'].append(result)
     _require(result['executionState'] == 'known_terminal' and not result.get('cancelAttempted')
              and not result.get('replayed') and result['action']['record']['state'] == 'completed',
              'correction_not_completed')
+    review = monitor.review_ms(label)
+    action = result['action']
+    _require(result['motionFeedback'] and action['outputOffHostBounds']['latest']
+             <= result['motionFeedback'][-1]['visualDeadline']
+             and (review is None or action['record']['elapsedMs'] < review), 'correction_review_expired')
     result.update(startPairs=rows, observedRunningPairs=len({tuple(r['frames']) for r in result['motionFeedback']
                                                            if r['postAckPair']}))
     settled = deepcopy(observer.settle('correction', deepcopy(result)))

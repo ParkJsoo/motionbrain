@@ -1,4 +1,5 @@
 """합성 양안 원본을 사용한 보정 한 번과 같은 원장의 집기 후반 연결."""
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from learning.action_execution import BoundedActionExecutor
 from learning.dual_view_policy import ACTIONS, Catalog
 from learning.postclose_cycle import LABELS, _jaw_binding
 from learning.postclose_simulation import simulate_full_cycle
-from learning.simulated_close_goal import SimulatedCloseGoal, simulated_geometry
+from learning.simulated_close_goal import SimulatedCloseGoal, _near_png, simulated_geometry
 from tests.test_close_goal import ELBOW, WRIST, raised
 from tests.test_close_observation import approach, images
 from tests.test_dual_view_policy import command
@@ -46,6 +47,7 @@ class CorrectionFixture(FullCycleFixture):
     def __init__(self, goal, aligned=False):
         super().__init__('shoulder/down')
         self.capacity = 7
+        self.running_pair = frames(9, seed=80)[0]
         self.adjust = None if aligned else self.start
         if self.adjust:
             self.start, self.steps = episode(simulation=True, offset=3.)
@@ -74,8 +76,11 @@ class CorrectionFixture(FullCycleFixture):
     def latest(self):
         row = super().latest()
         if row['stage'] == 'correction' and row.get('activeCommandId'):
-            label = WRIST if self.active['motor'] == 2 else ELBOW
-            return dict(row, modelAction=label, action=label, policyAction=label)
+            for key in ('external', 'near', 'jawEvidence', 'jawBinding'):
+                row.pop(key)
+            side, near = self.running_pair
+            return dict(row, imagePair=(side, near), sideSha256=hashlib.sha256(side.tobytes()).hexdigest(),
+                        nearSha256=hashlib.sha256(_near_png(near)).hexdigest())
         return row
 
     def settle(self, stage, result):
@@ -119,6 +124,9 @@ class CorrectedCycleTest(unittest.TestCase):
                 self.assertEqual([c['state'] for c in report['goalChecks']], ['hold', 'geometry_only'])
                 self.assertEqual(report['goalChecks'][0]['comparison']['selected'], winner)
                 self.assertEqual(report['goalChecks'][0]['pairChoices'], [winner, winner])
+                active = [r for r in report['actions'][1]['motionFeedback'] if r['postAckPair']]
+                self.assertTrue(active and all(r['modelDecision'] == 'continue' and r['modelAction'] == winner
+                                               and r['modelReason'] == 'visual_continue' for r in active))
                 self.assertTrue(report['virtualSupportAssumed'])
                 self.assertFalse(report['controlEligible'] or report['loadTransferVerified'])
                 self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
@@ -199,6 +207,75 @@ class CorrectedCycleTest(unittest.TestCase):
                 self.assertFalse(out['complete'])
                 self.assertFalse(self.run_cycle()['complete'])
                 self.assertEqual(self.port.submit_count, 2)
+
+    def test_active_model_stop_and_controller_review_cancel_without_claiming_completion(self):
+        for case, reason, decision in [('aligned', 'visual_preclose', 'planned_stop'),
+                                       ('review', 'side_clearance_review', 'planned_stop'),
+                                       ('lost', 'visual_dissent_latched', 'cancel')]:
+            with self.subTest(case=case):
+                self.setup_cycle(winner=ELBOW if case == 'review' else WRIST)
+                if case == 'aligned':
+                    self.port.running_pair = frames(3, up=True, seed=90)[0]
+                elif case == 'review':
+                    self.goal.policy.timings[ELBOW] = dict(clearanceReviewMs=310)
+                else:
+                    self.port.running_pair = (Image.new('RGB', (1920, 1080)), self.port.running_pair[1])
+                out = self.run_cycle()
+                result = out['actions'][-1]
+                last = result['motionFeedback'][-1]
+                self.assertEqual((out['reason'], self.port.submit_count), ('correction_not_completed', 2))
+                self.assertEqual((last['decision'], last['requestedDecision'], last['reason']),
+                                 ('cancel', decision, reason))
+                self.assertEqual(last['modelAction'], ELBOW if case == 'review' else 'hold')
+                self.assertEqual(result['action']['record']['state'], 'cancelled')
+                self.assertTrue(result['cancelConfirmed'])
+                if case == 'review':
+                    self.assertEqual(result['action']['record']['elapsedMs'], 310)
+                self.assertTrue(all(v == 0 for v in self.port.world.speeds.values()))
+
+    def test_review_between_last_poll_and_timeout_and_malformed_limits(self):
+        for limit in (475, float('nan'), '300', -1):
+            with self.subTest(limit=limit):
+                self.setup_cycle(winner=ELBOW)
+                self.goal.policy.timings[ELBOW] = dict(clearanceReviewMs=490, alignmentEdgeReviewMs=limit)
+                out = self.run_cycle()
+                self.assertFalse(out['complete'])
+                if limit == 475:
+                    record = out['actions'][-1]['action']['record']
+                    self.assertEqual((record['state'], record['elapsedMs'], self.port.submit_count), ('cancelled', 475, 2))
+                else:
+                    self.assertEqual((out['reason'], self.port.submit_count), ('invalid_correction_review', 1))
+
+    def test_running_pair_requires_fresh_sources_even_if_repeated_poll_claims_continue(self):
+        for case in ('missing', 'stale', 'forged_vote', 'wrong_hash', 'reused', 'rewritten'):
+            with self.subTest(case=case):
+                self.setup_cycle()
+                if case == 'reused':
+                    self.port.running_pair = self.port.adjust['imagePairs'][0]
+                latest = self.port.latest
+                polls = 0
+
+                def changed():
+                    nonlocal polls
+                    row = latest()
+                    if row['stage'] == 'correction' and row.get('activeCommandId'):
+                        polls += 1
+                        if case == 'missing':
+                            del row['imagePair']
+                        elif case == 'stale':
+                            row['nearClock'] = dict(row['nearClock'], sourceEarliest=row['activeAcknowledgedAt'])
+                        elif case == 'forged_vote':
+                            row.update(action=WRIST, modelAction=WRIST, motionDecision='continue')
+                        elif case == 'wrong_hash':
+                            row['sideSha256'] = 'a'*64
+                        elif case == 'rewritten' and polls > 1:
+                            row['decidedAt'] += .001
+                    return row
+
+                self.port.latest = changed
+                out = self.run_cycle()
+                self.assertEqual((out['reason'], self.port.submit_count, self.port.cancel_count),
+                                 ('correction_not_completed', 2, 1))
 
     def test_good_prediction_cannot_replace_fresh_settled_agreeing_observations(self):
         for case, reason in [('miss', 'correction_goal_not_met'), ('reused', 'reused_goal_image'),

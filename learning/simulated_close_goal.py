@@ -6,12 +6,13 @@ from itertools import product
 import cv2
 import numpy as np
 
+from learning.approach_feedback import feedback_vote
 from learning.close_goal import CORRECTABLE, compare_goal, feedback_accepts_stop, measurable_gain
 from learning.close_observation import observe_close
 from learning.close_transition import evaluate_window
-from learning.dual_view_policy import Catalog
+from learning.dual_view_policy import Catalog, usable
 from learning.near_gripper_tip_observer import needs_extended_tip_window
-from learning.postclose_cycle import (AGE, DISPATCH_RESERVE, _jaw_binding, _require, prism_external)
+from learning.postclose_cycle import (AGE, DISPATCH_RESERVE, _jaw_binding, _require, _sequence, prism_external)
 from learning.sequence_approach import (JITTER, SequenceApproachPolicy, observed_progress, side_progress)
 from learning.stationary_pick_policy import stationary_pick_evidence
 from learning.table_grip import stable
@@ -107,3 +108,47 @@ def correction_progress(policy, before, after, label):
         if a['width']/2-abs(a['sx']) <= JITTER:
             _require(side_progress(a, b), 'correction_side_progress_unverified')
         _require(measurable_gain(a, b), 'correction_gain_unverified')
+
+
+class CorrectionFeedback:
+    """모의 포트의 구동 중 프레임은 투표 없이 받는다. 같은 쌍의 반복 조회는 한 번만 판독한다."""
+
+    def __init__(self, goal, admitted, start, seen):
+        self.goal, self.start, self.seen = goal, start, seen
+        self.previous = admitted
+        self.vote = None
+
+    def review_ms(self, label):
+        # 모의 보정에서는 등록된 근접 검토 시각 중 가장 이른 것을 상한으로 쓴다.
+        timing = self.goal.policy.timings.get(label, {})
+        times = [timing[k] for k in ('nearReviewMs', 'clearanceReviewMs', 'alignmentEdgeReviewMs') if k in timing]
+        _require(all(type(t) is int and 0 < t <= self.goal.profiles[label]['command']['durationMs'] for t in times),
+                 'invalid_correction_review')
+        return min(times, default=None)
+
+    def read(self, sample, label, cid, ack, now):
+        row = dict(sample)
+        pair = row.pop('imagePair')
+        _require(not any(k in row for k in ('action', 'modelAction', 'proposal', 'policyAction', 'motionDecision'))
+                 and not row.get('fault') and row['decidedAt'] <= now
+                 and row['candidateVerifiedOffAt'] == self.previous['candidateVerifiedOffAt']
+                 and row['previousCommandId'] == self.previous['previousCommandId']
+                 and usable(row, ack, row['decidedAt'], AGE, AGE) and usable(row, ack, now, AGE, AGE)
+                 and row['activeCommandId'] == cid and row['activeAcknowledgedAt'] == ack,
+                 'unverified_correction_feedback')
+        side, near = pair
+        _require(side.size == (1920, 1080), 'invalid_simulated_image')
+        hashes = (hashlib.sha256(side.convert('RGB').tobytes()).hexdigest(),
+                  hashlib.sha256(_near_png(near)).hexdigest())
+        _require(hashes == (row['sideSha256'], row['nearSha256']), 'feedback_image_mismatch')
+        if self.vote is not None and row == self.previous:
+            return self.vote
+        _sequence(self.previous, row)
+        _require(self.seen.isdisjoint(hashes) and self.goal.sources.isdisjoint(hashes), 'reused_feedback_image')
+        self.seen.update(hashes)
+        policy = self.goal.policy
+        vote = feedback_vote(policy, pair, row, label=label, start=self.start, cid=cid, ack=ack,
+                             limits=getattr(policy, 'descent_limits', None))
+        self.previous = deepcopy(row)
+        self.vote = dict(row, **vote, modelAction=vote['action'])
+        return self.vote
