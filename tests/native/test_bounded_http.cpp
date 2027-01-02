@@ -30,6 +30,7 @@ struct WebServer {
   HttpString arg(int i) const { return fields.at(i).second; }
   HttpString argName(int i) const { return fields.at(i).first; }
   void send(int code, const char*, const String& json) { status = code; body = json.value; }
+  void sendControlJson(int code, const String& json) { send(code, "application/json", json); }
 };
 struct ActionHttp {
   WebServer server_;

@@ -501,7 +501,7 @@ void MotionBrainWebServer::sendErrorJson(int statusCode, const char* error, cons
   json += ",";
   appendStateSummaryJson(json);
   json += "}";
-  server_.send(statusCode, "application/json", json);
+  server_.sendControlJson(statusCode, json);
 }
 
 void MotionBrainWebServer::sendCommandResult(const CommandResult& result, const String& extraJson) {
@@ -520,7 +520,7 @@ void MotionBrainWebServer::sendCommandResult(const CommandResult& result, const 
     json += extraJson;
   }
   json += "}";
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 /**
@@ -604,7 +604,7 @@ void MotionBrainWebServer::handleManualLeases() {
   server_.sendHeader("X-MB-Handler-Ms", String(handlerAt));
   server_.sendHeader("X-MB-WorkDone-Ms", String(millis()));
   sendNoStoreHeaders(server_);
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 #if MOTIONBRAIN_OPS_MANUAL
@@ -1269,7 +1269,7 @@ void MotionBrainWebServer::handleCollectionStatus() {
   sendNoStoreHeaders(server_);
   String json;
   if (!buildCollectionStatusJson(json)) { sendErrorJson(503, "collection_status_too_large"); return; }
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 void MotionBrainWebServer::handleCollectionObservation() {
@@ -2623,7 +2623,7 @@ void MotionBrainWebServer::handleAction() {
   json += ",\"code\":\""; json += bounded::toString(result.code); json += "\",\"record\":";
   if (result.record) BoundedActions::appendRecordJson(json, *result.record); else json += "null";
   json += '}';
-  server_.send(accepted ? 200 : 409, "application/json", json);
+  server_.sendControlJson(accepted ? 200 : 409, json);
 }
 
 void MotionBrainWebServer::handleActionStatus() {
@@ -2642,7 +2642,7 @@ void MotionBrainWebServer::handleActionStatus() {
   const auto* executor = BoundedActions::executor();
   if (statusOnly) {
     BoundedActions::appendStatusJson(json);
-    server_.send(200, "application/json", json); return;
+    server_.sendControlJson(200, json); return;
   }
   if (!executor) { sendErrorJson(503, "action_service_unavailable"); return; }
   const auto result = executor->find(boot.c_str(), id.c_str());
@@ -2650,10 +2650,10 @@ void MotionBrainWebServer::handleActionStatus() {
     // Missing in this boot never means the request was physically unexecuted.
     json = "{\"state\":\"outcome_unknown\",\"code\":\"";
     json += bounded::toString(result.code); json += "\"}";
-    server_.send(result.code == bounded::LookupCode::NotFound ? 404 : 409, "application/json", json); return;
+    server_.sendControlJson(result.code == bounded::LookupCode::NotFound ? 404 : 409, json); return;
   }
   BoundedActions::appendRecordJson(json, *result.record);
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 void MotionBrainWebServer::handleActionCancel(bool planned) {
@@ -2685,7 +2685,7 @@ void MotionBrainWebServer::handleActionCancel(bool planned) {
   if (executor->activeOrdinal() == result.record->ordinal) BoundedActions::cancel(bounded::Reason::Cancelled);
   BoundedActions::appendRecordJson(json, *result.record);
 #endif
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 void MotionBrainWebServer::handleActionOutputs() {
@@ -2700,7 +2700,7 @@ void MotionBrainWebServer::handleActionOutputs() {
   }
   String json;
   BoundedActions::appendOutputJson(json, paged, after, limit);
-  server_.send(200, "application/json", json);
+  server_.sendControlJson(200, json);
 }
 
 // Passive snapshot only: deliberately no DebugLog/Serial output, clear, or poll.

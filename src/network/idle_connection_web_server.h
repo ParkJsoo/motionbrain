@@ -34,6 +34,23 @@ public:
 
   uint32_t idleConnectionReleases() const { return idleConnectionReleases_; }
 
+  // WebServer는 TCP_NODELAY 상태에서 헤더와 본문을 따로 쓴다.
+  // 짧은 제어 응답은 SDK의 헤더를 유지하면서 WiFiClient::write를 한 번만 호출한다.
+  void sendControlJson(int code, const String& json) {
+    if (json.length() > 1200 || _contentLength != CONTENT_LENGTH_NOT_SET || _chunked) {
+      ::WebServer::send(code, "application/json", json);
+      return;
+    }
+    String response;
+    _prepareHeader(response, code, "application/json", json.length());
+    if (!response.length()) return;
+    // 결합용 메모리가 부족한 경우에만 원래의 분리 쓰기로 돌아간다.
+    // 부분 전송 후에는 응답을 처음부터 다시 쓰지 않는다.
+    const bool joined = response.concat(json);
+    const size_t sent = _currentClientWrite(response.c_str(), response.length());
+    if (!joined && sent == response.length()) sendContent(json);
+  }
+
 private:
   uint32_t idleConnectionReleases_ = 0;
 };
