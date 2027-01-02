@@ -173,7 +173,7 @@ class GripperObservationSource:
         record['persistedAt'] = metadata['persistedAt']
         self._bind(folder, record, metadata)
 
-    def capture(self, *, deadline):
+    def capture(self, *, deadline, check_active=None):
         require(self.started and not self.closed and not self.failed, 'camera_source_not_active')
         self.check_storage()
         # One producer. Bound queued + running JPEG writes before requesting another frame.
@@ -195,6 +195,9 @@ class GripperObservationSource:
         try:
             self.store.write_json(folder+'/capture-intent.json', metadata)
             metadata['intentPersistedAt'] = self.clock.monotonic()
+            # 저장이 지연되는 동안 시험이 중단됐다면 새 촬영을 요청하지 않는다.
+            if check_active is not None:
+                check_active()
             remaining = min(self.timeout, deadline-self.clock.monotonic())
             require(remaining > 0, 'observation_deadline')
             if self.uart is not None:

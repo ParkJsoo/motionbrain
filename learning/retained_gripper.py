@@ -125,18 +125,22 @@ class _Connection:
             yield config
         require(not self.device.in_waiting, 'unexpected_camera_bytes')
 
-    def _probe(self, store, scene, status, config):
+    def _probe(self, store, scene, status, config, check_active):
         # 전용 점검 영상은 정책에 전달하지 않는다. 다음 식별 요청은 새 epoch를 받는다.
         wire = GripperUart(config, self.boot)
         probe = GripperObservationSource(None, uuid.uuid4().hex, self.boot, scene,
                                         ArtifactStore(store.root/'probe'), uart=wire,
                                         max_captures=1, timeout=2.)
         try:
+            if check_active is not None:
+                check_active()
             probe.start(deadline=time.monotonic()+2)
             epoch = int(identity_fields(wire.identity)[1], 16)
             require(epoch > self.last_epoch, 'retained_camera_epoch_reused')
             probe.previous_capture_us = self.last_capture
-            item = probe.capture(deadline=time.monotonic()+2)
+            if check_active is not None:
+                check_active()
+            item = probe.capture(deadline=time.monotonic()+2, check_active=check_active)
             probe.verify(item)
             frame = item['frame']
             require((frame['width'], frame['height']) == (status['frameWidth'], status['frameHeight']),
@@ -146,7 +150,7 @@ class _Connection:
             probe.close()
 
     @contextmanager
-    def session(self, store, scene):
+    def session(self, store, scene, *, check_active=None):
         """호출자가 촬영을 허용한 한 시험만 연결한다. 오류가 나면 다시 빌려주지 않는다."""
         require(self.available and threading.current_thread() is self.owner, 'retained_camera_unavailable')
         self.available = False
@@ -154,7 +158,7 @@ class _Connection:
         # pySerial은 timeout 변경 때마다 포트를 재설정한다. 점검도 PTY 안에서 처리해
         # 물리 USB의 전송 속도와 제한 시간은 첫 설정 이후 건드리지 않는다.
         with self._channel(store, 'probe-relay') as config:
-            self._probe(store, scene, status, config)
+            self._probe(store, scene, status, config, check_active)
         with self._channel(store, 'relay') as config:
             yield dict(gripperBootId=self.boot, gripperSerial=config)
         self._status(store, 'end')

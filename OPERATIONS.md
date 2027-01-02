@@ -154,6 +154,8 @@ M4 계획에는 `command`와 나란히 정수 `motorDefaultSpeed`를 기록한�
 
 MBR1은 기존 상태 GET처럼 인증 없이 읽을 수 있어 신뢰하는 로컬망에서만 쓴다. 명령·STOP·취소는 기존 HTTP 경로와 인증 규칙을 유지한다. 호스트는 기본적으로 HTTP를 쓴다. 실험용 `v2ReadStream`은 비동기 V2 전용이다. 160ms 기한 초과나 응답 불일치 시 연결을 폐기하고 재전송하지 않는다. 구동 중 조회 실패는 취소와 원장 잠금으로 이어진다. 현재 취소 정비는 MBR1 실패 근거를 인정하지 않는다. **정지 비교만 검증했으므로 실물 구동 계획에서는 비활성 상태를 유지한다.**
 
+[집게 카메라 비교](tools/compare_gripper_transports.py)의 `compare`는 두 카메라 촬영과 리셋 가능성이 있는 USB 개방을 각각 허용받은 뒤에만 호출한다. 물리 포트를 한 번 열어 유지하고 점검 영상 한 장을 제외한 뒤 같은 부팅에서 HTTP와 MB1 UART(460800 baud)를 교대로 쓴다. 부팅이 바뀌면 관제 재개 전에 카메라 식별과 부팅 등록을 다시 확인한다. 개방 실패와 리셋은 개방 시도 수를 기준으로, 누락·신선도·판단 지연은 전송 방식별로 집계한다. 500ms 내 새 양안 판단을 얻지 못한 비율은 정지 장면의 모의 취소율이다. 실물 취소율과 구분하며 구동·학습에 쓰지 않는다.
+
 ### 두 영상으로 정렬하고 닫기 전에 멈추기
 
 `pio run -e esp32dev_dual_view_sequence_v2`로 전용 앱을 빌드한다. [실행기](tools/run_dual_view_policy.py)에서 `controllerProfile`을 `dual_view_sequence_v2`로 지정한다. `responsePolicy.approachEvaluation`은 `close_coordinates`, `poseAwareCandidates`·`useDevicePoseLimits`·`asyncActionLookup`·`ackAlignedGripperCapture`는 모두 `true`로 설정한다. 영상 나이와 시차는 각각 최대 0.69초, 전송 전 영상 유효 여유는 최소 0.4초다. `--observe`는 IDLE에서 관찰만 한다.
