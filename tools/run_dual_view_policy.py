@@ -563,12 +563,15 @@ def main(argv=None):
             paused = _CaptureStop(ctx) if refreshing is not None else ctx.Event()
             gripper_gate = GripperDispatchGate(requested, paused, paused_at=paused_at, refreshing=refreshing)
         decision_digest = ctx.RawArray('c', 65) if args.check_close else None
+        if args.execute and controller_profile == SEQUENCE_V2 and not grip:
+            control.capture_deadline = ctx.RawValue('d', 0.)
         child = ctx.Process(target=capture, args=(p, root, session, stop, mailbox, close_context, active_context),
                             kwargs={'allow_observation_stop':args.allow_observation_stop,'gripper_gate':gripper_gate,
                                     'shoulder_entry':args.measure_shoulder_entry,'candidate_mailbox':candidate_context,
                                     'short_measurement':short_joint, 'live_observation':args.live_observation,
                                     'side_ready':side_ready, 'advice_buffer':advice_buffer,
-                                    'observe_only':args.observe, 'decision_digest':decision_digest})
+                                    'observe_only':args.observe, 'decision_digest':decision_digest,
+                                    'capture_deadline':control.capture_deadline})
         executor = None
         if args.execute:
             port = BoundedActionHTTP(p['controllerUrl'], token_provider=lambda: os.environ['MOTIONBRAIN_HTTP_TOKEN'],
@@ -703,18 +706,28 @@ def main(argv=None):
                     if p['external']['viewConfigurationId'] == 'wide-side-manual-20261121':
                         from learning.wide_side_stop import WideSideStop
                         side_stop = WideSideStop(root, p['external'], p['maxAge'])
+                    settled_digest = hashlib.sha256()
+                    def record_settled(receipt):
+                        line = (json.dumps(receipt, allow_nan=False)+'\n').encode()
+                        with (root/'settled-pairs.jsonl').open('ab') as evidence:
+                            evidence.write(line)
+                        settled_digest.update(line)
                     def record_pre_lift(verdict):
                         with (root/'pre-lift.json').open('x') as evidence:
                             json.dump(verdict, evidence, allow_nan=False)
                     outcome = run_actions(control, catalog, executor, p['controllerBootId'], pose, p['maxActions'],
                                           record, on_active=on_active, sync_dispatch=sync_dispatch,
                                           record_pre_lift=record_pre_lift,
+                                          record_settled=record_settled if control.capture_deadline is not None else None,
                                           gripper_gate=gripper_gate, side_stop=side_stop,
                                           finish_after=('shoulder/up' if terminal_pick else
                                                         'elbow/up' if 'developmentPick' in p else None),
                                           lookup_worker=lookup_worker, refresh_expired_dispatch=refresh_expired_dispatch,
                                           on_off_pose=on_off_pose if pose_aware else None, terminal_pick=terminal_pick,
                                           recover_cancel_reads=recover_cancel_reads, overlap_pose_with_capture=overlap_pose)
+                    if (root/'settled-pairs.jsonl').exists():
+                        with (root/'settled-pairs.sha256').open('x') as digest_file:
+                            digest_file.write(settled_digest.hexdigest())
                 if measurement_status is not None and outcome in ('action_budget', 'device_stopped'):
                     outcome = measurement_status
             if outcome in ('observe_after_lift', 'lift_cancelled'):

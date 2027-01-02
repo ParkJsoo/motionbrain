@@ -181,6 +181,9 @@ def verify_outputs(plan, rows, actions, journal, before, after):
             # 취소된 닫기는 전이 순번이 없다. 촬영 전 검증한 순번으로 출력만 대조한다.
             evidence = bind_action(dict(result, transitionOffSequence=cursor), journal, rows, boot)
             start = evidence['startEarliest']
+            if i and 'settledCaptureUntil' in actions[i-1]:
+                require(result['startPoseChecks'][0]['offConfirmedAt'] <= row['request']['createdMonotonic'],
+                        'settled_pose_after_proposal')
             require(all(finite(action[k][t]) for k in ('startHostBounds', 'outputOffHostBounds')
                         for t in ('earliest', 'latest'))
                     and earliest_off_check <= result['offConfirmedAt'] <= start

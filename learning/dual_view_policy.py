@@ -244,6 +244,9 @@ class DispatchObservationExpired(ValueError):
     pass
 
 
+SCENE_WAIT_SECONDS = 3.
+
+
 class VisualControl:
     def __init__(self, latest, max_age, max_skew, *, clock=time.monotonic, dispatch_reserve=0.):
         if not all(finite(x) and 0 < x <= .69 for x in (max_age, max_skew)):
@@ -252,6 +255,16 @@ class VisualControl:
             raise ValueError('invalid_dispatch_visual_reserve')
         self.latest, self.age, self.skew, self.clock = latest, max_age, max_skew, clock
         self.dispatch_reserve = dispatch_reserve
+        self.capture_deadline = None
+
+    def reserve_settled_capture(self, request):
+        """촬영 기한 안에 명령 기한과 정착·관측 시간을 남긴다."""
+        until = self.capture_deadline.value
+        remaining = until - self.clock()
+        required = settled_after_off(request['durationMs']/1000, request['motor']) + SCENE_WAIT_SECONDS
+        if not finite(remaining) or remaining <= required:
+            raise ValueError('insufficient_settled_capture_time')
+        return until
 
     def require_dispatch_reserve(self, sample, now):
         earliest = min(sample[key]['sourceEarliest'] for key in ('extClock', 'nearClock'))
@@ -682,6 +695,44 @@ def _visual_servo(catalog):
     return getattr(catalog, 'timings', {}).get('shoulder/down', {}).get('visualServo') is True
 
 
+def stable_sequence_pair(catalog, first, second):
+    from learning.sequence_approach import stable_pair
+    if getattr(catalog, 'm3_agreement', False) is True:
+        from learning.m3_agreement import stable_agreement
+        return stable_agreement(first, second)
+    if getattr(catalog, 'table_grip', False) is True:
+        from learning.close_gate import verified_votes
+        from learning.table_grip import stable
+        if second.get('action') == 'gripper/close' and not verified_votes((first, second)):
+            return False
+        return (first.get('reason') == second.get('reason')
+                and stable(first.get('features'), second.get('features'), second.get('reason')))
+    timings = getattr(catalog, 'timings', {})
+    if _preemptive(catalog):
+        from learning.close_gate import stationary
+        from learning.preemptive_clearance import UP, stable_support
+        if not all(stationary(p) for p in (first, second)):
+            return False
+        if any(p.get('action') != 'hold' for p in (first, second)):
+            return (all(p.get('action') == UP and p.get('reason') == 'clear_before_descent'
+                        for p in (first, second))
+                    and stable_support(first.get('features'), second.get('features')))
+    if getattr(catalog, 'edge_clearance', False) is True:
+        from learning.edge_clearance import stable
+        return (first.get('reason') == second.get('reason')
+                and stable(first.get('features'), second.get('features')))
+    side = (timings.get('shoulder/down', {}).get('depthStep', False)
+            or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
+    if side and first.get('reason') != second.get('reason'):
+        return False
+    if timings.get('shoulder/down', {}).get('visualServo'):
+        from learning.sequence_approach import LATERAL, alignment_stable
+        if first['action'] not in (*LATERAL, 'elbow/down'):
+            return alignment_stable(first.get('features'), second.get('features'))
+    depth = any('nearReviewMs' in timings.get(label, {}) for label in ('wrist/down', 'shoulder/down'))
+    return stable_pair(first, second, check_depth=depth, check_side=side)
+
+
 @dataclass
 class _VisualStep:
     """One command's images and checks. A refresh replaces images, never the command."""
@@ -705,6 +756,8 @@ class _VisualStep:
     published: bool = field(default=False, init=False)
     menu: Optional[list] = field(default=None, init=False)
     close_pairs: Optional[tuple] = field(default=None, init=False)
+    settled_at: Optional[float] = field(default=None, init=False)
+    settled_pairs: Optional[tuple] = field(default=None, init=False)
 
     @property
     def sequence_v2(self):
@@ -802,41 +855,7 @@ class _VisualStep:
         return None
 
     def _stable_pair(self, first, second):
-        from learning.sequence_approach import stable_pair
-        if getattr(self.catalog, 'm3_agreement', False) is True:
-            from learning.m3_agreement import stable_agreement
-            return stable_agreement(first, second)
-        if getattr(self.catalog, 'table_grip', False) is True:
-            from learning.close_gate import verified_votes
-            from learning.table_grip import stable
-            if second.get('action') == 'gripper/close' and not verified_votes((first, second)):
-                return False
-            return (first.get('reason') == second.get('reason')
-                    and stable(first.get('features'), second.get('features'), second.get('reason')))
-        timings = getattr(self.catalog, 'timings', {})
-        if _preemptive(self.catalog):
-            from learning.close_gate import stationary
-            from learning.preemptive_clearance import UP, stable_support
-            if not all(stationary(p) for p in (first, second)):
-                return False
-            if any(p.get('action') != 'hold' for p in (first, second)):
-                return (all(p.get('action') == UP and p.get('reason') == 'clear_before_descent'
-                            for p in (first, second))
-                        and stable_support(first.get('features'), second.get('features')))
-        if getattr(self.catalog, 'edge_clearance', False) is True:
-            from learning.edge_clearance import stable
-            return (first.get('reason') == second.get('reason')
-                    and stable(first.get('features'), second.get('features')))
-        side = (timings.get('shoulder/down', {}).get('depthStep', False)
-                or any('clearanceReviewMs' in timings.get(label, {}) for label in ('elbow/up', 'wrist/up')))
-        if side and first.get('reason') != second.get('reason'):
-            return False
-        if timings.get('shoulder/down', {}).get('visualServo'):
-            from learning.sequence_approach import LATERAL, alignment_stable
-            if first['action'] not in (*LATERAL, 'elbow/down'):
-                return alignment_stable(first.get('features'), second.get('features'))
-        depth = any('nearReviewMs' in timings.get(label, {}) for label in ('wrist/down', 'shoulder/down'))
-        return stable_pair(first, second, check_depth=depth, check_side=side)
+        return stable_sequence_pair(self.catalog, first, second)
 
     def _shoulder_after(self, angle):
         if self.sequence_v2 and self.previous and self.previous['label'] == 'shoulder/down':
@@ -877,7 +896,10 @@ class _VisualStep:
         if grip and (not self.menu or not self.catalog.regrip and self.catalog.label not in self.menu):
             return 'table_shoulder_pose_changed'
         control = self.control
-        deadline = control.clock() + 3
+        deadline = control.clock() + SCENE_WAIT_SECONDS
+        if (self.sequence_v2 and previous and control.capture_deadline is not None
+                and ACTIONS[previous['label']][0] in (2, 3)):
+            deadline = min(deadline, control.capture_deadline.value)
         while control.clock() < deadline:
             sample = control.latest()
             if sample and sample.get('fault'):
@@ -909,6 +931,14 @@ class _VisualStep:
                             return 'unstable_grasp'
                         self.sleep(.02)
                         continue
+                    if previous and ACTIONS[previous['label']][0] in (2, 3) and not grip:
+                        # 진전이 없어도 보존한다. 다음 제출에서 교체된 쌍과 구분한다.
+                        at = control.clock()
+                        if at >= deadline:
+                            break
+                        if not all(usable(p, boundary, at, control.age, control.skew) for p in pairs):
+                            return 'scene_unstable_or_unobserved'
+                        self.settled_pairs, self.settled_at = pairs, at
                     if grip and previous and not self.catalog.regrip:
                         from learning.table_grip import after_grip
                         return after_grip(previous, pairs, self.catalog)
@@ -1059,6 +1089,8 @@ class _VisualStep:
             raise ValueError('terminal_pick_context_changed')
         if self.sequence_v2:
             self._check_sequence_scene(checked)
+            if self.control.capture_deadline is not None and request['motor'] in (2, 3):
+                self.timing['settledCaptureUntil'] = self.control.reserve_settled_capture(request)
         if self.control.dispatch_reserve:
             self.timing['dispatchVisualRemainingMs'] = 1000 * self.control.require_dispatch_reserve(
                 checked[1], self.control.clock())
@@ -1411,7 +1443,8 @@ def _stop_reason(step, result, *, closing, intentional, finish_after, more_actio
 def run_actions(control, catalog, executor, boot, off_pose, max_actions, record, *, sleep=time.sleep,
                 on_active=None, sync_dispatch=False, gripper_gate=None, side_stop=None, finish_after=None,
                 lookup_worker=None, refresh_expired_dispatch=False, on_off_pose=None, terminal_pick=False,
-                recover_cancel_reads=False, overlap_pose_with_capture=False, record_pre_lift=None):
+                recover_cancel_reads=False, overlap_pose_with_capture=False, record_pre_lift=None,
+                record_settled=None):
     """One owner at a time. Only confirmed transitions carry over to the next step."""
     close_id = None
     lift = 'elbow/up' if not terminal_pick and finish_after == 'elbow/up' else 'shoulder/up'
@@ -1451,6 +1484,12 @@ def run_actions(control, catalog, executor, boot, off_pose, max_actions, record,
         if _preemptive(catalog):
             step.start_cursor = _clearance_cursor(off_pose)
         reason = step.select(previous, cancelled, lift)
+        if (sequence_v2 and record_settled is not None and previous
+                and ACTIONS[previous['label']][0] in (2, 3)):
+            record_settled(dict(commandId=previous['commandId'], outputSequence=previous['last'],
+                                offLatest=previous['off'], pairs=_pair_ids(step.settled_pairs),
+                                verifiedOffAt=step.boundary if step.settled_pairs else None, selectedAt=step.settled_at,
+                                selectionReason=reason, controlEligible=False, trainingEligible=False))
         # 첫 접근 판단만으로는 단발 수집이 끝나지 않는다. 정상 전이와 OFF 이후
         # 새 관측을 확인한 경우만 구분하며, 사후 라벨 적합성은 별도 검증한다.
         if pilot and index == max_actions and reason in (None, 'preclose_ready'):

@@ -240,10 +240,17 @@ def replay_close_transition(folder, *, journal=None, before=None, after=None, co
         require(actions and not closing, 'executed_approach_required')
         data = replay_feedback(folder, plan, policy, rows, actions, bindings)
         for sample in data['samples']:
-            # 중간 펄스는 다음 명령의 제출 두 쌍에서 끝낸다. 촬영 끝까지 건너뛰지 않는다.
+            # 닫기 판정은 마지막 창을 유지하고, 각 동작의 피드백만 정착 당시의 원본으로 대조한다.
             index = sample['commandIndex']
             endpoint = report
-            if index < len(actions):
+            ids = sample['terminal']['settledPairs']
+            if ids:
+                pair = [r for r in rows if list(key(r)) in ids]
+                action = actions[index-1]['action']
+                settled = settled_after_off(action['outputOffHostBounds']['latest'], action['request']['motor'])
+                at = sample['terminal']['selectedAt']
+                endpoint, _ = _evaluate(folder, plan, policy, bindings, (pair, at, settled), set())
+            elif index < len(actions):
                 following = actions[index]
                 pair = [r for r in rows if list(key(r)) in following['admissionPairs']]
                 start = following['action']['startHostBounds']['earliest']

@@ -1,4 +1,8 @@
 """원장이 확인된 접근 기록에서 제출 전 정보와 피드백 결과를 분리한다."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -52,6 +56,54 @@ class FeedbackReplayTest(unittest.TestCase):
         second = self.replay()['samples'][0]
         self.assertFalse(second['terminal']['settledTimeMet'])
         self.assertEqual(sample['inputs'], second['inputs'])
+
+    def test_recorded_settled_pair_cannot_be_replaced_by_tail_or_other_command(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder/'settled-pairs.jsonl'
+        self.plan.update(maxAge=.69, maxSkew=.69)
+        self.result['settledCaptureUntil'] = 6.
+        self.result['action'].update(outputSequenceBounds=dict(last=12), request=dict(motor=2))
+        for r in self.rows[3:]:
+            t = r['extClock']['sourceEarliest']
+            r['extClock'].update(sourceLatest=t, availableAt=t+.01)
+            r.update(decidedAt=t+.02, candidateVerifiedOffAt=2.61)
+        self.rows[4]['previousPair'] = self.rows[3]
+        self.rows.append(dict(self.rows[4], frameId='s:5', nearFrameId='n:5', decidedAt=4.))
+        receipt = dict(commandId='command', outputSequence=12, offLatest=2., verifiedOffAt=2.61, selectedAt=2.85,
+                       pairs=[['s:3', 'n:3'], ['s:4', 'n:4']])
+
+        def run():
+            return replay_feedback(folder, self.plan, self.policy, self.rows, [self.result], {})
+
+        with self.assertRaisesRegex(ValueError, 'missing_settled_receipt'):
+            run()
+        def write(text):
+            path.write_text(text)
+            (folder/'settled-pairs.sha256').write_text(hashlib.sha256(text.encode()).hexdigest())
+
+        write(json.dumps(receipt))
+        terminal = run()['samples'][0]['terminal']
+        self.assertEqual(terminal['settledPairs'], receipt['pairs'])
+        self.assertEqual(terminal['earliestEndpointAfterOffMs'], 700.)
+        self.assertEqual(terminal['selectedAt'], 2.85)
+        path.write_text(json.dumps(dict(receipt, pairs=[['s:4', 'n:4'], ['s:5', 'n:5']])))
+        with self.assertRaisesRegex(ValueError, 'settled_receipt_changed'):
+            run()
+        for change in (dict(selectedAt=6.), dict(selectedAt=2.8),
+                       dict(commandId='other'), dict(outputSequence=13), dict(verifiedOffAt=2.5),
+                       dict(pairs=[]), dict(pairs=receipt['pairs'][::-1])):
+            write(json.dumps(dict(receipt, **change)))
+            with self.assertRaisesRegex(ValueError, 'settled'):
+                run()
+        write(json.dumps(receipt))
+        old = self.rows[4]['features']
+        self.rows[4]['features'] = dict(old, sx=old['sx']+3)
+        with self.assertRaisesRegex(ValueError, 'invalid_settled_window'):
+            run()
+        self.rows[4]['features'] = old
+        write((json.dumps(receipt)+'\n')*2)
+        with self.assertRaisesRegex(ValueError, 'settled_command_mismatch'):
+            run()
 
     def test_no_reassignment_to_another_command_or_changed_evidence(self):
         for key, val, error in [('activeCommandId', 'other', 'unbound_active_pair'),

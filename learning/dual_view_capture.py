@@ -656,7 +656,8 @@ def _initial_candidates(camera, ready, candidates, session, boot, stopping, unti
 def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active_mailbox=None, *,
             allow_observation_stop=False, gripper_gate=None, shoulder_entry=False, candidate_mailbox=None,
             short_measurement=None, on_decoded_side=None, live_observation=False, measure_m3=False,
-            sample_idle_after=None, side_ready=None, advice_buffer=None, observe_only=False, decision_digest=None):
+            sample_idle_after=None, side_ready=None, advice_buffer=None, observe_only=False, decision_digest=None,
+            capture_deadline=None):
     idle = None
     pose_return = plan.get('returnCurrentView', False)
     if type(pose_return) is not bool or (pose_return and (
@@ -803,6 +804,8 @@ def capture(plan, root, session, stopping, mailbox, context_mailbox=None, active
             deviceId=config['deviceUniqueId'], viewId=config['viewConfigurationId'], sessionId=session,
             maxFrames=frames, seconds=duration, sampleFps=fps, maxBytes=frames*(1920*1080*4+65536)))
         until = time.monotonic()+duration
+        if capture_deadline is not None:
+            capture_deadline.value = until
         camera.start()
         camera.wait_ready()
         if 'vlmStart' in plan:

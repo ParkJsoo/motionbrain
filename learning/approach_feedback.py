@@ -1,5 +1,11 @@
 """구동 중 두 영상의 V2 판단을 재생한다. 정착 후 행동 결과와 중간 관측은 분리한다."""
+import hashlib
+
+from learning.action_execution import finite
+from learning.artifacts import _decode_json
+from learning.close_gate import stationary
 from learning.dual_view_capture import response_vote
+from learning.dual_view_policy import VisualControl, settled_after_off, stable_sequence_pair, usable
 from learning.perception_replay import images, key, require
 from learning.postclose_cycle import CLOCKS
 from learning.sequence_approach import PLANNED
@@ -30,9 +36,49 @@ def _decision(vote):
     return dict(action=vote['action'], reason=vote['reason'], motionDecision=vote.get('motionDecision'))
 
 
+def _settled_windows(folder, plan, policy, rows, actions):
+    """실행기가 소비한 정지 관측만 연결한다. 새 기록 누락을 마지막 영상으로 메우지 않는다."""
+    path = folder/'settled-pairs.jsonl' if folder is not None else None
+    marked = any('settledCaptureUntil' in a for a in actions)
+    if not marked and (path is None or not path.exists()):
+        return {}
+    require(marked and path is not None and path.is_file() and not path.is_symlink(), 'missing_settled_receipt')
+    digest = folder/'settled-pairs.sha256'
+    raw = path.read_bytes()
+    require(digest.is_file() and not digest.is_symlink() and
+            digest.read_text() == hashlib.sha256(raw).hexdigest(), 'settled_receipt_changed')
+    receipts = [_decode_json(line) for line in raw.splitlines()]
+    expected = [(i, a) for i, a in enumerate(actions) if a['actionLabel'] in PULSES]
+    require([r['commandId'] for r in receipts] == [a['commandId'] for _, a in expected],
+            'settled_command_mismatch')
+    windows = {}
+    for receipt, (i, result) in zip(receipts, expected):
+        action = result['action']
+        off = action['outputOffHostBounds']['latest']
+        boundary = receipt['verifiedOffAt']
+        until = result.get('settledCaptureUntil')
+        at = receipt['selectedAt']
+        pair = [r for r in rows if list(key(r)) in receipt['pairs']]
+        require(len(pair) == 2 and [list(key(r)) for r in pair] == receipt['pairs']
+                and key(pair[1]['previousPair']) == key(pair[0])
+                and receipt['outputSequence'] == action['outputSequenceBounds']['last']
+                and receipt['offLatest'] == off and finite(boundary) and finite(until)
+                and boundary >= settled_after_off(off, action['request']['motor'])
+                and finite(at) and pair[0]['decidedAt'] < pair[1]['decidedAt'] <= at < until
+                and (i+1 == len(actions) or at <= actions[i+1]['startPoseChecks'][0]['offConfirmedAt'])
+                and stable_sequence_pair(policy, *pair)
+                and VisualControl._independent(*pair) and pair[0]['action'] == pair[1]['action']
+                and all(r['candidateVerifiedOffAt'] == boundary and stationary(r)
+                        and usable(r, boundary, at, plan['maxAge'], plan['maxSkew'])
+                        for r in pair), 'invalid_settled_window')
+        windows[i] = pair, at
+    return windows
+
+
 def replay_feedback(folder, plan, policy, rows, actions, bindings):
     """호출자가 원장·제출·종료·출력을 검증한 동일 촬영에서 실제 제어기가 읽은 M2/M3 쌍만 추출한다."""
     lookup = {key(r): r for r in rows}
+    windows = _settled_windows(folder, plan, policy, rows, actions)
     samples = []
     prior = None
     for i, result in enumerate(actions):
@@ -91,7 +137,9 @@ def replay_feedback(folder, plan, policy, rows, actions, bindings):
         require(len(observed) == result['observedRunningPairs'] > 0, 'feedback_count_changed')
         # 영상 입력과 예정 명령을 사후 결과와 분리한다. 정착 시각은 사후 확인에만 사용한다.
         following = actions[i+1] if i+1 < len(actions) else None
-        endpoint = [lookup[tuple(ids)] for ids in following['admissionPairs']] if following else rows[-2:]
+        endpoint, selected_at = windows.get(i, (None, None))
+        if endpoint is None:
+            endpoint = [lookup[tuple(ids)] for ids in following['admissionPairs']] if following else rows[-2:]
         off = action['outputOffHostBounds']['latest']
         earliest = min(r[k]['sourceEarliest'] for r in endpoint for k in CLOCKS)
         samples.append(dict(commandIndex=i+1,
@@ -99,6 +147,8 @@ def replay_feedback(folder, plan, policy, rows, actions, bindings):
                                         timing=policy.timings.get(label), features=admission),
                             observations=observed, terminal=dict(state=action['record']['state'],
                             reason=action['record']['reason'], review=result['motionFeedback'][-1]['reason'],
+                            settledPairs=[list(key(r)) for r in endpoint] if i in windows else None,
+                            selectedAt=selected_at,
                             settledTimeMet=earliest > off+.6, earliestEndpointAfterOffMs=round((earliest-off)*1000, 3))))
     return dict(samples=samples, commandCount=len(samples), observedPairs=sum(len(s['observations']) for s in samples),
                 matchingPairs=sum(o['agrees'] for s in samples for o in s['observations']),

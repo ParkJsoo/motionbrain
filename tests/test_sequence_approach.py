@@ -563,7 +563,7 @@ class DirectionTest(unittest.TestCase):
 class VisualSequenceTest(unittest.TestCase):
     """The executor is simulated. Real selection, admission, latching and output traversal run."""
 
-    def run_sequence(self, scenario):
+    def run_sequence(self, scenario, *, capture_deadline=None):
         self.scenario = scenario
         self.clock, self.policy, self.rows = FakeClock(), policy(), []
         self.frames, self.dissent, self.stops = [], {}, {}
@@ -637,9 +637,11 @@ class VisualSequenceTest(unittest.TestCase):
             pose.cursor = None if scenario == 'side_early_missing' else self.cursor
         if scenario.startswith('wrist_shoulder_depth'):
             budget = 1
-        return run_actions(VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic),
-                           self.menu, self, self.boot, pose, budget,
-                           self.record, sleep=self.clock.sleep,
+        self.settled = []
+        control = VisualControl(lambda:self.frames[-1], .69, .69, clock=self.clock.monotonic)
+        control.capture_deadline = capture_deadline
+        return run_actions(control, self.menu, self, self.boot, pose, budget,
+                           self.record, sleep=self.clock.sleep, record_settled=self.settled.append,
                            on_off_pose=self.after, on_active=lambda *args:None)
 
     def pose(self):
@@ -1023,6 +1025,53 @@ class VisualSequenceTest(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertEqual(self.run_sequence('wrist_shoulder'+suffix), reason)
                 self.assertEqual([r['actionLabel'] for r in self.rows], ['wrist/up','shoulder/down'])
+
+    def test_capture_reserve_is_checked_before_a_pulse(self):
+        for until in (0., float('nan'), float('inf')):
+            with self.assertRaisesRegex(ValueError, 'insufficient_settled_capture_time'):
+                self.run_sequence('wrist_gain', capture_deadline=SimpleNamespace(value=until))
+            self.assertEqual(self.rows, [])
+            self.assertEqual(self.settled, [])
+        control = VisualControl(lambda: None, .69, .69, clock=lambda: 0.)
+        control.capture_deadline = SimpleNamespace(value=4.6)
+        with self.assertRaisesRegex(ValueError, 'insufficient_settled_capture_time'):
+            control.reserve_settled_capture(dict(motor=3, durationMs=1000))
+
+    def test_expired_final_capture_records_missing_pairs_without_another_move(self):
+        original = self.after
+
+        def delayed(labels, boundary, **kwargs):
+            original(labels, boundary, **kwargs)
+            if self.rows:
+                self.clock.now = 1000.
+
+        with patch.object(self, 'after', delayed):
+            result = self.run_sequence('wrist_gain', capture_deadline=SimpleNamespace(value=1000.))
+        self.assertEqual(result, 'scene_unstable_or_unobserved')
+        self.assertEqual(len(self.rows), 1)
+        receipt, = self.settled
+        self.assertEqual(receipt['pairs'], [])
+        self.assertIsNone(receipt['selectedAt'])
+        self.assertEqual(receipt['selectionReason'], result)
+
+    def test_exact_settled_pairs_survive_final_hold_and_failed_progress(self):
+        for case, status in [('wrist_gain', 'close_projection_unverified'),
+                             ('wrist_stall', 'visual_progress_unverified')]:
+            self.assertEqual(self.run_sequence(case, capture_deadline=SimpleNamespace(value=1000.)), status)
+            self.assertEqual(len(self.rows), 2 if case == 'wrist_gain' else 1)
+            for action, receipt in zip(self.rows, self.settled, strict=True):
+                self.assertEqual(action['commandId'], receipt['commandId'])
+                self.assertEqual(action['settledCaptureUntil'], 1000.)
+                self.assertEqual(action['action']['outputSequenceBounds']['last'], receipt['outputSequence'])
+                self.assertGreaterEqual(receipt['verifiedOffAt'], receipt['offLatest']+.6)
+                self.assertEqual(len(receipt['pairs']), 2)
+                for ids in receipt['pairs']:
+                    frame, = [r for r in self.frames if [r['frameId'], r['nearFrameId']] == ids]
+                    self.assertEqual(frame['candidateVerifiedOffAt'], receipt['verifiedOffAt'])
+                    for k in ('extClock', 'nearClock'):
+                        self.assertGreater(frame[k]['sourceEarliest'], receipt['verifiedOffAt'])
+                self.assertFalse(receipt['trainingEligible'] or receipt['controlEligible'])
+            self.assertEqual(self.settled[-1]['selectionReason'], status)
 
     def test_every_new_pose_and_endpoint_follows_the_settling_window(self):
         for scenario in ('wrist_review', 'side_drift', 'centered_direct'):
