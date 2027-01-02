@@ -126,13 +126,26 @@ test('관제에서 5축 양방향 누름, 해제, 조이스틱 중립, 탭 이�
 })
 
 test(
-  '현장 홈에서 두 영상과 명령·응답·장애를 확인하고 오래된 영상은 지운다',
+  '빠른 영상 갱신 중에도 현장 홈에서 명령·응답·장애를 확인하고 오래된 영상은 지운다',
   { timeout: 15000 },
   async (t) => {
     const data = await setup(t, { browser: true })
+    data.frameIntervalMs = 90
     const browser = await chromium.launch({ channel: 'chrome', headless: true })
     t.after(() => browser.close())
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+    // Inspect scheduled waits, not wall time under CI load.
+    await page.addInitScript(() => {
+      const fastPolls = new Set<unknown>()
+      window.setTimeout = new Proxy(window.setTimeout, {
+        apply(target, self, args) {
+          const [callback, delay] = args
+          if (delay === 35) fastPolls.add(callback)
+          if (delay === 15 && fastPolls.has(callback)) document.body.dataset.fastPolling = 'yes'
+          return Reflect.apply(target, self, args)
+        },
+      })
+    })
     page.setDefaultTimeout(4000)
     await page.goto(data.origin)
     await page.getByRole('heading', { name: '로봇팔 관제' }).waitFor()
@@ -141,6 +154,7 @@ test(
     await button('제어기·카메라 연결').click()
     await page.getByText('영상 수신 중').waitFor()
     assert.equal(await page.locator('canvas:visible').count(), 2)
+    await page.waitForFunction(() => document.body.dataset.fastPolling === 'yes')
     await button('ARM').click()
     await button('팔꿈치 내림').hover()
     await page.mouse.down()

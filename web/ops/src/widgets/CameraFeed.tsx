@@ -39,8 +39,10 @@ function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
       expires = 0,
       stopped = false
     let poll: number
+    let fast = false
     function clear(reason: string) {
       source = 0
+      fast = false
       clearDetection()
       acknowledge?.(view, null)
       context.clearRect(0, 0, target.width, target.height)
@@ -55,6 +57,7 @@ function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
     }, 40)
 
     async function next() {
+      let delay = 75
       try {
         const headers = { [acknowledge ? 'X-Preview-Session' : 'X-Observe-Session']: key }
         const detect = detectionRequested()
@@ -68,7 +71,10 @@ function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
           cache: 'no-store',
           signal: AbortSignal.any([request.signal, AbortSignal.timeout(cameraLimitMs)]),
         })
-        if (response.status === 204) return
+        if (response.status === 204) {
+          if (fast) delay = 15
+          return
+        }
         const frameKey = response.headers.get('X-Frame-Key')
         const sequence = Number(response.headers.get('X-Sequence'))
         const at = Number(response.headers.get('X-Source-Ms'))
@@ -89,11 +95,14 @@ function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
           target.height = frame.height
           context.drawImage(frame, 0, 0)
           latest = sequence
+          // Only tighten polling after two fast samples on the operator feed.
+          fast = !!acknowledge && source > 0 && at > source && at - source < 170
           source = at
           expires = performance.now() + cameraLimitMs - elapsed
           setSample({ source, ingress, sequence })
           setAge(elapsed)
           acknowledge?.(view, frameKey)
+          if (fast) delay = 35
           if (detect) void analyze({ response: response.headers, headers, blob, sequence, source, expires })
         } finally {
           frame.close()
@@ -101,7 +110,7 @@ function CameraFeed({ view, mediaKey, acknowledge, detector }: Props) {
       } catch {
         if (!stopped) clear('영상 수신 또는 해독 실패')
       } finally {
-        if (!stopped) poll = window.setTimeout(next, 75)
+        if (!stopped) poll = window.setTimeout(next, delay)
       }
     }
     void next()

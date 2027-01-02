@@ -53,7 +53,16 @@ def external(stream, expected, offset, stop):
         emit('external', previous, source, received, jpeg.getvalue(), image.size)
 
 
+def preview_fps(config):
+    fast = config.get('fastPreview', False)
+    require(type(fast) is bool, 'invalid_fast_preview')
+    require(not fast or ('gripperUrl' in config and 'gripperSerial' not in config),
+            'fast_preview_requires_http')
+    return 12 if fast else 5
+
+
 def gripper(config, session, stop):
+    interval = 1. / preview_fps(config)
     boot = config['gripperBootId']
     uart = GripperUart(config['gripperSerial'], boot) if 'gripperSerial' in config else None
     previous = None
@@ -74,7 +83,7 @@ def gripper(config, session, stop):
                         jpeg = camera.store.root/f'capture-{camera.count:04d}'/'esp32-frame.jpg'
                         emit('gripper', sequence, item['sourceEarliest'], item['receivedAt'], jpeg.read_bytes())
                         sequence += 1
-                        stop.wait(max(0., .20 - (time.monotonic()-item['sourceEarliest'])))
+                        stop.wait(max(0., interval - (time.monotonic()-item['sourceEarliest'])))
                 finally:
                     camera.close(keep_uart=uart is not None)
     finally:
@@ -108,7 +117,7 @@ def main():
                 publish(dict(view=view, failure=reason))
 
     helper = ROOT / config['helper']
-    process = subprocess.Popen([str(helper), expected['deviceUniqueId'], '5'],
+    process = subprocess.Popen([str(helper), expected['deviceUniqueId'], str(preview_fps(config))],
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     worker = threading.Thread(target=run, args=('external', external, process.stdout, expected, offset))
     try:

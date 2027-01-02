@@ -4,6 +4,8 @@
 #include "mac_camera_capture.m"
 #undef main
 
+static const int maxPreviewFps = 12;
+
 @interface Preview : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property AVCaptureSession *session;
 @property AVCaptureDevice *device;
@@ -61,11 +63,11 @@
 int main(int argc,const char *argv[]){@autoreleasepool{
     if(argc==2&&!strcmp(argv[1],"--describe-capabilities")){
         emit(@{@"schemaVersion":@"motionbrain.mac_camera_preview.v1",@"diskRecording":@NO,
-            @"controlEligible":@NO,@"trainingEligible":@NO,@"maximumFps":@5});return 0;
+            @"controlEligible":@NO,@"trainingEligible":@NO,@"maximumFps":@(maxPreviewFps)});return 0;
     }
     if(argc!=3){fprintf(stderr,"usage: mac-camera-preview DEVICE_UNIQUE_ID FPS\n");return 2;}
     char *end=NULL;double fps=strtod(argv[2],&end);
-    if(!*argv[2]||*end||!isfinite(fps)||fps<1||fps>5)return 2;
+    if(!*argv[2]||*end||!isfinite(fps)||fps<1||(fps>5&&fps!=maxPreviewFps))return 2;
     if([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]!=AVAuthorizationStatusAuthorized){fprintf(stderr,"camera permission unavailable\n");return 3;}
     AVCaptureDevice *device=nil;
     for(AVCaptureDevice *item in devices())if([item.uniqueID isEqualToString:@(argv[1])])device=item;

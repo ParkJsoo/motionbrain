@@ -46,6 +46,7 @@ export interface Fixture {
   drop?: string
   badLease?: boolean
   failCamera?(reason: string): void
+  frameIntervalMs?: number
   freeze?: Camera
   externalSize?: PreviewFrame['size']
   frames?: Partial<Record<Camera, string>>
@@ -322,7 +323,7 @@ export async function setup(
       }
     }
     produce()
-    const timer = setInterval(produce, 180)
+    const timer = setInterval(produce, data.frameIntervalMs ?? 180)
     return () => clearInterval(timer)
   }
   const channel = manualChannel('http://127.0.0.1:' + apiPort + '/v1', device, preview, path, detect)

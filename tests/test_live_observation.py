@@ -83,6 +83,22 @@ class LiveObservationTests(unittest.TestCase):
                 shoulder_sample(altered)
 
 
+class ManualPreviewTests(unittest.TestCase):
+    def test_fast_preview_is_explicit_and_http_only(self):
+        from web.ops.manual_preview import preview_fps
+        http = dict(gripperUrl='http://camera')
+        uart = dict(gripperSerial={})
+        self.assertEqual(preview_fps(http), 5)
+        self.assertEqual(preview_fps(uart), 5)
+        self.assertEqual(preview_fps(dict(http, fastPreview=True)), 12)
+        for bad in (0, 1, 'true', None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'invalid_fast_preview'):
+                preview_fps(dict(http, fastPreview=bad))
+        for config in (uart, {}, {**uart, **http}):
+            with self.assertRaisesRegex(ValueError, 'fast_preview_requires_http'):
+                preview_fps(dict(config, fastPreview=True))
+
+
 @unittest.skipUnless(sys.platform == 'darwin', 'Apple SDK required')
 class NativePreviewTests(unittest.TestCase):
     def test_native_preview_build_and_no_capture_capabilities(self):
@@ -96,7 +112,8 @@ class NativePreviewTests(unittest.TestCase):
             self.assertFalse(cap['diskRecording'])
             self.assertFalse(cap['controlEligible'])
             self.assertFalse(cap['trainingEligible'])
-            for fps in ['0', '6', 'nan', '2extra']:
+            self.assertEqual(cap['maximumFps'], 12)
+            for fps in ['0', '6', '11', '12.1', 'nan', '2extra']:
                 result = subprocess.run([binary, 'no-camera', fps], capture_output=True, timeout=3)
                 self.assertEqual(result.returncode, 2)
 
