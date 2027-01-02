@@ -16,6 +16,7 @@ from learning.stationary_pick_policy import (_marked_jaw_projection, _near_evide
 
 CLOSE, OPEN = 'gripper/close', 'gripper/open'
 REGRIP = 'release_align_close'
+MAX_CENTER_OFFSET_PX = 4.25
 
 
 def grip_profile(label):
@@ -442,7 +443,7 @@ def balanced_contours(f):
 
 def centered(f):
     # 성공 시연의 최대 중심 편차 4.25px와 양쪽 실제 윤곽 거리의 차이를 함께 본다.
-    return abs(f['nx']) <= 4.25 and balanced_contours(f)
+    return abs(f['nx']) <= MAX_CENTER_OFFSET_PX and balanced_contours(f)
 
 
 def after_grip(prior, pairs, catalog):
