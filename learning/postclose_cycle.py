@@ -9,9 +9,12 @@ import hashlib
 import io
 import math
 import re
+import zlib
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from learning.action_execution import (V2_M4_IDS, canonical_request, check_v2_shoulder, checked_record, finite,
                                        m4_bound_speed, selected_outputs)
@@ -58,8 +61,11 @@ class PostcloseProposer:
                  and re.fullmatch('[0-9a-f]{64}', configuration_sha256), 'bank_binding_changed')
         self.sha256, self.configuration = sha256, configuration_sha256
         self.stages = {}
-        with np.load(io.BytesIO(bank_bytes), allow_pickle=False) as bank:
-            images, stages, labels = (bank[k] for k in ('features', 'stages', 'labels'))
+        try:
+            with np.load(io.BytesIO(bank_bytes), allow_pickle=False) as bank:
+                images, stages, labels = (bank[k] for k in ('features', 'stages', 'labels'))
+        except (BadZipFile, EOFError, OSError, KeyError, TypeError, ValueError, RuntimeError, zlib.error) as exc:
+            raise ValueError('invalid_stage_bank') from exc
         _require(images.shape == (len(labels), 4608) and labels.shape == stages.shape == (len(labels),)
                  and images.dtype == np.float32 and np.isfinite(images).all()
                  and images.min() >= 0 and images.max() <= 1, 'invalid_stage_features')
@@ -144,6 +150,13 @@ def prism_pair(rgb, near_jpeg, reference_height, view_id, sample, *, retreat=Fal
         tip, mode = observe_side_tip(rgb, view_id=view_id)
         row.update(tipX=tip[0], tipY=tip[1], trackingMode=mode)
     if retreat:
+        # 물체가 근접 시야에서 사라져도 두 번째 카메라의 정상 원본은 필요하다.
+        try:
+            with Image.open(io.BytesIO(near_jpeg)) as image:
+                _require(image.format == 'JPEG' and image.size == (320, 240), 'invalid_retreat_image')
+                image.load()
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ValueError('invalid_retreat_image') from exc
         row['retreatDepthPx'] = _retreat_depths(rgb, tip, external['object']['bbox'])
     else:
         row['near'] = NearGripperTipObserver(policy_version=6).observe(near_jpeg)
@@ -775,7 +788,7 @@ def _receipt(result, catalog, index, angle, boot, cursor, rows, used, clock, ord
     return last, end['latest'], rec['ordinal']
 
 
-def replay_postclose(profiles, start, history, *, approach_id=None, correction_id=None):
+def replay_postclose(profiles, start, history, *, approach_id=None, correction_id=None, sources=None):
     """재생 전용. 모델이 제안한 다음 행동을 허용하거나 보류한다. 실제 전송은 없다.
 
     start는 bootId, clockId, bankSha256, cursor, off, pairs(닫기 전 탁상 기준)를 포함한다.
@@ -783,13 +796,17 @@ def replay_postclose(profiles, start, history, *, approach_id=None, correction_i
     두 OFF 조회는 관측 전후의 {at, state}이다. 각 영상에 previousCommandId와
     policyAction 및 실제 action을 기록한다. 결측 시 재사용 없이 보류한다.
     approach_id와 선택적 correction_id는 모의 실행기가 검증한 선행 명령이다.
+    sources를 제공하면 영상과 최근접 투표를 재계산한다. complete는 영상 재생의 완료만 뜻한다.
     이 함수는 선행 접근도 하중 지지도 인증하지 않는다.
     """
     out = dict(stage='close', action='hold', complete=False, controlEligible=False, checks=[],
+               stationaryVotesVerified=False, physicalSuccess=None,
                visualReturnObserved=False, loadTransferVerified=False, releaseAllowed=False,
                loadReturn=None, visualReleaseObserved=False)
     try:
+        from learning.postclose_sources import verify_sources
         _require(isinstance(history, list) and len(history) <= len(STAGES), 'invalid_history')
+        out['stationaryVotesVerified'] = verify_sources(start, history, sources)
         catalog = Catalog(profiles)
         boot, cursor, clock = start['bootId'], start['cursor'], start['clockId']
         _require(type(cursor) is int and 0 <= cursor < 2**32 and re.fullmatch('[0-9a-f]{32}', boot)
@@ -829,7 +846,8 @@ def replay_postclose(profiles, start, history, *, approach_id=None, correction_i
                 timing.require_dispatch_reserve(rows[-1], ready_at)
                 if stage == 'release':
                     return dict(out, visualProposal=label, reason=out['loadReturn']['reason'])
-                return dict(out, action=label, reason='model_proposal_supported')
+                return dict(out, action=label, reason='model_proposal_supported' if out['stationaryVotesVerified']
+                            else 'recorded_proposal_only')
             step = history[i]
             result = step['result']
             dispatch = result['action']['startHostBounds']['earliest']
@@ -878,5 +896,6 @@ def replay_postclose(profiles, start, history, *, approach_id=None, correction_i
             elif stage == 'release':
                 out['visualReleaseObserved'] = True
         return dict(out, stage='done', complete=True, reason='visual_cycle_replayed')
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError, DeviceReadError) as exc:
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError, DeviceReadError,
+            OSError, cv2.error) as exc:
         return dict(out, reason=str(exc))

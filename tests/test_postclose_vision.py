@@ -9,7 +9,7 @@ from tests.test_closed_gripper_perception import jpeg, near_image, side_image
 from tests.test_postclose_cycle import PROFILES, episode
 
 
-def render(row, stage, index, *, fault=None):
+def originals(stage, index, *, fault=None):
     rise = {'lift': 30, 'retreat': 125}.get(stage, 0)
     side = side_image(offset=-44, groove=0, rise=rise)
     if fault == 'object_only':
@@ -47,7 +47,12 @@ def render(row, stage, index, *, fault=None):
     # 테스트용 일련번호는 두 영상의 검출 영역 밖에 둔다.
     side[0, 0] = index
     image[:8, :8] = 4*index
-    return cycle.prism_pair(side, jpeg(image), 180, cycle.LEGACY_SIDE_VIEW, row, retreat=stage == 'retreat')
+    return side, jpeg(image)
+
+
+def render(row, stage, index, *, fault=None):
+    return cycle.prism_pair(*originals(stage, index, fault=fault), 180, cycle.LEGACY_SIDE_VIEW, row,
+                            retreat=stage == 'retreat')
 
 
 class PostcloseVisionTest(unittest.TestCase):
